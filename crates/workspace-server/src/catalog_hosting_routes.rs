@@ -308,7 +308,6 @@ impl WorkspaceCatalogRoutes {
                 axum::routing::post(update_case),
             )
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
-            .merge(ticket_classification::routes())
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 authenticate_ticket_request,

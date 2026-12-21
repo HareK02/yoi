@@ -1,8 +1,8 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
 //! `ControlPlaneStore` or a source of authenticated principals. Each mounted
 //! consumer checks the current binding in its effect transaction. The signed
-//! Ticket parent read adds current Worker and grant checks; other Worker
-//! operations and live lifecycle dispatch are not ported here.
+//! Ticket classification and link routes require a current account Worker
+//! grant. Subject/delegated Ticket authority is not resolved here.
 
 #[path = "postgres_activation.rs"]
 mod activation;

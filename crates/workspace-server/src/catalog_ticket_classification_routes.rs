@@ -1,11 +1,12 @@
 //! Classification, hierarchy and relations use the ordinary Ticket routes and
-//! unchanged wire types. Browser/account authorization is applied by the caller.
+//! unchanged wire types. Authentication is distinct from operation authority.
 
 use super::*;
+use crate::worker_source::TicketClassificationActor;
 use server_api::server_api_operations::{
-    TicketChildrenQuery, TicketLinkSummaryGet, TicketParentSet, TicketRelationQuery,
-    TicketRelationRecord, TicketRelationRemove, TicketRelationView, TicketTagsSet,
-    WorkspaceTicketTagList, WorkspaceTicketTagMutate,
+    TicketChildrenQuery, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
+    TicketRelationQuery, TicketRelationRecord, TicketRelationRemove, TicketRelationView,
+    TicketTagsSet, WorkspaceTicketTagList, WorkspaceTicketTagMutate,
 };
 
 pub(super) fn routes() -> Router<WorkspaceCatalogRoutes> {
@@ -14,6 +15,7 @@ pub(super) fn routes() -> Router<WorkspaceCatalogRoutes> {
         .route(WorkspaceTicketTagList::METADATA.path, get(list_tags))
         .route(WorkspaceTicketTagMutate::METADATA.path, post(mutate_tag))
         .route(TicketTagsSet::METADATA.path, put(set_tags))
+        .route(TicketParentGet::METADATA.path, get(get_parent))
         .route(TicketParentSet::METADATA.path, put(set_parent))
         .route(TicketChildrenQuery::METADATA.path, get(children))
         .route(TicketLinkSummaryGet::METADATA.path, get(link_summary))
@@ -28,7 +30,7 @@ pub(super) fn routes() -> Router<WorkspaceCatalogRoutes> {
 
 async fn list_tags(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Query(request): Query<server_api::WorkspaceTicketTagListRequest>,
 ) -> Response {
@@ -43,7 +45,7 @@ async fn list_tags(
 
 async fn mutate_tag(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(request): Json<server_api::WorkspaceTicketTagMutationRequest>,
 ) -> Response {
@@ -58,7 +60,7 @@ async fn mutate_tag(
 
 async fn set_tags(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
     Json(request): Json<server_api::TicketTagsSetRequest>,
 ) -> Response {
@@ -71,27 +73,55 @@ async fn set_tags(
     .await
 }
 
+async fn get_parent(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath((workspace, reference)): AxumPath<(String, String)>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .ticket_parent(&workspace, &actor, &reference)
+            .await
+            .map(server_api::TicketParentResponse)
+    })
+    .await
+}
+
 async fn set_parent(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
     Json(request): Json<server_api::TicketParentRequest>,
 ) -> Response {
     postgres_ticket_page(routes, async |store| {
+        let child = reference.clone();
+        let parent = request.0.parent.clone();
+        let operation_key = request.0.operation_key.clone();
         let link = store
             .set_ticket_parent(&workspace, &actor, &reference, request.0)
             .await?;
-        Ok(server_api::TicketParentSetResponse {
-            link,
-            binding: None,
-        })
+        let binding = actor
+            .worker()
+            .is_some()
+            .then(|| server_api::TicketParentBinding {
+                child,
+                child_id: link.ticket_id.clone(),
+                parent,
+                parent_id: link.observation.parent_ticket_id.clone(),
+                parent_key: link
+                    .parent
+                    .as_ref()
+                    .map(|parent| parent.resource_key.clone()),
+                operation_key,
+            });
+        Ok(server_api::TicketParentSetResponse { link, binding })
     })
     .await
 }
 
 async fn children(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
     Query(request): Query<server_api::TicketChildrenQuery>,
 ) -> Response {
@@ -106,7 +136,7 @@ async fn children(
 
 async fn link_summary(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
 ) -> Response {
     postgres_ticket_page(routes, async |store| {
@@ -120,7 +150,7 @@ async fn link_summary(
 
 async fn relation_view(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
 ) -> Response {
     postgres_ticket_page(routes, async |store| {
@@ -134,7 +164,7 @@ async fn relation_view(
 
 async fn relation_query(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(request): Json<server_api::TicketRelationSearchRequest>,
 ) -> Response {
@@ -149,7 +179,7 @@ async fn relation_query(
 
 async fn record_relation(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
     Json(request): Json<server_api::CreateTicketRelationRequest>,
 ) -> Response {
@@ -164,7 +194,7 @@ async fn record_relation(
 
 async fn remove_relation(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath((workspace, reference)): AxumPath<(String, String)>,
     Json(request): Json<server_api::TicketRelationRemoveRequest>,
 ) -> Response {

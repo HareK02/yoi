@@ -26,6 +26,23 @@ use crate::server::{ServerConfig, WorkspaceApi};
 mod runtime_request;
 #[cfg(unix)]
 pub(crate) use runtime_request::AccountWorkerFinalization;
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) enum TicketClassificationActor {
+    Account(server_api::RequestActor),
+    Worker(VerifiedRuntimeRequestSource),
+}
+
+#[cfg(unix)]
+impl TicketClassificationActor {
+    pub(crate) fn worker(&self) -> Option<&VerifiedRuntimeRequestSource> {
+        match self {
+            Self::Account(_) => None,
+            Self::Worker(source) => Some(source),
+        }
+    }
+}
 #[cfg(all(unix, not(feature = "postgres-catalog-validation")))]
 pub(crate) use runtime_request::PostgresCatalog;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;

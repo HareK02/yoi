@@ -1,5 +1,5 @@
-//! The verified proof is not a grant. Hold the current authority rows until
-//! the same transaction has constructed the bounded parent-link result.
+//! The verified proof is not a grant. Check and hold current authority rows
+//! in the same transaction as the protected operation.
 
 use feature_permissions::PermissionKey;
 use server_api::authorization::{
@@ -18,54 +18,47 @@ fn denied() -> Error {
     Error::WorkspacePermissionDenied("Current account Worker authority required".into())
 }
 
-impl PostgresCatalog {
-    pub(crate) async fn read_worker_ticket_parent(
-        &self,
-        workspace: &str,
-        source: &VerifiedRuntimeRequestSource,
-        ticket: &str,
-    ) -> Result<TicketParentLink> {
-        if ticket.contains('\0') {
-            return Err(TicketError::NotFound(ticket.into()).into());
-        }
-        self.pool()
-            .transact(async |tx| {
-                // Current registration plus a live account grant is enough for
-                // this read. A saved creation receipt is not a read credential.
-                let allocation = current_catalog_worker_allocation(tx, workspace, source).await?;
-                let grant = load_account_grant(
-                    tx,
-                    workspace,
-                    source,
-                    "ticket.relation.read",
-                    allocation.as_deref(),
-                )
-                .await?;
-                let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
-                if !crate::server::account_grant_allows_ticket_relation(workspace, state, &grant)? {
-                    return Err(denied());
-                }
-                // This account-root grant is a key-only grant; it carries no
-                // resource scope. The actual child and parent are selected in the
-                // same Workspace in one bounded statement. Scoped/Subject grants
-                // must not be substituted for an account-root grant.
-                let row = tx
-                    .query_opt(PARENT_SQL, &[&workspace, &ticket])
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| TicketError::NotFound(ticket.to_owned()))?;
-                let link: TicketParentLink =
-                    serde_json::from_str(row.try_get(0).map_err(unavailable)?)
-                        .map_err(|_| Error::Store("invalid stored Ticket parent link".into()))?;
-                if link.observation.parent_ticket_id.as_deref()
-                    != link.parent.as_ref().map(|parent| parent.id.as_str())
-                {
-                    return Err(Error::Store("incomplete stored Ticket parent link".into()));
-                }
-                Ok(link)
-            })
-            .await
+/// Ticket operations consume the current account-root grant, not a launch
+/// receipt. Subject/delegated grants require their own live authority resolver.
+pub(super) async fn require_account_ticket_operation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    operation: &str,
+) -> Result<()> {
+    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+    super::worker_lifecycle::lock_worker_authority(tx, workspace, worker).await?;
+    let allocation = current_catalog_worker_allocation(tx, workspace, source).await?;
+    let grant = load_account_grant(tx, workspace, source, operation, allocation.as_deref()).await?;
+    let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
+    if !crate::server::account_grant_allows_operation(workspace, state, &grant, operation)? {
+        return Err(denied());
     }
+    Ok(())
+}
+
+// Preserve the signed read's bounded ambiguity/non-disclosure behavior.
+pub(super) async fn read_worker_parent_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    ticket: &str,
+) -> Result<TicketParentLink> {
+    if ticket.contains('\0') {
+        return Err(TicketError::NotFound(ticket.into()).into());
+    }
+    let row = tx
+        .query_opt(PARENT_SQL, &[&workspace, &ticket])
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| TicketError::NotFound(ticket.to_owned()))?;
+    let link: TicketParentLink = serde_json::from_str(row.try_get(0).map_err(unavailable)?)
+        .map_err(|_| Error::Store("invalid stored Ticket parent link".into()))?;
+    if link.observation.parent_ticket_id.as_deref()
+        != link.parent.as_ref().map(|parent| parent.id.as_str())
+    {
+        return Err(Error::Store("incomplete stored Ticket parent link".into()));
+    }
+    Ok(link)
 }
 
 impl PostgresCatalog {

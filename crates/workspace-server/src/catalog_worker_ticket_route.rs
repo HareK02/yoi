@@ -1,7 +1,7 @@
-//! The parent read dispatches to either current Workspace membership or signed Worker authority.
+//! Authenticate classification and link requests before parsing operation input.
 
 use super::*;
-use server_api::server_api_operations::TicketParentGet;
+use crate::worker_source::TicketClassificationActor;
 
 #[derive(Clone)]
 struct WorkerTicketRoute {
@@ -15,22 +15,23 @@ pub(in crate::server) fn postgres_worker_ticket_router(
     listen: std::net::SocketAddr,
     routes: WorkspaceCatalogRoutes,
 ) -> Router {
-    Router::new()
-        .route(
-            TicketParentGet::METADATA.path,
-            axum::routing::get(get_parent),
-        )
-        .with_state(WorkerTicketRoute {
-            store,
-            routes,
-            audience: format!("http://{listen}"),
-        })
+    super::ticket_classification::routes()
+        .route_layer(middleware::from_fn_with_state(
+            WorkerTicketRoute {
+                store,
+                routes: routes.clone(),
+                audience: format!("http://{listen}"),
+            },
+            authenticate,
+        ))
+        .with_state(routes)
 }
 
-async fn get_parent(
+async fn authenticate(
     State(route): State<WorkerTicketRoute>,
-    AxumPath(ScopedRecordPath { workspace_id, id }): AxumPath<ScopedRecordPath>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
+    next: Next,
 ) -> Response {
     let target = signed_request_target(request.uri()).to_owned();
     let method = request.method().as_str().to_owned();
@@ -38,7 +39,7 @@ async fn get_parent(
         repository_api_rejection(
             &target,
             StatusCode::FORBIDDEN,
-            "Ticket parent reads require a verified Runtime Worker",
+            "Ticket classification and links require a verified Runtime Worker",
         )
     };
     let proof_header = worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER;
@@ -59,13 +60,10 @@ async fn get_parent(
             }
             Err(rejection) => return *rejection,
         };
-        return postgres_ticket_page(route.routes, async |store| {
-            store
-                .ticket_parent(&workspace_id, &actor, &id)
-                .await
-                .map(server_api::TicketParentResponse)
-        })
-        .await;
+        request
+            .extensions_mut()
+            .insert(TicketClassificationActor::Account(actor));
+        return next.run(request).await;
     }
     let Some(proof) = headers
         .get(proof_header)
@@ -112,14 +110,8 @@ async fn get_parent(
     {
         return deny();
     }
-    match route
-        .store
-        .read_worker_ticket_parent(&workspace_id, &source, &id)
-        .await
-    {
-        Ok(link) => {
-            api_macros::axum::json_response(StatusCode::OK, server_api::TicketParentResponse(link))
-        }
-        Err(error) => catalog_error_response(contract_error(error)),
-    }
+    request
+        .extensions_mut()
+        .insert(TicketClassificationActor::Worker(source));
+    next.run(request).await
 }

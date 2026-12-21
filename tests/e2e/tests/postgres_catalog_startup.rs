@@ -10,6 +10,9 @@ mod pg_fixture;
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
+#[path = "postgres_catalog_startup/ticket_classification_signed.rs"]
+mod ticket_classification_signed;
+
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
 

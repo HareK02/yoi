@@ -21228,7 +21228,7 @@ fn ticket_operation_initial_state(operation: &TicketBackendOperation) -> String 
     }
 }
 
-fn worker_ticket_attributes(
+pub(crate) fn worker_ticket_attributes(
     source: &RuntimeWorkerRef,
     operation_kind: &str,
 ) -> BTreeMap<String, String> {
@@ -73032,15 +73032,6 @@ impl From<subjektiv::api::OperationError> for ApiError {
     fn from(error: subjektiv::api::OperationError) -> Self {
         Error::from(error).into()
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn account_grant_allows_ticket_relation(
-    workspace: &str,
-    state: crate::config_source::WorkspaceConfigState,
-    grant: &server_api::authorization::CoreWorkerExecutionGrant,
-) -> Result<bool> {
-    account_grant_allows_operation(workspace, state, grant, "ticket.relation.read")
 }
 
 #[cfg(unix)]

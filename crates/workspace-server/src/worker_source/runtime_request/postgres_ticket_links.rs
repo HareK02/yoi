@@ -260,6 +260,7 @@ pub(super) async fn set_parent_link(
     selector: &TicketIdOrSlug,
     request: &TicketParentSetRequest,
     source_context: &BTreeMap<String, String>,
+    authorized: Option<&(String, Option<String>)>,
 ) -> Result<TicketParentLink> {
     let key = &request.operation_key;
     if key.trim().is_empty() {
@@ -282,6 +283,19 @@ pub(super) async fn set_parent_link(
         })
         .collect();
     let input = serde_json::to_string(&(selector, request, identity)).map_err(json_error)?;
+
+    // A keyed receipt binds the original selectors; it cannot authorize a
+    // response or write if either selector now resolves to a different Ticket.
+    let check_targets = |child: &str, parent: Option<&str>| -> Result<()> {
+        if authorized.is_some_and(|(auth_child, auth_parent)| {
+            child != auth_child || parent != auth_parent.as_deref()
+        }) {
+            return Err(conflict(
+                "Ticket parent target no longer matches authorized endpoints",
+            ));
+        }
+        Ok(())
+    };
 
     // Serializing only the child would permit reciprocal links. This lock is
     // scoped to parent writers in one Workspace, not other Ticket operations.
@@ -318,6 +332,7 @@ pub(super) async fn set_parent_link(
                 "inconsistent stored Ticket parent receipt".into(),
             ));
         }
+        check_targets(stored_child, result.observation.parent_ticket_id.as_deref())?;
         return Ok(result);
     }
 
@@ -342,6 +357,7 @@ pub(super) async fn set_parent_link(
         None => None,
     };
     let parent_id = parent_id.as_deref();
+    check_targets(child_id, parent_id)?;
     if let Some(id) = parent_id {
         require_ticket(tx, workspace, id).await?;
         require_acyclic_parent(tx, workspace, child_id, id).await?;
