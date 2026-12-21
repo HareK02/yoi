@@ -99,38 +99,42 @@ fn validate_identity(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_comment(comment: &TicketConversationComment) -> Result<()> {
-    validate_identity("operation_key", &comment.operation_key)?;
-    let body = comment.body.as_str();
-    if body.trim().is_empty() || body.contains('\0') || body.len() > MAX_BODY_BYTES {
-        return Err(TicketError::Conflict(format!(
-            "conversation body must be nonblank, NUL-free and at most {MAX_BODY_BYTES} UTF-8 bytes"
-        )));
+impl TicketConversationComment {
+    /// Validate the canonical input after the Host binds the authenticated author.
+    pub fn validate(&self) -> Result<()> {
+        let comment = self;
+        validate_identity("operation_key", &comment.operation_key)?;
+        let body = comment.body.as_str();
+        if body.trim().is_empty() || body.contains('\0') || body.len() > MAX_BODY_BYTES {
+            return Err(TicketError::Conflict(format!(
+                "conversation body must be nonblank, NUL-free and at most {MAX_BODY_BYTES} UTF-8 bytes"
+            )));
+        }
+        comment
+            .author
+            .as_ref()
+            .ok_or_else(|| {
+                TicketError::Conflict("conversation author requires Host authentication".into())
+            })?
+            .validate()?;
+        if comment.mentions.len() > MAX_MENTIONS {
+            return Err(TicketError::Conflict(format!(
+                "conversation comment exceeds {MAX_MENTIONS} mentions"
+            )));
+        }
+        for principal in &comment.mentions {
+            principal.validate()?;
+        }
+        if comment.mentions.iter().collect::<BTreeSet<_>>().len() != comment.mentions.len() {
+            return Err(TicketError::Conflict(
+                "conversation mentions must be distinct".into(),
+            ));
+        }
+        if let Some(reply_to) = &comment.reply_to {
+            validate_identity("reply_to", reply_to)?;
+        }
+        Ok(())
     }
-    comment
-        .author
-        .as_ref()
-        .ok_or_else(|| {
-            TicketError::Conflict("conversation author requires Host authentication".into())
-        })?
-        .validate()?;
-    if comment.mentions.len() > MAX_MENTIONS {
-        return Err(TicketError::Conflict(format!(
-            "conversation comment exceeds {MAX_MENTIONS} mentions"
-        )));
-    }
-    for principal in &comment.mentions {
-        principal.validate()?;
-    }
-    if comment.mentions.iter().collect::<BTreeSet<_>>().len() != comment.mentions.len() {
-        return Err(TicketError::Conflict(
-            "conversation mentions must be distinct".into(),
-        ));
-    }
-    if let Some(reply_to) = &comment.reply_to {
-        validate_identity("reply_to", reply_to)?;
-    }
-    Ok(())
 }
 
 /// Only explicitly retained stable authors are used. Legacy display names and
@@ -207,7 +211,7 @@ impl SqliteTicketBackend {
                         })
                 });
         }
-        validate_comment(&comment)?;
+        comment.validate()?;
         for reserved in ["operation_key", AUTHOR_ATTRIBUTE, INPUT_ATTRIBUTE] {
             if self.event_attributes.contains_key(reserved) {
                 return Err(TicketError::Conflict(format!(

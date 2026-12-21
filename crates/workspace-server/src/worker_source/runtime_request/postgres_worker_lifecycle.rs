@@ -426,29 +426,6 @@ fn conflict(message: &str) -> Error {
     Error::RepositoryConflict(message.into())
 }
 
-// Install as a separate versioned migration. Existing v4 catalogs and their
-// reservations are deliberately not backfilled with invented launch evidence.
-pub(super) const ACCOUNT_WORKER_LAUNCH_SCHEMA: &str = "
-CREATE TABLE core_worker_launch_bindings (
-    workspace_id TEXT NOT NULL,
-    operation_id TEXT NOT NULL,
-    caller_account_id TEXT NOT NULL REFERENCES accounts(account_id),
-    caller_fingerprint TEXT NOT NULL CHECK (length(caller_fingerprint) > 0),
-    runtime_id TEXT NOT NULL,
-    worker_id TEXT NOT NULL,
-    runtime_binding_id TEXT NOT NULL CHECK (length(runtime_binding_id) > 0),
-    grant_id TEXT NOT NULL,
-    config_bundle_json TEXT NOT NULL,
-    completion_json TEXT,
-    PRIMARY KEY (workspace_id, operation_id),
-    UNIQUE (workspace_id, runtime_id, worker_id),
-    UNIQUE (workspace_id, grant_id),
-    FOREIGN KEY (workspace_id, operation_id)
-        REFERENCES worker_create_reservations(workspace_id, allocation_key),
-    FOREIGN KEY (workspace_id, grant_id)
-        REFERENCES core_worker_execution_grants(workspace_id, grant_id)
-);";
-
 #[derive(Debug, Clone)]
 pub(crate) struct AccountWorkerLaunch {
     pub reservation: WorkerCreateReservation,

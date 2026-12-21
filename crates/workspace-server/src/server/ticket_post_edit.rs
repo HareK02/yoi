@@ -4,7 +4,7 @@
 use super::*;
 use ticket::TicketConversationPrincipal;
 
-pub(super) struct Editor {
+pub(crate) struct Editor {
     legacy: String,
     conversation: Option<String>,
 }
@@ -56,8 +56,13 @@ impl Editor {
             )
             .into());
         }
+        Ok(Self::for_user(actor)?)
+    }
+
+    // The store caller must establish current Workspace access before use.
+    pub(crate) fn for_user(actor: &RequestActor) -> Result<Self> {
         Ok(Self {
-            legacy: authenticated_ticket_post_author(context, None)?,
+            legacy: ticket_user_author(actor)?,
             conversation: Some(format!("user:{}", actor.account_id)),
         })
     }
@@ -89,7 +94,7 @@ impl Editor {
             .is_some_and(|owner| self.author_for(post) == Some(owner))
     }
 
-    pub(super) fn authorize(&self, post: &ticket::TicketEvent) -> ApiResult<String> {
+    pub(crate) fn authorize(&self, post: &ticket::TicketEvent) -> Result<String> {
         if post.kind != ticket::TicketEventKind::Comment {
             return Err(Error::Ticket(ticket::TicketError::Conflict(
                 "only comment posts can be edited".into(),
@@ -110,7 +115,7 @@ impl Editor {
     }
 }
 
-pub(super) fn project<'a>(
+pub(crate) fn project<'a>(
     editor: Option<&Editor>,
     posts: impl Iterator<Item = &'a mut server_api::TicketEventDetail>,
 ) {
@@ -183,6 +188,10 @@ pub(super) fn preimage_error(
     {
         return Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into();
     }
+    preimage_unavailable()
+}
+
+pub(super) fn preimage_unavailable() -> ApiError {
     read_failure(
         "ticket_post_preimage_unavailable",
         "Could not read the Ticket before editing; this edit was not attempted.",

@@ -13,6 +13,9 @@ mod runtime_authorization;
 #[path = "postgres_catalog_startup/worker_authority.rs"]
 mod worker_authority;
 
+#[path = "postgres_catalog_startup/ticket_updates.rs"]
+mod ticket_updates;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -709,7 +712,16 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
+async fn product_preserves_setup_v2_admin_and_reopens_catalog() {
+    product_preserves_prior_catalog(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_v3_ticket_and_enables_v4_writes() {
+    product_preserves_prior_catalog(3).await;
+}
+
+async fn product_preserves_prior_catalog(version: i32) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -718,26 +730,39 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
     let config = product.config("prior-catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
 
-    // Use the prior catalog layout, not a v2 database with a relabelled marker.
+    // Use the prior catalog layout, not a v4 database with a relabelled marker.
     db.batch_execute(concat!(
         "CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_authority_schema.sql"),
+        include_str!("../../../crates/workspace-server/src/workspace_members_schema.sql"),
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_proof_schema.sql"),
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v1.sql"),
-        "INSERT INTO accounts VALUES ('v1-account', 'user', 'v1-admin', 'Prior Admin', '1', '1');
-        INSERT INTO users VALUES ('v1-user', 'v1-account', 'v1-admin', 'Prior Admin', '1', '1');
-        INSERT INTO hosting_administrators VALUES ('v1-user', '1');",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v2.sql"),
+        "INSERT INTO accounts VALUES ('v2-account', 'user', 'v2-admin', 'Prior Admin', '1', '1');
+        INSERT INTO users VALUES ('v2-user', 'v2-account', 'v2-admin', 'Prior Admin', '1', '1');
+        INSERT INTO hosting_administrators VALUES ('v2-user', '1');",
     )).await.unwrap();
+    if version == 3 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v3.sql"),
+            "INSERT INTO workspaces VALUES ('old-w','Existing Workspace','active','1','1','v2-account');
+             INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+                 VALUES ('old-w','old-t','old','Old Ticket','open','task','P2','open',TRUE);
+             INSERT INTO workspace_resource_keys VALUES ('old-w','ticket','old-t',1,'T-1','1');
+             INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,author,body)
+                 VALUES ('old-w','old-t',-1,'old-t:-1','comment','legacy','old v3 body');",
+        )).await.unwrap();
+    }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
-        &[&CATALOG_ID],
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
+        &[&CATALOG_ID, &version],
     )
     .await
     .unwrap();
-    let token = "isolated-v1-admin-test-bearer";
+    let token = "isolated-v2-admin-test-bearer";
     let hash = token_hash(token);
     db.execute(
-        "INSERT INTO api_tokens VALUES ('v1-token', $1, 'v1-user', 'prior fixture', '1',
+        "INSERT INTO api_tokens VALUES ('v2-token', $1, 'v2-user', 'prior fixture', '1',
          '2099-01-01T00:00:00Z', NULL, NULL)",
         &[&hash],
     )
@@ -751,7 +776,7 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
             FROM yoi_catalog.accounts a JOIN yoi_catalog.users u USING (account_id)
             JOIN yoi_catalog.hosting_administrators h USING (user_id)
             JOIN yoi_catalog.api_tokens t USING (user_id) CROSS JOIN yoi_catalog.catalog_identity
-            WHERE t.token_id = 'v1-token'",
+            WHERE t.token_id = 'v2-token'",
                 &[],
             )
             .await
@@ -762,10 +787,10 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
     };
     let before = snapshot_admin().await;
     product.refused(product.serve(&config, true), "empty dedicated database");
-    assert_eq!(catalog_version(&db).await, 1);
+    assert_eq!(catalog_version(&db).await, version);
     assert!(
         db.query_one(
-            "SELECT to_regclass('yoi_catalog.repositories') IS NULL",
+            "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL",
             &[]
         )
         .await
@@ -787,6 +812,32 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
         json!({"is_admin": true})
     );
     assert!(last_used(&db, &hash).await.is_some());
+    if version == 3 {
+        let ticket = format!("{url}/api/w/old-w/tickets/T-1");
+        let response = http.get(&ticket).bearer_auth(token).send().await.unwrap();
+        let status = response.status();
+        let retained: Value = response.json().await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "reading v3 fixture after upgrade: {retained}"
+        );
+        assert_eq!(retained["initial_post"]["body"], "old v3 body");
+        assert_eq!(retained["initial_post"]["author"], "legacy");
+        let edited = workspace_json(
+            http.patch(&ticket)
+                .bearer_auth(token)
+                .json(&json!({"old_string":"old v3 body", "new_string":"new v4 body"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(edited["initial_post"]["body"], "new v4 body");
+        assert_eq!(edited["initial_post"]["author"], "legacy");
+        assert_eq!(
+            edited["initial_post"]["event_ref"],
+            retained["initial_post"]["event_ref"]
+        );
+    }
     existing.shutdown().unwrap();
     drop(db);
     driver.abort();
@@ -951,8 +1002,8 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     assert_eq!(before["content_digest"], row.get::<_, &str>(4));
     assert_eq!(before["initial_post"]["body"], "First post");
     assert_eq!(before["initial_post"]["event_ref"], row.get::<_, &str>(2));
-    // Read authority is not an offer of a mutation the PG router cannot serve.
-    assert_eq!(before["initial_post"]["editable"], false);
+    // Initial requirements are editable by current Workspace members.
+    assert_eq!(before["initial_post"]["editable"], true);
     assert_eq!(before["action_eligibility"]["can_set_parent"], false);
     assert_eq!(
         before["current_closure"]["operation_key"],
@@ -962,8 +1013,8 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     assert_eq!(before["merge_requests"], json!([]));
     assert_eq!(before["related_workers"]["items"], json!([]));
 
-    // Seed existing source rows only: the PG slice does not offer publication,
-    // conversation writes or Worker execution as part of the read contract.
+    // Seed retained MR and Worker rows, and a conversation with a historical
+    // Subject mention not supported by the human-only PostgreSQL write route.
     let author = json!({"kind":"user", "account_id":member_account}).to_string();
     let current_name = "Current conversation member name";
     db.execute(
