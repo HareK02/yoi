@@ -217,7 +217,6 @@ async fn revoke_trust(
         }
         Err(error) => return Err(error.into()),
     };
-    // This limited catalog mounts no live Runtime clients or subscriptions.
     // The result is a durable trust observation, not a Runtime stop receipt.
     Ok(WorkspaceRuntimeDetail {
         workspace_id,

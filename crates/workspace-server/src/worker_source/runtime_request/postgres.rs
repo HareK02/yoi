@@ -99,7 +99,7 @@ struct PgPool {
     slots: Semaphore,
     idle: Mutex<Vec<PgSession>>,
     catalog_identity: Option<String>,
-    local_runtime_config_only: bool,
+    local_runtime_bindings_only: bool,
     budget: Duration,
 }
 
@@ -172,7 +172,7 @@ impl PgPool {
             slots: Semaphore::new(capacity),
             idle: Mutex::new(Vec::new()),
             catalog_identity: None,
-            local_runtime_config_only: false,
+            local_runtime_bindings_only: false,
             budget,
         })
     }
@@ -338,7 +338,7 @@ fn signed_seconds(seconds: u64) -> Result<i64> {
     i64::try_from(seconds).map_err(|_| Error::InvalidInput("proof time out of range".into()))
 }
 
-fn admits_local_runtime_config(runtime: &str, origin: &str, authentication_mode: &str) -> bool {
+fn admits_local_runtime_binding(runtime: &str, origin: &str, authentication_mode: &str) -> bool {
     runtime != crate::hosts::EMBEDDED_RUNTIME_ID
         && authentication_mode == "workspace_identity"
         && crate::hosts::is_local_catalog_runtime_origin(origin)
@@ -374,10 +374,10 @@ impl RuntimeProofStorage for PostgresProofStore {
         .map_err(unavailable)?;
         let binding = match row {
             Some(row) => {
-                let allowed = if self.0.local_runtime_config_only {
+                let allowed = if self.0.local_runtime_bindings_only {
                     let origin: &str = row.try_get(2).map_err(unavailable)?;
                     let mode: &str = row.try_get(3).map_err(unavailable)?;
-                    admits_local_runtime_config(runtime, origin, mode)
+                    admits_local_runtime_binding(runtime, origin, mode)
                 } else {
                     true
                 };

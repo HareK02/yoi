@@ -1,6 +1,6 @@
-//! Existing Drive HTTP and feature store on independent PG validation Server
-//! processes. A third connection only controls lock/fault timing and observes
-//! state; membership changes use the real product API.
+//! Existing Drive HTTP and feature store on independent PG Server processes.
+//! Fixture DB connections control lock/fault timing and observe state;
+//! membership changes use the ordinary product API.
 
 use super::*;
 use sha2::{Digest, Sha256};
@@ -17,15 +17,25 @@ pub(super) async fn wait_for_pg_lock(db: &PgClient, query: &str) -> i32 {
     }).await.expect("product reached the expected PG authority lock")
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
+    assert_drive_files_keep_local_commit_and_pg_revocation_order(CatalogSelector::Validation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_drive_files_keep_local_commit_and_pg_revocation_order() {
+    assert_drive_files_keep_local_commit_and_pg_revocation_order(CatalogSelector::Product).await;
+}
+
+async fn assert_drive_files_keep_local_commit_and_pg_revocation_order(selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, driver) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(driver);
     let (locker, lock_driver) = pg_config.connect(NoTls).await.unwrap();
     let lock_driver = tokio::spawn(lock_driver);
-    let product = Product::new();
+    let product = Product::with_selector(selector);
     let config = product.config("drive.toml", &pg_config, CATALOG_ID);
     let other_config = product.config("drive-second-process.toml", &pg_config, CATALOG_ID);
     let drive_fixture = ProcessFixture::new("drive-local-storage").unwrap();
@@ -179,10 +189,11 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
         .write(true)
         .open(storage.join(".lifecycle").join(format!("{workspace}.lock")))
         .unwrap();
-    let sqlite = rusqlite::Connection::open(
+    let sqlite = rusqlite::Connection::open_with_flags(
         storage
             .join(workspace)
             .join("features/workspace-drive.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )
     .unwrap();
     sqlite.execute_batch("CREATE TRIGGER cannot_save_receipt BEFORE INSERT ON drive_receipts WHEN NEW.request_id='sqlite-fail'
@@ -275,6 +286,38 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
 
     secondary.shutdown().unwrap();
     primary.shutdown().unwrap();
+
+    // With an established placement, neither omitting the root nor pointing at
+    // a different, empty root may start a Server or relocate the Drive store.
+    let placement = async || {
+        let row = db
+            .query_one(
+                "SELECT data_directory, feature_directory FROM yoi_catalog.drive_storage_placement",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, String>(1))
+    };
+    let placed = placement().await;
+    let unconfigured = product.config("drive-no-root.toml", &pg_config, CATALOG_ID);
+    let wrong = product.config("drive-wrong-root.toml", &pg_config, CATALOG_ID);
+    let wrong_root = product.fixture.root().canonicalize().unwrap().join("wrong");
+    let wrong_storage = wrong_root.join("server/feature-storage");
+    fs::create_dir_all(&wrong_storage).unwrap();
+    Product::set_drive_root(&wrong, &wrong_root);
+    for rejected in [&unconfigured, &wrong] {
+        let failed = product
+            .serve(rejected, false)
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(1), "{rejected:?}");
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains("catalog listening"));
+        assert_eq!(placement().await, placed);
+    }
+    assert!(!wrong_root.join("drives").exists());
+    assert!(fs::read_dir(&wrong_storage).unwrap().next().is_none());
+
     let restarted = product.serve(&config, false);
     let url = ready(&restarted, &http).await;
     let route = format!("{url}{scope}/drive");
@@ -283,14 +326,13 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    let read = workspace_json(
-        http.get(format!(
-            "{route}/read-text?entry_workspace_id={workspace}&id={id}"
-        ))
-        .bearer_auth(owner_token),
-        StatusCode::OK,
+    let read_url = format!("{route}/read-text?entry_workspace_id={workspace}&id={id}");
+    workspace_json(
+        http.get(&read_url).bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
     )
     .await;
+    let read = workspace_json(http.get(read_url).bearer_auth(owner_token), StatusCode::OK).await;
     assert_eq!(
         read["text"],
         if winner == "update-a" {
@@ -300,6 +342,13 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
         }
     );
     assert_eq!(read["entry"], moved["entry"]);
+    let move_receipt = workspace_json(
+        http.get(format!("{route}/requests/move"))
+            .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(move_receipt["response"], moved);
     let deleted = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(owner_token).json(&json!({
         "request_id":"delete","mutation":{"operation":"delete","id":file,"expected_mutation_id":"move"}
     })), StatusCode::OK).await;
@@ -327,23 +376,24 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
     drop(db);
     driver.abort();
     pg.stop();
+    assert_no_sqlite(&drive_root);
     drive_fixture.cleanup().unwrap();
     product.finish();
 }
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
     assert_drive_cutover(true).await;
 }
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
     assert_drive_cutover(false).await;
 }
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 async fn assert_drive_cutover(preexisting_drive: bool) {
     use super::{recovery::Legacy, workspace_import};
     use yoi_workspace_server::worker_source::PostgresCatalog;

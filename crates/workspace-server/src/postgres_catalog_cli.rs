@@ -23,6 +23,7 @@ struct CatalogConfig {
     user: String,
     catalog_id: String,
     signing_material_dir: Option<PathBuf>,
+    runtime_endpoint: Option<SocketAddr>,
     isolated_runtime: Option<SocketAddr>,
     drive_data_root: Option<PathBuf>,
 }
@@ -38,9 +39,17 @@ fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
             "isolated_runtime requires the validation selector".into(),
         ));
     }
-    if !selection.validation && config.drive_data_root.is_some() {
+    if selection.validation && config.runtime_endpoint.is_some() {
         return Err(Error::Config(
-            "drive_data_root requires the validation selector".into(),
+            "runtime_endpoint requires the product selector".into(),
+        ));
+    }
+    if config
+        .runtime_endpoint
+        .is_some_and(|endpoint| !endpoint.ip().is_loopback() || matches!(endpoint.port(), 0 | 80))
+    {
+        return Err(Error::Config(
+            "runtime_endpoint requires a loopback address with a nonzero, non-default port".into(),
         ));
     }
     let catalog_id = Uuid::parse_str(&config.catalog_id).map_err(|_| {
@@ -49,22 +58,16 @@ fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
     Ok((config, catalog_id))
 }
 
-async fn open(
-    config: &CatalogConfig,
-    catalog_id: Uuid,
-    mode: OpenCatalog,
-) -> Result<PostgresCatalog> {
-    PostgresCatalog::open(
+impl CatalogConfig {
+    fn endpoint(&self, catalog_id: Uuid) -> CatalogEndpoint<'_> {
         CatalogEndpoint {
-            socket_dir: &config.socket_dir,
-            port: config.port,
-            database: &config.database,
-            user: &config.user,
+            socket_dir: &self.socket_dir,
+            port: self.port,
+            database: &self.database,
+            user: &self.user,
             catalog_id,
-        },
-        mode,
-    )
-    .await
+        }
+    }
 }
 
 pub(super) async fn setup_admin(
@@ -73,7 +76,7 @@ pub(super) async fn setup_admin(
     create_user: bool,
 ) -> Result<HostingAdminSetup> {
     let (config, id) = read_config(selection)?;
-    open(&config, id, OpenCatalog::Existing)
+    PostgresCatalog::open(config.endpoint(id), OpenCatalog::Existing)
         .await?
         .setup_hosting_admin(handle, create_user)
         .await
@@ -134,17 +137,18 @@ pub(super) async fn select_for_serve(
             }
         }
     }
-    let catalog = open(&config, id, mode).await?;
+    let catalog =
+        PostgresCatalog::open_for_serve(config.endpoint(id), mode, config.drive_data_root.clone())
+            .await?;
     #[cfg(feature = "postgres-catalog-validation")]
     if selection.validation {
-        let mut catalog = catalog;
-        catalog
-            .bind_drive_storage(config.drive_data_root, initialize_empty)
-            .await?;
         return Ok((
             CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
             listener,
         ));
     }
-    Ok((CatalogLaunch::postgres(catalog, material_dir), listener))
+    Ok((
+        CatalogLaunch::postgres(catalog, material_dir, config.runtime_endpoint),
+        listener,
+    ))
 }
