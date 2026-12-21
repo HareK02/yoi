@@ -40,7 +40,7 @@ const WORKER_AUTHORITY_SCHEMA: &str = include_str!("postgres_catalog_v6.sql");
 const LEGACY_WORKER_EVIDENCE_SCHEMA: &str = include_str!("postgres_catalog_v7.sql");
 const OPTIONAL_LAUNCH_BINDING_SCHEMA: &str = include_str!("postgres_catalog_v8.sql");
 const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
-    include_str!("postgres_catalog_v9.sql"),
+    include_str!("postgres_catalog_v10.sql"),
     "\n",
     include_str!("postgres_subject_policy.sql"),
     "\n",
