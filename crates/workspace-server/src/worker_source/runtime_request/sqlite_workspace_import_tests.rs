@@ -18,18 +18,10 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
     drop(store);
     let db = Connection::open(&file).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    // Construct only the representable table slice from scratch. The real
-    // product produces Worker retention rows on INSERT; its unmodified archive
-    // must be refused (E2E). Do not delete those facts from a product archive.
-    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER;
-    db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
-        .unwrap();
     db.execute_batch(
         "INSERT INTO workspaces SELECT 'workspace','Rehearsal','active','t0','t0',account_id FROM accounts;
          INSERT INTO workspaces SELECT 'also-rehearsal','Revoked example','active','t0','t0',account_id FROM accounts;",
     ).unwrap();
-    db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
-        .unwrap();
     db.execute_batch(
         "INSERT INTO workspace_runtime_bindings VALUES
            ('workspace','embedded-worker-runtime','Embedded Runtime','in-process://embedded','public-live','fp-live','generation-2','legacy_server_issuer','t0','t2',NULL),
@@ -44,7 +36,7 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
            ('gone-ws','gone-runtime','consumed-orphan',9999999999,'t3');
          INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('workspace','ticket','test','Original','open','task','P2','open',1);
-         INSERT INTO workspace_resource_key_counters VALUES ('workspace','ticket',5);
+         INSERT INTO workspace_resource_key_counters VALUES ('workspace','ticket',5), ('workspace','worker',1);
          INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','ticket',2,'T-2','t0');
          INSERT INTO typed_ticket_service_outbox VALUES (4,
            '00000000000000000000000000000001','workspace','ticket','changed','t0','ticket:-1',
@@ -75,6 +67,37 @@ fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
 #[test]
 fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
     for (sql, reason) in [
+        (
+            "UPDATE workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker'",
+            "unsupported non-Ticket resource allocation",
+        ),
+        (
+            "UPDATE workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker';
+             INSERT INTO workspace_resource_keys VALUES ('workspace','worker','allocated',1,'W-1','t0')",
+            "unsupported non-Ticket resource allocation",
+        ),
+        (
+            "INSERT INTO workspace_resource_key_counters VALUES ('workspace','objective',1)",
+            "unsupported non-Ticket resource allocation",
+        ),
+        (
+            "INSERT INTO workspace_worker_retention_policy_snapshots
+             VALUES ('workspace','bad'||char(0)||'id','digest','archive','tombstone','forever',NULL,'purge',NULL,'t0')",
+            "unrepresentable SQLite value in workspace_worker_retention_policy_snapshots.policy_id",
+        ),
+        (
+            "INSERT INTO workspace_worker_retention_policy_snapshots
+             VALUES ('workspace',CAST(x'80' AS TEXT),'digest','archive','tombstone','forever',NULL,'purge',NULL,'t0')",
+            "unrepresentable SQLite value in workspace_worker_retention_policy_snapshots.policy_id",
+        ),
+        (
+            "UPDATE workspace_worker_retention_policy_snapshots SET archive_retention_kind='for_seconds', archive_retention_seconds=1.5 WHERE workspace_id='workspace'",
+            "unrepresentable SQLite value in workspace_worker_retention_policy_snapshots.archive_retention_seconds",
+        ),
+        (
+            "UPDATE workspace_worker_retention_policy_snapshots SET diagnostics_disposition='retain' WHERE workspace_id='workspace'",
+            "unsupported SQLite Worker retention duration",
+        ),
         (
             "INSERT INTO workspace_runtime_binding_verification_archive
              VALUES ('workspace','embedded-worker-runtime','old-generation','verified','key','fp','trust','t0')",
@@ -114,14 +137,22 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
 
-    for (sql, is_mismatch) in [
+    for (sql, mismatch) in [
         (
             "DELETE FROM yoi_catalog.worker_mutation_source_proof_jtis WHERE jti='consumed-orphan'",
-            true,
+            Some("worker_mutation_source_proof_jtis"),
         ),
         (
-            "UPDATE yoi_catalog.typed_tickets SET workflow_state='impossible'",
-            false,
+            "UPDATE yoi_catalog.workspace_worker_retention_policy_snapshots SET created_at='wrong-time' WHERE workspace_id='workspace'",
+            Some("workspace_worker_retention_policy_snapshots"),
+        ),
+        (
+            "UPDATE yoi_catalog.workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker'",
+            Some("workspace_resource_key_counters"),
+        ),
+        (
+            "UPDATE yoi_catalog.workspace_worker_retention_policy_snapshots SET diagnostics_disposition='retain' WHERE workspace_id='workspace'",
+            None,
         ),
     ] {
         let error = state
@@ -131,11 +162,12 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             })
             .await
             .unwrap_err();
-        if is_mismatch {
+        if let Some(table) = mismatch {
             assert!(
                 error
                     .to_string()
-                    .contains("comparison mismatch in worker_mutation_source_proof_jtis")
+                    .contains(&format!("comparison mismatch in {table}")),
+                "{error}"
             );
         } else {
             assert!(matches!(error, Error::DbExecutorUnavailable));
@@ -220,6 +252,17 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    observer.execute(
+        "UPDATE yoi_catalog.workspace_worker_retention_policies SET updated_at='wrong-time' WHERE workspace_id='workspace'", &[],
+    ).await.unwrap();
+    let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("comparison mismatch in workspace_worker_retention_policies")
+    );
     drop(observer);
     driver.abort();
     fixture.stop();
