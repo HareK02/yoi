@@ -23,7 +23,11 @@ use crate::{Error, Result, policy_config::AdoptedSubjectPolicy, subject_policy a
 
 // Pin owner and workspace activity for the full transaction. Writers serialize
 // on the existing operation and Subject identities, not on all workspace work.
-pub(super) async fn require_owner_writer(tx: &Transaction<'_>, workspace: &str, account: &str) -> Result<()> {
+pub(super) async fn require_owner_writer(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    account: &str,
+) -> Result<()> {
     if workspace.contains('\0') || account.contains('\0') {
         return Err(Error::WorkspacePermissionDenied(
             "Subject permission policy requires the active Workspace owner".into(),

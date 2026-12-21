@@ -238,3 +238,186 @@ async fn existing_initialization_binding_has_sqlite_replay_and_retention_semanti
     drop(pg_store);
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn subject_reservation_seals_empty_plan_and_replay_does_not_follow_successor() {
+    use crate::worker_source::runtime_request::postgres::worker_lifecycle::allocate_worker_key;
+
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let [Host::Unix(socket_dir)] = config.get_hosts() else {
+        panic!("fixture requires a private local socket")
+    };
+    let catalog = PostgresCatalog::open(
+        CatalogEndpoint {
+            socket_dir,
+            port: config.get_ports()[0],
+            database: config.get_dbname().unwrap(),
+            user: config.get_user().unwrap(),
+            catalog_id: Uuid::from_u128(1),
+        },
+        OpenCatalog::InitializeEmpty,
+    )
+    .await
+    .unwrap();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute(
+        "SET search_path = yoi_catalog;
+         INSERT INTO accounts VALUES ('owner-account','user','owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('workspace-a','Workspace','active','1','1','owner-account');
+         INSERT INTO subjektiv_memory_settings (workspace_id,language,created_at,updated_at)
+         VALUES ('workspace-a','en','1','1');",
+    )
+    .await
+    .unwrap();
+    let workspace = "workspace-a";
+    let runtime = "runtime-a";
+    let subject = "subject-a";
+    let key = subjektiv::subject_worker_singleton_key(subject).unwrap();
+    let worker_id = WorkerId::now_v7();
+    let worker = RuntimeWorkerRef::new(runtime, worker_id.to_string());
+    let settings = manifest::SubjektivMemorySettingsSnapshot {
+        workspace_id: workspace.into(),
+        language: "en".into(),
+    };
+    let initialization = fixture_subject_initialization(workspace, subject).unwrap();
+    let bundle = super::tests::frozen_bundle();
+    let input = SubjectFeatureLaunchInput {
+        operation: "first",
+        caller_fingerprint: "caller-input",
+        request_fingerprint: "bound-input",
+        profile: "builtin:async-chat",
+        bundle: &bundle,
+        initialization: &initialization,
+    };
+    let initialization_json = serde_json::to_string(&initialization).unwrap();
+    let fingerprint = crate::store::bound_worker_create_fingerprint(
+        input.request_fingerprint,
+        workspace,
+        Some(&settings),
+        &initialization_json,
+    );
+    let new = NewSubjectFeatureReservation {
+        runtime,
+        worker_id,
+        singleton_key: &key,
+        create_fingerprint: &fingerprint,
+        memory_settings: &settings,
+    };
+    let replay = async |caller| {
+        catalog
+            .pool()
+            .transact(async |tx| {
+                read_subject_feature_launch_replay(tx, workspace, &key, input.operation, caller)
+                    .await
+            })
+            .await
+    };
+    assert!(matches!(
+        replay(input.caller_fingerprint).await.unwrap(),
+        SubjectFeatureLaunchReplay::Missing
+    ));
+    let lease = catalog
+        .pool()
+        .transact(async |tx| {
+            lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+            allocate_worker_key(tx, workspace, &worker).await?;
+            let reserved = reserve_new_subject_feature_launch(tx, workspace, &new, &input).await?;
+            Ok(reserved.singleton.unwrap())
+        })
+        .await
+        .unwrap();
+    let plan: Option<String> = db
+        .query_one(
+            "SELECT plan_id FROM worker_plugin_launches
+             WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+            &[&workspace, &runtime, &worker.worker_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(plan, None);
+    assert!(matches!(
+        replay(input.caller_fingerprint).await.unwrap(),
+        SubjectFeatureLaunchReplay::Unresolved
+    ));
+    assert!(matches!(
+        replay("changed-input").await.unwrap_err(),
+        Error::RepositoryConflict(_)
+    ));
+    let owner = WorkerManagementOwnerConnection {
+        allocation_key: "manual:first".into(),
+        owner_key: key.clone(),
+        owner_generation: lease.generation,
+        controller: worker.clone(),
+    };
+    let require_owner = async |owner: &WorkerManagementOwnerConnection| {
+        catalog
+            .pool()
+            .transact(async |tx| require_subject_management_owner(tx, workspace, owner).await)
+            .await
+    };
+    assert_eq!(require_owner(&owner).await.unwrap(), lease);
+    let wrong_allocation = WorkerManagementOwnerConnection {
+        allocation_key: "manual:alias".into(),
+        ..owner.clone()
+    };
+    assert!(matches!(
+        require_owner(&wrong_allocation).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+
+    // The product completion boundary consumes an observed Runtime registration.
+    // Here it is supplied by the fixture; no Runtime is launched in this test.
+    catalog
+        .register_worker(
+            &crate::store::WorkerRegistryRecord {
+                workspace_id: workspace.into(),
+                worker: worker.clone(),
+                display_name: "Subject".into(),
+                profile: Some(input.profile.into()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            },
+            &fingerprint,
+        )
+        .await
+        .unwrap();
+    catalog
+        .complete_worker_create(workspace, &worker, &fingerprint)
+        .await
+        .unwrap();
+    let SubjectFeatureLaunchReplay::Current(saved) =
+        replay(input.caller_fingerprint).await.unwrap()
+    else {
+        panic!("completed evidence did not resolve to the original lease")
+    };
+    assert_eq!(saved.reservation.singleton, Some(lease));
+    assert_eq!(saved.reservation.feature_initialization, initialization);
+    assert_eq!(saved.profile.bundle, bundle);
+    db.execute(
+        "UPDATE worker_singleton_owners SET generation=2
+         WHERE workspace_id=$1 AND singleton_key=$2",
+        &[&workspace, &key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        require_owner(&owner).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        replay(input.caller_fingerprint).await.unwrap(),
+        SubjectFeatureLaunchReplay::Unresolved
+    ));
+    drop(observer);
+    drop(catalog);
+    pg.stop();
+}

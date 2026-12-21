@@ -365,7 +365,10 @@ pub(super) async fn replay_subject_feature_launch(
 pub(super) enum SubjectFeatureLaunchReplay {
     Missing,
     Current(CurrentSubjectFeatureLaunch),
-    Removed { allocation_key: String, worker: RuntimeWorkerRef },
+    Removed {
+        allocation_key: String,
+        worker: RuntimeWorkerRef,
+    },
     Unresolved,
 }
 
@@ -379,14 +382,18 @@ pub(super) async fn read_subject_feature_launch_replay(
     caller_fingerprint: &str,
 ) -> Result<SubjectFeatureLaunchReplay> {
     validate_subject_singleton_key(singleton_key)?;
-    let Some(alias) = tx.query_opt(
-        "SELECT b.allocation_key,b.caller_fingerprint,r.runtime_id,r.worker_id
+    let Some(alias) = tx
+        .query_opt(
+            "SELECT b.allocation_key,b.caller_fingerprint,r.runtime_id,r.worker_id
          FROM worker_create_operation_bindings b
          LEFT JOIN worker_create_reservations r
            ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
          WHERE b.workspace_id=$1 AND b.operation_id=$2",
-        &[&workspace, &operation],
-    ).await.map_err(unavailable)? else {
+            &[&workspace, &operation],
+        )
+        .await
+        .map_err(unavailable)?
+    else {
         return Ok(SubjectFeatureLaunchReplay::Missing);
     };
     if alias.try_get::<_, &str>(1).map_err(unavailable)? != caller_fingerprint {
@@ -402,8 +409,9 @@ pub(super) async fn read_subject_feature_launch_replay(
     };
     let worker = RuntimeWorkerRef::new(saved_runtime, saved_worker);
     lock_worker_authority(tx, workspace, &worker.worker_id).await?;
-    let Some(row) = tx.query_opt(
-        "SELECT r.state,r.singleton_key,r.singleton_generation,
+    let Some(row) = tx
+        .query_opt(
+            "SELECT r.state,r.singleton_key,r.singleton_generation,
                 EXISTS (SELECT 1 FROM worker_singleton_owners o
                         WHERE o.workspace_id=r.workspace_id AND o.singleton_key=r.singleton_key
                           AND o.runtime_id=r.runtime_id AND o.worker_id=r.worker_id
@@ -411,8 +419,16 @@ pub(super) async fn read_subject_feature_launch_replay(
          FROM worker_create_reservations r
          WHERE r.workspace_id=$1 AND r.allocation_key=$2 AND r.runtime_id=$3 AND r.worker_id=$4
          FOR NO KEY UPDATE OF r",
-        &[&workspace, &allocation_key, &worker.runtime_id, &worker.worker_id],
-    ).await.map_err(unavailable)? else {
+            &[
+                &workspace,
+                &allocation_key,
+                &worker.runtime_id,
+                &worker.worker_id,
+            ],
+        )
+        .await
+        .map_err(unavailable)?
+    else {
         return Ok(SubjectFeatureLaunchReplay::Unresolved);
     };
     if !allocation_key.starts_with("manual:")
@@ -422,7 +438,9 @@ pub(super) async fn read_subject_feature_launch_replay(
             "Worker create operation reused with different reservation input".into(),
         ));
     }
-    let Some(generation) = row.try_get::<_, Option<i64>>(2).map_err(unavailable)?
+    let Some(generation) = row
+        .try_get::<_, Option<i64>>(2)
+        .map_err(unavailable)?
         .and_then(|generation| u64::try_from(generation).ok())
         .filter(|generation| *generation > 0)
     else {
@@ -430,23 +448,36 @@ pub(super) async fn read_subject_feature_launch_replay(
     };
     let state: &str = row.try_get(0).map_err(unavailable)?;
     if state == "removed" {
-        return Ok(SubjectFeatureLaunchReplay::Removed { allocation_key, worker });
+        return Ok(SubjectFeatureLaunchReplay::Removed {
+            allocation_key,
+            worker,
+        });
     }
     if state != "created" || !row.try_get::<_, bool>(3).map_err(unavailable)? {
         return Ok(SubjectFeatureLaunchReplay::Unresolved);
     }
     // An absent row is unknown legacy evidence, never a NULL selection.
-    if tx.query_opt(
-        "SELECT 1 FROM worker_plugin_launches
+    if tx
+        .query_opt(
+            "SELECT 1 FROM worker_plugin_launches
          WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND plan_id IS NULL FOR SHARE",
-        &[&workspace, &worker.runtime_id, &worker.worker_id],
-    ).await.map_err(unavailable)?.is_none() {
+            &[&workspace, &worker.runtime_id, &worker.worker_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_none()
+    {
         return Ok(SubjectFeatureLaunchReplay::Unresolved);
     }
-    let expected = WorkerSingletonLease { key: singleton_key.into(), generation, worker };
-    let Some(current) = replay_subject_feature_launch(
-        tx, workspace, &expected, operation, caller_fingerprint,
-    ).await? else {
+    let expected = WorkerSingletonLease {
+        key: singleton_key.into(),
+        generation,
+        worker,
+    };
+    let Some(current) =
+        replay_subject_feature_launch(tx, workspace, &expected, operation, caller_fingerprint)
+            .await?
+    else {
         return Ok(SubjectFeatureLaunchReplay::Unresolved);
     };
     if current.profile.allocation_key != allocation_key {
@@ -676,14 +707,24 @@ pub(super) async fn reserve_new_subject_feature_launch(
     }
     // A first launch cannot inherit management edges, including revoked
     // history. Retained continuation records may outlive their controller.
-    if tx.query_opt(
-        "SELECT 1 FROM worker_control_grants g
+    if tx
+        .query_opt(
+            "SELECT 1 FROM worker_control_grants g
          WHERE g.workspace_id=$1 AND (g.continuation_key=$2 OR
            (g.controller_runtime_id=$3 AND g.controller_worker_id=$4
             AND g.relation='spawned' AND g.origin='worker_spawn'))
          LIMIT 1",
-        &[&workspace, &new.singleton_key, &new.runtime, &worker.worker_id],
-    ).await.map_err(unavailable)?.is_some() {
+            &[
+                &workspace,
+                &new.singleton_key,
+                &new.runtime,
+                &worker.worker_id,
+            ],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_some()
+    {
         return Err(Error::RepositoryConflict(
             "Subject has existing management child history; first launch cannot adopt it".into(),
         ));
