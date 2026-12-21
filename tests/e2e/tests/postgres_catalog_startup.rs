@@ -745,6 +745,11 @@ async fn product_preserves_v10_retirement_and_workdir() {
     product_preserves_prior_catalog(10).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_upgrades_v11_without_inventing_a_drive_watermark() {
+    product_preserves_prior_catalog(11).await;
+}
+
 async fn product_preserves_prior_catalog(version: i32) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -864,6 +869,28 @@ async fn product_preserves_prior_catalog(version: i32) {
     if version >= 10 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
     }
+    let snapshot_drive = async || {
+        db.query_one(
+            "SELECT to_jsonb(g)::text FROM workspace_drive_grants g WHERE grant_id=17",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained_drive = if version >= 11 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+            "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
+        )).await.unwrap();
+        Some(snapshot_drive().await)
+    } else {
+        None
+    };
     let snapshot_workdir = async || {
         db.query_one(
             "SELECT to_jsonb(w)::text FROM workdir_registry w WHERE workdir_id='retained-workdir'",
@@ -1017,6 +1044,18 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
+    if let Some(expected) = retained_drive {
+        assert_eq!(snapshot_drive().await, expected);
+    }
+    assert!(
+        db.query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM legacy_drive_grant_allocator)",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
     if let Some(expected) = retained_workdir {
         assert_eq!(snapshot_workdir().await, expected);
     }
