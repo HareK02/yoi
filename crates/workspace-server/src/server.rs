@@ -12471,8 +12471,16 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn workspace_worker_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
     ) -> std::result::Result<server_api::WorkerListResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(creation) = self {
+            return creation
+                .list_workspace_workers(_context, &workspace_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let Json(response) = scoped_list_workers(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -16238,11 +16246,9 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
-            let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None).await?;
-                pg.list(None).await
-            }
-            .await;
+            let result = service
+                .list_workspace_workdirs(_context, &workspace_id)
+                .await;
             return result.map_err(|e| {
                 e.into_workdir_management_api_error(
                     workdir::management_failure::WorkdirManagementOperation::List,
@@ -37995,7 +38001,7 @@ fn worker_summary_from_registry(record: &WorkerRegistryRecord) -> InternalWorker
     }
 }
 
-fn worker_summary_from_projection(
+pub(crate) fn worker_summary_from_projection(
     projection: &crate::store::WorkerRegistryProjectionRecord,
 ) -> Option<InternalWorkerSummary> {
     let observation = projection.observation.as_ref()?;

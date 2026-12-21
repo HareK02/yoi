@@ -1841,6 +1841,10 @@ mod recovery;
 mod workspace_import;
 
 #[cfg(feature = "fixture-support")]
+#[path = "postgres_catalog_startup/workdir_import.rs"]
+mod workdir_import;
+
+#[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/database_recovery.rs"]
 mod database_recovery;
 

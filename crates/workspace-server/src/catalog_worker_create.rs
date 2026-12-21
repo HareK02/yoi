@@ -29,6 +29,7 @@ pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
     native: Option<VerifiedWorkerRuntime>,
     workdir_removal_locks: WorkdirRemovalLocks,
+    observation_ready: Option<super::catalog_startup::WorkerObservationStatus>,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -42,6 +43,9 @@ impl PostgresWorkerCreate {
     pub(super) fn router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
         let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
         server_api::server_api_axum::workspace_worker_create(service.clone())
+            .merge(server_api::server_api_axum::workspace_worker_list(
+                service.clone(),
+            ))
             .merge(server_api::server_api_axum::workspace_workdir_list(
                 service.clone(),
             ))
@@ -73,6 +77,106 @@ impl PostgresWorkerCreate {
                 service,
             ))
             .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
+    pub(super) async fn list_workspace_workers(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: &str,
+    ) -> ApiResult<server_api::WorkerListResponse> {
+        const LIMIT: usize = 200;
+        let actor = context
+            .actor
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        let freshness = self
+            .observation_ready
+            .as_ref()
+            .and_then(|ready| ready.borrow().clone());
+        let current = || freshness.as_ref().is_some_and(|lease| lease.is_current());
+        let selected = self
+            .native
+            .as_ref()
+            .filter(|_| current())
+            .map(|native| &native.binding);
+        let projections = self
+            .store
+            .list_worker_observations(workspace, &actor.account_id, selected, LIMIT as i64)
+            .await?;
+        let items = projections
+            .into_iter()
+            .map(|mut projection| {
+                // The transport can drop while the catalog read is in flight.
+                if !current()
+                    && let Some(observation) = projection.observation.as_mut()
+                {
+                    observation.availability =
+                        protocol::subscription::SubscriptionWorkerAvailability::Unavailable;
+                }
+                let summary = worker_summary_from_projection(&projection)
+                    .unwrap_or_else(|| worker_summary_from_registry(&projection.registry));
+                let key = projection
+                    .resource_key
+                    .ok_or_else(|| Error::Store("Workspace Worker has no resource key".into()))?;
+                // Workdir inventory and controls retain their own authorized paths.
+                Ok(workspace_worker_summary(summary, key, Vec::new()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(server_api::WorkerListResponse {
+            workspace_id: workspace.to_owned(),
+            limit: LIMIT,
+            items,
+            source: "backend_worker_registry_projection".into(),
+            diagnostics: Vec::new(),
+        })
+    }
+
+    pub(super) fn start_worker_observations(
+        &mut self,
+        source: RemoteRuntimeConfig,
+    ) -> Result<super::catalog_startup::WorkerObservationTask> {
+        let native = self
+            .native
+            .as_ref()
+            .ok_or_else(|| Error::Config("Worker observation Runtime was not verified".into()))?;
+        let (task, ready) = super::catalog_startup::WorkerObservationTask::start(
+            self.store.clone(),
+            native.binding.clone(),
+            source,
+        )?;
+        self.observation_ready = Some(ready);
+        Ok(task)
+    }
+
+    pub(super) async fn list_workspace_workdirs(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: &str,
+    ) -> ApiResult<BrowserWorkingDirectoryListResponse> {
+        if self.native.is_some() {
+            return self
+                .workdirs(context, workspace, None)
+                .await?
+                .list(None)
+                .await;
+        }
+        let actor = context
+            .actor
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        // Like SQLite's Workspace inventory, return the saved projection when
+        // there is no Runtime to observe. Do not select an archived binding or
+        // use this path for a Runtime-scoped read, a session or a mutation.
+        let items = self
+            .store
+            .list_repository_workdirs(workspace, &actor.account_id, 200)
+            .await?
+            .iter()
+            .map(|entry| workdir_creation_backend::project_entry(entry).into())
+            .collect();
+        Ok(BrowserWorkingDirectoryListResponse {
+            workspace_id: workspace.to_owned(),
+            items,
+            diagnostics: Vec::new(),
+        })
     }
 
     pub(super) async fn workdirs(
@@ -110,6 +214,7 @@ impl PostgresWorkerCreate {
             store,
             native,
             workdir_removal_locks: Default::default(),
+            observation_ready: None,
             prompt_cache: Default::default(),
         }
     }
@@ -1284,12 +1389,13 @@ async fn account_context(
         );
     }
     let mut segments = path.split('/').skip(4);
-    let workdir_route = match segments.next() {
+    let workspace_read_or_workdir = match segments.next() {
+        Some("workers") if request.method() == Method::GET => true,
         Some("working-directories") => true,
         Some("runtimes") => segments.nth(1) == Some("working-directories"),
         _ => false,
     };
-    let actor = if workdir_route {
+    let actor = if workspace_read_or_workdir {
         match catalog_hosting_routes::catalog_actor_for_request(&routes, headers, request.method())
             .await
         {

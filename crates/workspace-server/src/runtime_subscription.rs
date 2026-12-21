@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -59,11 +59,87 @@ pub struct RuntimeSubscriptionBrokerStatus {
     pub upstream_subscriptions: usize,
 }
 
+/// Invalidated at the sender, independently of the bounded delivery queue.
+#[derive(Clone, Debug)]
+pub(crate) struct ObservationFreshness(Arc<AtomicBool>);
+
+impl ObservationFreshness {
+    pub(crate) fn is_current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct ObservationDelivery {
+    pub(crate) event: BrokerSubscriptionEvent,
+    pub(crate) freshness: Option<ObservationFreshness>,
+}
+
+#[derive(Debug)]
+struct DownstreamSender {
+    queue: mpsc::Sender<ObservationDelivery>,
+    track_freshness: bool,
+    freshness: Option<ObservationFreshness>,
+}
+
+impl DownstreamSender {
+    fn invalidate(&mut self) {
+        if let Some(freshness) = self.freshness.take() {
+            freshness.0.store(false, Ordering::Release);
+        }
+    }
+
+    fn try_send(&mut self, event: BrokerSubscriptionEvent) -> Result<(), ()> {
+        if self.track_freshness {
+            match event {
+                BrokerSubscriptionEvent::Snapshot { .. } => {
+                    self.invalidate();
+                    self.freshness = Some(ObservationFreshness(Arc::new(AtomicBool::new(true))));
+                }
+                BrokerSubscriptionEvent::Event { .. } => {}
+                _ => self.invalidate(),
+            }
+        }
+        if self
+            .queue
+            .try_send(ObservationDelivery {
+                event,
+                freshness: self.freshness.clone(),
+            })
+            .is_err()
+        {
+            self.invalidate();
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DownstreamSender {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+fn downstream_channel(
+    track_freshness: bool,
+) -> (DownstreamSender, mpsc::Receiver<ObservationDelivery>) {
+    let (queue, receiver) = mpsc::channel(DOWNSTREAM_QUEUE_CAPACITY);
+    (
+        DownstreamSender {
+            queue,
+            track_freshness,
+            freshness: None,
+        },
+        receiver,
+    )
+}
+
 pub struct BrokerSubscription {
     downstream_id: u64,
     runtime_id: String,
     selector: EventSubscriptionSelector,
-    receiver: mpsc::Receiver<BrokerSubscriptionEvent>,
+    receiver: mpsc::Receiver<ObservationDelivery>,
+    track_freshness: bool,
     commands: mpsc::UnboundedSender<Command>,
     method_lease: Option<SubscriptionRequestId>,
 }
@@ -77,7 +153,7 @@ impl BrokerSubscription {
     }
     pub async fn recv(&mut self) -> Option<BrokerSubscriptionEvent> {
         loop {
-            if let Some(event) = self.receiver.recv().await {
+            if let Some(ObservationDelivery { event, .. }) = self.receiver.recv().await {
                 if let BrokerSubscriptionEvent::Snapshot { method_lease, .. } = &event {
                     if self.method_lease.is_none() {
                         self.method_lease = method_lease.clone();
@@ -89,6 +165,17 @@ impl BrokerSubscription {
                 return None;
             }
         }
+    }
+
+    /// A missed queue is an explicit loss boundary, not transparent replay.
+    /// Check closure before and after receive so queued stale deltas don't
+    /// postpone recovery merely because the sender has already been dropped.
+    pub(crate) async fn recv_observation(&mut self) -> Option<ObservationDelivery> {
+        if self.receiver.is_closed() {
+            return None;
+        }
+        let delivery = self.receiver.recv().await?;
+        (!self.receiver.is_closed()).then_some(delivery)
     }
 
     pub(crate) async fn send_method(&self, method: protocol::Method) -> Result<(), ()> {
@@ -109,7 +196,7 @@ impl BrokerSubscription {
         self.commands
             .send(Command::Unsubscribe(self.downstream_id))
             .map_err(|_| RuntimeSubscriptionBrokerError::Closed)?;
-        let (events, receiver) = mpsc::channel(DOWNSTREAM_QUEUE_CAPACITY);
+        let (events, receiver) = downstream_channel(self.track_freshness);
         self.commands
             .send(Command::Subscribe {
                 downstream_id: self.downstream_id,
@@ -285,6 +372,22 @@ impl RuntimeSubscriptionBroker {
         runtime_id: &str,
         selector: EventSubscriptionSelector,
     ) -> Result<BrokerSubscription, RuntimeSubscriptionBrokerError> {
+        self.subscribe_with_freshness(runtime_id, selector, false)
+    }
+
+    pub(crate) fn subscribe_worker_observations(
+        &self,
+        runtime_id: &str,
+    ) -> Result<BrokerSubscription, RuntimeSubscriptionBrokerError> {
+        self.subscribe_with_freshness(runtime_id, EventSubscriptionSelector::RuntimeWorkers, true)
+    }
+
+    fn subscribe_with_freshness(
+        &self,
+        runtime_id: &str,
+        selector: EventSubscriptionSelector,
+        track_freshness: bool,
+    ) -> Result<BrokerSubscription, RuntimeSubscriptionBrokerError> {
         selector
             .validate()
             .map_err(|_| RuntimeSubscriptionBrokerError::Closed)?;
@@ -298,8 +401,8 @@ impl RuntimeSubscriptionBroker {
                 RuntimeSubscriptionBrokerError::UnknownRuntime(runtime_id.to_string())
             })?;
         let downstream_id = self.next_downstream.fetch_add(1, Ordering::Relaxed);
-        let (events, receiver) = mpsc::channel(DOWNSTREAM_QUEUE_CAPACITY);
-        let initial_events = events.clone();
+        let (events, receiver) = downstream_channel(track_freshness);
+        let initial_events = (!track_freshness).then(|| events.queue.clone());
         registration
             .commands
             .send(Command::Subscribe {
@@ -313,9 +416,15 @@ impl RuntimeSubscriptionBroker {
             .read()
             .expect("broker status poisoned")
             .clone();
-        if !initial_status.connected {
-            let _ = initial_events.try_send(BrokerSubscriptionEvent::Disconnected {
-                message: "Runtime subscription connection is not currently available".to_string(),
+        if !initial_status.connected
+            && let Some(initial_events) = initial_events
+        {
+            let _ = initial_events.try_send(ObservationDelivery {
+                event: BrokerSubscriptionEvent::Disconnected {
+                    message: "Runtime subscription connection is not currently available"
+                        .to_string(),
+                },
+                freshness: None,
             });
         }
         Ok(BrokerSubscription {
@@ -323,6 +432,7 @@ impl RuntimeSubscriptionBroker {
             runtime_id: runtime_id.to_string(),
             selector,
             receiver,
+            track_freshness,
             commands: registration.commands,
             method_lease: None,
         })
@@ -340,20 +450,20 @@ enum Command {
     Subscribe {
         downstream_id: u64,
         selector: EventSubscriptionSelector,
-        events: mpsc::Sender<BrokerSubscriptionEvent>,
+        events: DownstreamSender,
     },
     Unsubscribe(u64),
     Shutdown(u64),
 }
 
 struct SelectorState {
-    downstreams: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    downstreams: HashMap<u64, DownstreamSender>,
     upstream_id: Option<SubscriptionId>,
     pending: bool,
     snapshot: Option<SubscriptionSnapshot>,
     replay_bytes: usize,
     lease: Option<SubscriptionRequestId>,
-    waiting: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    waiting: HashMap<u64, DownstreamSender>,
     refreshing: bool,
 }
 impl SelectorState {
@@ -425,12 +535,12 @@ impl State {
 
 struct EmbeddedEntry {
     lifetime: u64,
-    downstreams: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    downstreams: HashMap<u64, DownstreamSender>,
     snapshot: Option<SubscriptionSnapshot>,
     replay_bytes: usize,
     methods: Option<worker_runtime::protocol_subscription::RuntimeProtocolMethods>,
     refresh: mpsc::Sender<()>,
-    waiting: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    waiting: HashMap<u64, DownstreamSender>,
     refreshing: bool,
     task: tokio::task::JoinHandle<()>,
 }
@@ -557,7 +667,7 @@ async fn run_embedded_connection(
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Subscribe { downstream_id, selector, events }) => {
+                Some(Command::Subscribe { downstream_id, selector, mut events }) => {
                     downstream_index.insert(downstream_id, selector.clone());
                     if let Some(entry) = entries.get_mut(&selector) {
                         if entry.snapshot.is_none() {
@@ -622,7 +732,7 @@ async fn run_embedded_connection(
                                 if let EventSubscriptionSelector::WorkerProtocol { worker_id, .. } = selector {
                                     for event in replies {
                                         let payload = SubscriptionEventPayload::WorkerProtocol { worker_id: worker_id.clone(), event };
-                                        if let Some(sender) = entry.downstreams.get(&downstream_id) { let _ = sender.try_send(BrokerSubscriptionEvent::Event { payload }); }
+                                        if let Some(sender) = entry.downstreams.get_mut(&downstream_id) { let _ = sender.try_send(BrokerSubscriptionEvent::Event { payload }); }
                                     }
                                 }
                                 Ok(())
@@ -912,7 +1022,7 @@ async fn apply_online(
         Command::Subscribe {
             downstream_id,
             selector,
-            events,
+            mut events,
         } => {
             state
                 .downstream_index
@@ -1267,7 +1377,7 @@ fn route_method_result(
     let Some(selector) = state.downstream_index.get(&downstream) else {
         return;
     };
-    let Some(entry) = state.selectors.get(selector).filter(|entry| {
+    let Some(entry) = state.selectors.get_mut(selector).filter(|entry| {
         entry.upstream_id.as_ref() == Some(&subscription_id) && entry.lease.as_ref() == Some(&lease)
     }) else {
         return;
@@ -1280,7 +1390,7 @@ fn route_method_result(
     else {
         return;
     };
-    let Some(sender) = entry.downstreams.get(&downstream) else {
+    let Some(sender) = entry.downstreams.get_mut(&downstream) else {
         return;
     };
     for event in events {
@@ -1321,12 +1431,9 @@ fn close_all(state: &mut State, replacement: u64) {
     }
 }
 
-fn broadcast(
-    downstreams: &mut HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
-    event: BrokerSubscriptionEvent,
-) {
+fn broadcast(downstreams: &mut HashMap<u64, DownstreamSender>, event: BrokerSubscriptionEvent) {
     let mut closed = HashSet::new();
-    for (id, sender) in downstreams.iter() {
+    for (id, sender) in downstreams.iter_mut() {
         if sender.try_send(event.clone()).is_err() {
             closed.insert(*id);
         }
@@ -1453,3 +1560,72 @@ fn update_status(status: &RwLock<RuntimeSubscriptionBrokerStatus>, state: &State
 #[cfg(test)]
 #[path = "runtime_subscription_tests.rs"]
 mod tests;
+
+/// Drives the production broker's downstream queue and offline commands
+/// deterministically without networking or scheduling a competing consumer.
+#[cfg(all(test, unix))]
+pub(crate) mod observation_fixture {
+    use super::*;
+
+    pub(crate) struct Fixture {
+        state: State,
+        commands: mpsc::UnboundedReceiver<Command>,
+        pub(crate) subscription: BrokerSubscription,
+    }
+
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            let (sender, commands) = mpsc::unbounded_channel();
+            let (events, receiver) = downstream_channel(true);
+            let selector = EventSubscriptionSelector::RuntimeWorkers;
+            let subscription = BrokerSubscription {
+                downstream_id: 1,
+                runtime_id: "runtime".into(),
+                selector: selector.clone(),
+                receiver,
+                track_freshness: true,
+                commands: sender,
+                method_lease: None,
+            };
+            let mut state = State::new("runtime".into(), 1);
+            apply_offline(
+                &mut state,
+                Command::Subscribe {
+                    downstream_id: 1,
+                    selector,
+                    events,
+                },
+            );
+            Self {
+                state,
+                commands,
+                subscription,
+            }
+        }
+
+        pub(crate) fn send(&mut self, event: BrokerSubscriptionEvent) {
+            let downstreams = &mut self
+                .state
+                .selectors
+                .get_mut(&EventSubscriptionSelector::RuntimeWorkers)
+                .unwrap()
+                .downstreams;
+            broadcast(downstreams, event);
+        }
+
+        pub(crate) fn fill_and_disconnect(&mut self, event: BrokerSubscriptionEvent) {
+            for _ in 0..DOWNSTREAM_QUEUE_CAPACITY {
+                self.send(event.clone());
+            }
+            self.state
+                .disconnected("fixture disconnect with full queue".into());
+        }
+
+        pub(crate) fn restart_offline(&mut self) {
+            self.subscription.restart().unwrap();
+            while let Ok(command) = self.commands.try_recv() {
+                apply_offline(&mut self.state, command);
+            }
+        }
+    }
+}
