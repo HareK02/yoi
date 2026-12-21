@@ -8,7 +8,7 @@ use yoi_workspace_server::worker_source::PostgresCatalog;
 
 use super::{
     recovery::{Legacy, Listener},
-    workspace_import::{self, CONTROL_WS, GRANT, MEMBER},
+    workspace_import::{self, GRANT, MEMBER, create_ticket},
     *,
 };
 
@@ -124,45 +124,36 @@ fn stamp(stage: &str, start: Instant) {
     );
 }
 
-async fn create_ticket(
-    http: &Client,
-    tickets: &str,
-    token: &str,
-    title: &str,
-    body: &str,
-    state: &str,
-) -> Value {
-    // The independent import slice has no repository registration.
-    workspace_json(
-        http.post(tickets).bearer_auth(token).json(&json!({
-            "title":title,"body":body,"workflow_state":state,"kind":"task","priority":"P2",
-            "labels":[],"risk_flags":[],"targets":[]
-        })),
-        StatusCode::OK,
-    )
-    .await
-}
-
 async fn run() {
     let product = Product::new();
     let sqlite = Legacy::new();
-    let (archive, owner, member, outsider) = workspace_import::control_archive(&product, &sqlite);
-    let owner = owner["access_token"].as_str().unwrap();
     let http = Client::builder()
         .timeout(WAIT)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    let archived = workspace_import::stop_and_archive(&product, &sqlite, &http).await;
+    let digest = archived.archive_digest();
+    let owner = archived.owner_token();
+    let workspace = archived.id.as_str();
+    let member = &archived.member;
+    let outbox_next = archived.outbox_next;
     let mut source = PgFixture::start().await;
     let pg = source.config();
     let start = Instant::now();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, workspace_import::endpoint(&pg))
-        .await
-        .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, workspace_import::endpoint(&pg))
-        .await
-        .unwrap();
+    PostgresCatalog::import_synthetic_sqlite_workspace(
+        &archived.path,
+        workspace_import::endpoint(&pg),
+    )
+    .await
+    .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(
+        &archived.path,
+        workspace_import::endpoint(&pg),
+    )
+    .await
+    .unwrap();
     let imported = observe(&pg).await;
     assert_eq!(
         imported.rows("workspace_membership_operations")[0]["operation_key"],
@@ -172,18 +163,22 @@ async fn run() {
         imported.rows("worker_mutation_source_proof_jtis")[0]["jti"],
         "fixture-consumed"
     );
-    assert_eq!(imported.sequences[OUTBOX], (11, false));
-    stamp("supported import + independent verification", start);
+    assert_eq!(imported.sequences[OUTBOX], (outbox_next, false));
+    assert_eq!(imported.next_ticket(workspace), 3);
+    assert_eq!(imported.rows(RETENTION).len(), 1);
+    assert_eq!(imported.rows(RETENTION_PINS).len(), 2);
+    workspace_import::check_archived_policies(&pg, &archived).await;
+    stamp("raw archive import + independent verification", start);
 
     let start = Instant::now();
     let stale = source.backup();
     stamp("backup before accepted writes", start);
     let config = product.config("source.toml", &pg, CATALOG_ID);
     let first = Listener::ready(product.serve(&config, false), &http).await;
-    workspace_import::check_scoped_reads(&http, &first.url, owner, &member, &outsider).await;
+    workspace_import::check_archived_reads(&http, &first.url, &archived).await;
     let remove = |url: &str| {
         http.delete(format!(
-            "{url}/api/w/{CONTROL_WS}/members/{}",
+            "{url}/api/w/{workspace}/members/{}",
             member.account
         ))
         .bearer_auth(owner)
@@ -193,7 +188,7 @@ async fn run() {
     assert_eq!(removed["present"], false);
     assert_eq!(removed["replayed"], false);
     let readded = workspace_json(
-        http.post(format!("{}/api/w/{CONTROL_WS}/members", first.url))
+        http.post(format!("{}/api/w/{workspace}/members", first.url))
             .bearer_auth(owner)
             .json(
                 &json!({"operation_key": READD, "expected_membership_change_key": REMOVE,
@@ -204,15 +199,13 @@ async fn run() {
     .await;
     assert_eq!(readded["membership_key"], READD);
     assert_eq!(readded["replayed"], false);
-    let tickets = workspace_import::ticket_collection(&first.url, CONTROL_WS);
+    let tickets = workspace_import::ticket_collection(&first.url, workspace);
     let confirmed = create_ticket(&http, &tickets, &member.token, TITLE, BODY, "closed").await;
-    assert_eq!(confirmed["resource_key"], "T-5");
+    assert_eq!(confirmed["resource_key"], "T-3");
     let ticket_id = confirmed["id"].as_str().unwrap();
     let closure_key = format!("create-closed:{ticket_id}");
 
-    // PG v5 normally creates a retention policy and a pinned snapshot for a
-    // new Workspace. Check these nonempty PG-native rows too, without making
-    // any claim about importing unsupported legacy SQLite policy rows.
+    // Keep the PG-native retention contrast alongside the imported versions.
     let new_workspace = workspace_json(
         http.post(format!("{}{WORKSPACES}", first.url))
             .bearer_auth(owner)
@@ -232,13 +225,15 @@ async fn run() {
     for key in [GRANT, REMOVE, READD] {
         assert!(operations.iter().any(|op| op["operation_key"] == key));
     }
-    assert_eq!(
-        committed.rows("typed_ticket_case_history")[0]["operation_key"],
-        closure_key
+    assert!(
+        committed
+            .rows("typed_ticket_case_history")
+            .iter()
+            .any(|row| row["ticket_id"] == ticket_id && row["operation_key"] == closure_key)
     );
-    assert_eq!(committed.next_ticket(CONTROL_WS), 6);
+    assert_eq!(committed.next_ticket(workspace), 4);
     assert_eq!(committed.next_ticket(new_workspace_id), 1);
-    assert_eq!(committed.sequences[OUTBOX], (11, true));
+    assert_eq!(committed.sequences[OUTBOX], (outbox_next, true));
     let policies = committed.rows(RETENTION);
     let current_policy = policies
         .iter()
@@ -263,7 +258,7 @@ async fn run() {
     for request in [
         http.get(format!("{}{ACCESS}", first.url))
             .bearer_auth(owner),
-        http.get(format!("{tickets}/T-5"))
+        http.get(format!("{tickets}/T-3"))
             .bearer_auth(&member.token),
     ] {
         let failure = workspace_json(request, StatusCode::SERVICE_UNAVAILABLE).await;
@@ -271,8 +266,8 @@ async fn run() {
         assert!(!failure.to_string().contains(BODY));
     }
     first.fence(false).await;
-    // The failed cluster stays stopped from here on. The original SQLite
-    // data was never served and isn't a recovery candidate after admission.
+    // The failed cluster stays stopped. The original SQLite Server was
+    // fenced before import; the parked data is not a recovery candidate.
     stamp(
         "PG immediate stop, fail-closed HTTP and Server fence",
         outage,
@@ -325,9 +320,9 @@ async fn run() {
     let resumed = Listener::ready(product.serve(&config, false), &http).await;
     reconcile(&committed, &observe(&restored_pg).await).unwrap();
     let resume = Instant::now();
-    let tickets = workspace_import::ticket_collection(&resumed.url, CONTROL_WS);
+    let tickets = workspace_import::ticket_collection(&resumed.url, workspace);
     let view = workspace_json(
-        http.get(format!("{tickets}/T-5"))
+        http.get(format!("{tickets}/T-3"))
             .bearer_auth(&member.token),
         StatusCode::OK,
     )
@@ -338,7 +333,8 @@ async fn run() {
     assert_eq!(view["initial_post"]["body"], BODY);
     assert_eq!(view["current_closure"]["operation_key"], closure_key);
     assert_eq!(view["closure_history"][0]["operation_key"], closure_key);
-    workspace_import::check_scoped_reads(&http, &resumed.url, owner, &member, &outsider).await;
+    workspace_import::check_archived_reads(&http, &resumed.url, &archived).await;
+    workspace_import::check_archived_policies(&restored_pg, &archived).await;
 
     let workspaces = workspace_json(
         http.get(format!("{}{WORKSPACES}", resumed.url))
@@ -355,14 +351,15 @@ async fn run() {
         receipt
     );
     let replayed_grant = workspace_json(
-        http.post(format!("{}/api/w/{CONTROL_WS}/members", resumed.url))
+        http.post(format!("{}/api/w/{workspace}/members", resumed.url))
             .bearer_auth(owner)
             .json(&workspace_import::membership_intent()),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(replayed_grant["membership_key"], GRANT);
-    assert_eq!(replayed_grant["replayed"], true);
+    let mut receipt = archived.grant_receipt.clone();
+    receipt["replayed"] = json!(true);
+    assert_eq!(replayed_grant, receipt);
     let replayed = observe(&restored_pg).await;
     for table in [
         "workspace_members",
@@ -381,17 +378,20 @@ async fn run() {
         "open",
     )
     .await;
-    assert_eq!(next["resource_key"], "T-6");
+    assert_eq!(next["resource_key"], "T-4");
     let resulting = observe(&restored_pg).await;
-    assert_eq!(resulting.next_ticket(CONTROL_WS), 7);
+    assert_eq!(resulting.next_ticket(workspace), 5);
     assert_eq!(resulting.next_ticket(new_workspace_id), 1);
-    assert_eq!(resulting.sequences[OUTBOX], (12, true));
+    assert_eq!(resulting.sequences[OUTBOX], (outbox_next + 1, true));
     let outbox = resulting.rows("typed_ticket_service_outbox");
-    assert_eq!(outbox.len(), 3);
+    assert_eq!(
+        outbox.len(),
+        imported.rows("typed_ticket_service_outbox").len() + 2
+    );
     assert!(
         outbox
             .iter()
-            .any(|row| row["ticket_id"] == next["id"] && row["sequence"] == 12)
+            .any(|row| row["ticket_id"] == next["id"] && row["sequence"] == outbox_next + 1)
     );
     assert!(
         pg.connect(NoTls).await.is_err(),
@@ -403,6 +403,8 @@ async fn run() {
     );
     resumed.fence(false).await;
     restored.stop();
+    assert!(!sqlite.fixture.root().join("source-data").exists());
+    assert_eq!(archived.archive_digest(), digest);
     sqlite.fixture.cleanup().unwrap();
     product.finish();
 }

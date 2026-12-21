@@ -116,7 +116,7 @@ fn bootstrap_owner(product: &Product, legacy: &Legacy, home: &Path) -> Value {
     owner
 }
 
-async fn create_ticket(
+pub(super) async fn create_ticket(
     http: &Client,
     collection: &str,
     token: &str,
@@ -151,17 +151,28 @@ pub(super) fn ticket_collection(url: &str, workspace_id: &str) -> String {
     format!("{url}/api/w/{workspace_id}/tickets")
 }
 
-struct ArchivedWorkspace {
-    path: PathBuf,
+pub(super) struct ArchivedWorkspace {
+    pub(super) path: PathBuf,
     owner: Value,
-    member: OrdinaryUser,
+    pub(super) member: OrdinaryUser,
+    pub(super) grant_receipt: Value,
     outsider: OrdinaryUser,
-    id: String,
+    pub(super) id: String,
     open: Value,
     closed: Value,
     policies: [WorkerRetentionPolicy; 2],
-    outbox_next: i64,
+    pub(super) outbox_next: i64,
     outage: Instant,
+}
+
+impl ArchivedWorkspace {
+    pub(super) fn owner_token(&self) -> &str {
+        self.owner["access_token"].as_str().unwrap()
+    }
+
+    pub(super) fn archive_digest(&self) -> [u8; 32] {
+        Sha256::digest(fs::read(&self.path).unwrap()).into()
+    }
 }
 
 fn set_fixture_policies(source: &Path, id: &str) -> [WorkerRetentionPolicy; 2] {
@@ -189,7 +200,11 @@ fn set_fixture_policies(source: &Path, id: &str) -> [WorkerRetentionPolicy; 2] {
     [initial, saved]
 }
 
-async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> ArchivedWorkspace {
+pub(super) async fn stop_and_archive(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
     let source = legacy_db(&home);
@@ -264,6 +279,15 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
     let outage_started = Instant::now();
     old.fence(false).await;
     let policies = set_fixture_policies(&source, id);
+    // Retain an existing consumed record in the imported and recovered
+    // catalog. This synthetic row does not exercise proof authentication.
+    {
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute(
+            "INSERT INTO worker_mutation_source_proof_jtis VALUES (?1,?2,'fixture-consumed',9999999999,?3)",
+            rusqlite::params![id, yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID, "2025-01-02T03:04:05Z"],
+        ).unwrap();
+    }
     stamp(
         "SQLite listener stopped and final offline fixture write completed",
         outage_started,
@@ -319,6 +343,7 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
         id: id.into(),
         owner,
         member,
+        grant_receipt: membership,
         outsider,
         open,
         closed,
@@ -367,9 +392,9 @@ async fn assert_denied_reads(http: &Client, collection: &str, key: &str, outside
     }
 }
 
-async fn check_archived_reads(http: &Client, url: &str, source: &ArchivedWorkspace) {
+pub(super) async fn check_archived_reads(http: &Client, url: &str, source: &ArchivedWorkspace) {
     let collection = ticket_collection(url, &source.id);
-    let owner = source.owner["access_token"].as_str().unwrap();
+    let owner = source.owner_token();
     for token in [owner, &source.member.token] {
         for (key, expected) in [("T-1", &source.open), ("T-2", &source.closed)] {
             let got = workspace_json(
@@ -395,7 +420,7 @@ async fn check_archived_reads(http: &Client, url: &str, source: &ArchivedWorkspa
     assert_denied_reads(http, &collection, "T-1", &source.outsider.token).await;
 }
 
-async fn check_archived_policies(pg: &Config, source: &ArchivedWorkspace) {
+pub(super) async fn check_archived_policies(pg: &Config, source: &ArchivedWorkspace) {
     let catalog = PostgresCatalog::open(endpoint(pg), OpenCatalog::Existing)
         .await
         .unwrap();
@@ -456,7 +481,7 @@ async fn rehearse() {
     let pg = cluster.config();
     stamp("private PG provision", start);
     let source = stop_and_archive(&product, &legacy, &http).await;
-    let digest = Sha256::digest(fs::read(&source.path).unwrap());
+    let digest = source.archive_digest();
 
     let start = Instant::now();
     PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint(&pg))
@@ -468,7 +493,7 @@ async fn rehearse() {
         .await
         .unwrap();
     stamp("raw SQLite archive independent SQL verification", start);
-    assert_eq!(Sha256::digest(fs::read(&source.path).unwrap()), digest);
+    assert_eq!(source.archive_digest(), digest);
 
     let config = product.config("raw-workspace-import.toml", &pg, CATALOG_ID);
     let first = Listener::ready(product.serve(&config, false), &http).await;
@@ -494,14 +519,14 @@ async fn rehearse() {
     .await;
     let receipt = workspace_json(
         http.post(&members)
-            .bearer_auth(source.owner["access_token"].as_str().unwrap())
+            .bearer_auth(source.owner_token())
             .json(&membership_intent()),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(receipt["replayed"], true);
-    assert_eq!(receipt["membership_key"], GRANT);
-    assert_eq!(receipt["account_id"], source.member.account);
+    let mut expected = source.grant_receipt.clone();
+    expected["replayed"] = json!(true);
+    assert_eq!(receipt, expected);
 
     let collection = ticket_collection(&restarted.url, &source.id);
     let created = create_ticket(
@@ -538,7 +563,7 @@ async fn rehearse() {
     );
     restarted.fence(false).await;
     assert!(!legacy.fixture.root().join("source-data").exists());
-    assert_eq!(Sha256::digest(fs::read(&source.path).unwrap()), digest);
+    assert_eq!(source.archive_digest(), digest);
     cluster.stop();
     product.finish();
     legacy.fixture.cleanup().unwrap();
@@ -552,8 +577,8 @@ async fn raw_product_sqlite_import_preserves_retention_and_continues_workspace()
 }
 
 // Independent positive control for a deliberately gapped Ticket allocator.
-pub(super) const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
-pub(super) const CONTROL_TICKET: &str = "000000000000A";
+const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
+const CONTROL_TICKET: &str = "000000000000A";
 
 fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUser) {
     let (member, outsider) = {
@@ -623,7 +648,7 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
     (member, outsider)
 }
 
-pub(super) async fn check_scoped_reads(
+async fn check_scoped_reads(
     http: &Client,
     url: &str,
     owner: &str,
@@ -644,7 +669,7 @@ pub(super) async fn check_scoped_reads(
     assert_denied_reads(http, &collection, "T-2", &outsider.token).await;
 }
 
-pub(super) fn control_archive(
+fn control_archive(
     product: &Product,
     legacy: &Legacy,
 ) -> (PathBuf, Value, OrdinaryUser, OrdinaryUser) {
