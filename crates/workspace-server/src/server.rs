@@ -25837,7 +25837,7 @@ async fn scoped_subjektiv_memory_backend(
         .await
 }
 
-fn subjektiv_store_error(error: crate::subjektiv::SubjektivError) -> Error {
+pub(crate) fn subjektiv_store_error(error: crate::subjektiv::SubjektivError) -> Error {
     match error {
         crate::subjektiv::SubjektivError::AuthorizationDenied(_) => {
             Error::WorkspacePermissionDenied(error.to_string())

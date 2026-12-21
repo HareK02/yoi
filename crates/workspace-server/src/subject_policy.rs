@@ -466,6 +466,32 @@ fn enroll(
     Ok(policy)
 }
 
+/// Describe current references, not a grant. Resource constraints remain on
+/// the returned policy; a projection is not execution authority.
+pub(crate) fn view_response(
+    change_id: Option<String>,
+    policy: Option<CurrentSubjectPolicy>,
+    can_manage: bool,
+    host: &PermissionHost,
+) -> server_api::subject_policy::SubjectPermissionPolicyResponse {
+    let execution_resolution = host
+        .resolve(policy.as_ref().map(|p| &p.execution))
+        .projection()
+        .clone();
+    let delegation_resolution = host
+        .resolve(policy.as_ref().map(|p| &p.delegation))
+        .projection()
+        .clone();
+    server_api::subject_policy::SubjectPermissionPolicyResponse {
+        change_id,
+        policy,
+        can_manage,
+        catalog: host.catalog(),
+        execution_resolution,
+        delegation_resolution,
+    }
+}
+
 /// Recover the uninterrupted chain from the current canonical policy back to
 /// issuance. Receipt ordering is immaterial, but a removal breaks continuity
 /// even when a later replacement grants the same permissions again.

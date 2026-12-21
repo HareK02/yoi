@@ -124,6 +124,22 @@ pub(super) enum WorkspaceCatalogRoutes {
 }
 
 impl WorkspaceCatalogRoutes {
+    /// The existing policy read on the isolated catalog. Policy writes and
+    /// Worker launch are not mounted here until their full lifecycle is wired.
+    #[cfg(unix)]
+    pub(super) fn postgres_subject_policy_routes(&self) -> Router {
+        Router::new()
+            .route(
+                server_api::server_api_operations::SubjektivSubjectPolicyGet::METADATA.path,
+                get(postgres_subject_policy_view),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_catalog,
+            ))
+            .with_state(self.clone())
+    }
+
     fn store(&self) -> CatalogStore {
         match self {
             Self::Current(api) => CatalogStore::Current(api.store.clone()),
@@ -727,6 +743,37 @@ async fn postgres_ticket_page<T: serde::Serialize>(
         ));
     };
     match read(&store).await {
+        Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
+        Err(error) => catalog_error_response(contract_error(error)),
+    }
+}
+
+#[cfg(unix)]
+async fn postgres_subject_policy_view(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, subject)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let denied = || {
+        catalog_error_response(contract_error(Error::WorkspacePermissionDenied(
+            "Subject permission administration requires an authenticated non-Worker actor".into(),
+        )))
+    };
+    // Do not turn an ambiguous Runtime/Worker source into browser authority.
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return denied();
+    }
+    let Some(actor) = actor else {
+        return denied();
+    };
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        unreachable!()
+    };
+    match store.subject_policy_view(workspace, subject, actor).await {
         Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
         Err(error) => catalog_error_response(contract_error(error)),
     }

@@ -11,7 +11,12 @@ use server_api::subject_policy::{
 };
 use tokio_postgres::{Row, Transaction};
 
-use super::{unavailable, workspace_bootstrap::read_config};
+use super::{
+    catalog::PostgresCatalog,
+    membership::{can_access, workspace_access_in_transaction},
+    unavailable,
+    workspace_bootstrap::read_config,
+};
 use crate::{Error, Result, policy_config::AdoptedSubjectPolicy, subject_policy as policy};
 
 // Pin owner and workspace activity for the full transaction. Writers serialize
@@ -276,6 +281,58 @@ pub(super) async fn enroll(
         &[&workspace, &subject, &source_json],
     ).await.map_err(unavailable)?;
     Ok(selected)
+}
+
+impl PostgresCatalog {
+    /// Same Subject existence/deletion guard as the SQLite backend. Membership
+    /// is re-read after native admission and held through view construction.
+    pub(crate) async fn subject_policy_view(
+        self: &std::sync::Arc<Self>,
+        workspace: String,
+        subject: String,
+        actor: server_api::RequestActor,
+    ) -> Result<server_api::subject_policy::SubjectPermissionPolicyResponse> {
+        fn denied() -> Error {
+            Error::WorkspacePermissionDenied("Workspace membership required".into())
+        }
+        if workspace.contains('\0') {
+            return Err(Error::WorkspaceIdMismatch);
+        }
+        // Avoid provisioning or probing any native store for ineligible callers.
+        if !self
+            .pool()
+            .transact(async |tx| can_access(tx, &workspace, &actor.account_id).await)
+            .await?
+        {
+            return Err(denied());
+        }
+        let catalog = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        self.drive.as_ref().ok_or(Error::DbExecutorUnavailable)?.executor()?.run(move || {
+            let native = catalog.drive.as_ref().ok_or(Error::DbExecutorUnavailable)?.open_subjects(&workspace)?;
+            let identity = native.database_identity().map_err(crate::server::subjektiv_store_error)?;
+            native.with_permission_authority_guard(&identity, |authority| {
+                // The ordinary Workspace authority check below still denies on
+                // loss of membership while waiting on native admission.
+                let subject_exists = authority.require_subject(&subject).map_err(crate::server::subjektiv_store_error);
+                Ok(runtime.block_on(catalog.pool().transact(async |tx| {
+                    if !workspace_access_in_transaction(tx, &workspace, &actor.account_id).await? {
+                        return Err(denied());
+                    }
+                    subject_exists?;
+                    let can_manage: bool = tx.query_one(
+                        "SELECT owner_account_id=$2 FROM workspaces WHERE workspace_id=$1 FOR SHARE",
+                        &[&workspace, &actor.account_id],
+                    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+                    let registry = worker::feature::permissions::builtin_permission_registry(
+                        feature_permissions::WorkspaceId::parse(&workspace).map_err(Error::InvalidInput)?,
+                    ).map_err(|error| Error::Config(error.to_string()))?;
+                    let (change, current, host) = view(tx, &workspace, &subject, registry.host()).await?;
+                    Ok(policy::view_response(change, current, can_manage, &host))
+                })))
+            }).map_err(crate::server::subjektiv_store_error)?
+        }).await
+    }
 }
 
 #[cfg(test)]

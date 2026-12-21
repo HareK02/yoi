@@ -39,6 +39,7 @@ pub(super) struct DrivePlacement {
     feature_directory: String,
     storage: crate::FeatureStorage,
     registration: OnceLock<crate::RegisteredFeature>,
+    subject_registration: std::sync::Mutex<Option<crate::RegisteredFeature>>,
     executor: OnceLock<Option<DbExecutor>>,
 }
 
@@ -72,6 +73,7 @@ impl DrivePlacement {
             root,
             storage,
             registration: OnceLock::new(),
+            subject_registration: std::sync::Mutex::new(None),
             executor: OnceLock::new(),
         })
     }
@@ -108,7 +110,7 @@ impl DrivePlacement {
         Ok(placement.binding())
     }
 
-    fn executor(&self) -> Result<DbExecutor> {
+    pub(super) fn executor(&self) -> Result<DbExecutor> {
         self.executor
             .get_or_init(|| {
                 DbExecutor::new(DbExecutorLimits {
@@ -140,6 +142,26 @@ impl DrivePlacement {
                 Ok(self.registration.get_or_init(|| registration))
             }
         }
+    }
+
+    /// Reuse the existing per-Workspace Subjektiv provider at the bound Server
+    /// data root; there is no second Subject store or retained route to it.
+    pub(super) fn open_subjects(&self, workspace: &str) -> Result<subjektiv::SubjektivStore> {
+        let scope = self.scope(workspace)?;
+        let mut saved = self
+            .subject_registration
+            .lock()
+            .map_err(|_| Error::DbExecutorUnavailable)?;
+        if saved.is_none() {
+            *saved = Some(
+                subjektiv::SubjektivStore::register(&scope)
+                    .map_err(crate::server::subjektiv_store_error)?,
+            );
+        }
+        let registration = saved.as_ref().expect("registration established").clone();
+        drop(saved);
+        subjektiv::SubjektivStore::open(&scope, &registration)
+            .map_err(crate::server::subjektiv_store_error)
     }
 
     fn open_drive(&self, workspace: &str) -> Result<Drive> {
