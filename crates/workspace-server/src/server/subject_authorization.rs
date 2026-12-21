@@ -108,50 +108,27 @@ impl CurrentSubjectPolicy {
         ) -> ApiResult<bool>,
         resources_cover: impl Fn(&PermissionResource, &PermissionResource) -> ApiResult<bool>,
     ) -> ApiResult<bool> {
-        let constraints = match self {
+        match self {
+            Self::Canonical(policy) => crate::subject_policy::canonical_allows(
+                policy,
+                needed,
+                delegation,
+                subject_id,
+                key_allowed,
+                resources_cover,
+            ),
             Self::Legacy(policy) => {
                 if !key_allowed(&needed.operation, None)? {
                     return Ok(false);
                 }
-                Some(policy)
-            }
-            Self::Canonical(policy) => {
-                let assignment = if delegation {
-                    &policy.delegation
-                } else {
-                    &policy.execution
-                };
-                if !key_allowed(&needed.operation, Some(assignment))? {
-                    return Ok(false);
-                }
-                if policy.legacy_constraints.is_none()
-                    && matches!(&needed.resource, PermissionResource::Subject { subject_id: requested, .. } if requested != subject_id)
-                {
-                    return Ok(false);
-                }
-                policy.legacy_constraints.as_ref()
-            }
-        };
-        let Some(constraints) = constraints else {
-            // The Feature key permits operation use. Its caller still owns the
-            // domain checks (assignment, provider scope, attempt/writer, CAS).
-            return Ok(true);
-        };
-        let lane = if delegation {
-            &constraints.delegation
-        } else {
-            &constraints.execution
-        };
-        for granted in lane {
-            if granted.validate().is_ok()
-                && canonical_worker_operation(&granted.operation).unwrap_or(&granted.operation)
-                    == canonical_worker_operation(&needed.operation).unwrap_or(&needed.operation)
-                && resources_cover(&granted.resource, &needed.resource)?
-            {
-                return Ok(true);
+                crate::subject_policy::constraints_allow(
+                    policy,
+                    needed,
+                    delegation,
+                    resources_cover,
+                )
             }
         }
-        Ok(false)
     }
 
     fn legacy_read(&self, authority: &WorkerAuthorityView) -> ApiResult<SubjectPermissions> {
@@ -278,39 +255,8 @@ pub(super) fn key_allowed_with_host(
     operation: &str,
     assignment: Option<&feature_permissions::PermissionAssignment>,
 ) -> ApiResult<bool> {
-    let key = feature_permissions::PermissionKey::parse(operation).map_err(Error::InvalidInput)?;
-    let catalog = host.catalog();
-    if catalog.workspace.as_str() != workspace {
-        return Err(denied(
-            "Feature permission registry belongs to another Workspace",
-        ));
-    }
-    let namespace_id = key.namespace();
-    let Some(owner) = catalog
-        .namespaces
-        .iter()
-        .find(|entry| entry.namespace == namespace_id)
-    else {
-        return Ok(false);
-    };
-    // Trusted registration metadata chooses the callee owner, never wire claims.
-    let feature = worker::feature::FeatureId::new(owner.feature.as_str())
-        .map_err(|error| denied(error.to_string()))?;
-    let Some(namespace) = registry.namespace_handle(&feature, &namespace_id) else {
-        return Ok(false);
-    };
-    let exact = feature_permissions::PermissionAssignment {
-        grants: vec![feature_permissions::PermissionReference::Namespace(
-            feature_permissions::NamespacePermissions {
-                namespace: namespace_id,
-                keys: vec![key.clone()],
-            },
-        )],
-        ..Default::default()
-    };
-    let resolved = host.resolve(Some(assignment.unwrap_or(&exact)));
-    host.allows(namespace, &resolved, &key)
-        .map_err(|error| Error::Config(error.to_string()).into())
+    crate::subject_policy::key_allowed_with_host(workspace, registry, host, operation, assignment)
+        .map_err(Into::into)
 }
 
 fn denied(message: impl Into<String>) -> ApiError {

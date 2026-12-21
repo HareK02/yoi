@@ -70,14 +70,21 @@ impl PostgresCatalog {
     }
 }
 
-pub(super) async fn current_account_grant(
+/// Current signed Worker origin, independently of the authority that owns an
+/// operation. These records are pinned for the lifetime of the transaction.
+pub(super) struct CurrentWorkerOrigin {
+    pub(super) allocation: String,
+    pub(super) singleton: Option<crate::store::WorkerSingletonLease>,
+}
+
+pub(super) async fn current_worker_origin(
     tx: &Transaction<'_>,
     workspace: &str,
     runtime: &str,
     worker: &str,
     binding: &str,
-    require_live_drive_worker: bool,
-) -> Result<CoreWorkerExecutionGrant> {
+    require_registered: bool,
+) -> Result<CurrentWorkerOrigin> {
     tx.query_opt(
         "SELECT 1 FROM workspaces w JOIN workspace_runtime_bindings b USING (workspace_id)
          WHERE w.workspace_id=$1 AND w.state='active' AND b.runtime_id=$2
@@ -116,21 +123,22 @@ pub(super) async fn current_account_grant(
     if state == "removed" || (!registered && state != "reserved") {
         return Err(denied());
     }
-    if require_live_drive_worker {
+    if require_registered {
         if !registered || state != "created" || tx.query_one(
             "SELECT EXISTS (SELECT 1 FROM worker_removal_operations WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND state IN ('executing','failed','succeeded'))
-                OR EXISTS (SELECT 1 FROM worker_tombstones WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3)",
+                OR EXISTS (SELECT 1 FROM worker_tombstones WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3)
+                OR EXISTS (SELECT 1 FROM worker_registry_projection_removals WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3)",
             &[&workspace, &runtime, &worker],
         ).await.map_err(unavailable)?.try_get::<_, bool>(0).map_err(unavailable)? {
             return Err(denied());
         }
     }
-    let key: Option<&str> = reservation.try_get(1).map_err(unavailable)?;
+    let key: Option<String> = reservation.try_get(1).map_err(unavailable)?;
     let generation: Option<i64> = reservation.try_get(2).map_err(unavailable)?;
-    let allocation: &str = reservation.try_get(3).map_err(unavailable)?;
-    match (key, generation) {
-        (None, None) => (),
-        (Some(key), Some(generation)) => {
+    let allocation: String = reservation.try_get(3).map_err(unavailable)?;
+    let singleton = match (key, generation) {
+        (None, None) => None,
+        (Some(key), Some(generation)) if generation > 0 => {
             tx.query_opt(
                 "SELECT 1 FROM worker_singleton_owners
                  WHERE workspace_id=$1 AND singleton_key=$2 AND generation=$3
@@ -140,19 +148,80 @@ pub(super) async fn current_account_grant(
             .await
             .map_err(unavailable)?
             .ok_or_else(denied)?;
+            Some(crate::store::WorkerSingletonLease {
+                key,
+                generation: generation as u64,
+                worker: worker_runtime::identity::RuntimeWorkerRef::new(runtime, worker),
+            })
         }
         _ => return Err(denied()),
+    };
+    Ok(CurrentWorkerOrigin {
+        allocation,
+        singleton,
+    })
+}
+
+pub(super) async fn current_account_grant(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    runtime: &str,
+    worker: &str,
+    binding: &str,
+    require_live_drive_worker: bool,
+) -> Result<CoreWorkerExecutionGrant> {
+    let origin = current_worker_origin(
+        tx,
+        workspace,
+        runtime,
+        worker,
+        binding,
+        require_live_drive_worker,
+    )
+    .await?;
+    let grant = current_core_grant(tx, workspace, runtime, worker, &origin.allocation)
+        .await?
+        .ok_or_else(denied)?;
+    if !matches!(grant.source, CoreWorkerGrantSource::Account { .. }) {
+        return Err(denied());
     }
+    Ok(grant)
+}
+
+/// Missing and revoked are intentionally distinct. A caller may resolve
+/// Subject body ownership only in the absence of a core grant, never after a
+/// core grant was denied. A returned grant still needs source/lineage checks.
+pub(super) async fn current_core_grant(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    runtime: &str,
+    worker: &str,
+    allocation: &str,
+) -> Result<Option<CoreWorkerExecutionGrant>> {
     let row = tx
         .query_opt(
-            "SELECT grant_id, creation_operation_id, grant_json FROM core_worker_execution_grants
-         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND revoked=0
-           AND policy_id IS NULL AND policy_authorization_key IS NULL FOR SHARE",
+            "SELECT grant_id, creation_operation_id, grant_json, revoked, policy_id, policy_authorization_key
+             FROM core_worker_execution_grants
+             WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR SHARE",
             &[&workspace, &runtime, &worker],
         )
         .await
-        .map_err(unavailable)?
-        .ok_or_else(denied)?;
+        .map_err(unavailable)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if row.try_get::<_, i32>(3).map_err(unavailable)? != 0
+        || row
+            .try_get::<_, Option<String>>(4)
+            .map_err(unavailable)?
+            .is_some()
+        || row
+            .try_get::<_, Option<String>>(5)
+            .map_err(unavailable)?
+            .is_some()
+    {
+        return Err(denied());
+    }
     let id: &str = row.try_get(0).map_err(unavailable)?;
     let creation: &str = row.try_get(1).map_err(unavailable)?;
     let grant: CoreWorkerExecutionGrant =
@@ -166,11 +235,11 @@ pub(super) async fn current_account_grant(
         || grant.creation_operation_id != creation
         || allocation != creation
         || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
-        || !matches!(grant.source, CoreWorkerGrantSource::Account { .. })
+        || matches!(grant.source, CoreWorkerGrantSource::LaunchPolicy { .. })
     {
         return Err(denied());
     }
-    Ok(grant)
+    Ok(Some(grant))
 }
 
 const PARENT_SQL: &str = include_str!("postgres_ticket_parent.sql");

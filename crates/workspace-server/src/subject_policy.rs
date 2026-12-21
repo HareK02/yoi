@@ -16,7 +16,8 @@ use feature_permissions::PermissionHost;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use server_api::authorization::{
-    CurrentSubjectPolicy, PermissionReferenceEncoding, SubjectPolicySource,
+    CurrentSubjectPolicy, PermissionReferenceEncoding, PermissionResource, ScopedPermission,
+    SubjectPermissions, SubjectPolicySource, canonical_worker_operation,
 };
 use server_api::subject_policy::{
     SubjectPermissionPolicyAction, SubjectPermissionPolicyMutation,
@@ -26,6 +27,104 @@ use server_api::subject_policy::{
 use crate::config_source::WorkspaceConfigState;
 use crate::policy_config::{self, AdoptedSubjectPolicy, AssignmentSource};
 use crate::{Error, Result, SqliteWorkspaceStore};
+
+/// The trusted current registry, not a caller-supplied namespace, selects the
+/// callee owner. This only checks the operation key, not its resource scope.
+pub(crate) fn key_allowed_with_host(
+    workspace: &str,
+    registry: &worker::feature::permissions::FeaturePermissionRegistry,
+    host: &PermissionHost,
+    operation: &str,
+    assignment: Option<&feature_permissions::PermissionAssignment>,
+) -> Result<bool> {
+    let key = feature_permissions::PermissionKey::parse(operation).map_err(Error::InvalidInput)?;
+    let catalog = host.catalog();
+    if catalog.workspace.as_str() != workspace {
+        return Err(Error::WorkspacePermissionDenied(
+            "Feature permission registry belongs to another Workspace".into(),
+        ));
+    }
+    let namespace_id = key.namespace();
+    let Some(owner) = catalog
+        .namespaces
+        .iter()
+        .find(|entry| entry.namespace == namespace_id)
+    else {
+        return Ok(false);
+    };
+    // Trusted registration metadata chooses the callee owner, never wire claims.
+    let feature = worker::feature::FeatureId::new(owner.feature.as_str())
+        .map_err(|error| Error::WorkspacePermissionDenied(error.to_string()))?;
+    let Some(namespace) = registry.namespace_handle(&feature, &namespace_id) else {
+        return Ok(false);
+    };
+    let exact = feature_permissions::PermissionAssignment {
+        grants: vec![feature_permissions::PermissionReference::Namespace(
+            feature_permissions::NamespacePermissions {
+                namespace: namespace_id,
+                keys: vec![key.clone()],
+            },
+        )],
+        ..Default::default()
+    };
+    let resolved = host.resolve(Some(assignment.unwrap_or(&exact)));
+    host.allows(namespace, &resolved, &key)
+        .map_err(|error| Error::Config(error.to_string()))
+}
+
+/// Evaluate the exact current policy in its own execution or delegation lane.
+/// A current key never erases retained domain constraints. Callers still own
+/// provider checks and supply exact resource/alias matching for their domain.
+pub(crate) fn canonical_allows<E>(
+    policy: &CurrentSubjectPolicy,
+    needed: &ScopedPermission,
+    delegation: bool,
+    subject_id: &str,
+    key_allowed: impl Fn(
+        &str,
+        Option<&feature_permissions::PermissionAssignment>,
+    ) -> std::result::Result<bool, E>,
+    resources_cover: impl Fn(&PermissionResource, &PermissionResource) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, E> {
+    let assignment = if delegation {
+        &policy.delegation
+    } else {
+        &policy.execution
+    };
+    if !key_allowed(&needed.operation, Some(assignment))? {
+        return Ok(false);
+    }
+    if let Some(constraints) = &policy.legacy_constraints {
+        constraints_allow(constraints, needed, delegation, resources_cover)
+    } else {
+        Ok(
+            !matches!(&needed.resource, PermissionResource::Subject { subject_id: requested, .. } if requested != subject_id),
+        )
+    }
+}
+
+pub(crate) fn constraints_allow<E>(
+    constraints: &SubjectPermissions,
+    needed: &ScopedPermission,
+    delegation: bool,
+    resources_cover: impl Fn(&PermissionResource, &PermissionResource) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, E> {
+    let lane = if delegation {
+        &constraints.delegation
+    } else {
+        &constraints.execution
+    };
+    for granted in lane {
+        if granted.validate().is_ok()
+            && canonical_worker_operation(&granted.operation).unwrap_or(&granted.operation)
+                == canonical_worker_operation(&needed.operation).unwrap_or(&needed.operation)
+            && resources_cover(&granted.resource, &needed.resource)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 pub(crate) const SCHEMA: &str = include_str!("subject_policy.sql");
 pub(crate) const MIGRATION_NAME: &str = "Dedicated Subject permission operations and enrollment";

@@ -3,6 +3,8 @@
 //! must retain that native guard through settlement; a policy row cannot prove
 //! native Subject existence or identify its current body.
 
+use std::sync::{Arc, Mutex};
+
 use feature_permissions::PermissionHost;
 use server_api::authorization::{CurrentSubjectPolicy, SubjectPolicySource};
 use server_api::subject_policy::{
@@ -12,7 +14,7 @@ use server_api::subject_policy::{
 use tokio_postgres::{Row, Transaction};
 
 use super::{
-    catalog::PostgresCatalog,
+    catalog::{HostFeaturePlacement, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
     unavailable,
     workspace_bootstrap::read_config,
@@ -283,6 +285,45 @@ pub(super) async fn enroll(
     Ok(selected)
 }
 
+/// Open Subjects from the Host's bound Workspace FeatureStorage. There is no
+/// second Subject store, and neither Drive registration nor blob paths apply.
+pub(super) struct NativeSubjectPlacement {
+    host: Arc<HostFeaturePlacement>,
+    registration: Mutex<Option<crate::RegisteredFeature>>,
+}
+
+impl NativeSubjectPlacement {
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub(super) fn new(host: Arc<HostFeaturePlacement>) -> Self {
+        Self {
+            host,
+            registration: Mutex::new(None),
+        }
+    }
+
+    fn open(&self, workspace: &str) -> Result<subjektiv::SubjektivStore> {
+        self.host.verify_directories()?;
+        let scope = self.host.workspace_storage(workspace)?;
+        let registration = {
+            let mut saved = self
+                .registration
+                .lock()
+                .map_err(|_| Error::DbExecutorUnavailable)?;
+            match saved.as_ref() {
+                Some(registration) => registration.clone(),
+                None => {
+                    let registration = subjektiv::SubjektivStore::register(&scope)
+                        .map_err(crate::server::subjektiv_store_error)?;
+                    *saved = Some(registration.clone());
+                    registration
+                }
+            }
+        };
+        subjektiv::SubjektivStore::open(&scope, &registration)
+            .map_err(crate::server::subjektiv_store_error)
+    }
+}
+
 impl PostgresCatalog {
     /// Same Subject existence/deletion guard as the SQLite backend. Membership
     /// is re-read after native admission and held through view construction.
@@ -306,10 +347,20 @@ impl PostgresCatalog {
         {
             return Err(denied());
         }
+        let executor = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
+            .host
+            .executor()?;
         let catalog = self.clone();
         let runtime = tokio::runtime::Handle::current();
-        self.drive.as_ref().ok_or(Error::DbExecutorUnavailable)?.executor()?.run(move || {
-            let native = catalog.drive.as_ref().ok_or(Error::DbExecutorUnavailable)?.open_subjects(&workspace)?;
+        executor.run(move || {
+            let native = catalog
+                .native_subjects
+                .as_ref()
+                .ok_or(Error::DbExecutorUnavailable)?
+                .open(&workspace)?;
             let identity = native.database_identity().map_err(crate::server::subjektiv_store_error)?;
             native.with_permission_authority_guard(&identity, |authority| {
                 // The ordinary Workspace authority check below still denies on

@@ -3,7 +3,12 @@
 //! before issuing catalog operations. Normal operation is blocked until
 //! Workspace startup and deletion execution can use the same authority.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
 
 use tokio_postgres::{Config, GenericClient, Row, Transaction, config::SslMode};
 use uuid::Uuid;
@@ -18,7 +23,10 @@ mod sqlite_admin_import;
 mod sqlite_workspace_import;
 use crate::{
     Error, Result,
+    db_executor::{DbExecutor, DbExecutorLimits},
+    server::ServerConfig,
     store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},
+    workspace_drive_host::reject_symlink_ancestors,
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
@@ -59,6 +67,109 @@ pub enum OpenCatalog {
 pub struct PostgresCatalog {
     authority: PostgresProofStore,
     pub(super) drive: Option<super::drive::DrivePlacement>,
+    pub(super) native_subjects: Option<super::subject_policy::NativeSubjectPlacement>,
+}
+
+/// The existing Host FeatureStorage placement, not a feature's payload path.
+/// Isolated PG supplies it only after verifying the existing cutover binding.
+pub(super) struct HostFeaturePlacement {
+    root: PathBuf,
+    data_directory: String,
+    feature_directory: String,
+    storage: crate::FeatureStorage,
+    executor: OnceLock<Option<DbExecutor>>,
+}
+
+fn misplaced_feature_storage() -> Error {
+    Error::Config(
+        "native Feature storage requires the catalog's bound physical Server data root".into(),
+    )
+}
+
+fn directory_identity(path: &Path) -> Result<String> {
+    reject_symlink_ancestors(path)?;
+    let metadata = std::fs::metadata(path).map_err(|_| misplaced_feature_storage())?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+pub(super) fn feature_storage_root(data_root: &Path) -> PathBuf {
+    ServerConfig::server_data_root_for_data_dir(data_root).join("feature-storage")
+}
+
+impl HostFeaturePlacement {
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub(super) fn new(root: PathBuf) -> Result<Self> {
+        if !root.is_absolute() || root.canonicalize()? != root {
+            return Err(misplaced_feature_storage());
+        }
+        reject_symlink_ancestors(&root)?;
+        let legacy_database = ServerConfig::server_database_path_for_data_dir(&root);
+        let storage = crate::FeatureStorage::for_server_database(&legacy_database)?;
+        Ok(Self {
+            data_directory: directory_identity(&root)?,
+            feature_directory: directory_identity(&feature_storage_root(&root))?,
+            root,
+            storage,
+            executor: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn verify_directories(&self) -> Result<()> {
+        if directory_identity(&self.root)? != self.data_directory
+            || directory_identity(&feature_storage_root(&self.root))? != self.feature_directory
+        {
+            return Err(misplaced_feature_storage());
+        }
+        // This is an offline authority cutover, not simultaneous SQLite and
+        // PostgreSQL authority for the same data. Never open the old catalog.
+        match std::fs::symlink_metadata(ServerConfig::server_database_path_for_data_dir(&self.root))
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Error::Config(
+                "park the stopped SQLite Server database before opening native Feature storage on PostgreSQL".into(),
+            )),
+        }
+    }
+
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub(super) fn binding(&self) -> (String, String) {
+        (self.data_directory.clone(), self.feature_directory.clone())
+    }
+
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub(super) fn verify_cutover_source(&self, snapshot: &Path) -> Result<()> {
+        let original = ServerConfig::server_database_path_for_data_dir(&self.root);
+        reject_symlink_ancestors(snapshot.parent().ok_or_else(misplaced_feature_storage)?)?;
+        self.storage
+            .verify_host_catalog_snapshot(&original, snapshot)?;
+        Ok(())
+    }
+
+    pub(super) fn executor(&self) -> Result<DbExecutor> {
+        self.executor
+            .get_or_init(|| {
+                DbExecutor::new(DbExecutorLimits {
+                    workers: std::num::NonZeroUsize::new(2).unwrap(),
+                    queued: std::num::NonZeroUsize::new(16).unwrap(),
+                })
+                .ok()
+            })
+            .clone()
+            .ok_or(Error::DbExecutorUnavailable)
+    }
+
+    /// Obtain the FeatureStorage scope after checking the cutover fence with
+    /// `verify_directories`. This does not touch any feature's payload paths.
+    pub(super) fn workspace_storage(
+        &self,
+        workspace: &str,
+    ) -> Result<crate::WorkspaceFeatureStorage> {
+        self.storage.workspace(workspace).map_err(Error::from)
+    }
 }
 
 impl CatalogEndpoint<'_> {
@@ -99,6 +210,7 @@ impl PostgresCatalog {
         let mut catalog = Self {
             authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
             drive: None,
+            native_subjects: None,
         };
         catalog
             .pool()

@@ -15,7 +15,10 @@ async fn product_subject_policy_view_rechecks_membership_and_native_subject() {
     let storage_fixture = ProcessFixture::new("subject-native-storage").unwrap();
     let data = storage_fixture.root().canonicalize().unwrap();
     let native_files = data.join("server/feature-storage");
+    let legacy_catalog = data.join("server/server.db");
     fs::create_dir_all(&native_files).unwrap();
+    // Isolated PG uses this existing binding as Host FeatureStorage evidence;
+    // the Workspace never needs a Drive or a blob directory.
     Product::set_drive_root(&config, &data);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let first = product.serve(&config, true);
@@ -39,7 +42,8 @@ async fn product_subject_policy_view_rechecks_membership_and_native_subject() {
         .json(&json!({"operation_key":"grant-membership","expected_membership_change_key":null,"account_handle":"subject-policy-member"})), StatusCode::OK).await;
     first.shutdown().unwrap();
     let subject = {
-        let scope = FeatureStorage::new(native_files)
+        let scope = FeatureStorage::for_server_database(&legacy_catalog)
+            .unwrap()
             .workspace(workspace)
             .unwrap();
         let registration = SubjektivStore::register(&scope).unwrap();
@@ -84,7 +88,21 @@ async fn product_subject_policy_view_rechecks_membership_and_native_subject() {
             StatusCode::NOT_FOUND,
         )
         .await;
-        assert!(!data.join("server/server.db").exists());
+        assert!(!data.join("drives").exists());
+        assert!(!legacy_catalog.exists());
+        // Placement remains fenced even after a successful GET on this server.
+        let legacy_catalog_marker = b"legacy SQLite catalog presence marker";
+        fs::write(&legacy_catalog, legacy_catalog_marker).unwrap();
+        workspace_json(
+            http.get(&policy).bearer_auth(owner),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(
+            fs::read(&legacy_catalog).unwrap().as_slice(),
+            legacy_catalog_marker
+        );
+        fs::remove_file(&legacy_catalog).unwrap();
         server.shutdown().unwrap();
     }
     storage_fixture.cleanup().unwrap();

@@ -11,36 +11,36 @@
 //! The isolated catalog has no Workspace deletion execution, account
 //! suspension/deletion or Subject Drive authorization route.
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+use std::path::Path;
+#[cfg(feature = "postgres-catalog-validation")]
+use std::path::PathBuf;
 use std::{
     future::Future,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
 use server_api::{RequestActor, ServerRuntimeSource, authorization::OperationAuthorizationRequest};
 use workspace_drive::Drive;
 
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+use super::catalog::feature_storage_root;
 use super::{
-    catalog::PostgresCatalog,
+    catalog::{HostFeaturePlacement, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
     unavailable,
 };
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+use crate::server::ServerConfig;
 use crate::{
     Error, Result,
-    db_executor::{DbExecutor, DbExecutorLimits},
-    server::ServerConfig,
+    db_executor::DbExecutor,
     workspace_drive_host::{drive_blob_root, reject_symlink_ancestors},
 };
 
 pub(super) struct DrivePlacement {
-    root: PathBuf,
-    data_directory: String,
-    feature_directory: String,
-    storage: crate::FeatureStorage,
+    host: Arc<HostFeaturePlacement>,
     registration: OnceLock<crate::RegisteredFeature>,
-    subject_registration: std::sync::Mutex<Option<crate::RegisteredFeature>>,
-    executor: OnceLock<Option<DbExecutor>>,
 }
 
 pub(super) type Placement = (String, String);
@@ -49,84 +49,26 @@ fn misplaced() -> Error {
     Error::Config("Drive requires the catalog's one bound physical Server data root".into())
 }
 
-fn directory_identity(path: &Path) -> Result<String> {
-    reject_symlink_ancestors(path)?;
-    let metadata = std::fs::metadata(path).map_err(|_| misplaced())?;
-    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
-}
-
-fn feature_storage_root(data_root: &Path) -> PathBuf {
-    ServerConfig::server_data_root_for_data_dir(data_root).join("feature-storage")
-}
-
 impl DrivePlacement {
-    fn new(root: PathBuf) -> Result<Self> {
-        if !root.is_absolute() || root.canonicalize()? != root {
-            return Err(misplaced());
-        }
-        reject_symlink_ancestors(&root)?;
-        let legacy_database = ServerConfig::server_database_path_for_data_dir(&root);
-        let storage = crate::FeatureStorage::for_server_database(&legacy_database)?;
-        Ok(Self {
-            data_directory: directory_identity(&root)?,
-            feature_directory: directory_identity(&feature_storage_root(&root))?,
-            root,
-            storage,
-            registration: OnceLock::new(),
-            subject_registration: std::sync::Mutex::new(None),
-            executor: OnceLock::new(),
-        })
-    }
-
     fn verify_directories(&self) -> Result<()> {
-        if directory_identity(&self.root)? != self.data_directory
-            || directory_identity(&feature_storage_root(&self.root))? != self.feature_directory
-        {
-            return Err(misplaced());
-        }
-        // This is an offline authority cutover, not simultaneous SQLite and
-        // PostgreSQL authority for the same data. Never open the old catalog.
-        match std::fs::symlink_metadata(ServerConfig::server_database_path_for_data_dir(&self.root))
-        {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(Error::Config(
-                "park the stopped SQLite Server database before opening Drive on PostgreSQL".into(),
-            )),
-        }
-    }
-
-    fn binding(&self) -> Placement {
-        (self.data_directory.clone(), self.feature_directory.clone())
+        self.host.verify_directories()
     }
 
     #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub(super) fn verify_cutover_source(root: PathBuf, snapshot: &Path) -> Result<Placement> {
-        let placement = Self::new(root)?;
-        let original = ServerConfig::server_database_path_for_data_dir(&placement.root);
-        reject_symlink_ancestors(snapshot.parent().ok_or_else(misplaced)?)?;
-        placement
-            .storage
-            .verify_host_catalog_snapshot(&original, snapshot)?;
-        Ok(placement.binding())
+        let host = HostFeaturePlacement::new(root)?;
+        host.verify_cutover_source(snapshot)?;
+        Ok(host.binding())
     }
 
-    pub(super) fn executor(&self) -> Result<DbExecutor> {
-        self.executor
-            .get_or_init(|| {
-                DbExecutor::new(DbExecutorLimits {
-                    workers: std::num::NonZeroUsize::new(2).unwrap(),
-                    queued: std::num::NonZeroUsize::new(16).unwrap(),
-                })
-                .ok()
-            })
-            .clone()
-            .ok_or(Error::DbExecutorUnavailable)
+    fn executor(&self) -> Result<DbExecutor> {
+        self.host.executor()
     }
 
     fn scope(&self, workspace: &str) -> Result<crate::WorkspaceFeatureStorage> {
         self.verify_directories()?;
-        drive_blob_root(&self.root, workspace)?;
-        self.storage.workspace(workspace).map_err(Error::from)
+        drive_blob_root(self.host.root(), workspace)?;
+        self.host.workspace_storage(workspace)
     }
 
     fn registration(
@@ -144,29 +86,9 @@ impl DrivePlacement {
         }
     }
 
-    /// Reuse the existing per-Workspace Subjektiv provider at the bound Server
-    /// data root; there is no second Subject store or retained route to it.
-    pub(super) fn open_subjects(&self, workspace: &str) -> Result<subjektiv::SubjektivStore> {
-        let scope = self.scope(workspace)?;
-        let mut saved = self
-            .subject_registration
-            .lock()
-            .map_err(|_| Error::DbExecutorUnavailable)?;
-        if saved.is_none() {
-            *saved = Some(
-                subjektiv::SubjektivStore::register(&scope)
-                    .map_err(crate::server::subjektiv_store_error)?,
-            );
-        }
-        let registration = saved.as_ref().expect("registration established").clone();
-        drop(saved);
-        subjektiv::SubjektivStore::open(&scope, &registration)
-            .map_err(crate::server::subjektiv_store_error)
-    }
-
     fn open_drive(&self, workspace: &str) -> Result<Drive> {
         let scope = self.scope(workspace)?;
-        let path = drive_blob_root(&self.root, workspace)?;
+        let path = drive_blob_root(self.host.root(), workspace)?;
         reject_symlink_ancestors(&path)?;
         let registration = self.registration(&scope)?;
         // Use the same ensure/open as the SQLite Server. Already bound
@@ -251,14 +173,14 @@ impl PostgresCatalog {
                 Err(misplaced())
             };
         };
-        let placement = DbExecutor::shared()
+        let host = DbExecutor::shared()
             .run(move || {
-                let placement = DrivePlacement::new(root)?;
-                placement.verify_directories()?;
-                Ok::<_, Error>(placement)
+                let host = HostFeaturePlacement::new(root)?;
+                host.verify_directories()?;
+                Ok::<_, Error>(Arc::new(host))
             })
             .await?;
-        let binding = placement.binding();
+        let binding = host.binding();
         if initialize_empty {
             self.pool()
                 .transact(async |tx| bind_verified_placement(tx, &binding).await)
@@ -266,7 +188,15 @@ impl PostgresCatalog {
         } else if previous.as_ref() != Some(&binding) {
             return Err(misplaced());
         }
-        self.drive = Some(placement);
+        // In isolated validation this cutover binding is the only evidence of
+        // the Host feature root. The Subject provider does not use Drive paths.
+        self.native_subjects = Some(super::subject_policy::NativeSubjectPlacement::new(
+            host.clone(),
+        ));
+        self.drive = Some(DrivePlacement {
+            host,
+            registration: OnceLock::new(),
+        });
         Ok(())
     }
 
