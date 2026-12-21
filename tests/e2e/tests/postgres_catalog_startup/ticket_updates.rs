@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
-use tokio::task::JoinHandle;
+use reqwest::Method;
+use tokio::{task::JoinHandle, time};
 
 use super::{
     CATALOG_ID, Client, NoTls, PgFixture, Product, ProductCliProcess, RequestBuilder, StatusCode,
@@ -9,6 +10,13 @@ use super::{
 
 const ORIGINAL: &str = "original requirement marker";
 const COMMITTED: &str = "committed requirement marker";
+
+#[derive(Debug, PartialEq)]
+struct TicketSnapshot {
+    detail: Value,
+    edit_history: Vec<String>,
+    outbox: Vec<(String, String)>,
+}
 
 struct TicketFixture {
     pg: PgFixture,
@@ -42,7 +50,10 @@ impl TicketFixture {
         let created = workspace_json(
             http.post(format!("{url}{WORKSPACES}"))
                 .bearer_auth(token(&owner))
-                .json(&json!({"operation_key":"create-updates","display_name":"Ticket updates"})),
+                .json(&json!({
+                    "operation_key":"create-updates", "display_name":"Ticket updates",
+                    "repository":{"repository_key":"fixture", "uri":"https://example.invalid/ticket.git"}
+                })),
             StatusCode::CREATED,
         )
         .await;
@@ -118,6 +129,30 @@ impl TicketFixture {
             StatusCode::OK,
         )
         .await
+    }
+
+    async fn create_ticket(&self, slug: &str, title: &str, body: &str) -> Value {
+        workspace_json(
+            self.http
+                .post(self.tickets_url())
+                .bearer_auth(token(&self.owner))
+                .json(&json!({
+                    "title":title, "slug":slug, "body":body, "kind":"task", "priority":"P2",
+                    "workflow_state":"open", "labels":[], "risk_flags":[], "targets":[]
+                })),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn snapshot_for(&self, id: &str) -> TicketSnapshot {
+        let detail = self.detail_for(id).await;
+        assert_eq!(detail["id"], id);
+        TicketSnapshot {
+            detail,
+            edit_history: self.edit_history_for(id).await,
+            outbox: self.outbox_for(id).await,
+        }
     }
 
     async fn add_member(&self) {
@@ -691,6 +726,185 @@ async fn product_ticket_writes_preserve_route_specific_ambiguity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_writes_recheck_alias_after_waiting_for_row_lock() {
+    let f = TicketFixture::start().await;
+    let (mut locker, connection) = f.pg.config().connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let blocker_pid: i32 = locker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let edit = json!({"body":"must not update either ticket"});
+    let event = json!({"role":"comment", "body":"must not append to either ticket"});
+    let comment =
+        json!({"body":"must not append to either ticket", "operation_key":"blocked-comment"});
+    for (slug, method, suffix, input, expected_status, code) in [
+        (
+            "race-item",
+            Method::PATCH,
+            "/item",
+            &edit,
+            StatusCode::CONFLICT,
+            "ticket_ambiguous",
+        ),
+        (
+            "race-detail",
+            Method::PATCH,
+            "",
+            &edit,
+            StatusCode::CONFLICT,
+            "ticket_ambiguous",
+        ),
+        (
+            "race-event",
+            Method::POST,
+            "/events",
+            &event,
+            StatusCode::CONFLICT,
+            "ticket_ambiguous",
+        ),
+        (
+            "race-comment",
+            Method::POST,
+            "/conversation-comments",
+            &comment,
+            StatusCode::NOT_FOUND,
+            "ticket_not_found",
+        ),
+    ] {
+        let original = f.create_ticket(slug, "First ticket", ORIGINAL).await;
+        let id = text(&original["id"]);
+        assert_eq!(f.detail_for(slug).await["id"], id);
+        let before = f.snapshot_for(id).await;
+
+        let tx = locker.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT ticket_id FROM yoi_catalog.typed_tickets
+             WHERE workspace_id=$1 AND ticket_id=$2 FOR NO KEY UPDATE",
+            &[&f.workspace, &id],
+        )
+        .await
+        .unwrap();
+        let route = format!("{slug}{suffix}");
+        let mut response = tokio::spawn(
+            f.http
+                .request(method, format!("{}/{route}", f.tickets_url()))
+                .bearer_auth(token(&f.owner))
+                .json(input)
+                .send(),
+        );
+        // The product query must already be trying to lock the original row.
+        // Otherwise creating the duplicate would only test ambiguity on entry.
+        let wait_for_row_lock = time::timeout(WAIT, async {
+            loop {
+                let blocked: bool = f.db.query_one(
+                    "SELECT EXISTS (
+                       SELECT FROM pg_stat_activity AS waiter
+                       WHERE waiter.datname = current_database()
+                         AND waiter.wait_event_type = 'Lock'
+                         AND waiter.query LIKE 'SELECT ticket_id,workflow_state,title FROM typed_tickets%'
+                         AND waiter.query LIKE '%FOR NO KEY UPDATE%'
+                         AND $1 = ANY(pg_blocking_pids(waiter.pid))
+                     )",
+                    &[&blocker_pid],
+                ).await.unwrap().get(0);
+                if blocked {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::select! {
+            early = &mut response => panic!("{route} finished without waiting: {early:?}"),
+            observed = wait_for_row_lock => observed.unwrap_or_else(|_| {
+                panic!("{route} did not wait on the fixture row lock")
+            }),
+        }
+        let duplicate = f
+            .create_ticket(slug, "Second ticket", "separate body")
+            .await;
+        let other_id = text(&duplicate["id"]);
+        assert_ne!(other_id, id);
+        let other_before = f.snapshot_for(other_id).await;
+        tx.rollback().await.unwrap();
+
+        let response = response.await.unwrap().unwrap();
+        let status = response.status();
+        let rejected: Value = response.json().await.unwrap();
+        assert_eq!(status, expected_status, "{route}: {rejected}");
+        assert_eq!(
+            rejected["diagnostics"][0]["code"], code,
+            "{route}: {rejected}"
+        );
+        assert_eq!(f.snapshot_for(id).await, before, "{route} modified {id}");
+        assert_eq!(
+            f.snapshot_for(other_id).await,
+            other_before,
+            "{route} modified {other_id}"
+        );
+    }
+    drop(locker);
+    driver.abort();
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_body_edits_preserve_target_admission_errors() {
+    let f = TicketFixture::start().await;
+    // The browser and record adapters spell the same target edit differently.
+    // Vary the selector so both successful controls actually change the target.
+    for (suffix, field, selector) in [("/item", "targets", "develop"), ("", "target", "main")] {
+        let route = f.ticket_url(suffix);
+        let before = f.snapshot_for(&f.id).await;
+        let target =
+            json!({"repository_key":"fixture", "access":"read_write", "ref_selector":selector});
+        for (targets, status, message) in [
+            (
+                json!([target, target]),
+                StatusCode::BAD_REQUEST,
+                "appears more than once",
+            ),
+            (
+                json!([{"repository_key":"", "access":"read_write"}]),
+                StatusCode::BAD_REQUEST,
+                "invalid Repository key",
+            ),
+            (
+                json!([{"repository_key":"missing-fixture", "access":"read_write"}]),
+                StatusCode::NOT_FOUND,
+                "unknown local repository",
+            ),
+        ] {
+            let mut edit = json!({"body":"must not replace existing body"});
+            edit[field] = json!({"action":"set", "targets":targets});
+            let rejected = workspace_json(f.patch(suffix, &f.owner, &edit), status).await;
+            assert!(
+                text(&rejected["message"]).contains(message),
+                "{route}: {edit}: {rejected}"
+            );
+            assert_eq!(f.snapshot_for(&f.id).await, before, "{route}: {edit}");
+        }
+
+        let body = format!("valid body with {selector} target");
+        let targets = json!([target]);
+        let mut edit = json!({"body":body});
+        edit[field] = json!({"action":"set", "targets":targets});
+        workspace_json(f.patch(suffix, &f.owner, &edit), StatusCode::OK).await;
+        let after = f.snapshot_for(&f.id).await;
+        assert_eq!(after.detail["initial_post"]["body"], body, "{route}");
+        assert_eq!(after.detail["targets"], targets, "{route}");
+        assert_eq!(
+            after.edit_history.len(),
+            before.edit_history.len() + 1,
+            "{route}"
+        );
+        assert_eq!(after.outbox.len(), before.outbox.len() + 1, "{route}");
+    }
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_record_post_distinguishes_unavailable_preimage_from_write_failure() {
     let f = TicketFixture::start().await;
     let before = f.detail().await;
@@ -750,6 +964,25 @@ async fn product_record_post_distinguishes_unavailable_preimage_from_write_failu
         rejected["diagnostics"][0]["message"],
         "Could not read the Ticket before editing; this edit was not attempted."
     );
+    // An unkeyed append cannot commit when its response projection fails.
+    let failed_projection = workspace_json(
+        f.http
+            .post(f.ticket_url("/events"))
+            .bearer_auth(token(&f.owner))
+            .json(&json!({"role":"comment", "body":"must not commit without a success response"})),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert!(
+        !failed_projection
+            .to_string()
+            .contains("ticket_post_preimage_unavailable")
+    );
+    let events: i64 = f.db.query_one(
+        "SELECT count(*) FROM yoi_catalog.typed_ticket_events WHERE workspace_id=$1 AND ticket_id=$2",
+        &[&f.workspace, &f.id],
+    ).await.unwrap().get(0);
+    assert_eq!(events, 1);
     // Leave the immutable synthetic history untouched; check the body directly
     // because the product projection for this Ticket is deliberately unreadable.
     let stored: String = f.db.query_one(

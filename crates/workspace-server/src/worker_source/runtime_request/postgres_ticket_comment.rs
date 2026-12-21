@@ -11,7 +11,8 @@ use ticket::{
 use super::super::membership::visible_account_labels;
 use super::{
     AmbiguousReference, Error, PostgresCatalog, RequestActor, Result, TicketError, Transaction,
-    lock_operation_key, lock_ticket_row, record_changed, require_workspace_access, unavailable,
+    edit, lock_operation_key, lock_ticket_row, read, record_changed, require_workspace_access,
+    unavailable,
 };
 use crate::user_notifications::Target;
 
@@ -23,7 +24,7 @@ impl PostgresCatalog {
         actor: &RequestActor,
         reference: &str,
         event: NewTicketEvent,
-    ) -> Result<()> {
+    ) -> Result<server_api::TicketDetail> {
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
@@ -46,7 +47,11 @@ impl PostgresCatalog {
                      VALUES ($1,$2,$3,'source_account_id',$4),($1,$2,$3,'source_user_id',$5)",
                     &[&workspace, &ticket.id, &post.index, &actor.account_id, &actor.user_id],
                 ).await.map_err(unavailable)?;
-                ticket.touch_and_record(tx, workspace, &post).await
+                ticket.touch_and_record(tx, workspace, &post).await?;
+                // Build the response for the locked ID before commit. Failure to
+                // project it rolls back the unkeyed append, not just the reply.
+                let core = read::load_core_by_id(tx, workspace, &ticket.id).await?;
+                edit::detail(tx, workspace, actor, core).await
             })
             .await
     }

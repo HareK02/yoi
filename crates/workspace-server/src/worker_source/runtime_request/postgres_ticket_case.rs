@@ -10,7 +10,7 @@ use ticket::{
 use tokio_postgres::Transaction;
 
 use super::{
-    PostgresCatalog, TicketWritePreimage, lock_operation_key, lock_ticket, read::load_core,
+    PostgresCatalog, TicketWritePreimage, lock_operation_key, lock_ticket, read::load_core_by_id,
     record_changed, require_workspace_access, unavailable,
 };
 use crate::{Error, Result, server::ticket_user_author};
@@ -122,13 +122,7 @@ impl PostgresCatalog {
                     attributes,
                 };
                 let event_ref = append_event(tx, workspace, id, &event).await?;
-                let updated = load_core(tx, workspace, reference).await?.into_ticket();
-                if updated.meta.id != *id {
-                    return Err(TicketError::Conflict(
-                        "Ticket reference changed during update".into(),
-                    )
-                    .into());
-                }
+                let updated = load_core_by_id(tx, workspace, id).await?.into_ticket();
                 let audited = updated.events.last().is_some_and(|saved| {
                     saved.event_ref == event_ref
                         && saved.attributes.get("operation_key")

@@ -630,14 +630,6 @@ async fn append_event(
                 &path.id,
                 NewTicketEvent::new(TicketEventKind::Comment, request.body),
             )
-            .await?;
-        store
-            .read_ticket_detail(
-                &path.workspace_id,
-                &actor,
-                &path.id,
-                TicketShowRequest::default(),
-            )
             .await
     })
     .await

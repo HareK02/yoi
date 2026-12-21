@@ -94,14 +94,21 @@ async fn lock_ticket_row(
     ambiguity: AmbiguousReference,
 ) -> Result<tokio_postgres::Row> {
     let id = resolve_ticket_id(tx, workspace, reference, ambiguity).await?;
-    tx.query_opt(
-        "SELECT ticket_id,workflow_state,title FROM typed_tickets
+    let row = tx
+        .query_opt(
+            "SELECT ticket_id,workflow_state,title FROM typed_tickets
          WHERE workspace_id=$1 AND ticket_id=$2 FOR NO KEY UPDATE",
-        &[&workspace, &id],
-    )
-    .await
-    .map_err(unavailable)?
-    .ok_or_else(|| TicketError::NotFound(reference.into()).into())
+            &[&workspace, &id],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| TicketError::NotFound(reference.into()))?;
+    // READ COMMITTED may have waited on the row. Re-check the alias in a
+    // fresh statement before any write; the row lock alone does not lock aliases.
+    if resolve_ticket_id(tx, workspace, reference, ambiguity).await? != id {
+        return Err(TicketError::Conflict("Ticket reference changed during update".into()).into());
+    }
+    Ok(row)
 }
 
 #[derive(Clone, Copy)]
@@ -135,10 +142,9 @@ async fn lock_ticket(
         .map_err(missing)?
         .try_get(0)
         .map_err(unavailable)?;
-    // Read in a later statement to see the commit of a writer that held the
-    // fence while this request waited. Only this mandatory pre-edit read can
-    // establish the record route's preimage-unavailable outcome.
-    let current = read::load_core(tx, workspace, reference)
+    // The alias was checked after acquiring the fence. The transaction now
+    // works on that ID. Only this read can establish preimage-unavailable.
+    read::load_core_by_id(tx, workspace, &id)
         .await
         .map_err(|error| match (preimage, error) {
             (
@@ -147,11 +153,7 @@ async fn lock_ticket(
             ) => TicketError::NotFound(event_ref.into()).into(),
             (TicketWritePreimage::RecordPost { .. }, _) => Error::TicketPostPreimageUnavailable,
             (_, error) => error,
-        })?;
-    if current.id != id {
-        return Err(TicketError::Conflict("Ticket reference changed during update".into()).into());
-    }
-    Ok(current)
+        })
 }
 
 // Conversation receipts look across all events in a Workspace. Order their

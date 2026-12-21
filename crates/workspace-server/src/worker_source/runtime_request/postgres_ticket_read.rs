@@ -1,7 +1,10 @@
 //! Authorized Ticket detail from the shared PostgreSQL catalog. Stored facts
 //! and currently observable author and MR information remain separate.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::LazyLock,
+};
 
 use serde::Deserialize;
 use server_api::{RequestActor, TicketDetail, TicketShowRequest};
@@ -180,18 +183,22 @@ pub(crate) struct StoredEvent {
 pub(super) const DETAIL_RELATED_WORKERS_LIMIT: i64 = 50;
 const CORE_SQL: &str = include_str!("postgres_ticket_read.sql");
 
-/// Use the same core projection as detail, but select a known canonical ID
-/// from the bounded query instead of resolving an external reference again.
-pub(super) fn candidate_core_sql() -> String {
+// Use the same projection with an exact ID for bounded query candidates and
+// for writers that already resolved an external reference under a lock.
+fn core_sql_by_id(id_sql: &str) -> String {
     let (_, projection) = CORE_SQL
         .split_once("), events AS (")
         .expect("Ticket core SQL must have an events projection after selection");
     format!(
         "WITH selected AS (
             SELECT t.* FROM typed_tickets t
-            WHERE t.workspace_id=$1 AND t.ticket_id=candidate.ticket_id
+            WHERE t.workspace_id=$1 AND t.ticket_id={id_sql}
          ), events AS ({projection}"
     )
+}
+
+pub(super) fn candidate_core_sql() -> String {
+    core_sql_by_id("candidate.ticket_id")
 }
 
 impl PostgresCatalog {
@@ -257,14 +264,29 @@ pub(super) async fn load_core(
     workspace: &str,
     reference: &str,
 ) -> Result<TicketCore> {
+    load_core_with(tx, workspace, reference, CORE_SQL).await
+}
+
+pub(super) async fn load_core_by_id(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+) -> Result<TicketCore> {
+    static EXACT_ID_CORE_SQL: LazyLock<String> = LazyLock::new(|| core_sql_by_id("$2"));
+    load_core_with(tx, workspace, id, &EXACT_ID_CORE_SQL).await
+}
+
+async fn load_core_with(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    lookup: &str,
+    sql: &str,
+) -> Result<TicketCore> {
     let row = tx
-        .query_opt(
-            CORE_SQL,
-            &[&workspace, &reference, &DETAIL_RELATED_WORKERS_LIMIT],
-        )
+        .query_opt(sql, &[&workspace, &lookup, &DETAIL_RELATED_WORKERS_LIMIT])
         .await
         .map_err(unavailable)?
-        .ok_or_else(|| TicketError::NotFound(reference.to_owned()))?;
+        .ok_or_else(|| TicketError::NotFound(lookup.to_owned()))?;
     let encoded: &str = row.try_get(0).map_err(unavailable)?;
     TicketCore::decode(encoded)
 }

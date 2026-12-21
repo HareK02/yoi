@@ -38,7 +38,7 @@ pub(super) fn project_editable(actor: &RequestActor, detail: &mut TicketDetail) 
     Ok(())
 }
 
-async fn detail(
+pub(super) async fn detail(
     tx: &Transaction<'_>,
     workspace: &str,
     actor: &RequestActor,
@@ -106,7 +106,6 @@ impl PostgresCatalog {
                 let current = edit_post(
                     tx,
                     workspace,
-                    reference,
                     &Editor::for_user(actor)?,
                     &previous,
                     &edit.event_ref,
@@ -140,7 +139,6 @@ impl PostgresCatalog {
                 let current = edit_post(
                     tx,
                     workspace,
-                    reference,
                     &Editor::for_user(actor)?,
                     &previous,
                     event_ref,
@@ -205,7 +203,6 @@ async fn edit_item(
 ) -> Result<TicketCore> {
     let author = ticket_user_author(actor)?;
     edit.author = Some(author.clone());
-    edit.validate()?;
     let targets = match &edit.targets {
         Some(TicketTargetsEdit::Set { targets }) => {
             validate_targets(tx, workspace, targets).await?;
@@ -214,6 +211,7 @@ async fn edit_item(
         Some(TicketTargetsEdit::Clear) => Some(&[][..]),
         None => None,
     };
+    edit.validate()?;
     let previous = lock_ticket(tx, workspace, reference, TicketWritePreimage::Item).await?;
     let id = &previous.id;
     let body = edit.apply_body(&previous.initial_post.body)?;
@@ -268,7 +266,6 @@ async fn edit_item(
     let current = finish_edit(
         tx,
         workspace,
-        reference,
         id,
         &author,
         &at,
@@ -305,7 +302,6 @@ enum PostPreimage {
 async fn edit_post(
     tx: &Transaction<'_>,
     workspace: &str,
-    reference: &str,
     editor: &Editor,
     previous: &TicketCore,
     event_ref: &str,
@@ -342,7 +338,7 @@ async fn edit_post(
         Change::Comment(event_ref)
     };
     Ok(Some(
-        finish_edit(tx, workspace, reference, id, &author, &at, change).await?,
+        finish_edit(tx, workspace, id, &author, &at, change).await?,
     ))
 }
 
@@ -376,7 +372,6 @@ enum Change<'a> {
 async fn finish_edit(
     tx: &Transaction<'_>,
     workspace: &str,
-    reference: &str,
     id: &str,
     author: &str,
     at: &str,
@@ -399,10 +394,7 @@ async fn finish_edit(
     .await
     .map_err(unavailable)?;
     tx.execute("INSERT INTO typed_ticket_content_changes (change_id,workspace_id,ticket_id,kind,actor,at,title_changed,body_changed,targets_changed,source_event_ref) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", &[&change_id,&workspace,&id,&kind,&author,&at,&title,&body,&targets,&source]).await.map_err(unavailable)?;
-    let current = read::load_core(tx, workspace, reference).await?;
-    if current.id != id {
-        return Err(TicketError::Conflict("Ticket reference changed during update".into()).into());
-    }
+    let current = read::load_core_by_id(tx, workspace, id).await?;
     let digest = ticket::ticket_content_digest_for_parts(
         id,
         &current.title,
