@@ -330,7 +330,12 @@ async fn persisted_result_public_problem_and_single_http_log_have_matching_seman
 async fn sqlite_create_finalize_faults_keep_compensation_evidence_on_reopen() {
     for (trigger, stage) in [
         (
-            "BEFORE INSERT ON worker_registry",
+            // Let the initial placeholder insert succeed; fail the post-acceptance upsert.
+            "BEFORE INSERT ON worker_registry WHEN EXISTS (
+                SELECT 1 FROM worker_registry r
+                WHERE r.workspace_id = NEW.workspace_id AND r.runtime_id = NEW.runtime_id
+                  AND r.worker_id = NEW.worker_id
+            )",
             FinalizeStage::WorkerRegistry,
         ),
         (
