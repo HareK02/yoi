@@ -30,7 +30,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-pub(super) const VERSION: i32 = 12;
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 12;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
