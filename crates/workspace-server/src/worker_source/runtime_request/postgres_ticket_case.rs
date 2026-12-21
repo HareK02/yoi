@@ -43,7 +43,8 @@ impl PostgresCatalog {
                 let receipt = tx
                     .query_opt(
                         "SELECT request_fingerprint FROM typed_ticket_case_history
-                         WHERE workspace_id=$1 AND ticket_id=$2 AND operation_key=$3",
+                         WHERE ROW(workspace_id,ticket_id,operation_key)::ticket_case_receipt_key
+                             = ROW($1::text,$2::text,$3::text)::ticket_case_receipt_key",
                         &[&workspace, id, &request.operation_key],
                     )
                     .await

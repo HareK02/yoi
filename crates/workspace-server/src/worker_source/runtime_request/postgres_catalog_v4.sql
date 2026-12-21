@@ -2,7 +2,22 @@
 -- retained by other event kinds. Those other operations can be Ticket-local,
 -- so this index must not impose a new Workspace-wide uniqueness rule on them.
 CREATE INDEX typed_ticket_event_operation_keys
-    ON typed_ticket_event_attributes(workspace_id, value) WHERE key='operation_key';
+    ON typed_ticket_event_attributes USING hash (value) WHERE key='operation_key';
+
+-- Case operation keys are not length-limited. Keep the full key but do not
+-- place its bytes in a B-tree tuple. Hash exclusion rechecks exact composite
+-- equality, so collisions neither alias different receipts nor reject them.
+CREATE TYPE ticket_case_receipt_key AS (
+    workspace_id TEXT COLLATE "C",
+    ticket_id TEXT COLLATE "C",
+    operation_key TEXT COLLATE "C"
+);
+ALTER TABLE typed_ticket_case_history
+    DROP CONSTRAINT typed_ticket_case_history_pkey,
+    DROP CONSTRAINT typed_ticket_case_history_workspace_id_ticket_id_ordinal_key,
+    ADD PRIMARY KEY (workspace_id,ticket_id,ordinal),
+    ADD CONSTRAINT typed_ticket_case_history_exact_operation
+        EXCLUDE USING hash ((ROW(workspace_id,ticket_id,operation_key)::ticket_case_receipt_key) WITH =);
 
 -- A conversation receipt is the post's original input and stable author, not
 -- the mutable event body. These attributes are also the membership projection.

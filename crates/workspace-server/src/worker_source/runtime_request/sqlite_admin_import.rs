@@ -82,32 +82,41 @@ struct AdminState {
 
 type TextRow<const N: usize> = [Option<String>; N];
 
-fn reject(reason: impl Into<String>) -> Error {
+pub(super) fn reject(reason: impl Into<String>) -> Error {
     Error::Config(reason.into())
+}
+
+pub(super) fn open_archive(path: &Path) -> Result<Connection> {
+    // Do not silently inherit support when either catalog generation changes.
+    if crate::store::LATEST_SCHEMA_VERSION != SQLITE_VERSION || VERSION != PG_VERSION {
+        return Err(reject(
+            "unsupported schema pair for synthetic SQLite conversion",
+        ));
+    }
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(reject("expected a regular SQLite archive file"));
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;")?;
+    let mode: String = conn.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;
+    if mode != "delete" {
+        return Err(reject(
+            "expected a standalone SQLite rollback-journal archive",
+        ));
+    }
+    verify_current_sqlite_source(&conn)?;
+    Ok(conn)
 }
 
 impl AdminState {
     fn read_archive(path: &Path) -> Result<Self> {
-        // Do not silently inherit support when either catalog generation changes.
-        if crate::store::LATEST_SCHEMA_VERSION != SQLITE_VERSION || VERSION != PG_VERSION {
-            return Err(reject(
-                "unsupported schema pair for synthetic admin conversion",
-            ));
-        }
-        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-            return Err(reject("expected a regular SQLite archive file"));
-        }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(Duration::ZERO)?;
-        conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;")?;
-        let mode: String = conn.query_row("PRAGMA main.journal_mode", [], |r| r.get(0))?;
-        if mode != "delete" {
-            return Err(reject(
-                "expected a standalone SQLite rollback-journal archive",
-            ));
-        }
-        verify_current_sqlite_source(&conn)?;
-        require_supported_inventory(&conn)?;
+        let conn = open_archive(path)?;
+        require_supported_inventory(
+            &conn,
+            &[ACCOUNTS.name, USERS.name, ADMINS.name, TOKENS.name],
+            None,
+        )?;
         let (account, user, grant, token) = (
             ACCOUNTS.read_source(&conn)?,
             USERS.read_source(&conn)?,
@@ -145,24 +154,7 @@ impl AdminState {
         store
             .0
             .transact(async |tx| {
-                tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&CATALOG_LOCK])
-                    .await
-                    .map_err(unavailable)?;
-                let encoding: String = tx
-                    .query_one("SHOW server_encoding", &[])
-                    .await
-                    .map_err(unavailable)?
-                    .try_get(0)
-                    .map_err(unavailable)?;
-                if encoding != "UTF8" {
-                    return Err(reject(
-                        "synthetic admin conversion requires a UTF8 PostgreSQL database",
-                    ));
-                }
-                // Same eligibility check and DDL as product initialization. Do not
-                // open InitializeEmpty separately: no catalog may become visible
-                // without its data AND comparison having passed in this transaction.
-                initialize_catalog(tx, &id).await?;
+                initialize_import(tx, &id).await?;
                 ACCOUNTS.insert(tx, &self.account).await?;
                 USERS.insert(tx, &self.user).await?;
                 ADMINS.insert(tx, &self.grant).await?;
@@ -180,7 +172,32 @@ impl AdminState {
     }
 }
 
-fn require_supported_inventory(conn: &Connection) -> Result<()> {
+pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&CATALOG_LOCK])
+        .await
+        .map_err(unavailable)?;
+    let encoding: String = tx
+        .query_one("SHOW server_encoding", &[])
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if encoding != "UTF8" {
+        return Err(reject(
+            "synthetic SQLite conversion requires a UTF8 PostgreSQL database",
+        ));
+    }
+    // Same eligibility check and DDL as product initialization. Do not
+    // open InitializeEmpty separately: no catalog may become visible
+    // without its data AND comparison having passed in this transaction.
+    initialize_catalog(tx, id).await
+}
+
+pub(super) fn require_supported_inventory(
+    conn: &Connection,
+    mapped: &[&str],
+    mapped_allocator: Option<&str>,
+) -> Result<()> {
     // The PostgreSQL catalog does not expose registration. Its absence represents only the
     // canonical closed setting, not arbitrary/missing SQLite configuration.
     let closed: bool = conn.query_row(
@@ -198,15 +215,14 @@ fn require_supported_inventory(conn: &Connection) -> Result<()> {
     let mut names = names.query([])?;
     while let Some(row) = names.next()? {
         let name: String = row.get(0)?;
+        if mapped.contains(&name.as_str()) {
+            continue;
+        }
         match name.as_str() {
             // Mapped or checked above. Validated migration ledgers, current
             // SQLite owner identity and planner stats stay in the SQLite archive;
             // none turns into a PG receipt or PG catalog identity.
-            "accounts"
-            | "users"
-            | "hosting_administrators"
-            | "api_tokens"
-            | "hosting_settings"
+            "hosting_settings"
             | "__yoi_schema_migrations"
             | "ticket_schema_migrations"
             | "merge_request_schema"
@@ -219,8 +235,8 @@ fn require_supported_inventory(conn: &Connection) -> Result<()> {
                 // Source preflight has checked the record types, keys and bounds;
                 // any nonzero high-water mark is real allocation state.
                 let allocated: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE seq <> 0)",
-                    [],
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE seq <> 0 AND name IS NOT ?1)",
+                    [mapped_allocator],
                     |row| row.get(0),
                 )?;
                 if allocated {

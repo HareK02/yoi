@@ -503,3 +503,55 @@ async fn product_ticket_comment_replay_and_case_judgments_survive_postgres_resta
     assert_eq!(f.outbox().await.len(), before_replay.len() + 4);
     f.finish();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_case_accepts_long_operation_key_and_preserves_exact_replay() {
+    let mut f = TicketFixture::start().await;
+    let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    // A repeated-character fixture can fit the old B-tree after compression.
+    let key: String = (0..4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            alphabet[(state % alphabet.len() as u64) as usize] as char
+        })
+        .collect();
+    let observed = f.detail().await;
+    let outbox = f.outbox().await;
+    let close = case_input(
+        &observed,
+        &key,
+        json!({"action":"close","reason":"completed"}),
+    );
+    let first = workspace_json(f.case(&f.owner, &close), StatusCode::OK).await;
+    assert_eq!(first["workflow_state"], "closed");
+    f.restart().await;
+    assert_eq!(
+        workspace_json(f.case(&f.owner, &close), StatusCode::OK).await,
+        first
+    );
+    let mut different = close.clone();
+    different["explanation"] = json!("different decision with the same operation key");
+    workspace_json(f.case(&f.owner, &different), StatusCode::CONFLICT).await;
+    let found = f.detail().await;
+    assert_eq!(found["closure_operation_key"], key);
+    assert_eq!(found["closure_history"].as_array().unwrap().len(), 1);
+    assert_eq!(found["closure_history"][0]["operation_key"], key);
+    let after = f.outbox().await;
+    assert_eq!(&after[..outbox.len()], outbox.as_slice());
+    assert_eq!(after.len(), outbox.len() + 1);
+    // The database itself must reject duplicate full keys even at a different ordinal.
+    let violation = f.db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_case_history (workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json)
+         SELECT workspace_id,ticket_id,ordinal+1,operation_key,request_fingerprint,judgment_json
+         FROM yoi_catalog.typed_ticket_case_history WHERE workspace_id=$1 AND ticket_id=$2",
+        &[&f.workspace,&f.id],
+    ).await.unwrap_err();
+    assert_eq!(
+        violation.code(),
+        Some(&tokio_postgres::error::SqlState::EXCLUSION_VIOLATION)
+    );
+    f.finish();
+}
