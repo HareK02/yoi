@@ -30096,6 +30096,51 @@ fn prepare_workspace_workdir_create(
     WorkdirCreateOperationRecord,
 )> {
     validate_workspace_scope(api, workspace_id)?;
+    let requested_runtime_id = normalize_workdir_create_input(&mut request, route_runtime_id)?;
+    let repository = api.require_configured_workspace_repository_by_key(&request.repository_key)?;
+    let mut working_directory_request =
+        working_directory_request_for_browser(&repository, &request)?;
+    let operation_id = workdir_create_operation_id(&request)?;
+    let existing = api
+        .config_store
+        .load_workdir_create_operation(workspace_id, &operation_id)?;
+    let request_fingerprint = bind_workdir_create_input(
+        &request,
+        requested_runtime_id.as_deref(),
+        existing.as_ref(),
+        &mut working_directory_request,
+    )?;
+    let reserved = if let Some(existing) = existing {
+        existing
+    } else {
+        let config_state = api.current_workspace_config()?;
+        let runtime_projection = crate::runtime_settings::project_runtime_from_workspace_config(
+            workspace_id,
+            &config_state,
+        )?;
+        let record = pending_workdir_create(
+            workspace_id,
+            &operation_id,
+            &request_fingerprint,
+            &request.repository_key,
+            requested_runtime_id,
+            runtime_projection,
+            &working_directory_request,
+        )?;
+        api.config_store.reserve_workdir_create_operation(&record)?
+    };
+    Ok((
+        working_directory_request,
+        operation_id,
+        request_fingerprint,
+        reserved,
+    ))
+}
+
+fn normalize_workdir_create_input(
+    request: &mut BrowserWorkingDirectoryCreateRequest,
+    route_runtime_id: Option<&str>,
+) -> ApiResult<Option<String>> {
     request.display_name = request
         .display_name
         .as_deref()
@@ -30120,11 +30165,14 @@ fn prepare_workspace_workdir_create(
         )
         .into());
     }
-    let requested_runtime_id = route_runtime_id
-        .map(str::to_string)
-        .or_else(|| request.runtime_id.clone());
-    let mut working_directory_request =
-        working_directory_request_for_browser(api, request.clone())?;
+    Ok(route_runtime_id
+        .map(str::to_owned)
+        .or_else(|| request.runtime_id.clone()))
+}
+
+fn workdir_create_operation_id(
+    request: &BrowserWorkingDirectoryCreateRequest,
+) -> ApiResult<String> {
     let operation_id = request
         .operation_id
         .clone()
@@ -30135,10 +30183,18 @@ fn prepare_workspace_workdir_create(
         )
         .into());
     }
-    let existing = api
-        .config_store
-        .load_workdir_create_operation(workspace_id, &operation_id)?;
-    if let Some(existing) = existing.as_ref() {
+    Ok(operation_id)
+}
+
+/// Replay uses the saved source and selector to verify request identity; it does
+/// not resolve a new Runtime from today's defaults.
+fn bind_workdir_create_input(
+    request: &BrowserWorkingDirectoryCreateRequest,
+    requested_runtime_id: Option<&str>,
+    existing: Option<&WorkdirCreateOperationRecord>,
+    working_directory_request: &mut WorkingDirectoryRequest,
+) -> ApiResult<String> {
+    if let Some(existing) = existing {
         working_directory_request.repository.selector =
             crate::workdir_create_operations::selector_for_retry(
                 request.selector.as_deref(),
@@ -30173,90 +30229,89 @@ fn prepare_workspace_workdir_create(
         .repository
         .selector
         .as_ref()
-        .map(|selector| selector.as_ref().to_string());
-    let request_fingerprint = crate::workdir_create_operations::request_fingerprint_for_replay(
+        .map(|selector| selector.as_ref());
+    crate::workdir_create_operations::request_fingerprint_for_replay(
         &request.repository_key,
-        selector.as_deref(),
-        requested_runtime_id.as_deref(),
+        selector,
+        requested_runtime_id,
         working_directory_request.display_name.as_deref(),
         &working_directory_request.repository.source_fingerprint,
-        existing.as_ref().map(|r| r.request_fingerprint.as_str()),
-    )?;
-    let reserved = if let Some(existing) = existing {
-        existing
-    } else {
-        let config_state = api.current_workspace_config()?;
-        let runtime_projection = crate::runtime_settings::project_runtime_from_workspace_config(
-            workspace_id,
-            &config_state,
-        )?;
-        let resolved_runtime_id = requested_runtime_id
-            .clone()
-            .or(runtime_projection.default_runtime_id.clone())
-            .ok_or_else(|| {
-                ApiError::with_diagnostics(
-                    Error::InvalidInput(
-                        "runtime_id was omitted and Workspace configuration has no runtime.default_runtime_id"
-                            .to_string(),
-                    ),
-                    vec![RuntimeDiagnostic {
-            command: None,
-            session: None,
-            workdir: None,
-            startup: None,
-            control: None,
-                        code: "default_runtime_not_configured".to_string(),
-                        severity: HostDiagnosticSeverity::Error,
-                        message: "Workspace default Runtime is not configured".to_string(),
-                    }],
-                )
-            })?;
-        let now = now_registry_timestamp();
-        api.config_store
-            .reserve_workdir_create_operation(&WorkdirCreateOperationRecord {
-                workspace_id: workspace_id.to_string(),
-                operation_id: operation_id.clone(),
-                request_fingerprint: request_fingerprint.clone(),
-                repository_id: working_directory_request.repository.id.clone(),
-                selector,
-                requested_runtime_id,
-                resolved_runtime_id,
-                config_projection_digest: runtime_projection.projection_digest,
-                source_kind: Some(
-                    working_directory_request
-                        .repository
-                        .source
-                        .kind
-                        .as_str()
+        existing.map(|r| r.request_fingerprint.as_str()),
+    )
+    .map_err(ApiError::from)
+}
+
+fn pending_workdir_create(
+    workspace_id: &str,
+    operation_id: &str,
+    request_fingerprint: &str,
+    repository_key: &str,
+    requested_runtime_id: Option<String>,
+    runtime_projection: crate::runtime_settings::RuntimeConfigProjection,
+    working_directory_request: &WorkingDirectoryRequest,
+) -> ApiResult<WorkdirCreateOperationRecord> {
+    let resolved_runtime_id = requested_runtime_id
+        .clone()
+        .or(runtime_projection.default_runtime_id)
+        .ok_or_else(|| {
+            ApiError::with_diagnostics(
+                Error::InvalidInput(
+                    "runtime_id was omitted and Workspace configuration has no runtime.default_runtime_id"
                         .to_string(),
                 ),
-                source_uri: Some(working_directory_request.repository.source.uri.clone()),
-                source_fingerprint: Some(
-                    working_directory_request
-                        .repository
-                        .source_fingerprint
-                        .clone(),
-                ),
-                credential_id: None,
-                credential_fingerprint: None,
-                host_trust_id: None,
-                host_trust_fingerprint: None,
-                repository_access_mode: None,
-                credential_candidates: Vec::new(),
-                working_directory_id: next_backend_workdir_id(&request.repository_key),
-                state: "pending".to_string(),
-                failure: None,
-                created_at: now.clone(),
-                updated_at: now,
-            })?
-    };
-
-    Ok((
-        working_directory_request,
-        operation_id,
-        request_fingerprint,
-        reserved,
-    ))
+                vec![RuntimeDiagnostic {
+        command: None,
+        session: None,
+        workdir: None,
+        startup: None,
+        control: None,
+                    code: "default_runtime_not_configured".to_string(),
+                    severity: HostDiagnosticSeverity::Error,
+                    message: "Workspace default Runtime is not configured".to_string(),
+                }],
+            )
+        })?;
+    let now = now_registry_timestamp();
+    Ok(WorkdirCreateOperationRecord {
+        workspace_id: workspace_id.to_owned(),
+        operation_id: operation_id.to_owned(),
+        request_fingerprint: request_fingerprint.to_owned(),
+        repository_id: working_directory_request.repository.id.clone(),
+        selector: working_directory_request
+            .repository
+            .selector
+            .as_ref()
+            .map(|selector| selector.as_ref().to_owned()),
+        requested_runtime_id,
+        resolved_runtime_id,
+        config_projection_digest: runtime_projection.projection_digest,
+        source_kind: Some(
+            working_directory_request
+                .repository
+                .source
+                .kind
+                .as_str()
+                .to_string(),
+        ),
+        source_uri: Some(working_directory_request.repository.source.uri.clone()),
+        source_fingerprint: Some(
+            working_directory_request
+                .repository
+                .source_fingerprint
+                .clone(),
+        ),
+        credential_id: None,
+        credential_fingerprint: None,
+        host_trust_id: None,
+        host_trust_fingerprint: None,
+        repository_access_mode: None,
+        credential_candidates: Vec::new(),
+        working_directory_id: next_backend_workdir_id(repository_key),
+        state: "pending".to_string(),
+        failure: None,
+        created_at: now.clone(),
+        updated_at: now,
+    })
 }
 
 async fn create_workspace_working_directory(
@@ -39077,10 +39132,9 @@ fn repository_access_request_for_workdir(
 }
 
 fn working_directory_request_for_browser(
-    api: &WorkspaceApi,
-    request: BrowserWorkingDirectoryCreateRequest,
+    repository: &ConfiguredRepository,
+    request: &BrowserWorkingDirectoryCreateRequest,
 ) -> ApiResult<WorkingDirectoryRequest> {
-    let repository = api.require_configured_workspace_repository_by_key(&request.repository_key)?;
     let display_name = request
         .display_name
         .as_deref()
@@ -39098,6 +39152,7 @@ fn working_directory_request_for_browser(
     }
     let selector = request
         .selector
+        .clone()
         .or_else(|| repository.default_selector.clone())
         .filter(|selector| !selector.trim().is_empty());
     Ok(WorkingDirectoryRequest {

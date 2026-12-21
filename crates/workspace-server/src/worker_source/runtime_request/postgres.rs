@@ -16,6 +16,10 @@ mod hosting_access;
 mod membership;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+#[path = "postgres_workdir.rs"]
+mod workdir;
+#[path = "postgres_workdir_create.rs"]
+mod workdir_create;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
 #[path = "postgres_worker_removal.rs"]
