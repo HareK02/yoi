@@ -6,8 +6,9 @@ use super::*;
 use reqwest::Method;
 use server_api::{
     DriveEntry, DriveMutation, DriveMutationRequest, DriveMutationResponse, DriveReadTextResponse,
-    SubjectBodyDisposition, SubjectBodyMutationResponse, SubjectBodyObservation, SubjectBodyRef,
-    SubjectBodyResponse, SubjectBodyStartRequest,
+    DriveRequestState, DriveRequestStatusResponse, SubjectBodyDisposition,
+    SubjectBodyMutationResponse, SubjectBodyObservation, SubjectBodyRef, SubjectBodyResponse,
+    SubjectBodyStartRequest,
     authorization::SUBJECT_CONVERSATION_PROFILE,
     subject_policy::{
         SubjectPermissionPolicyAction, SubjectPermissionPolicyMutation,
@@ -181,12 +182,12 @@ async fn replace_subject_policy(
     result
 }
 
-async fn expect_drive_text_denied(request: RequestBuilder, stage: &str) {
+async fn expect_drive_denied(request: RequestBuilder, operation: &str, stage: &str) {
     let error: Value = checked_json(request, StatusCode::FORBIDDEN, stage).await;
     // A generic proof rejection is not evidence of an authorized Worker being
     // denied by the Drive operation. Require the operation's public error.
     let details = &error["yoi_failure"]["details"];
-    assert_eq!(details["operation"], "read_text", "{stage}: {error}");
+    assert_eq!(details["operation"], operation, "{stage}: {error}");
     assert_eq!(details["code"], "denied", "{stage}: {error}");
     assert!(details.get("storage").is_none(), "{stage}: {error}");
 }
@@ -287,6 +288,7 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
             "drive.create_text",
             "drive.metadata",
             "drive.read_text",
+            "drive.request_status",
         ],
     )
     .await;
@@ -353,7 +355,7 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     let create = DriveMutationRequest {
         request_id: "subject-body-drive-create".into(),
         mutation: DriveMutation::CreateText {
-            parent: root.entry,
+            parent: root.entry.clone(),
             name: "subject-body.txt".into(),
             text: text.into(),
             content_type: "text/plain".into(),
@@ -370,7 +372,7 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     )
     .await;
     assert_eq!(saved.request_id, create.request_id);
-    let file = saved.entry.expect("committed Drive file");
+    let file = saved.entry.clone().expect("committed Drive file");
     assert_eq!(file.entry.workspace_id, workspace);
     assert_eq!(file.last_mutation_id, create.request_id);
     let entry_query = format!("entry_workspace_id={workspace}&id={}", file.entry.node_id);
@@ -385,15 +387,70 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     assert_eq!(read.text, text);
     assert!(!read.truncated);
 
+    let next_create = DriveMutationRequest {
+        request_id: "subject-body-drive-create-after-revoke".into(),
+        mutation: DriveMutation::CreateText {
+            parent: root.entry,
+            name: "subject-body-revoked.txt".into(),
+            text: text.into(),
+            content_type: "text/plain".into(),
+        },
+    };
+    let receipt = |request_id: &str| {
+        checked_json::<DriveRequestStatusResponse>(
+            signed_drive(Method::GET, &format!("requests/{request_id}"), None),
+            StatusCode::OK,
+            "Subject Body Drive request status",
+        )
+    };
+    let receipts = || async {
+        (
+            receipt(&create.request_id).await,
+            receipt(&next_create.request_id).await,
+        )
+    };
+    let before_revocation = receipts().await;
+    assert_eq!(
+        before_revocation,
+        (
+            DriveRequestStatusResponse {
+                request_id: create.request_id.clone(),
+                state: DriveRequestState::Committed,
+                response: Some(saved),
+            },
+            DriveRequestStatusResponse {
+                request_id: next_create.request_id.clone(),
+                state: DriveRequestState::Uncommitted,
+                response: None,
+            },
+        )
+    );
+
+    // The owner PUT must finish before the next signed CreateText is sent.
+    // Keep receipt access so the same Worker can reconcile both requests.
     let revoked = replace_subject_policy(
         put_policy(),
-        "revoke-body-drive-read-text",
+        "revoke-body-drive-read-and-create-text",
         initial_policy.change_id,
-        &["drive.root", "drive.create_text", "drive.metadata"],
+        &["drive.root", "drive.metadata", "drive.request_status"],
     )
     .await;
-    expect_drive_text_denied(
+    expect_drive_denied(
+        signed_drive(
+            Method::POST,
+            "mutate",
+            Some(serde_json::to_vec(&next_create).unwrap()),
+        ),
+        "mutate",
+        "Subject Body Drive create text after revocation",
+    )
+    .await;
+    // The typed denial, not an uncommitted snapshot by itself, establishes
+    // the outcome. The receipt lookup checks that nothing was published.
+    assert_eq!(receipts().await, before_revocation);
+    expect_drive_denied(
         signed_drive(Method::GET, &read_text, None),
+        "read_text",
         "Subject Body Drive read text after revocation",
     )
     .await;
@@ -428,8 +485,10 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         checked_json(get_policy(), StatusCode::OK, "Subject policy after restart").await;
     assert_eq!(retained_policy.change_id, revoked.change_id);
     assert_eq!(retained_policy.policy, revoked.policy);
-    expect_drive_text_denied(
+    assert_eq!(receipts().await, before_revocation);
+    expect_drive_denied(
         signed_drive(Method::GET, &read_text, None),
+        "read_text",
         "Subject Body Drive read text after restart",
     )
     .await;

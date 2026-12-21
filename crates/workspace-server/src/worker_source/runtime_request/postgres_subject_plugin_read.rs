@@ -118,3 +118,125 @@ pub(crate) async fn load_worker_plugin_plan(
     let plan = decode_stored_plugin_plan(workspace, &plan_id, fields)?;
     Ok(Some(Some(plan)))
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio_postgres::config::Host;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        plugin_plan::{PlanPinState, WorkerPluginExecutionPlan},
+        worker_source::runtime_request::{
+            postgres::{
+                PgSession,
+                catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+            },
+            postgres_tests::pg_fixture::PgFixture,
+        },
+    };
+
+    #[tokio::test]
+    #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+    async fn reads_saved_nonempty_plugin_plan_without_live_catalog() {
+        const PLAN_ID: &str = "pep-fixture";
+        const FINGERPRINT: &str =
+            "sha256:00ee15d79098f4afa137da5d4b0b9b78acde48a6157fdda0f3327d8c122bd889";
+        let raw = include_str!("../../../../plugin-plan/src/fixtures/canonical-plan.json").trim_end();
+        let plan: WorkerPluginExecutionPlan = serde_json::from_str(raw).unwrap();
+        assert!(!plan.plugins().is_empty());
+        let expected = StoredPluginPlan {
+            plan_id: PLAN_ID.into(),
+            fingerprint: FINGERPRINT.into(),
+            pin_state: PlanPinState::Active,
+            plan,
+        };
+
+        let pg = PgFixture::start().await;
+        let config = pg.config();
+        let [Host::Unix(socket_dir)] = config.get_hosts() else {
+            panic!("fixture requires a private local socket");
+        };
+        let _catalog = PostgresCatalog::open(
+            CatalogEndpoint {
+                socket_dir,
+                port: config.get_ports()[0],
+                database: config.get_dbname().unwrap(),
+                user: config.get_user().unwrap(),
+                catalog_id: Uuid::from_u128(1),
+            },
+            OpenCatalog::InitializeEmpty,
+        )
+        .await
+        .unwrap();
+        let mut db = PgSession::connect(&config).await.unwrap();
+        // Seed only the saved rows and their FK prerequisites in the private
+        // fixture. No Plugin catalog, blob, admission, writer or ACK is needed.
+        db.client
+            .batch_execute(
+                "SET search_path = yoi_catalog;
+                 INSERT INTO accounts VALUES ('owner-account','user','owner','Owner','1','1');
+                 INSERT INTO workspaces VALUES ('workspace','Workspace','active','1','1','owner-account');
+                 INSERT INTO worker_create_reservations
+                    (workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,created_at,updated_at)
+                 VALUES
+                    ('workspace','allocation','worker','runtime','create','created','1','1'),
+                    ('workspace','empty-allocation','empty-worker','runtime','empty-create','created','1','1');",
+            )
+            .await
+            .unwrap();
+        db.client
+            .execute(
+                "INSERT INTO plugin_execution_plans
+                    (workspace_id,plan_id,actor,operation_key,fingerprint,plan_json,pin_state)
+                 VALUES ('workspace',$1,'server-plugin-launch','operation',$2,$3,'active')",
+                &[&PLAN_ID, &FINGERPRINT, &raw],
+            )
+            .await
+            .unwrap();
+        db.client
+            .execute(
+                "INSERT INTO worker_plugin_launches (workspace_id,worker_id,runtime_id,plan_id)
+                 VALUES ('workspace','worker','runtime',$1),
+                        ('workspace','empty-worker','runtime',NULL)",
+                &[&PLAN_ID],
+            )
+            .await
+            .unwrap();
+
+        let tx = db
+            .client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .await
+            .unwrap();
+        assert_eq!(
+            load_plugin_plan(&tx, "workspace", PLAN_ID).await.unwrap(),
+            expected,
+        );
+        assert_eq!(
+            load_worker_plugin_plan(&tx, "workspace", "runtime", "worker")
+                .await
+                .unwrap(),
+            Some(Some(expected)),
+        );
+        assert_eq!(
+            load_worker_plugin_plan(&tx, "workspace", "runtime", "empty-worker")
+                .await
+                .unwrap(),
+            Some(None),
+        );
+        assert_eq!(
+            load_worker_plugin_plan(&tx, "workspace", "other-runtime", "worker")
+                .await
+                .unwrap(),
+            None,
+        );
+        assert!(matches!(
+            load_plugin_plan(&tx, "other-workspace", PLAN_ID).await,
+            Err(Error::PluginCatalog(PluginCatalogError::NotFound)),
+        ));
+        tx.commit().await.unwrap();
+    }
+}

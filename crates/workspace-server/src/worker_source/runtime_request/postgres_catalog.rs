@@ -41,7 +41,7 @@ const LEGACY_WORKER_EVIDENCE_SCHEMA: &str = include_str!("postgres_catalog_v7.sq
 const OPTIONAL_LAUNCH_BINDING_SCHEMA: &str = include_str!("postgres_catalog_v8.sql");
 const WORKDIR_SCHEMA: &str = include_str!("postgres_workdir_schema.sql");
 const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
-    include_str!("postgres_catalog_v10.sql"),
+    include_str!("postgres_catalog_v11.sql"),
     "\n",
     include_str!("postgres_subject_policy.sql"),
     "\n",

@@ -24,6 +24,8 @@ mod managed_workdirs;
 mod membership;
 #[path = "postgres_subject_body.rs"]
 mod subject_body;
+#[path = "postgres_subject_core_grant.rs"]
+mod subject_core_grant;
 #[path = "postgres_subject_policy.rs"]
 mod subject_policy;
 pub(crate) use subject_body::SubjectBodyStartAdmission;
@@ -50,7 +52,7 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
-pub(crate) use worker_lifecycle::AccountWorkerFinalization;
+pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
 #[path = "postgres_worker_removal.rs"]
 mod worker_removal;
 #[path = "postgres_worker_retention.rs"]

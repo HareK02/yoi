@@ -27354,6 +27354,40 @@ async fn known_worker_details(
         .await
 }
 
+/// The existing signed spawn identity, shared by both persistence adapters.
+pub(super) fn worker_control_creation_operation(
+    controller: &RuntimeWorkerRef,
+    request: &CreateWorkspaceWorkerRequest,
+) -> ApiResult<(String, WorkerControlOperation)> {
+    let operation_id = request
+        .control_operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::InvalidInput("control_operation_id is required".to_string()))?
+        .to_string();
+    let fingerprint_input = serde_json::to_vec(&serde_json::json!({
+        "controller": &controller,
+        "request": &request,
+    }))
+    .map_err(|error| Error::InvalidInput(format!("invalid Worker spawn input: {error}")))?;
+    let input_fingerprint = format!(
+        "sha256:{}",
+        Sha256::digest(&fingerprint_input)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let scoped = scoped_worker_control_operation_id(controller, &operation_id);
+    Ok((
+        operation_id,
+        WorkerControlOperation {
+            operation_id: scoped,
+            input_fingerprint,
+        },
+    ))
+}
+
 fn scoped_worker_control_operation_id(controller: &RuntimeWorkerRef, operation_id: &str) -> String {
     format!(
         "worker-control:{}:{}:{operation_id}",
@@ -27402,30 +27436,9 @@ async fn spawn_known_worker_authenticated_on_host(
     validate_workspace_scope(&api, &path.workspace_id)?;
     let source = authenticate_worker_mutation_source(&api, &path.workspace_id, &headers)?;
     let relation = "spawned";
-    let operation_id = request
-        .control_operation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::InvalidInput("control_operation_id is required".to_string()))?
-        .to_string();
     let controller = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
-    let fingerprint_input = serde_json::to_vec(&serde_json::json!({
-        "controller": &controller,
-        "request": &request,
-    }))
-    .map_err(|error| Error::InvalidInput(format!("invalid Worker spawn input: {error}")))?;
-    let input_fingerprint = format!(
-        "sha256:{}",
-        Sha256::digest(&fingerprint_input)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
-    let resolved_control_operation = Some(WorkerControlOperation {
-        operation_id: scoped_worker_control_operation_id(&controller, &operation_id),
-        input_fingerprint,
-    });
+    let (operation_id, operation) = worker_control_creation_operation(&controller, &request)?;
+    let resolved_control_operation = Some(operation);
     let response = create_workspace_worker_authenticated_on_host(
         api.clone(),
         headers,

@@ -638,7 +638,9 @@ pub(crate) use postgres::catalog::PostgresCatalog;
 #[cfg(all(unix, feature = "postgres-catalog-validation"))]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
-pub(crate) use postgres::{AccountWorkerFinalization, SubjectBodyStartAdmission};
+pub(crate) use postgres::{
+    AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+};
 
 #[cfg(all(test, unix))]
 mod postgres_tests;

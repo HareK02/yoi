@@ -28,7 +28,9 @@ mod runtime_request;
 pub(crate) use runtime_request::PostgresCatalog;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 #[cfg(unix)]
-pub(crate) use runtime_request::{AccountWorkerFinalization, SubjectBodyStartAdmission};
+pub(crate) use runtime_request::{
+    AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+};
 #[cfg(all(unix, feature = "postgres-catalog-validation"))]
 #[doc(hidden)]
 pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog};

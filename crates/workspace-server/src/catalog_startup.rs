@@ -188,12 +188,12 @@ impl CatalogLaunch {
                         native,
                     ))
                 });
-                let create = catalog_worker_create::PostgresWorkerCreate::new(
+                let create = Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
                     postgres.clone(),
                     creation.clone(),
-                );
+                ));
                 create.recover_workdir_removals().await?;
-                let mut create_router = create.router(workspace_routes.clone());
+                let mut create_router = create.clone().router(workspace_routes.clone());
                 let workdir_enabled = attachments.is_some();
                 if let Some(attachments) = attachments {
                     create_router = create_router.merge(
@@ -218,6 +218,7 @@ impl CatalogLaunch {
                             postgres.clone(),
                             listen,
                             workdir_enabled,
+                            create,
                         ))
                         .merge(
                             super::catalog_hosting_routes::postgres_runtime_config_router(

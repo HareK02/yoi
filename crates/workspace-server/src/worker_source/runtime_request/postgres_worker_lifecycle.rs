@@ -1,12 +1,16 @@
-//! Trusted persistence for ordinary account-root Worker launches. The caller
-//! supplies authenticated provenance and already resolved launch evidence;
-//! these methods are not request authentication or Runtime lifecycle commands.
+//! Trusted persistence for account and signed Subject-assignment Worker launches.
+//! These are storage boundaries, not request authentication or Runtime commands.
+
+use std::sync::Arc;
+
+use feature_permissions::PermissionAssignment;
+use subjektiv::SubjektivStore;
 
 use crate::server::catalog_workdir_worker::{
     ObservedWorkerWorkdir, PreparedWorkerWorkdir, verify_worker_workdir_startup_links,
 };
 use server_api::authorization::{
-    CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+    CoreWorkerExecutionGrant, CoreWorkerGrantParent, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
 use tokio_postgres::{Row, Transaction};
 use worker_runtime::{
@@ -92,6 +96,7 @@ impl PostgresCatalog {
                          JOIN workspaces w ON w.workspace_id=b.workspace_id
                          WHERE b.workspace_id=$1 AND b.operation_id=$2
                            AND b.runtime_id=$3 AND b.worker_id=$4 AND g.revoked=0
+                           AND b.caller_account_id IS NOT NULL
                            AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
                          FOR SHARE OF b, g, r",
                         &[&workspace, &allocation, runtime, &worker],
@@ -344,7 +349,7 @@ impl PostgresCatalog {
                     };
                 }
 
-                insert_account_reservation(
+                insert_worker_reservation(
                     tx,
                     grant,
                     &worker,
@@ -716,7 +721,67 @@ pub(crate) enum AccountWorkerFinalization<'a> {
     Reconcile(&'a AccountWorkerLaunch),
 }
 
+#[derive(Clone, Copy)]
+enum LaunchCaller<'a> {
+    Account(&'a str),
+    SubjectAssignment {
+        source: &'a VerifiedRuntimeRequestSource,
+        native: &'a SubjektivStore,
+    },
+    // The signed destination Runtime is reading a frozen bundle, not acting as
+    // the issuer. Its current binding is checked separately from grant lineage.
+    SubjectCreateConfig(&'a SubjektivStore),
+}
+
+impl<'a> LaunchCaller<'a> {
+    fn account(self) -> Option<&'a str> {
+        match self {
+            Self::Account(account) => Some(account),
+            _ => None,
+        }
+    }
+}
+
+enum LaunchDraft<'a> {
+    Account(&'a CoreWorkerExecutionGrant),
+    SubjectAssignment {
+        profile: &'a str,
+        explicit: Option<&'a PermissionAssignment>,
+    },
+}
+
 impl PostgresCatalog {
+    // Do not hold a PG lease while waiting for the native writer. The owned
+    // native executor keeps the writer through PG COMMIT even if the HTTP
+    // waiter is canceled. This helper never dispatches anything to a Runtime.
+    async fn with_native_launch<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: &str,
+        action: impl FnOnce(&Self, &tokio::runtime::Handle, &str, &SubjektivStore) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        let executor = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
+            .executor()?;
+        let catalog = self.clone();
+        let workspace = workspace.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        executor
+            .run(move || {
+                catalog
+                    .native_subjects
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?
+                    .with_writer_fence(&workspace, |native| {
+                        action(&catalog, &runtime, &workspace, native)
+                    })
+            })
+            .await
+    }
+
     /// Call before evaluating mutable Profile/default settings. A created reservation
     /// is historical acceptance, not permission to dispatch or register again.
     pub(crate) async fn load_account_worker_launch(
@@ -727,14 +792,93 @@ impl PostgresCatalog {
         caller_fingerprint: &str,
         binding_id: &str,
     ) -> Result<Option<AccountWorkerLaunch>> {
+        self.load_worker_launch(
+            workspace,
+            LaunchCaller::Account(issuer),
+            operation_id,
+            caller_fingerprint,
+            binding_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn load_subject_worker_launch(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        operation_id: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+    ) -> Result<Option<AccountWorkerLaunch>> {
+        self.probe_subject_launch_origin(workspace, source).await?;
+        let (source, operation_id, caller_fingerprint, binding_id) = (
+            source.clone(), operation_id.to_owned(), caller_fingerprint.to_owned(), binding_id.to_owned(),
+        );
+        self.with_native_launch(workspace, move |catalog, runtime, workspace, native| {
+            runtime.block_on(catalog.load_worker_launch(
+                workspace,
+                LaunchCaller::SubjectAssignment { source: &source, native },
+                &operation_id,
+                &caller_fingerprint,
+                &binding_id,
+            ))
+        })
+        .await
+    }
+
+    /// Inputs for internal Profile projection on a new launch only. A current
+    /// signed origin can address the projection; actual assignment admission is
+    /// performed again under the native writer by `reserve_subject_worker_launch`.
+    pub(crate) async fn read_subject_worker_launch_config(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<(String, WorkspaceConfigState)> {
         self.pool()
             .transact(async |tx| {
-                require_launch_member(tx, workspace, issuer).await?;
-                load_account_launch(
+                signed_launch_origin(tx, workspace, source).await?;
+                let row = tx
+                    .query_one("SELECT created_at FROM workspaces WHERE workspace_id=$1", &[&workspace])
+                    .await
+                    .map_err(unavailable)?;
+                let created_at = row.try_get(0).map_err(unavailable)?;
+                let config = super::workspace_bootstrap::read_config(tx, workspace).await?;
+                Ok((created_at, config))
+            })
+            .await
+    }
+
+    async fn probe_subject_launch_origin(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<()> {
+        // Address only; ineligible sources cannot provision a native store.
+        // Drop this transaction before taking the native writer, then reread.
+        self.pool()
+            .transact(async |tx| {
+                signed_launch_origin(tx, workspace, source).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn load_worker_launch(
+        &self,
+        workspace: &str,
+        caller: LaunchCaller<'_>,
+        operation_id: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+    ) -> Result<Option<AccountWorkerLaunch>> {
+        self.pool()
+            .transact(async |tx| {
+                load_launch(
                     tx,
+                    self,
                     workspace,
                     operation_id,
-                    issuer,
+                    caller,
                     Some(caller_fingerprint),
                     binding_id,
                 )
@@ -761,14 +905,100 @@ impl PostgresCatalog {
         display_name: &str,
         workdirs: &[PreparedWorkerWorkdir],
     ) -> Result<(AccountWorkerLaunch, bool)> {
-        let workspace = draft_grant.workspace_id.as_str();
-        let runtime = draft_grant.runtime_id.as_str();
-        let operation = draft_grant.creation_operation_id.as_str();
+        self.reserve_worker_launch(
+            LaunchCaller::Account(issuer),
+            &draft_grant.workspace_id,
+            &draft_grant.runtime_id,
+            &draft_grant.creation_operation_id,
+            binding_id,
+            caller_fingerprint,
+            request_fingerprint,
+            create_fingerprint,
+            LaunchDraft::Account(draft_grant),
+            bundle,
+            singleton_key,
+            display_name,
+            workdirs,
+        )
+        .await
+    }
+
+    /// Use the signed Worker's existing control operation and input fingerprint.
+    /// A draft grant is resolved only on the insertion path, inside both fences.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_subject_worker_launch(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        destination_runtime: &str,
+        binding_id: &str,
+        operation: &str,
+        caller_fingerprint: &str,
+        request_fingerprint: &str,
+        create_fingerprint: &str,
+        profile: &str,
+        explicit: Option<&PermissionAssignment>,
+        bundle: &ConfigBundle,
+        singleton_key: Option<&str>,
+        display_name: &str,
+    ) -> Result<(AccountWorkerLaunch, bool)> {
+        self.probe_subject_launch_origin(workspace, source).await?;
+        let source = source.clone();
+        let destination_runtime = destination_runtime.to_owned();
+        let binding_id = binding_id.to_owned();
+        let operation = operation.to_owned();
+        let caller_fingerprint = caller_fingerprint.to_owned();
+        let request_fingerprint = request_fingerprint.to_owned();
+        let create_fingerprint = create_fingerprint.to_owned();
+        let profile = profile.to_owned();
+        let explicit = explicit.cloned();
+        let bundle = bundle.clone();
+        let singleton_key = singleton_key.map(str::to_owned);
+        let display_name = display_name.to_owned();
+        self.with_native_launch(workspace, move |catalog, runtime, workspace, native| {
+            runtime.block_on(catalog.reserve_worker_launch(
+                LaunchCaller::SubjectAssignment { source: &source, native },
+                workspace,
+                &destination_runtime,
+                &operation,
+                &binding_id,
+                &caller_fingerprint,
+                &request_fingerprint,
+                &create_fingerprint,
+                LaunchDraft::SubjectAssignment { profile: &profile, explicit: explicit.as_ref() },
+                &bundle,
+                singleton_key.as_deref(),
+                &display_name,
+                &[],
+            ))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_worker_launch(
+        &self,
+        caller: LaunchCaller<'_>,
+        workspace: &str,
+        runtime: &str,
+        operation: &str,
+        binding_id: &str,
+        caller_fingerprint: &str,
+        request_fingerprint: &str,
+        create_fingerprint: &str,
+        draft: LaunchDraft<'_>,
+        bundle: &ConfigBundle,
+        singleton_key: Option<&str>,
+        display_name: &str,
+        workdirs: &[PreparedWorkerWorkdir],
+    ) -> Result<(AccountWorkerLaunch, bool)> {
         validate_identifier("creation_operation_id", operation)?;
         validate_identifier("caller_fingerprint", caller_fingerprint)?;
         self.pool()
             .transact(async |tx| {
-                require_launch_member(tx, workspace, issuer).await?;
+                if let Some(issuer) = caller.account() {
+                    require_launch_member(tx, workspace, issuer).await?;
+                }
                 tx.query_one(
                     "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
                     'yoi-account-worker-launch'::text,$1::text,$2::text)::text,0))",
@@ -776,11 +1006,12 @@ impl PostgresCatalog {
                 )
                 .await
                 .map_err(unavailable)?;
-                if let Some(saved) = load_account_launch(
+                if let Some(saved) = load_launch(
                     tx,
+                    self,
                     workspace,
                     operation,
-                    issuer,
+                    caller,
                     Some(caller_fingerprint),
                     binding_id,
                 )
@@ -803,14 +1034,37 @@ impl PostgresCatalog {
 
                 validate_identifier("request_fingerprint", request_fingerprint)?;
                 validate_identifier("create_fingerprint", create_fingerprint)?;
-                let mut grant = draft_grant.clone();
+                let mut grant = match (caller, draft) {
+                    (LaunchCaller::Account(_), LaunchDraft::Account(grant)) => grant.clone(),
+                    (
+                        LaunchCaller::SubjectAssignment { source, native },
+                        LaunchDraft::SubjectAssignment { profile, explicit },
+                    ) => super::subject_core_grant::prepare_subject_assignment(
+                        tx,
+                        self,
+                        workspace,
+                        source,
+                        native,
+                        explicit,
+                        runtime,
+                        profile,
+                        &bundle.metadata.digest,
+                        operation,
+                    )
+                    .await?,
+                    _ => return Err(launch_denied()),
+                };
                 let worker_id = if grant.worker_id.is_empty() {
                     WorkerId::now_v7()
                 } else {
                     canonical_worker_id(&grant.worker_id)?
                 };
                 grant.worker_id = worker_id.to_string();
-                check_account_grant(&grant, issuer)?;
+                match caller {
+                    LaunchCaller::Account(issuer) => check_account_grant(&grant, issuer)?,
+                    LaunchCaller::SubjectAssignment { .. } => grant.validate().map_err(Error::InvalidInput)?,
+                    LaunchCaller::SubjectCreateConfig(_) => return Err(launch_denied()),
+                }
                 if !bundle_matches_grant(bundle, &grant) {
                     return Err(Error::InvalidInput(
                         "Worker Profile bundle does not match grant".into(),
@@ -833,7 +1087,7 @@ impl PostgresCatalog {
                     Some(key) => observe_singleton(tx, workspace, key).await?,
                     None => None,
                 };
-                let singleton = insert_account_reservation(
+                let singleton = insert_worker_reservation(
                     tx,
                     &grant,
                     &worker,
@@ -855,7 +1109,7 @@ impl PostgresCatalog {
                     &[
                         &workspace,
                         &operation,
-                        &issuer,
+                        &caller.account(),
                         &caller_fingerprint,
                         &runtime,
                         &worker.worker_id,
@@ -891,6 +1145,17 @@ impl PostgresCatalog {
     /// completion transaction. An earlier attempt cannot overwrite a newer
     /// observation or attach a failed result after completion has won.
     pub(crate) async fn save_account_worker_launch_failure(
+        &self,
+        launch: &AccountWorkerLaunch,
+        attempt_binding_id: &str,
+        encoded: &str,
+        terminalized: bool,
+    ) -> Result<bool> {
+        self.save_worker_launch_failure(launch, attempt_binding_id, encoded, terminalized)
+            .await
+    }
+
+    pub(crate) async fn save_worker_launch_failure(
         &self,
         launch: &AccountWorkerLaunch,
         attempt_binding_id: &str,
@@ -952,17 +1217,51 @@ impl PostgresCatalog {
         binding_id: &str,
         attempt: &AccountWorkerLaunch,
     ) -> Result<()> {
+        self.terminalize_compensated_worker_launch(
+            LaunchCaller::Account(issuer), caller_fingerprint, binding_id, attempt,
+        ).await
+    }
+
+    pub(crate) async fn terminalize_compensated_subject_worker_launch(
+        self: &Arc<Self>,
+        source: &VerifiedRuntimeRequestSource,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        attempt: &AccountWorkerLaunch,
+    ) -> Result<()> {
+        let workspace = &attempt.grant.workspace_id;
+        self.probe_subject_launch_origin(workspace, source).await?;
+        let (source, caller_fingerprint, binding_id, attempt) = (
+            source.clone(), caller_fingerprint.to_owned(), binding_id.to_owned(), attempt.clone(),
+        );
+        self.with_native_launch(workspace, move |catalog, runtime, _, native| {
+            runtime.block_on(catalog.terminalize_compensated_worker_launch(
+                LaunchCaller::SubjectAssignment { source: &source, native },
+                &caller_fingerprint,
+                &binding_id,
+                &attempt,
+            ))
+        }).await
+    }
+
+    async fn terminalize_compensated_worker_launch(
+        &self,
+        caller: LaunchCaller<'_>,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        attempt: &AccountWorkerLaunch,
+    ) -> Result<()> {
         let grant = &attempt.grant;
         let workspace = grant.workspace_id.as_str();
         let worker = RuntimeWorkerRef::new(&grant.runtime_id, &grant.worker_id);
         self.pool()
             .transact(async |tx| {
-                require_launch_member(tx, workspace, issuer).await?;
-                let current = load_account_launch(
+                let current = load_launch(
                     tx,
+                    self,
                     workspace,
                     &grant.creation_operation_id,
-                    issuer,
+                    caller,
                     Some(caller_fingerprint),
                     binding_id,
                 )
@@ -1032,6 +1331,66 @@ impl PostgresCatalog {
         finalization: AccountWorkerFinalization<'_>,
         workdirs: Result<Vec<ObservedWorkerWorkdir>>,
     ) -> std::result::Result<Option<String>, AccountWorkerFinalizeFailure> {
+        self.complete_worker_launch(
+            LaunchCaller::Account(issuer), operation_id, caller_fingerprint, binding_id,
+            record, finalization, workdirs,
+        ).await
+    }
+
+    pub(crate) async fn complete_subject_worker_launch(
+        self: &Arc<Self>,
+        source: &VerifiedRuntimeRequestSource,
+        operation_id: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        record: &WorkerRegistryRecord,
+        finalization: AccountWorkerFinalization<'_>,
+        workdirs: Result<Vec<ObservedWorkerWorkdir>>,
+    ) -> std::result::Result<Option<String>, AccountWorkerFinalizeFailure> {
+        fn before_write(error: Error) -> AccountWorkerFinalizeFailure {
+            AccountWorkerFinalizeFailure {
+                error,
+                stage: runtime_api::startup::FinalizeStage::CreateReservation,
+                write_failed_before_commit: false,
+            }
+        }
+        let workspace = record.workspace_id.clone();
+        self.probe_subject_launch_origin(&workspace, source).await.map_err(before_write)?;
+        let (preimage, reconcile) = match finalization {
+            AccountWorkerFinalization::DispatchAccepted(launch) => (launch.clone(), false),
+            AccountWorkerFinalization::Reconcile(launch) => (launch.clone(), true),
+        };
+        let (source, operation_id, caller_fingerprint, binding_id, record) = (
+            source.clone(), operation_id.to_owned(), caller_fingerprint.to_owned(), binding_id.to_owned(), record.clone(),
+        );
+        self.with_native_launch(&workspace, move |catalog, runtime, _, native| {
+            Ok(runtime.block_on(catalog.complete_worker_launch(
+                LaunchCaller::SubjectAssignment { source: &source, native },
+                &operation_id,
+                &caller_fingerprint,
+                &binding_id,
+                &record,
+                if reconcile {
+                    AccountWorkerFinalization::Reconcile(&preimage)
+                } else {
+                    AccountWorkerFinalization::DispatchAccepted(&preimage)
+                },
+                workdirs,
+            )))
+        }).await.map_err(before_write)?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_worker_launch(
+        &self,
+        caller: LaunchCaller<'_>,
+        operation_id: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        record: &WorkerRegistryRecord,
+        finalization: AccountWorkerFinalization<'_>,
+        workdirs: Result<Vec<ObservedWorkerWorkdir>>,
+    ) -> std::result::Result<Option<String>, AccountWorkerFinalizeFailure> {
         let workspace = record.workspace_id.as_str();
         use runtime_api::startup::FinalizeStage;
         let mut stage = FinalizeStage::CreateReservation;
@@ -1039,12 +1398,12 @@ impl PostgresCatalog {
         let result = self
             .pool()
             .transact(async |tx| {
-                require_launch_member(tx, workspace, issuer).await?;
-                let launch = load_account_launch(
+                let launch = load_launch(
                     tx,
+                    self,
                     workspace,
                     operation_id,
-                    issuer,
+                    caller,
                     Some(caller_fingerprint),
                     binding_id,
                 )
@@ -1107,54 +1466,102 @@ impl PostgresCatalog {
         expected: &worker_runtime::catalog::ConfigBundleRef,
     ) -> Result<ConfigBundle> {
         let worker = worker.to_string();
-        if source
-            .worker_id
-            .as_deref()
-            .is_some_and(|claim| claim != worker)
-        {
-            return Err(launch_denied());
-        }
+        check_create_config_claim(source, &worker)?;
         self.pool()
             .transact(async |tx| {
-                // Resolve immutable addressing first. Only return the bundle after
-                // rechecking active membership and the exact persisted authority.
-                let row = tx
-                    .query_opt(
-                        "SELECT operation_id,caller_account_id FROM core_worker_launch_bindings
-                 WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
-                        &[&workspace, &source.runtime_id, &worker],
-                    )
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(launch_denied)?;
-                let operation: &str = row.try_get(0).map_err(unavailable)?;
-                let issuer: &str = row.try_get(1).map_err(unavailable)?;
-                require_launch_member(tx, workspace, issuer).await?;
-                let launch = load_account_launch(
-                    tx,
-                    workspace,
-                    operation,
-                    issuer,
-                    None,
-                    &source.authentication_binding_id,
-                )
-                .await?
-                .ok_or_else(launch_denied)?;
-                if (launch.completed.is_none()
-                    && launch.saved_binding_id.as_deref()
-                        != Some(source.authentication_binding_id.as_str()))
-                    || launch.grant.runtime_id != source.runtime_id
-                    || launch.grant.worker_id != worker
-                    || launch.grant.profile != profile
-                    || launch.bundle.metadata.id != expected.id
-                    || launch.bundle.metadata.digest != expected.digest
-                {
-                    return Err(launch_denied());
-                }
-                Ok(launch.bundle)
+                let (operation, issuer) = read_create_config_address(tx, workspace, source, &worker).await?;
+                let issuer = issuer.as_deref().ok_or_else(launch_denied)?;
+                read_frozen_create_config(
+                    tx, self, workspace, source, &worker, profile, expected, &operation,
+                    LaunchCaller::Account(issuer),
+                ).await
             })
             .await
     }
+
+    /// Signed create-config lookup for both account and Subject assignments.
+    /// Keep the pre-upgrade account binding rules; a Subject reservation needs
+    /// no saved Runtime binding, only the current proof and frozen launch evidence.
+    pub(crate) async fn read_worker_create_config(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: WorkerId,
+        profile: &str,
+        expected: &worker_runtime::catalog::ConfigBundleRef,
+    ) -> Result<ConfigBundle> {
+        let worker_key = worker.to_string();
+        check_create_config_claim(source, &worker_key)?;
+        let account = self.pool().transact(async |tx| {
+            require_launch_binding(tx, workspace, &source.runtime_id, &source.authentication_binding_id).await?;
+            let (_, issuer) = read_create_config_address(tx, workspace, source, &worker_key).await?;
+            Ok(issuer.is_some())
+        }).await?;
+        if account {
+            return self.read_account_worker_create_config(workspace, source, worker, profile, expected).await;
+        }
+        let (source, profile, expected) = (source.clone(), profile.to_owned(), expected.clone());
+        self.with_native_launch(workspace, move |catalog, runtime, workspace, native| {
+            runtime.block_on(catalog.pool().transact(async |tx| {
+                let (operation, issuer) = read_create_config_address(tx, workspace, &source, &worker_key).await?;
+                if issuer.is_some() {
+                    return Err(launch_denied());
+                }
+                read_frozen_create_config(
+                    tx, catalog, workspace, &source, &worker_key, &profile, &expected, &operation,
+                    LaunchCaller::SubjectCreateConfig(native),
+                ).await
+            }))
+        }).await
+    }
+}
+
+fn check_create_config_claim(source: &VerifiedRuntimeRequestSource, worker: &str) -> Result<()> {
+    if source.worker_id.as_deref().is_some_and(|claim| claim != worker) {
+        return Err(launch_denied());
+    }
+    Ok(())
+}
+
+async fn read_create_config_address(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    worker: &str,
+) -> Result<(String, Option<String>)> {
+    let row = tx.query_opt(
+        "SELECT operation_id,caller_account_id FROM core_worker_launch_bindings
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+        &[&workspace, &source.runtime_id, &worker],
+    ).await.map_err(unavailable)?.ok_or_else(launch_denied)?;
+    Ok((row.try_get(0).map_err(unavailable)?, row.try_get(1).map_err(unavailable)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_frozen_create_config(
+    tx: &Transaction<'_>,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    worker: &str,
+    profile: &str,
+    expected: &worker_runtime::catalog::ConfigBundleRef,
+    operation: &str,
+    caller: LaunchCaller<'_>,
+) -> Result<ConfigBundle> {
+    let launch = load_launch(tx, catalog, workspace, operation, caller, None, &source.authentication_binding_id)
+        .await?.ok_or_else(launch_denied)?;
+    if (caller.account().is_some() && launch.completed.is_none()
+        && launch.saved_binding_id.as_deref() != Some(source.authentication_binding_id.as_str()))
+        || launch.grant.runtime_id != source.runtime_id
+        || launch.grant.worker_id != worker
+        || launch.grant.profile != profile
+        || launch.bundle.metadata.id != expected.id
+        || launch.bundle.metadata.digest != expected.digest
+    {
+        return Err(launch_denied());
+    }
+    Ok(launch.bundle)
 }
 
 async fn require_launch_member(tx: &Transaction<'_>, workspace: &str, issuer: &str) -> Result<()> {
@@ -1184,17 +1591,21 @@ pub(super) async fn require_launch_binding(
     Ok(())
 }
 
-// Caller holds Workspace membership/identity locks. The first observation is
-// only addressing; the second statement reads mutable state after the Worker
-// fence, and locks the current grant until commit (including owner revocation).
-async fn load_account_launch(
+// The initial observation only supplies the child address. Reread the saved
+// reservation, binding and grant after taking the child Worker lock.
+async fn load_launch(
     tx: &Transaction<'_>,
+    catalog: &PostgresCatalog,
     workspace: &str,
     operation: &str,
-    issuer: &str,
+    caller: LaunchCaller<'_>,
     caller_fingerprint: Option<&str>,
     current_binding: &str,
 ) -> Result<Option<AccountWorkerLaunch>> {
+    let issuer = caller.account();
+    if let Some(issuer) = issuer {
+        require_launch_member(tx, workspace, issuer).await?;
+    }
     let Some(address) = tx
         .query_opt(
             "SELECT caller_account_id,caller_fingerprint,runtime_id,worker_id
@@ -1206,14 +1617,14 @@ async fn load_account_launch(
     else {
         return Ok(None);
     };
-    let owner: &str = address.try_get(0).map_err(unavailable)?;
+    let owner: Option<&str> = address.try_get(0).map_err(unavailable)?;
     let fingerprint: &str = address.try_get(1).map_err(unavailable)?;
     let runtime: &str = address.try_get(2).map_err(unavailable)?;
     let worker_id: &str = address.try_get(3).map_err(unavailable)?;
     if owner != issuer {
         return Err(launch_denied());
     }
-    if caller_fingerprint.is_some_and(|expected| expected != fingerprint) {
+    if issuer.is_some() && caller_fingerprint.is_some_and(|expected| expected != fingerprint) {
         return Err(conflict(
             "Worker creation operation already bound to different input",
         ));
@@ -1230,7 +1641,7 @@ async fn load_account_launch(
          JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
            AND g.creation_operation_id=b.operation_id AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
          WHERE b.workspace_id=$1 AND b.operation_id=$2 AND b.runtime_id=$3 AND b.worker_id=$4
-           AND b.caller_account_id=$5 AND b.caller_fingerprint=$6
+           AND b.caller_account_id IS NOT DISTINCT FROM $5 AND b.caller_fingerprint=$6
            AND s.state IN ('reserved','created') AND g.revoked=0
            AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
          FOR SHARE OF g",
@@ -1239,8 +1650,7 @@ async fn load_account_launch(
     let bundle: ConfigBundle = decode_launch(row.try_get(0).map_err(unavailable)?)?;
     let grant_id: &str = row.try_get(1).map_err(unavailable)?;
     let grant: CoreWorkerExecutionGrant = decode_launch(row.try_get(2).map_err(unavailable)?)?;
-    if check_account_grant(&grant, issuer).is_err()
-        || grant.workspace_id != workspace
+    if grant.workspace_id != workspace
         || grant.creation_operation_id != operation
         || grant.runtime_id != runtime
         || grant.worker_id != worker_id
@@ -1248,6 +1658,21 @@ async fn load_account_launch(
         || !bundle_matches_grant(&bundle, &grant)
     {
         return Err(launch_denied());
+    }
+    match caller {
+        LaunchCaller::Account(issuer) => {
+            check_account_grant(&grant, issuer).map_err(|_| launch_denied())?;
+        }
+        LaunchCaller::SubjectAssignment { source, native } => {
+            require_saved_launch_parent(tx, workspace, source, native, &grant).await?;
+            require_launch_continuity(tx, catalog, workspace, native, &grant).await?;
+            if caller_fingerprint.is_some_and(|expected| expected != fingerprint) {
+                return Err(conflict("Worker creation operation already bound to different input"));
+            }
+        }
+        LaunchCaller::SubjectCreateConfig(native) => {
+            require_launch_continuity(tx, catalog, workspace, native, &grant).await?;
+        }
     }
     let request_fingerprint: String = row
         .try_get::<_, Option<String>>(3)
@@ -1298,6 +1723,96 @@ async fn load_account_launch(
         failure_preimage: row.try_get(8).map_err(unavailable)?,
         completed,
     }))
+}
+
+enum SignedLaunchOrigin {
+    Body(String),
+    Delegation(String),
+}
+
+async fn require_saved_launch_parent(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    native: &SubjektivStore,
+    grant: &CoreWorkerExecutionGrant,
+) -> Result<()> {
+    let worker = source.worker_id.as_deref().ok_or_else(launch_denied)?;
+    let runtime = source.runtime_id.as_str();
+    let CoreWorkerGrantSource::Delegation { parent } = &grant.source else {
+        return Err(launch_denied());
+    };
+    // Match the saved immediate parent before taking the issuer's Worker
+    // lock. An unrelated signed Worker cannot authorize or probe this replay.
+    match parent {
+        CoreWorkerGrantParent::SubjectBody { subject_id, runtime_id, worker_id, .. }
+            if runtime == runtime_id && worker == worker_id =>
+        {
+            if !matches!(signed_launch_origin(tx, workspace, source).await?,
+                SignedLaunchOrigin::Body(subject) if &subject == subject_id)
+                || native.worker_execution_grant(runtime, worker)
+                    .map_err(crate::server::subjektiv_store_error)?.is_some()
+            {
+                return Err(launch_denied());
+            }
+        }
+        CoreWorkerGrantParent::WorkerGrant { grant_id, runtime_id, worker_id }
+            if runtime == runtime_id && worker == worker_id =>
+        {
+            if !matches!(signed_launch_origin(tx, workspace, source).await?,
+                SignedLaunchOrigin::Delegation(id) if &id == grant_id)
+            {
+                return Err(launch_denied());
+            }
+        }
+        _ => return Err(launch_denied()),
+    }
+    Ok(())
+}
+
+async fn signed_launch_origin(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+) -> Result<SignedLaunchOrigin> {
+    let worker = source.worker_id.as_deref().ok_or_else(launch_denied)?;
+    let runtime = source.runtime_id.as_str();
+    lock_worker_authority(tx, workspace, worker).await?;
+    let origin = super::worker_ticket::current_worker_origin(
+        tx, workspace, runtime, worker, &source.authentication_binding_id, false,
+    ).await?;
+    if let Some(grant) = super::worker_ticket::current_core_grant(
+        tx, workspace, runtime, worker, &origin.allocation,
+    ).await? {
+        // Validate the source family; policy evaluation belongs to the grant
+        // helper under the native writer, not this addressing check.
+        super::subject_core_grant::delegated_origin_subject(tx, workspace, &grant).await?;
+        return Ok(SignedLaunchOrigin::Delegation(grant.grant_id));
+    }
+    let lease = origin.singleton.ok_or_else(launch_denied)?;
+    if super::subject_lifecycle::subject_release_pending(tx, workspace, &lease.worker).await? {
+        return Err(launch_denied());
+    }
+    let subject = crate::server::subjektiv_worker_initialization::subject_body_connection(
+        workspace, &lease.key,
+    )?.subject_id.ok_or_else(launch_denied)?;
+    Ok(SignedLaunchOrigin::Body(subject))
+}
+
+async fn require_launch_continuity(
+    tx: &Transaction<'_>,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    native: &SubjektivStore,
+    grant: &CoreWorkerExecutionGrant,
+) -> Result<()> {
+    // This is continuity of issuance, not admission of a new operation by
+    // the child. The helper rejects a discontinuous Subject create policy or
+    // an issuer that lost worker.create. The child itself need not get that key.
+    super::subject_core_grant::delegated_key_allowed(
+        tx, catalog, workspace, native, grant, "worker.create",
+    ).await?;
+    Ok(())
 }
 
 fn canonical_worker_id(value: &str) -> Result<WorkerId> {
@@ -1433,7 +1948,7 @@ fn launch_denied() -> Error {
     Error::WorkspacePermissionDenied("Current account-root Worker launch authority required".into())
 }
 
-async fn insert_account_reservation(
+async fn insert_worker_reservation(
     tx: &Transaction<'_>,
     grant: &CoreWorkerExecutionGrant,
     worker: &RuntimeWorkerRef,

@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     hosts::{WorkerLookupOutcome, WorkspaceWorkerRuntime},
     retention::WorkerRemovalPlanRequest,
-    worker_source::{AccountWorkerFinalization, PostgresCatalog},
+    worker_source::{
+        AccountWorkerFinalization, AccountWorkerLaunch, PostgresCatalog,
+        VerifiedRuntimeRequestSource,
+    },
 };
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
 use catalog_workdir_worker::{
@@ -29,11 +32,15 @@ pub(super) struct PostgresWorkerCreate {
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
+#[derive(Clone, Copy)]
+enum CreationSource<'a> {
+    Account(&'a str),
+    Subject(&'a VerifiedRuntimeRequestSource),
+}
+
 impl PostgresWorkerCreate {
-    pub(super) fn router(self, routes: WorkspaceCatalogRoutes) -> Router {
-        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(Arc::new(
-            self,
-        )));
+    pub(super) fn router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
         server_api::server_api_axum::workspace_worker_create(service.clone())
             .merge(server_api::server_api_axum::workspace_workdir_list(
                 service.clone(),
@@ -302,6 +309,208 @@ impl PostgresWorkerCreate {
                 )
                 .await?
         };
+        self.finish_launch(
+            native,
+            workspace,
+            CreationSource::Account(&account),
+            request,
+            operation,
+            launch,
+            dispatch,
+            prepared_workdirs,
+        )
+        .await
+    }
+
+    pub(super) async fn create_subject_assignment(
+        &self,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+        request: CreateWorkspaceWorkerRequest,
+    ) -> ApiResult<BrowserCreateWorkerResponse> {
+        let denied = || {
+            Error::WorkspacePermissionDenied(
+                "Worker creation requires the selected Workspace Runtime".into(),
+            )
+        };
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| {
+                native.binding.workspace_id == workspace
+                    && native.binding.runtime_id == request.runtime_id
+                    && native.binding.runtime_id == source.runtime_id
+            })
+            .ok_or_else(denied)?;
+        let caller = RuntimeWorkerRef::new(
+            &source.runtime_id,
+            source.worker_id.as_deref().ok_or_else(denied)?,
+        );
+        let (_, operation) = worker_control_creation_operation(&caller, &request)?;
+        let WorkerCreationAuthorization::Assignment { assignment } = &request.authorization else {
+            return Err(Error::WorkspacePermissionDenied(
+                "This catalog supports only Subject assignment launches".into(),
+            )
+            .into());
+        };
+        if !request.feature_connections.is_empty()
+            || !request.initial_submit.is_empty()
+            || !request.workdir_attachments.is_empty()
+        {
+            return Err(Error::InvalidInput("this catalog supports only Subject assignment launches without initial input, Workdir or Feature connections".into()).into());
+        }
+        validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
+        // Preserve the existing check of the live signed caller, in addition to
+        // the store's write-time check of reservation, binding and lineage.
+        let runtime = native.runtime.clone();
+        let expected = caller.clone();
+        let observed = tokio::task::spawn_blocking(move || runtime.worker(&expected.worker_id))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?;
+        if !matches!(observed.outcome, WorkerLookupOutcome::Found { worker }
+            if worker.worker == caller && worker.workspace.workspace_id.as_deref() == Some(&workspace))
+        {
+            return Err(denied().into());
+        }
+        let mode = CreationSource::Subject(&source);
+        let fingerprint = &operation.input_fingerprint;
+        let (launch, dispatch) = if let Some(saved) = self
+            .load_launch(mode, &workspace, &operation, &native.binding.binding_id)
+            .await?
+        {
+            (saved, false)
+        } else {
+            let (created_at, config) = self
+                .store
+                .read_subject_worker_launch_config(&workspace, &source)
+                .await?;
+            let w = workspace.clone();
+            let selected = request.profile.clone();
+            let prompt_cache = self.prompt_cache.clone();
+            let (profile, selector, bundle) =
+                tokio::task::spawn_blocking(move || -> ApiResult<_> {
+                    crate::config_source::validate_current_evaluation(
+                        &config,
+                        builtin_workspace_config_schema_registry().compose()?,
+                    )?;
+                    let projection = core_worker_creation::project_new_creation_profile(
+                        &w,
+                        &created_at,
+                        &config,
+                        &prompt_cache,
+                        selected,
+                        false,
+                    )?;
+                    let manifest =
+                        crate::profile_settings::resolve_profile_manifest_from_config_bundle(
+                            &projection.2,
+                            &projection.0,
+                        )?;
+                    if !manifest.plugins.selections.is_empty() {
+                        return Err(Error::InvalidInput(
+                            "Plugin-backed Worker launches are not connected to this catalog"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    Ok(projection)
+                })
+                .await
+                .map_err(|_| Error::DbExecutorUnavailable)??;
+            let (display_name, _) = prepare_browser_worker_spawn(
+                request.display_name.clone(),
+                request.singleton_key.clone(),
+                selector,
+                Vec::new(),
+                Vec::new(),
+                Default::default(),
+                request.authorization.clone(),
+                None,
+                None,
+                None,
+                Default::default(),
+            )?;
+            self.store
+                .reserve_subject_worker_launch(
+                    &workspace,
+                    &source,
+                    &request.runtime_id,
+                    &native.binding.binding_id,
+                    &operation.operation_id,
+                    fingerprint,
+                    fingerprint,
+                    fingerprint,
+                    &profile,
+                    assignment.as_ref(),
+                    &bundle,
+                    request.singleton_key.as_deref(),
+                    &display_name,
+                )
+                .await?
+        };
+        self.finish_launch(
+            native,
+            workspace,
+            mode,
+            request,
+            operation,
+            launch,
+            dispatch,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn load_launch(
+        &self,
+        source: CreationSource<'_>,
+        workspace: &str,
+        operation: &WorkerControlOperation,
+        binding: &str,
+    ) -> Result<Option<AccountWorkerLaunch>> {
+        let WorkerControlOperation {
+            operation_id,
+            input_fingerprint,
+        } = operation;
+        match source {
+            CreationSource::Account(account) => {
+                self.store
+                    .load_account_worker_launch(
+                        workspace,
+                        account,
+                        operation_id,
+                        input_fingerprint,
+                        binding,
+                    )
+                    .await
+            }
+            CreationSource::Subject(signed) => {
+                self.store
+                    .load_subject_worker_launch(
+                        workspace,
+                        signed,
+                        operation_id,
+                        input_fingerprint,
+                        binding,
+                    )
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_launch(
+        &self,
+        native: &VerifiedWorkerRuntime,
+        workspace: String,
+        source: CreationSource<'_>,
+        request: CreateWorkspaceWorkerRequest,
+        operation: WorkerControlOperation,
+        launch: AccountWorkerLaunch,
+        dispatch: bool,
+        prepared_workdirs: Vec<catalog_workdir_worker::PreparedWorkerWorkdir>,
+    ) -> ApiResult<BrowserCreateWorkerResponse> {
+        let fingerprint = &operation.input_fingerprint;
         if launch.grant.runtime_id != request.runtime_id {
             return Err(Error::RepositoryConflict(
                 "Worker creation belongs to a different Runtime binding".into(),
@@ -311,7 +520,7 @@ impl PostgresWorkerCreate {
         if launch.completed.is_some() {
             let worker = RuntimeWorkerRef::new(&request.runtime_id, &launch.grant.worker_id);
             return self
-                .replay_completed(native, &workspace, &account, &operation, &worker)
+                .replay_completed(native, &workspace, source, &operation, &worker)
                 .await;
         }
         let expected = RuntimeWorkerRef::new(
@@ -423,23 +632,41 @@ impl PostgresWorkerCreate {
             created_at: at.clone(),
             updated_at: at,
         };
-        match self
-            .store
-            .complete_account_worker_launch(
-                &account,
-                &operation.operation_id,
-                fingerprint,
-                &native.binding.binding_id,
-                &record,
-                if dispatch {
-                    AccountWorkerFinalization::DispatchAccepted(&launch)
-                } else {
-                    AccountWorkerFinalization::Reconcile(&launch)
-                },
-                finalize_worker_workdirs(&record, &requested_workdirs, &worker),
-            )
-            .await
-        {
+        let finalization = if dispatch {
+            AccountWorkerFinalization::DispatchAccepted(&launch)
+        } else {
+            AccountWorkerFinalization::Reconcile(&launch)
+        };
+        let workdirs = finalize_worker_workdirs(&record, &requested_workdirs, &worker);
+        let completed = match source {
+            CreationSource::Account(account) => {
+                self.store
+                    .complete_account_worker_launch(
+                        account,
+                        &operation.operation_id,
+                        fingerprint,
+                        &native.binding.binding_id,
+                        &record,
+                        finalization,
+                        workdirs,
+                    )
+                    .await
+            }
+            CreationSource::Subject(signed) => {
+                self.store
+                    .complete_subject_worker_launch(
+                        signed,
+                        &operation.operation_id,
+                        fingerprint,
+                        &native.binding.binding_id,
+                        &record,
+                        finalization,
+                        workdirs,
+                    )
+                    .await
+            }
+        };
+        match completed {
             Ok(Some(key)) => Ok(browser_created_worker_response(
                 &workspace,
                 &key,
@@ -447,7 +674,7 @@ impl PostgresWorkerCreate {
                 diagnostics,
             )),
             Ok(None) => {
-                self.replay_completed(native, &workspace, &account, &operation, &expected)
+                self.replay_completed(native, &workspace, source, &operation, &expected)
                     .await
             }
             Err(failure) => {
@@ -460,14 +687,7 @@ impl PostgresWorkerCreate {
                 if dispatch
                     && failure.write_failed_before_commit
                     && self
-                        .store
-                        .load_account_worker_launch(
-                            &workspace,
-                            &account,
-                            &operation.operation_id,
-                            fingerprint,
-                            &native.binding.binding_id,
-                        )
+                        .load_launch(source, &workspace, &operation, &native.binding.binding_id)
                         .await
                         .is_ok_and(|current| {
                             current.is_some_and(|c| c.same_pending_attempt(&launch))
@@ -493,9 +713,29 @@ impl PostgresWorkerCreate {
                         )),
                     }
                     if worker_absent {
-                        match self.store.terminalize_compensated_account_worker_launch(
-                            &account, fingerprint, &native.binding.binding_id, &launch,
-                        ).await {
+                        let outcome = match source {
+                            CreationSource::Account(account) => {
+                                self.store
+                                    .terminalize_compensated_account_worker_launch(
+                                        account,
+                                        fingerprint,
+                                        &native.binding.binding_id,
+                                        &launch,
+                                    )
+                                    .await
+                            }
+                            CreationSource::Subject(signed) => {
+                                self.store
+                                    .terminalize_compensated_subject_worker_launch(
+                                        signed,
+                                        fingerprint,
+                                        &native.binding.binding_id,
+                                        &launch,
+                                    )
+                                    .await
+                            }
+                        };
+                        match outcome {
                             Ok(()) => terminalized = true,
                             Err(_) => compensation_diagnostics.push(spawn_compensation_diagnostic(
                                 "worker_spawn_compensation_create_reservation_release_failed",
@@ -543,7 +783,7 @@ impl PostgresWorkerCreate {
         &self,
         native: &VerifiedWorkerRuntime,
         workspace: &str,
-        account: &str,
+        source: CreationSource<'_>,
         operation: &WorkerControlOperation,
         worker: &RuntimeWorkerRef,
     ) -> ApiResult<BrowserCreateWorkerResponse> {
@@ -571,14 +811,7 @@ impl PostgresWorkerCreate {
         // Runtime I/O must not run under a database transaction. Recheck current
         // membership, binding, grant and allocation (including retirement) after it.
         let completed = self
-            .store
-            .load_account_worker_launch(
-                workspace,
-                account,
-                &operation.operation_id,
-                &operation.input_fingerprint,
-                &native.binding.binding_id,
-            )
+            .load_launch(source, workspace, operation, &native.binding.binding_id)
             .await?
             .and_then(|launch| launch.completed)
             .filter(|completed| &completed.record.worker == worker)

@@ -43,3 +43,8 @@ CREATE TABLE drive_storage_placement (
     data_directory TEXT NOT NULL,
     feature_directory TEXT NOT NULL
 );
+
+-- A signed Worker launch records its issuer in the existing delegation grant.
+-- Preserve Account attribution on Account launches; do not fabricate an Account
+-- to satisfy the prior Account-only reservation shape.
+ALTER TABLE core_worker_launch_bindings ALTER COLUMN caller_account_id DROP NOT NULL;

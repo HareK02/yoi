@@ -5,7 +5,7 @@ use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
     BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
-    SubjektivWorkerConnection, TicketParentGet,
+    SubjektivWorkerConnection, TicketParentGet, WorkerControlSpawn,
 };
 
 #[derive(Clone)]
@@ -13,14 +13,20 @@ struct WorkerReadRoutes {
     store: Arc<crate::worker_source::PostgresCatalog>,
     audience: String,
     workdir_enabled: bool,
+    create: Arc<super::catalog_worker_create::PostgresWorkerCreate>,
 }
 
 pub(in crate::server) fn postgres_worker_read_router(
     store: Arc<crate::worker_source::PostgresCatalog>,
     listen: std::net::SocketAddr,
     workdir_enabled: bool,
+    create: Arc<super::catalog_worker_create::PostgresWorkerCreate>,
 ) -> Router {
     Router::new()
+        .route(
+            WorkerControlSpawn::METADATA.path,
+            axum::routing::post(spawn_worker),
+        )
         .route(
             TicketParentGet::METADATA.path,
             axum::routing::get(get_parent),
@@ -53,6 +59,7 @@ pub(in crate::server) fn postgres_worker_read_router(
             store,
             audience: format!("http://{listen}"),
             workdir_enabled,
+            create,
         })
 }
 
@@ -107,6 +114,43 @@ async fn verified_worker_read(
         return Err(deny());
     }
     Ok(source)
+}
+
+async fn spawn_worker(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Worker creation requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(input)) = Json::<CreateWorkspaceWorkerRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match route
+        .create
+        .create_subject_assignment(workspace_id, source, input)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => {
+            let error = error.into_worker_create_api_error();
+            api_macros::axum::http_error_response(
+                api_macros::axum::status(api_macros::HttpError::status_code(&error)),
+                error,
+            )
+        }
+    }
 }
 
 async fn get_subject_connection(
@@ -220,6 +264,34 @@ async fn authorize_operation(
     else {
         return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
     };
+    if input.operation == "worker.create"
+        && input.resource
+            == (PermissionResource::Workspace {
+                workspace_id: workspace_id.clone(),
+            })
+    {
+        use server_api::authorization::OperationAuthorizationResponse;
+        return match route
+            .store
+            .require_subject_create_authority(&workspace_id, &source)
+            .await
+        {
+            Ok(()) => Json(OperationAuthorizationResponse {
+                scope: Some(input.resource),
+            })
+            .into_response(),
+            Err(error) => {
+                let public = subject_authorization::http_authorization_error(
+                    error.into(),
+                    workdir::authorization::HostAuthorizationVerification::RequestVerified,
+                );
+                api_macros::axum::http_error_response(
+                    api_macros::axum::status(api_macros::HttpError::status_code(&public)),
+                    public,
+                )
+            }
+        };
+    }
     match &input.resource {
         PermissionResource::Workdir { .. } | PermissionResource::WorkdirAttachment { .. }
             if route.workdir_enabled =>

@@ -37,6 +37,7 @@ use super::catalog::feature_storage_root;
 use super::{
     catalog::{HostFeaturePlacement, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
+    subject_core_grant::{delegated_key_allowed, delegated_origin_subject},
     subject_lifecycle::subject_release_pending,
     subject_session::require_body_operation,
     unavailable,
@@ -415,25 +416,60 @@ impl PostgresCatalog {
         source: &ServerRuntimeSource,
         requests: &[OperationAuthorizationRequest],
     ) -> Result<Option<String>> {
+        if self.drive.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
+        self.require_worker_policy_operations(workspace, source, requests, false)
+            .await
+    }
+
+    pub(crate) async fn require_subject_create_authority(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    ) -> Result<()> {
+        let source = ServerRuntimeSource {
+            runtime_id: source.runtime_id.clone(),
+            worker_id: source.worker_id.clone(),
+            authentication_binding_id: source.authentication_binding_id.clone(),
+        };
+        let request = OperationAuthorizationRequest {
+            operation: "worker.create".into(),
+            resource: PermissionResource::Workspace {
+                workspace_id: workspace.into(),
+            },
+        };
+        self.require_worker_policy_operations(workspace, &source, &[request], true)
+            .await?;
+        Ok(())
+    }
+
+    async fn require_worker_policy_operations(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &ServerRuntimeSource,
+        requests: &[OperationAuthorizationRequest],
+        subject_only: bool,
+    ) -> Result<Option<String>> {
         for request in requests {
             request.validate().map_err(|_| denied_worker_drive())?;
             if request.resource.workspace_id() != Some(workspace) {
                 return Err(denied_worker_drive());
             }
         }
-        if self.drive.is_none() {
-            return Err(Error::DbExecutorUnavailable);
-        }
         // Avoid opening a native DB without a current Subject origin.
         let subject = self
             .pool()
             .transact(
                 async |tx| match drive_origin(tx, workspace, source).await? {
+                    DriveOrigin::Account(_) if subject_only => return Err(denied_worker_drive()),
                     DriveOrigin::Account(grant) => {
                         check_account_drive(tx, workspace, &grant, requests).await?;
                         Ok(None)
                     }
-                    DriveOrigin::Subject(subject) => Ok(Some(subject)),
+                    DriveOrigin::Subject(subject) | DriveOrigin::Delegation { subject, .. } => {
+                        Ok(Some(subject))
+                    }
                 },
             )
             .await?;
@@ -492,6 +528,25 @@ impl PostgresCatalog {
                         resource: request.resource.clone(),
                     };
                     require_body_operation(tx, self, workspace, &subject, &needed).await?;
+                }
+                Ok(())
+            }
+            (DriveOrigin::Delegation { subject, grant }, Some((expected, native)))
+                if subject == expected =>
+            {
+                for request in requests {
+                    if !delegated_key_allowed(
+                        tx,
+                        self,
+                        workspace,
+                        native,
+                        &grant,
+                        &request.operation,
+                    )
+                    .await?
+                    {
+                        return Err(denied_worker_drive());
+                    }
                 }
                 Ok(())
             }
@@ -562,6 +617,10 @@ impl PostgresCatalog {
 enum DriveOrigin {
     Account(CoreWorkerExecutionGrant),
     Subject(String),
+    Delegation {
+        subject: String,
+        grant: CoreWorkerExecutionGrant,
+    },
 }
 
 fn denied_worker_drive() -> Error {
@@ -598,7 +657,11 @@ async fn drive_origin(
     {
         return match grant.source {
             CoreWorkerGrantSource::Account { .. } => Ok(DriveOrigin::Account(grant)),
-            _ => Err(denied_worker_drive()),
+            CoreWorkerGrantSource::Delegation { .. } => {
+                let subject = delegated_origin_subject(tx, workspace, &grant).await?;
+                Ok(DriveOrigin::Delegation { subject, grant })
+            }
+            CoreWorkerGrantSource::LaunchPolicy { .. } => Err(denied_worker_drive()),
         };
     }
     let lease = origin.singleton.ok_or_else(denied_worker_drive)?;
