@@ -12,8 +12,9 @@ use crate::{
     store::{
         WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
         WorkspaceRuntimeBindingAuditRecord, WorkspaceRuntimeBindingMutation,
-        new_runtime_binding_id, normalize_workspace_runtime_binding_key, validate_identifier,
-        validate_non_empty, validate_runtime_base_url,
+        WorkspaceSigningIdentityRecord, new_runtime_binding_id,
+        normalize_workspace_runtime_binding_key, validate_identifier, validate_non_empty,
+        validate_runtime_base_url,
     },
 };
 
@@ -323,6 +324,47 @@ fn fingerprint_conflict(fingerprint: &str) -> Error {
 }
 
 impl PostgresCatalog {
+    /// Read destination and signer metadata from one current snapshot. The
+    /// expected binding includes its endpoint, trust key and generation.
+    pub(crate) async fn outbound_runtime_signing_identity(
+        &self,
+        expected: &WorkspaceRuntimeBinding,
+    ) -> Result<Option<WorkspaceSigningIdentityRecord>> {
+        if expected.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity
+            || expected.revoked_at.is_some()
+        {
+            return Ok(None);
+        }
+        self.pool().transact(async |tx| {
+            let row = tx.query_opt(
+                "SELECT b.workspace_id,b.runtime_id,b.display_name,b.base_url,b.public_key,
+                        b.public_key_fingerprint,b.binding_id,b.authentication_mode,
+                        b.created_at,b.updated_at,b.revoked_at,
+                        i.key_id,i.algorithm,i.public_key,i.public_key_fingerprint,
+                        i.private_material_ref,i.state,i.created_at,i.provisioned_at,i.updated_at
+                   FROM workspace_runtime_bindings b
+                   JOIN workspaces w ON w.workspace_id=b.workspace_id AND w.state='active'
+                   JOIN workspace_signing_identities i ON i.workspace_id=b.workspace_id AND i.state='active'
+                  WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL",
+                &[&expected.workspace_id, &expected.runtime_id],
+            ).await.map_err(unavailable)?;
+            let Some(row) = row else { return Ok(None) };
+            let identity = WorkspaceSigningIdentityRecord {
+                workspace_id: row.try_get(0).map_err(unavailable)?,
+                key_id: row.try_get(11).map_err(unavailable)?,
+                algorithm: row.try_get(12).map_err(unavailable)?,
+                public_key: row.try_get(13).map_err(unavailable)?,
+                public_key_fingerprint: row.try_get(14).map_err(unavailable)?,
+                private_material_ref: row.try_get(15).map_err(unavailable)?,
+                state: row.try_get(16).map_err(unavailable)?,
+                created_at: row.try_get(17).map_err(unavailable)?,
+                provisioned_at: row.try_get(18).map_err(unavailable)?,
+                updated_at: row.try_get(19).map_err(unavailable)?,
+            };
+            Ok((read_binding(row)? == *expected).then_some(identity))
+        }).await
+    }
+
     pub(crate) async fn revoke_runtime_trust(
         &self,
         workspace: &str,
