@@ -185,6 +185,7 @@ impl CatalogLaunch {
                         .merge(create_router)
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
+                        .merge(workspace_routes.postgres_drive_audit_routes())
                         .merge(workspace_routes.postgres_runtime_trust_routes())
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(

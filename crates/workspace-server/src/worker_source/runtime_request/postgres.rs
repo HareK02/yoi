@@ -10,6 +10,8 @@ mod activation;
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
+#[path = "postgres_drive_grants.rs"]
+mod drive_grants;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_membership.rs"]

@@ -237,16 +237,36 @@ pub(super) async fn authorized_drive(
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum AuditBackend<'a> {
+    Sqlite(&'a WorkspaceApi),
+    #[cfg(unix)]
+    Postgres(&'a crate::worker_source::PostgresCatalog),
+}
+
+impl AuditBackend<'_> {
+    async fn require_owner(&self, workspace: &str, actor: &RequestActor) -> DriveResult<()> {
+        match self {
+            Self::Sqlite(api) => require_workspace_owner(api, workspace, actor, "Drive grants")
+                .await
+                .map_err(pre_error),
+            #[cfg(unix)]
+            Self::Postgres(store) => store
+                .authorize_drive_grant_owner(workspace, actor)
+                .await
+                .map_err(pre_error),
+        }
+    }
+}
+
 pub(super) async fn create_grant(
-    api: &WorkspaceApi,
+    backend: AuditBackend<'_>,
     context: &ServerRequestContext,
     workspace_id: &str,
     request: DriveGrantCreateRequest,
 ) -> DriveResult<DriveGrantResponse> {
     let actor = browser_actor(context)?;
-    require_workspace_owner(api, workspace_id, actor, "Drive grants")
-        .await
-        .map_err(pre_error)?;
+    backend.require_owner(workspace_id, actor).await?;
     let _ = request;
     // Retain historical list/revoke for audit, but issue no inert legacy grants.
     // Neither retained rows nor their read/write bit can mint common authority.
@@ -254,66 +274,83 @@ pub(super) async fn create_grant(
 }
 
 pub(super) async fn revoke_grant(
-    api: &WorkspaceApi,
+    backend: AuditBackend<'_>,
     context: &ServerRequestContext,
     workspace_id: &str,
     grant_id: &str,
 ) -> DriveResult<DriveGrantResponse> {
     let actor = browser_actor(context)?;
-    require_workspace_owner(api, workspace_id, actor, "Drive grants")
-        .await
-        .map_err(pre_error)?;
-    validate_grant_id(grant_id)?;
-    let (workspace, grant, actor) = (
-        workspace_id.to_owned(),
-        grant_id.to_owned(),
-        actor.account_id.clone(),
-    );
-    let store = api.store.clone();
-    api.store
-        .db_executor()
-        .run(move || store.revoke_workspace_drive_grant(&workspace, &grant, &actor))
-        .await
+    backend.require_owner(workspace_id, actor).await?;
+    let id = validate_grant_id(grant_id)?;
+    let revoked = match backend {
+        AuditBackend::Sqlite(api) => {
+            let (workspace, grant, actor) = (
+                workspace_id.to_owned(),
+                grant_id.to_owned(),
+                actor.account_id.clone(),
+            );
+            let store = api.store.clone();
+            api.store
+                .db_executor()
+                .run(move || store.revoke_workspace_drive_grant(&workspace, &grant, &actor))
+                .await
+        }
+        #[cfg(unix)]
+        AuditBackend::Postgres(store) => store.revoke_drive_grant(workspace_id, actor, id).await,
+    };
+    #[cfg(not(unix))]
+    let _ = id;
+    revoked
         .map_err(mutation_error)?
         .ok_or_else(|| fail(DriveApiErrorCode::NotFound))
 }
 
-fn validate_grant_id(id: &str) -> DriveResult<()> {
-    if !id
-        .parse::<i64>()
-        .is_ok_and(|n| n > 0 && n.to_string() == id)
-    {
-        return Err(fail(DriveApiErrorCode::Invalid));
-    }
-    Ok(())
+fn validate_grant_id(id: &str) -> DriveResult<i64> {
+    id.parse::<i64>()
+        .ok()
+        .filter(|&n| n > 0 && n.to_string() == id)
+        .ok_or_else(|| fail(DriveApiErrorCode::Invalid))
 }
+
 pub(super) async fn list_grants(
-    api: &WorkspaceApi,
+    backend: AuditBackend<'_>,
     context: &ServerRequestContext,
     workspace_id: &str,
     query: DriveGrantListQuery,
 ) -> DriveResult<DriveGrantListResponse> {
     let actor = browser_actor(context)?;
-    require_workspace_owner(api, workspace_id, actor, "Drive grants")
-        .await
-        .map_err(pre_error)?;
+    backend.require_owner(workspace_id, actor).await?;
     let limit = query.limit.unwrap_or(100) as usize;
     if limit == 0 || limit > 200 {
         return Err(fail(DriveApiErrorCode::Invalid));
     }
-    if let Some(after) = &query.after {
-        validate_grant_id(after)?;
+    let after = query
+        .after
+        .as_deref()
+        .map(validate_grant_id)
+        .transpose()?
+        .unwrap_or(0);
+    let mut grants = match backend {
+        AuditBackend::Sqlite(api) => {
+            let workspace = workspace_id.to_owned();
+            let store = api.store.clone();
+            api.store
+                .db_executor()
+                .run(move || {
+                    store.list_workspace_drive_grants(&workspace, limit + 1, query.after.as_deref())
+                })
+                .await
+        }
+        #[cfg(unix)]
+        AuditBackend::Postgres(store) => {
+            store
+                .list_drive_grants(workspace_id, actor, limit as i64 + 1, after)
+                .await
+        }
     }
-    let workspace = workspace_id.to_owned();
-    let store = api.store.clone();
-    let mut grants = api
-        .store
-        .db_executor()
-        .run(move || {
-            store.list_workspace_drive_grants(&workspace, limit + 1, query.after.as_deref())
-        })
-        .await
-        .map_err(pre_error)?;
+    .map_err(pre_error)?;
+    #[cfg(not(unix))]
+    let _ = after;
     let more = grants.len() > limit;
     grants.truncate(limit);
     let next_after = if more {

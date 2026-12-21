@@ -198,7 +198,7 @@ fn disposition(name: &str) -> String {
         .collect();
     format!("attachment; filename=\"download\"; filename*=UTF-8''{encoded}")
 }
-fn error_response(error: DriveHttpApiError) -> Response {
+pub(super) fn error_response(error: DriveHttpApiError) -> Response {
     let status = StatusCode::from_u16(api_macros::HttpError::status_code(&error))
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     api_macros::axum::http_error_response(status, error)

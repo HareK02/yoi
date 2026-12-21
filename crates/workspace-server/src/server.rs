@@ -15760,9 +15760,14 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::DriveGrantCreateRequest,
     ) -> std::result::Result<server_api::DriveGrantResponse, server_api::DriveHttpApiError> {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::create_grant(api, &context, &workspace_id, request)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantCreate))
+        drive_grants::create_grant(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            request,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantCreate))
     }
     async fn drive_grant_revoke(
         &self,
@@ -15771,9 +15776,14 @@ impl server_api::ServerApi for ServerApiContractService {
         grant_id: String,
     ) -> std::result::Result<server_api::DriveGrantResponse, server_api::DriveHttpApiError> {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::revoke_grant(api, &context, &workspace_id, &grant_id)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantRevoke))
+        drive_grants::revoke_grant(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            &grant_id,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantRevoke))
     }
     async fn drive_grant_list(
         &self,
@@ -15783,9 +15793,14 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<server_api::DriveGrantListResponse, server_api::DriveHttpApiError>
     {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::list_grants(api, &context, &workspace_id, query)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantList))
+        drive_grants::list_grants(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            query,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantList))
     }
 
     async fn current_worker_workspace_config_get(

@@ -7,6 +7,9 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[path = "postgres_catalog_startup/drive_audit.rs"]
+mod drive_audit;
+
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
@@ -31,8 +34,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 6;
-const UNKNOWN_CATALOG_VERSION: i32 = 7;
+const CURRENT_CATALOG_VERSION: i32 = 7;
+const UNKNOWN_CATALOG_VERSION: i32 = 8;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -712,7 +715,7 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v4_workspace_and_adds_retention() {
+async fn product_refuses_retired_v4_without_modification() {
     product_preserves_prior_catalog(4).await;
 }
 
@@ -722,8 +725,8 @@ async fn product_preserves_v5_current_retention_and_pinned_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v3_without_modification() {
-    product_preserves_prior_catalog(3).await;
+async fn product_preserves_v6_worker_registry_and_adds_drive_audit() {
+    product_preserves_prior_catalog(6).await;
 }
 
 async fn product_preserves_prior_catalog(version: i32) {
@@ -762,7 +765,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v4.sql"))
             .await.unwrap();
     }
-    if version == 5 {
+    if version >= 5 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v5.sql"))
             .await.unwrap();
         use worker_runtime::retention::{DiagnosticsDisposition, SessionDisposition};
@@ -797,6 +800,12 @@ async fn product_preserves_prior_catalog(version: i32) {
         .await
         .unwrap();
     }
+    if version == 6 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v6.sql"))
+            .await.unwrap();
+        db.batch_execute("INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+            VALUES ('old-w','runtime','worker','Retained Worker','normal','1','1');").await.unwrap();
+    }
     let snapshot_retention = async || {
         db.query_one("SELECT jsonb_build_array(
             (SELECT to_jsonb(p) FROM workspace_worker_retention_policies p WHERE p.workspace_id='old-w'),
@@ -804,7 +813,7 @@ async fn product_preserves_prior_catalog(version: i32) {
              FROM workspace_worker_retention_policy_snapshots s WHERE s.workspace_id='old-w'))::text", &[])
             .await.unwrap().get::<_, String>(0)
     };
-    let retained_policy = if version == 5 {
+    let retained_policy = if version >= 5 {
         Some(snapshot_retention().await)
     } else {
         None
@@ -844,17 +853,17 @@ async fn product_preserves_prior_catalog(version: i32) {
     let before = snapshot_admin().await;
     product.refused(product.serve(&config, true), "empty dedicated database");
     assert_eq!(catalog_version(&db).await, version);
-    assert!(
-        db.query_one(
-            "SELECT to_regclass('yoi_catalog.core_worker_launch_bindings') IS NULL",
-            &[]
-        )
-        .await
-        .unwrap()
-        .get::<_, bool>(0)
-    );
+    let retained_worker = async || {
+        db.query_one("SELECT to_jsonb(w)::text FROM worker_registry w WHERE workspace_id='old-w' AND worker_id='worker'", &[])
+            .await.unwrap().get::<_, String>(0)
+    };
+    let worker_before = if version == 6 {
+        Some(retained_worker().await)
+    } else {
+        None
+    };
     assert_eq!(snapshot_admin().await, before);
-    if version == 3 {
+    if version == 4 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -864,9 +873,9 @@ async fn product_preserves_prior_catalog(version: i32) {
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL,
-                    to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL,
-                    (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
+                "SELECT to_regclass('yoi_catalog.worker_registry') IS NULL,
+            to_regclass('yoi_catalog.workspace_drive_grants') IS NULL,
+            (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
                 &[],
             )
             .await
@@ -879,27 +888,24 @@ async fn product_preserves_prior_catalog(version: i32) {
         product.finish();
         return;
     }
-    if version == 4 {
-        // Refuse a late v6 failure without publishing v5 retention, its seeded
-        // rows, or any earlier Worker authority table from the same transaction.
-        db.batch_execute("CREATE TABLE core_worker_launch_bindings (injected_fault BOOL)")
+    if version == 5 {
+        // A late failure must not install the preceding Worker schema either.
+        db.batch_execute("CREATE TABLE workspace_drive_grants (injected_fault BOOL)")
             .await
             .unwrap();
         product.refused(product.serve(&config, false), "DB executor unavailable");
-        let row = db
-        .query_one(
-            "SELECT to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL,
-                to_regclass('yoi_catalog.worker_registry') IS NULL,
-                (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
-            &[],
-        )
-        .await
-        .unwrap();
-        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
-        assert_eq!(row.get::<_, &str>(2), "old v3 body");
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
-        db.batch_execute("DROP TABLE core_worker_launch_bindings")
+        assert!(
+            db.query_one(
+                "SELECT to_regclass('yoi_catalog.worker_registry') IS NULL",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+        db.batch_execute("DROP TABLE workspace_drive_grants")
             .await
             .unwrap();
     }
@@ -907,29 +913,17 @@ async fn product_preserves_prior_catalog(version: i32) {
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
-    if let Some(expected) = retained_policy {
-        assert_eq!(snapshot_retention().await, expected);
-    } else {
-        let retention = db.query_one(
-        "SELECT p.policy_id, r.created_at, p.updated_at, r.session_disposition, r.metadata_disposition
-           FROM workspace_worker_retention_policies p
-           JOIN workspace_worker_retention_policy_snapshots r USING (workspace_id, policy_id, policy_digest)
-          WHERE p.workspace_id = 'old-w'",
-        &[],
-    ).await.unwrap();
-        assert_eq!(
-            (0..5)
-                .map(|i| retention.get::<_, &str>(i))
-                .collect::<Vec<_>>(),
-            [
-                yoi_workspace_server::retention::CONSERVATIVE_POLICY_ID,
-                "1",
-                "1",
-                "archive",
-                "tombstone"
-            ]
-        );
+    assert_eq!(snapshot_retention().await, retained_policy.unwrap());
+    if let Some(expected) = worker_before {
+        assert_eq!(retained_worker().await, expected);
     }
+    assert_eq!(
+        db.query_one("SELECT count(*) FROM workspace_drive_grants", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
     assert_eq!(
         workspace_json(
             http.get(format!("{url}{ACCESS}")).bearer_auth(token),

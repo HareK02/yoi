@@ -118,7 +118,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
     assert!(row.get::<_, bool>(1), "opening does not record a token use");
     drop(reopened);
 
-    for unsupported in [3_i32, 7] {
+    for unsupported in [4_i32, 8] {
         observer
             .client
             .execute(
@@ -721,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v4_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
+async fn v5_drive_audit_upgrade_is_atomic_and_does_not_mint_authority() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -738,27 +738,28 @@ async fn v4_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
         include_str!("postgres_catalog_v2.sql"),
         include_str!("postgres_catalog_v3.sql"),
         include_str!("postgres_catalog_v4.sql"),
+        include_str!("postgres_catalog_v5.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 4)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 5)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v4-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v5-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
-        CREATE TABLE core_worker_launch_bindings (fixture_blocker BOOL);").await.unwrap();
+        CREATE TABLE workspace_drive_grants (fixture_blocker BOOL);").await.unwrap();
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     let observe = async || {
         let row = db
             .query_one(
                 "SELECT schema_version,
             to_regclass('yoi_catalog.worker_registry') IS NOT NULL,
-            to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='workspace_drive_grants_worker_deleted'),
             (SELECT next_sequence FROM workspace_resource_key_counters
              WHERE workspace_id='existing' AND resource_kind='ticket'),
             (SELECT expires_at FROM worker_mutation_source_proof_jtis
@@ -777,24 +778,25 @@ async fn v4_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (4, false, false, 11, 12345));
-    db.batch_execute("DROP TABLE core_worker_launch_bindings")
+    assert_eq!(observe().await, (5, false, false, 11, 12345));
+    db.batch_execute("DROP TABLE workspace_drive_grants")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (6, true, true, 11, 12345));
+    assert_eq!(observe().await, (7, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
         (SELECT count(*) FROM worker_create_reservations),
         (SELECT count(*) FROM worker_singleton_owners),
-        (SELECT count(*) FROM core_worker_execution_grants)",
+        (SELECT count(*) FROM core_worker_execution_grants),
+        (SELECT count(*) FROM workspace_drive_grants)",
             &[],
         )
         .await
         .unwrap();
-    assert!((0..4).all(|idx| row.get::<_, i64>(idx) == 0));
+    assert!((0..5).all(|idx| row.get::<_, i64>(idx) == 0));
     fixture.stop();
 }
 
@@ -859,7 +861,7 @@ async fn adopted_v5_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (6, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (7, 0));
     fixture.stop();
 }
 
