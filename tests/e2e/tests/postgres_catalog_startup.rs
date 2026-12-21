@@ -1718,7 +1718,6 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
     let [a, b] = workspaces.as_slice() else {
         unreachable!()
     };
-    db.execute("INSERT INTO yoi_catalog.workspace_members (workspace_id,account_id,membership_key) VALUES ($1,$2,'collection-member-a')", &[a,&member_account]).await.unwrap();
     let mut created = Vec::new();
     let collection = |url: &str, ws: &str| format!("{url}/api/w/{ws}/tickets");
     for (ws, title, body, state) in [
@@ -1769,6 +1768,21 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
         url
     };
     let endpoint = collection(&url, a);
+    for request in [
+        http.get(&endpoint),
+        http.post(format!("{endpoint}/browse")).json(&json!({})),
+        http.post(format!("{endpoint}/query")).json(&json!({})),
+    ] {
+        let denied = workspace_json(request.bearer_auth(member_token), StatusCode::FORBIDDEN).await;
+        assert!(denied.get("items").is_none());
+    }
+    let added = workspace_json(
+        http.post(format!("{url}/api/w/{a}/members")).bearer_auth(owner_token)
+            .json(&json!({"operation_key":"collection-grant","expected_membership_change_key":null,"account_handle":"collection-member"})),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(added["account_id"], member_account);
+    let membership_key = added["membership_key"].as_str().unwrap();
     let first_list = workspace_json(
         http.get(list_url(&endpoint, None))
             .bearer_auth(member_token),
@@ -1973,12 +1987,12 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
     )
     .await
     .unwrap();
-    db.execute(
-        "DELETE FROM yoi_catalog.workspace_members WHERE workspace_id=$1 AND account_id=$2",
-        &[a, &member_account],
-    )
-    .await
-    .unwrap();
+    let removed = workspace_json(
+        http.delete(format!("{url}/api/w/{a}/members/{member_account}")).bearer_auth(owner_token)
+            .json(&json!({"operation_key":"collection-revoke","expected_membership_key":membership_key})),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(removed["present"], false);
     for request in [
         http.get(list_url(&endpoint, Some(&cursor(&first_list)))),
         http.post(&browse)
