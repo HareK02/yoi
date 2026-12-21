@@ -1591,3 +1591,114 @@ async fn product_postgres_workdir_inventory_reconciles_unobserved_registration()
     server.shutdown().unwrap();
     fixture.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_workdir_predispatch_refusal_is_terminal_without_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut fixture, _model, workdirs, base) = workdir_tool_fixture().await;
+    let member = fixture
+        .product
+        .hosting_admin(&fixture.config, "refusal-fixture-member");
+    let member_id = member["user"]["account_id"].as_str().unwrap();
+    fixture
+        .db
+        .execute(
+            "INSERT INTO yoi_catalog.workspace_members (workspace_id, account_id, membership_key)
+         VALUES ($1, $2, 'refusal-fixture')",
+            &[&fixture.workspace, &member_id],
+        )
+        .await
+        .unwrap();
+    let cleanup_calls = Arc::new(AtomicUsize::new(0));
+    let probe = cleanup_calls.clone();
+    fixture.stop_listener().await;
+    fixture
+        .restart_listener_with(move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let probe = probe.clone();
+                    async move {
+                        if request.method() == axum::http::Method::DELETE {
+                            probe.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+        })
+        .await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    let url = format!("{base}/working-directories/{id}");
+
+    // Synthesize a current authorization refusal after the begin transaction.
+    // This is a single local fixture transition, not a timing-dependent race.
+    fixture.db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_deny_removal_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN DELETE FROM yoi_catalog.workspace_members WHERE workspace_id=NEW.workspace_id
+            AND membership_key='refusal-fixture'; RETURN NEW; END $$;
+         CREATE TRIGGER fixture_deny_removal_attempt AFTER UPDATE OF attempt_id
+         ON yoi_catalog.workdir_removal_operations FOR EACH ROW
+         WHEN (OLD.attempt_id IS NULL AND NEW.attempt_id IS NOT NULL)
+         EXECUTE FUNCTION yoi_catalog.fixture_deny_removal_attempt();",
+    ).await.unwrap();
+    response_json(
+        fixture
+            .http
+            .delete(&url)
+            .bearer_auth(member["access_token"].as_str().unwrap())
+            .json(&WorkingDirectoryRemovalRequest {
+                operation_id: "fixture-refused-cleanup".into(),
+                reason: "Verify a definite pre-dispatch refusal".into(),
+            }),
+        StatusCode::FORBIDDEN,
+        "preserve original refusal",
+    )
+    .await;
+    let saved = async || {
+        let row = fixture.db.query_one(
+            "SELECT state,failure_category,retryable,attempt_id IS NOT NULL,attempt_owner_pid IS NULL
+             FROM yoi_catalog.workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2 AND state='failed'",
+            &[&fixture.workspace, &id],
+        ).await.unwrap();
+        assert_eq!(
+            (row.get::<_, &str>(0), row.get::<_, &str>(1)),
+            ("failed", "authority_changed")
+        );
+        assert!(!row.get::<_, bool>(2));
+        assert!(row.get::<_, bool>(3) && row.get::<_, bool>(4));
+    };
+    saved().await;
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
+    assert!(workdirs.join(&id).join("checkout").join(MARKER).is_file());
+    server.shutdown().unwrap();
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, &fixture.http).await, fixture.backend);
+    saved().await;
+    assert_eq!(
+        cleanup_calls.load(Ordering::SeqCst),
+        0,
+        "a terminal refusal is not a recovery candidate"
+    );
+
+    let later = response_json(
+        fixture
+            .http
+            .delete(&url)
+            .bearer_auth(fixture_owner(&fixture))
+            .json(&WorkingDirectoryRemovalRequest {
+                operation_id: "fixture-owner-cleanup".into(),
+                reason: "Independent authorized cleanup".into(),
+            }),
+        StatusCode::OK,
+        "failed attempt does not pin a later operation",
+    )
+    .await;
+    assert_eq!(later["disposition"], "removed", "{later}");
+    assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    assert!(!workdirs.join(&id).exists());
+    restarted.shutdown().unwrap();
+    fixture.finish().await;
+}

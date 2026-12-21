@@ -530,6 +530,9 @@ impl PgWorkdirs {
         })
         .await?;
         let mut observed_ids = std::collections::BTreeSet::new();
+        // For listed Workdirs, the refresh fence starts at the registry read
+        // below, not before fetching the Runtime list. It does not establish
+        // freshness relative to other observations made during that fetch.
         for status in result.items {
             let id = &status.summary.working_directory_id;
             if let Some(existing) = self

@@ -30907,6 +30907,9 @@ fn run_workdir_removal_on(
     }
     let guards = match store.workdir_removal_guards(&operation) {
         Ok(guards) => guards,
+        Err(error @ Error::WorkspacePermissionDenied(_)) => {
+            return Err(finish_refused_workdir_removal(store, &operation, error));
+        }
         Err(
             Error::InvalidInput(_)
             | Error::WorkdirAttachmentConflict(_)
@@ -30988,7 +30991,19 @@ fn run_workdir_removal_on(
 
     // Recheck current request authority after the provider read and before
     // dispatch. Recovery never enters this path or starts a new deletion.
-    store.authorize_workdir_removal_dispatch(&operation)?;
+    match store.authorize_workdir_removal_dispatch(&operation) {
+        Ok(()) => {}
+        Err(
+            error @ (Error::WorkspacePermissionDenied(_)
+            | Error::UnknownRuntime(_)
+            | Error::InvalidInput(_)
+            | Error::WorkdirAttachmentConflict(_)
+            | Error::RegistryInconsistency(_)),
+        ) => {
+            return Err(finish_refused_workdir_removal(store, &operation, error));
+        }
+        Err(error) => return Err(error),
+    }
     let deleted = provider.cleanup_workdir(&operation.runtime_id, &operation.working_directory_id);
     let deleted = match deleted {
         Ok(deleted) => deleted,
@@ -31025,6 +31040,23 @@ fn run_workdir_removal_on(
         );
     }
     confirm_absence(&operation)
+}
+
+/// Record a definite refusal before cleanup was called. The existing attempt
+/// CAS leaves a changed owner or other terminal outcome alone. Do not replace
+/// the caller's refusal or retry if the bookkeeping outcome is uncertain.
+fn finish_refused_workdir_removal(
+    store: &WorkdirRemovalStorage<'_>,
+    operation: &WorkdirRemovalOperation,
+    refusal: Error,
+) -> Error {
+    if let Err(error) = store.fail_workdir_removal_operation(operation, "authority_changed", false)
+    {
+        tracing::warn!(operation_id = %operation.operation_id,
+            error = %sanitize_backend_error(&error.to_string()),
+            "Workdir removal was refused before dispatch but its terminal state could not be confirmed");
+    }
+    refusal
 }
 
 type WorkdirRemovalLocks = Arc<Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>;
