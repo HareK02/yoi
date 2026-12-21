@@ -178,8 +178,13 @@ impl PostgresWorkerCreate {
         });
         let create = WorkerCreateBinding {
             worker_id: launch.reservation.worker_id,
-            create_fingerprint: launch.reservation.create_fingerprint,
+            create_fingerprint: launch.reservation.create_fingerprint.clone(),
             plugin_execution: None,
+        };
+        let save_failure = async |encoded: &str| {
+            self.store
+                .save_account_worker_launch_failure(&launch, encoded)
+                .await
         };
         let result = self.runtime.spawn_remote_worker(create, spawn).await;
         if result.state != InternalWorkerOperationState::Accepted
@@ -195,18 +200,22 @@ impl PostgresWorkerCreate {
                 .unwrap_or_else(worker_startup::unknown_result);
             return Err(worker_create_not_accepted_error(
                 request.runtime_id,
-                Some(worker_startup::correlate(failure, &expected)),
+                Some(worker_startup::persist_async(&expected, failure, save_failure).await),
                 result.diagnostics,
             ));
         }
         let mut worker = result.worker.expect("accepted exact Runtime response");
-        worker.singleton_key = launch.reservation.singleton.map(|lease| lease.key);
+        worker.singleton_key = launch
+            .reservation
+            .singleton
+            .as_ref()
+            .map(|lease| lease.key.clone());
         let at = now_registry_timestamp();
         let record = WorkerRegistryRecord {
             workspace_id: workspace.clone(),
             worker: expected.clone(),
             display_name,
-            profile: Some(launch.grant.profile),
+            profile: Some(launch.grant.profile.clone()),
             retention_state: "normal".into(),
             transcript_ref: None,
             session_ref: None,
@@ -215,7 +224,8 @@ impl PostgresWorkerCreate {
             created_at: at.clone(),
             updated_at: at,
         };
-        self.store
+        match self
+            .store
             .complete_account_worker_launch(
                 &account,
                 &operation.operation_id,
@@ -225,15 +235,27 @@ impl PostgresWorkerCreate {
                 |key| browser_created_worker_response(&workspace, key, worker, result.diagnostics),
             )
             .await
-            .map_err(|error| {
-                // Neither the database acknowledgement nor its absence can undo a
-                // Runtime success; do not delete the Runtime Worker as compensation.
-                worker_startup::finalize_error(
+        {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                // Neither a database failure nor an ambiguous acknowledgement
+                // undoes Runtime acceptance. Save observations, not compensation.
+                let mut error = worker_startup::finalize_error(
                     error.into(),
                     WorkerSpawnFinalizeStage::CreateReservation,
                     runtime_api::startup::CompensationOutcome::Unknown,
-                )
-            })
+                );
+                if let Error::WorkerCreateFailed { failure, source } = error.error {
+                    error.error = Error::WorkerCreateFailed {
+                        failure: Box::new(
+                            worker_startup::persist_async(&expected, *failure, save_failure).await,
+                        ),
+                        source,
+                    };
+                }
+                Err(error)
+            }
+        }
     }
 }
 

@@ -9,6 +9,26 @@ use worker_runtime::identity::WorkerId;
 use crate::store::{SqliteWorkspaceStore, WORKER_CREATE_FAILURE_MAX_BYTES};
 use crate::{Error, Result};
 
+pub(crate) fn validate_create_failure_write(previous: Option<&str>, encoded: &str) -> Result<()> {
+    // Bound the wire representation before the typed decoder allocates JSON.
+    if encoded.len() > WORKER_CREATE_FAILURE_MAX_BYTES
+        || previous.is_some_and(|value| value.len() > WORKER_CREATE_FAILURE_MAX_BYTES)
+    {
+        return Err(Error::InvalidInput(
+            "Worker create failure exceeds storage byte bound".into(),
+        ));
+    }
+    if !matches!(
+        decode_stored_worker_create_failure(encoded),
+        DecodeStoredWorkerCreateFailure::Known(_)
+    ) {
+        return Err(Error::InvalidInput(
+            "Worker create failure is not a known storage representation".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl SqliteWorkspaceStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_worker_create_failure(
@@ -20,22 +40,7 @@ impl SqliteWorkspaceStore {
         expected_previous: Option<&str>,
         encoded: &str,
     ) -> Result<bool> {
-        // Bound the wire representation before the typed decoder allocates JSON.
-        if encoded.len() > WORKER_CREATE_FAILURE_MAX_BYTES
-            || expected_previous.is_some_and(|value| value.len() > WORKER_CREATE_FAILURE_MAX_BYTES)
-        {
-            return Err(Error::InvalidInput(
-                "Worker create failure exceeds storage byte bound".into(),
-            ));
-        }
-        if !matches!(
-            decode_stored_worker_create_failure(encoded),
-            DecodeStoredWorkerCreateFailure::Known(_)
-        ) {
-            return Err(Error::InvalidInput(
-                "Worker create failure is not a known storage representation".into(),
-            ));
-        }
+        validate_create_failure_write(expected_previous, encoded)?;
         self.with_immediate_transaction(|tx| {
             // Identity, immutable create intent and exact prior bytes are checked
             // in the same UPDATE. Removed reservations deliberately remain eligible.

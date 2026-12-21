@@ -433,6 +433,7 @@ pub(crate) struct AccountWorkerLaunch {
     pub bundle: ConfigBundle,
     pub binding_id: String,
     pub request_fingerprint: String,
+    failure_preimage: Option<String>,
     pub completion: Option<BrowserCreateWorkerResponse>,
 }
 
@@ -597,8 +598,52 @@ impl PostgresCatalog {
                     bundle: bundle.clone(),
                     binding_id: binding_id.to_owned(),
                     request_fingerprint: request_fingerprint.to_owned(),
+                    failure_preimage: None,
                     completion: None,
                 })
+            })
+            .await
+    }
+
+    /// Preserve diagnostic facts independently of an aborted or unacknowledged
+    /// completion transaction. An earlier attempt cannot overwrite a newer
+    /// observation or attach a failed result after completion has won.
+    pub(crate) async fn save_account_worker_launch_failure(
+        &self,
+        launch: &AccountWorkerLaunch,
+        encoded: &str,
+    ) -> Result<bool> {
+        let grant = &launch.grant;
+        let previous = launch.failure_preimage.as_deref();
+        crate::worker_create_failure_store::validate_create_failure_write(previous, encoded)?;
+        self.pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, &grant.workspace_id, &grant.worker_id).await?;
+                let changed = tx
+                    .execute(
+                        "UPDATE worker_create_reservations s SET startup_failure_json=$8
+                     FROM core_worker_launch_bindings b
+                     WHERE s.workspace_id=$1 AND s.allocation_key=$2 AND s.runtime_id=$3
+                       AND s.worker_id=$4 AND s.create_fingerprint=$5
+                       AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state='reserved'
+                       AND b.workspace_id=s.workspace_id AND b.operation_id=s.allocation_key
+                       AND b.runtime_id=s.runtime_id AND b.worker_id=s.worker_id
+                       AND b.runtime_binding_id=$7 AND b.grant_id=$9 AND b.completion_json IS NULL",
+                        &[
+                            &grant.workspace_id,
+                            &grant.creation_operation_id,
+                            &grant.runtime_id,
+                            &grant.worker_id,
+                            &launch.reservation.create_fingerprint,
+                            &previous,
+                            &launch.binding_id,
+                            &encoded,
+                            &grant.grant_id,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                Ok(changed == 1)
             })
             .await
     }
@@ -792,7 +837,8 @@ async fn load_account_launch(
     require_launch_binding(tx, workspace, runtime, binding).await?;
     let row = tx.query_opt(
         "SELECT b.config_bundle_json,b.completion_json,b.grant_id,g.grant_json,
-                s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state
+                s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state,
+                s.startup_failure_json
          FROM core_worker_launch_bindings b
          JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id
            AND s.allocation_key=b.operation_id AND s.runtime_id=b.runtime_id AND s.worker_id=b.worker_id
@@ -867,6 +913,7 @@ async fn load_account_launch(
         bundle,
         binding_id: binding.to_owned(),
         request_fingerprint,
+        failure_preimage: row.try_get(9).map_err(unavailable)?,
         completion,
     }))
 }

@@ -530,13 +530,16 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
         format!("{base}\nisolated_runtime = {:?}\n", endpoint.to_string()),
     )
     .unwrap();
-    let server = product.command(&[
-        "serve",
-        "--listen",
-        backend.strip_prefix("http://").unwrap(),
-        "--catalog-validation",
-        config.to_str().unwrap(),
-    ]);
+    let serve = || {
+        product.command(&[
+            "serve",
+            "--listen",
+            backend.strip_prefix("http://").unwrap(),
+            "--catalog-validation",
+            config.to_str().unwrap(),
+        ])
+    };
+    let server = serve();
     assert_eq!(ready(&server, &http).await, backend);
 
     let payload = |key: &str| {
@@ -572,6 +575,31 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
             &[&workspace, &operation_id, &runtime_id],
         ).await.unwrap();
         serde_json::from_str::<Value>(row.get(0)).unwrap()
+    };
+    // Query the private PG independently of the product's DB executor.
+    let saved_failure = async |key: &str| {
+        let operation_id = format!("human-worker:{account}:{key}");
+        db.query_one(
+            "SELECT startup_failure_json FROM yoi_catalog.worker_create_reservations
+             WHERE workspace_id=$1 AND allocation_key=$2",
+            &[&workspace, &operation_id],
+        )
+        .await
+        .unwrap()
+        .get::<_, Option<String>>(0)
+    };
+    let verify_failure = |encoded: &str, problem: &Value, worker_id: &str| {
+        let stored: Value = serde_json::from_str(encoded).unwrap();
+        assert_eq!(stored["version"], 1);
+        let facts = &stored["facts"];
+        assert_eq!(&facts["operation"], &problem["yoi_startup"]["operation"]);
+        assert_eq!(facts["backend_result_persistence"], "persisted");
+        assert_eq!(
+            problem["yoi_startup"]["backend_result_persistence"],
+            "persisted"
+        );
+        let correlation = facts["operation"]["correlation"].as_str().unwrap();
+        assert!(!correlation.is_empty() && !correlation.contains(worker_id));
     };
     let worker_keys = async || {
         db.query_one(
@@ -663,6 +691,8 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
             "worker_id":retained,"state":"reserved","registered":false,"revoked":0,"receipt":null,
         })
     );
+    let encoded = saved_failure("finalize-fault").await.unwrap();
+    verify_failure(&encoded, &failure, retained);
     let workers = runtime.list_workers().unwrap();
     assert_eq!(workers.len(), 2);
     assert!(
@@ -675,13 +705,72 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
         1,
         "rolled-back finalization cannot allocate a public key"
     );
-    // Reconcile the exact saved operation; don't generate another Worker ID.
+    // Fail the independent observation UPDATE too. The public result still
+    // reports Runtime acceptance and the original finalization failure.
     db.batch_execute(
-        "DROP TRIGGER fixture_fail_create_receipt ON yoi_catalog.core_worker_launch_bindings;
-         DROP FUNCTION yoi_catalog.fixture_fail_create_receipt();",
+        "CREATE FUNCTION yoi_catalog.fixture_fail_diagnostic() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure sink error'; END; $$;
+         CREATE TRIGGER fixture_fail_diagnostic BEFORE UPDATE OF startup_failure_json
+         ON yoi_catalog.worker_create_reservations FOR EACH ROW
+         EXECUTE FUNCTION yoi_catalog.fixture_fail_diagnostic();",
     )
     .await
     .unwrap();
+    let sink_fault = workspace_json(
+        create(&payload("diagnostic-fault")),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    let sink_pending = observe("diagnostic-fault").await;
+    let sink_worker = sink_pending["worker_id"].as_str().unwrap();
+    assert_eq!(
+        sink_fault["yoi_startup"]["backend_result_persistence"],
+        "outcome_unknown"
+    );
+    assert_eq!(
+        sink_fault["yoi_startup"]["operation"]["acceptance"],
+        "accepted"
+    );
+    assert_eq!(
+        sink_fault["yoi_startup"]["operation"]["finalize"],
+        facts["finalize"]
+    );
+    let sink_correlation = sink_fault["yoi_startup"]["operation"]["correlation"]
+        .as_str()
+        .unwrap();
+    assert!(!sink_correlation.is_empty() && !sink_correlation.contains(sink_worker));
+    assert_ne!(sink_correlation, facts["correlation"].as_str().unwrap());
+    assert_eq!(
+        sink_pending,
+        json!({
+            "worker_id":sink_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+        })
+    );
+    assert!(saved_failure("diagnostic-fault").await.is_none());
+    assert_eq!(
+        saved_failure("finalize-fault").await.as_deref(),
+        Some(encoded.as_str())
+    );
+    assert_eq!(worker_keys().await, 1);
+    db.batch_execute(
+        "DROP TRIGGER fixture_fail_create_receipt ON yoi_catalog.core_worker_launch_bindings;
+         DROP FUNCTION yoi_catalog.fixture_fail_create_receipt();
+         DROP TRIGGER fixture_fail_diagnostic ON yoi_catalog.worker_create_reservations;
+         DROP FUNCTION yoi_catalog.fixture_fail_diagnostic();",
+    )
+    .await
+    .unwrap();
+    server.shutdown().unwrap();
+    let server = serve();
+    assert_eq!(ready(&server, &http).await, backend);
+    assert_eq!(
+        saved_failure("finalize-fault").await.as_deref(),
+        Some(encoded.as_str())
+    );
+    assert!(saved_failure("diagnostic-fault").await.is_none());
+    assert_eq!(observe("diagnostic-fault").await, sink_pending);
+
+    // Reconcile only the known rollback contrast with the exact reservation.
     let recovered = workspace_json(create(&second), StatusCode::OK).await;
     assert_eq!(recovered["worker_id"], retained);
     assert_eq!(
@@ -690,16 +779,45 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
             "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":recovered,
         })
     );
-    assert_eq!(runtime.list_workers().unwrap().len(), 2);
+    assert_eq!(runtime.list_workers().unwrap().len(), 3);
     assert_eq!(worker_keys().await, 2);
+    assert_eq!(
+        saved_failure("finalize-fault").await.as_deref(),
+        Some(encoded.as_str())
+    );
 
-    server.shutdown().unwrap();
+    // Lose the private Runtime listener after product startup; there is no
+    // acknowledgement. Keep the reservation, never manufacture rejection.
     let _ = shutdown.send(());
     tokio::time::timeout(WAIT, runtime_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    let unknown = workspace_json(
+        create(&payload("unobserved-dispatch")),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    let unknown_pending = observe("unobserved-dispatch").await;
+    let unknown_worker = unknown_pending["worker_id"].as_str().unwrap();
+    assert_eq!(unknown["yoi_startup"]["operation"]["acceptance"], "unknown");
+    assert!(unknown["yoi_startup"]["operation"]["finalize"].is_null());
+    verify_failure(
+        &saved_failure("unobserved-dispatch").await.unwrap(),
+        &unknown,
+        unknown_worker,
+    );
+    assert_eq!(
+        unknown_pending,
+        json!({
+            "worker_id":unknown_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+        })
+    );
+    assert_eq!(worker_keys().await, 2);
+    assert_eq!(runtime.list_workers().unwrap().len(), 3);
+    // No replay of this unknown operation or of the observation-sink failure.
+    server.shutdown().unwrap();
     tokio::task::spawn_blocking(move || runtime.stop_runtime())
         .await
         .unwrap()

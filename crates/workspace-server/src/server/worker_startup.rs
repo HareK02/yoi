@@ -197,6 +197,68 @@ pub(super) fn compensated(
     failure.with_operation(operation)
 }
 
+use protocol::startup_failure::StartupPersistenceOutcome::{
+    Conflict, NotSaved, OutcomeUnknown, Persisted,
+};
+
+struct PreparedFailure {
+    observed: WorkerCreateFailure,
+    saved: WorkerCreateFailure,
+    encoded: String,
+}
+
+impl PreparedFailure {
+    fn new(observed: WorkerCreateFailure) -> std::result::Result<Self, Box<WorkerCreateFailure>> {
+        let saved = observed
+            .clone()
+            .with_backend_result_persistence(Some(Persisted));
+        match saved.encode_storage() {
+            Ok(encoded) => Ok(Self {
+                observed,
+                saved,
+                encoded,
+            }),
+            Err(_) => Err(Box::new(
+                observed.with_backend_result_persistence(Some(NotSaved)),
+            )),
+        }
+    }
+
+    fn finish(self, result: Result<bool>) -> WorkerCreateFailure {
+        match result {
+            Ok(true) => self.saved,
+            Ok(false) => self
+                .observed
+                .with_backend_result_persistence(Some(Conflict)),
+            Err(_) => self
+                .observed
+                .with_backend_result_persistence(Some(OutcomeUnknown)),
+        }
+    }
+}
+
+fn prepare_observation(
+    failure: WorkerCreateFailure,
+    worker: &RuntimeWorkerRef,
+) -> WorkerCreateFailure {
+    correlate(failure, worker).with_backend_result_persistence(None)
+}
+
+/// Use the same outcome contract as SQLite, but let the PG adapter persist on
+/// the reserved binding and preimage observed before Runtime dispatch.
+pub(super) async fn persist_async(
+    worker: &RuntimeWorkerRef,
+    failure: WorkerCreateFailure,
+    save: impl AsyncFnOnce(&str) -> Result<bool>,
+) -> WorkerCreateFailure {
+    let prepared = match PreparedFailure::new(prepare_observation(failure, worker)) {
+        Ok(prepared) => prepared,
+        Err(not_saved) => return *not_saved,
+    };
+    let result = save(&prepared.encoded).await;
+    prepared.finish(result)
+}
+
 /// Save only observations on the existing reservation, never its lifecycle state.
 /// An unavailable diagnostic sink cannot replace the original primary or authorize replay.
 /// The prospective persisted marker commits in the same transaction as these facts.
@@ -206,11 +268,8 @@ pub(super) fn persist(
     worker: &RuntimeWorkerRef,
     failure: WorkerCreateFailure,
 ) -> WorkerCreateFailure {
-    use protocol::startup_failure::StartupPersistenceOutcome::{
-        Conflict, NotSaved, OutcomeUnknown, Persisted,
-    };
     use rusqlite::OptionalExtension;
-    let failure = correlate(failure, worker).with_backend_result_persistence(None);
+    let failure = prepare_observation(failure, worker);
     let Some(worker_id) = WorkerId::parse(&worker.worker_id) else {
         return failure.with_backend_result_persistence(Some(NotSaved));
     };
@@ -226,24 +285,19 @@ pub(super) fn persist(
         Ok(None) => return failure.with_backend_result_persistence(Some(NotSaved)),
         Err(_) => return failure.with_backend_result_persistence(Some(OutcomeUnknown)),
     };
-    let saved = failure
-        .clone()
-        .with_backend_result_persistence(Some(Persisted));
-    let Ok(encoded) = saved.encode_storage() else {
-        return failure.with_backend_result_persistence(Some(NotSaved));
+    let prepared = match PreparedFailure::new(failure) {
+        Ok(prepared) => prepared,
+        Err(not_saved) => return *not_saved,
     };
-    match api.config_store.save_worker_create_failure(
+    let result = api.config_store.save_worker_create_failure(
         api.workspace_id(),
         &worker.runtime_id,
         worker_id,
         &fingerprint,
         previous.as_deref(),
-        &encoded,
-    ) {
-        Ok(true) => saved,
-        Ok(false) => failure.with_backend_result_persistence(Some(Conflict)),
-        Err(_) => failure.with_backend_result_persistence(Some(OutcomeUnknown)),
-    }
+        &prepared.encoded,
+    );
+    prepared.finish(result)
 }
 
 pub(super) fn correlation(runtime_id: &str, worker_id: &str) -> String {
