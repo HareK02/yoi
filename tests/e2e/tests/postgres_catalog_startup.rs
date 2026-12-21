@@ -31,7 +31,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 8;
+const CURRENT_CATALOG_VERSION: i32 = 9;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
@@ -722,8 +722,13 @@ async fn product_refuses_retired_v5_without_modification() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v6_launch_records_without_backfill() {
+async fn product_refuses_retired_v6_without_modification() {
     product_preserves_prior_catalog(6).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_v8_worker_removal_admission_without_backfill() {
+    product_preserves_prior_catalog(8).await;
 }
 
 async fn product_preserves_prior_catalog(version: i32) {
@@ -811,10 +816,35 @@ async fn product_preserves_prior_catalog(version: i32) {
             VALUES ('old-w','retained-op','v2-account','old-input','retained-runtime','retained-worker',
                     'retained-generation','retained-grant','{}',' { \"legacy\": true } ');").await.unwrap();
     }
-    if version == 7 {
+    if version >= 7 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v7.sql"))
             .await.unwrap();
     }
+    if version == 8 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v8.sql"))
+            .await.unwrap();
+        db.batch_execute("INSERT INTO worker_removal_operations
+           (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
+            policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
+            archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,
+            blockers_json,state,reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint)
+           SELECT 'retained-removal','retained-plan','retained-input','old-w','retained-runtime','retained-worker','1',
+            policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
+            archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,'retained-archive',
+            ' [ ] ','executing','retain admission','1','2','retained-generation',repeat('a',64)
+           FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';")
+            .await.unwrap();
+    }
+    let snapshot_removal = async || {
+        db.query_one("SELECT (to_jsonb(o) - ARRAY['legacy_launch','native_launch_worker_id','legacy_launch_worker_id'])::text
+                       FROM worker_removal_operations o WHERE operation_id='retained-removal'", &[])
+            .await.unwrap().get::<_, String>(0)
+    };
+    let retained_removal = if version == 8 {
+        Some(snapshot_removal().await)
+    } else {
+        None
+    };
     let snapshot_launch = async || {
         db.query_one("SELECT to_jsonb(b)::text FROM core_worker_launch_bindings b WHERE operation_id='retained-op'", &[])
             .await.unwrap().get::<_, String>(0)
@@ -882,7 +912,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         version >= 6
     );
     assert_eq!(snapshot_admin().await, before);
-    if version == 5 {
+    if version <= 6 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -901,6 +931,9 @@ async fn product_preserves_prior_catalog(version: i32) {
             .unwrap();
         assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
         assert_eq!(row.get::<_, &str>(2), "old v3 body");
+        if let Some(expected) = retained_launch {
+            assert_eq!(snapshot_launch().await, expected);
+        }
         drop(db);
         driver.abort();
         pg.stop();
@@ -912,6 +945,20 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
+    if let Some(expected) = retained_removal {
+        assert_eq!(snapshot_removal().await, expected);
+        let row = db
+            .query_one(
+                "SELECT legacy_launch,native_launch_worker_id,legacy_launch_worker_id
+              FROM worker_removal_operations WHERE operation_id='retained-removal'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, &str>(1), "retained-worker");
+        assert_eq!(row.get::<_, Option<&str>>(2), None);
+    }
     if let Some(expected) = retained_launch {
         assert_eq!(snapshot_launch().await, expected);
         assert_eq!(db.query_one("SELECT is_nullable FROM information_schema.columns
@@ -2109,3 +2156,6 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
 
 #[path = "postgres_catalog_startup/worker_retention.rs"]
 mod worker_retention;
+
+#[path = "postgres_catalog_startup/legacy_retirement_import.rs"]
+mod legacy_retirement_import;

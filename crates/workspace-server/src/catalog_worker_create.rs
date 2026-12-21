@@ -659,7 +659,8 @@ impl AccountCleanup<'_> {
             )
         };
         let mut workers = Vec::with_capacity(records.len());
-        for (record, removal_operation_id) in records {
+        for entry in records {
+            let record = entry.record;
             let current = observed.as_ref().and_then(|view| {
                 view.items.iter().find(|worker| {
                     worker.worker == record.worker
@@ -670,10 +671,15 @@ impl AccountCleanup<'_> {
             let mut candidate = cleanup_worker_candidate(
                 &record,
                 current.is_some_and(|worker| worker.state == "running"),
-                removal_operation_id,
+                entry.removal_operation,
                 Default::default(),
             );
-            if candidate.removal_operation_id.is_none()
+            if entry.legacy_removal_fence {
+                candidate.blocking_reason = Some(
+                    "Historical Worker removal may have had effects; a new removal is not allowed"
+                        .into(),
+                );
+            } else if candidate.removal_operation_id.is_none()
                 && current.is_none()
                 && candidate.blocking_reason.is_none()
             {

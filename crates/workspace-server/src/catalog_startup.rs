@@ -177,6 +177,7 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
+                let runtime_detached = creation.is_none();
                 let create_router =
                     catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation)
                         .router(workspace_routes.clone());
@@ -185,7 +186,7 @@ impl CatalogLaunch {
                         .merge(create_router)
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
-                        .merge(workspace_routes.postgres_runtime_trust_routes())
+                        .merge(workspace_routes.postgres_runtime_trust_routes(runtime_detached))
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(
                             super::catalog_hosting_routes::postgres_worker_ticket_router(
