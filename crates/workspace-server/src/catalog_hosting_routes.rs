@@ -8,6 +8,12 @@ use server_api::server_api_operations::{Health, HostingAccess};
 #[path = "catalog_membership_routes.rs"]
 mod membership;
 
+#[cfg(unix)]
+#[path = "catalog_runtime_config_route.rs"]
+mod runtime_config;
+#[cfg(unix)]
+pub(super) use runtime_config::postgres_runtime_config_router;
+
 #[derive(Clone)]
 pub(super) enum CatalogStore {
     Current(Arc<dyn ControlPlaneStore>),

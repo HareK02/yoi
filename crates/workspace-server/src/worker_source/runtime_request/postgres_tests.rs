@@ -128,7 +128,7 @@ async fn compare_catalogs(fixture: &PgFixture) {
     let verify = async |proof: &str| {
         verify_and_consume_proof(
             &store,
-            &config,
+            config.backend_base_url.as_deref(),
             proof,
             WORKSPACE,
             BACKEND_RESOURCE_FETCH_PERMISSION,

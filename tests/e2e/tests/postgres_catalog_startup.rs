@@ -7,6 +7,9 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[path = "postgres_catalog_startup/runtime_authorization.rs"]
+mod runtime_authorization;
+
 use std::{
     fs,
     path::{Path, PathBuf},

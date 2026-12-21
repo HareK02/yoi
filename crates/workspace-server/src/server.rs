@@ -4311,6 +4311,26 @@ fn signed_request_target(uri: &Uri) -> &str {
         .unwrap_or_else(|| uri.path())
 }
 
+// Preserve the original request target and the exact payload for the shared
+// proof verifier. Restore the body for the ordinary handler.
+async fn runtime_request_body_digest(
+    request: &mut Request,
+) -> std::result::Result<String, Response> {
+    let body = std::mem::take(request.body_mut());
+    let body = axum::body::to_bytes(body, 16 * 1024 * 1024)
+        .await
+        .map_err(|_| {
+            repository_api_rejection(
+                request.uri().path(),
+                StatusCode::BAD_REQUEST,
+                "invalid request body",
+            )
+        })?;
+    let digest = worker_runtime::auth::request_body_digest(&body);
+    *request.body_mut() = axum::body::Body::from(body);
+    Ok(digest)
+}
+
 fn repository_api_rejection(path: &str, status: StatusCode, message: &str) -> Response {
     if path.starts_with("/api/w/") && path.contains("/drive/") {
         return (status, Json(drive::failure(status.as_u16()))).into_response();
@@ -4586,18 +4606,7 @@ async fn authorize_scoped_workspace_request(
     if let Some(proof) = proof {
         let method = request.method().as_str().to_owned();
         let path = signed_request_target(request.uri()).to_owned();
-        let body = std::mem::take(request.body_mut());
-        let body = axum::body::to_bytes(body, 16 * 1024 * 1024)
-            .await
-            .map_err(|_| {
-                repository_api_rejection(
-                    &request_path,
-                    StatusCode::BAD_REQUEST,
-                    "invalid request body",
-                )
-            })?;
-        let digest = worker_runtime::auth::request_body_digest(&body);
-        *request.body_mut() = axum::body::Body::from(body);
+        let digest = runtime_request_body_digest(request).await?;
         let permission = if path
             .split('?')
             .next()
@@ -5208,7 +5217,9 @@ pub async fn build_workspace_server_router(
     template: ServerConfig,
     store: Arc<dyn ControlPlaneStore>,
 ) -> Result<Router> {
-    let (router, _) = CatalogLaunch::workspace(template, store).prepare().await?;
+    let (router, _) = CatalogLaunch::workspace(template, store)
+        .prepare(None)
+        .await?;
     Ok(router)
 }
 
@@ -5812,18 +5823,7 @@ impl WorkspaceApi {
         let runtime = Arc::new(runtime);
         let companion = Arc::new(CompanionConsole::disabled());
         let observation_proxy = BackendObservationProxy::new(config.runtime_event_sources.clone());
-        let config_schema_registry = crate::config_source::WorkspaceConfigSchemaRegistry::default()
-            .with_provider(Arc::new(
-                crate::profile_settings::ProfileConfigSchemaProvider,
-            ))
-            .with_provider(Arc::new(crate::prompt_settings::PromptConfigSchemaProvider))
-            .with_provider(Arc::new(
-                crate::policy_config::PermissionConfigSchemaProvider,
-            ))
-            .with_provider(Arc::new(RuntimeConfigSchemaProvider))
-            .with_provider(Arc::new(RepositoryAccessConfigSchemaProvider))
-            .with_provider(Arc::new(skills::SkillConfigSchemaProvider))
-            .with_provider(Arc::new(crate::plugin_settings::PluginConfigSchemaProvider));
+        let config_schema_registry = builtin_workspace_config_schema_registry();
         let materialization_store = config_store.clone();
         let workspace_id = config.workspace_id.clone();
         let schema = config_schema_registry.compose()?;
@@ -26435,11 +26435,46 @@ fn workspace_runtime_config_result(
     let config_state = api
         .current_workspace_config()
         .map_err(|error| ApiError::from(error).into_repository_api_error())?;
-    let profile_projection = crate::profile_settings::project_profiles_from_workspace_config(
+    project_workspace_runtime_config(
         workspace_id,
+        &api.config.workspace_created_at,
         &config_state,
+        &api.prompt_projection_cache,
+        query,
+        if_none_match,
     )
-    .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+}
+
+pub(crate) fn builtin_workspace_config_schema_registry()
+-> crate::config_source::WorkspaceConfigSchemaRegistry {
+    crate::config_source::WorkspaceConfigSchemaRegistry::default()
+        .with_provider(Arc::new(
+            crate::profile_settings::ProfileConfigSchemaProvider,
+        ))
+        .with_provider(Arc::new(crate::prompt_settings::PromptConfigSchemaProvider))
+        .with_provider(Arc::new(
+            crate::policy_config::PermissionConfigSchemaProvider,
+        ))
+        .with_provider(Arc::new(RuntimeConfigSchemaProvider))
+        .with_provider(Arc::new(RepositoryAccessConfigSchemaProvider))
+        .with_provider(Arc::new(skills::SkillConfigSchemaProvider))
+        .with_provider(Arc::new(crate::plugin_settings::PluginConfigSchemaProvider))
+}
+
+fn project_workspace_runtime_config(
+    workspace_id: &str,
+    workspace_created_at: &str,
+    config_state: &crate::config_source::WorkspaceConfigState,
+    cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
+    query: server_api::WorkspaceRuntimeConfigQuery,
+    if_none_match: Option<String>,
+) -> std::result::Result<
+    server_api::server_api_responses::WorkspaceRuntimeConfig,
+    server_api::RepositoryApiError,
+> {
+    let profile_projection =
+        crate::profile_settings::project_profiles_from_workspace_config(workspace_id, config_state)
+            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
     if crate::profile_settings::selector_for_workspace_candidate(
         &profile_projection,
         &query.profile,
@@ -26453,16 +26488,15 @@ fn workspace_runtime_config_result(
             Vec::new(),
         ));
     }
-    let prompt_catalog = api
-        .prompt_projection_cache
-        .resolve(workspace_id, &config_state)
+    let prompt_catalog = cache
+        .resolve(workspace_id, config_state)
         .map_err(|error| ApiError::from(error).into_repository_api_error())?;
     let bundle =
         crate::profile_settings::build_virtual_profile_config_bundle_with_prompt_projection(
             &profile_projection,
-            &config_state,
+            config_state,
             workspace_id,
-            &api.config.workspace_created_at,
+            workspace_created_at,
             &query.profile,
             prompt_catalog.as_ref(),
         )

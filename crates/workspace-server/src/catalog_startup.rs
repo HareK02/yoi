@@ -102,7 +102,10 @@ impl CatalogLaunch {
         })
     }
 
-    pub(super) async fn prepare(self) -> Result<(Router, Option<WorkspaceServerApi>)> {
+    pub(super) async fn prepare(
+        self,
+        _listen: Option<std::net::SocketAddr>,
+    ) -> Result<(Router, Option<WorkspaceServerApi>)> {
         let store = match &self.0 {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
@@ -157,14 +160,24 @@ impl CatalogLaunch {
                     ));
                 }
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
-                    store: postgres,
+                    store: postgres.clone(),
                     signing_materials,
                 };
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
-                        .merge(workspace_routes.postgres_ticket_routes()),
+                        .merge(workspace_routes.postgres_ticket_routes())
+                        .merge(
+                            super::catalog_hosting_routes::postgres_runtime_config_router(
+                                postgres,
+                                _listen.ok_or_else(|| {
+                                    Error::Config(
+                                        "PostgreSQL catalog requires a listening address".into(),
+                                    )
+                                })?,
+                            ),
+                        ),
                     None,
                 ))
             }
@@ -182,7 +195,7 @@ impl CatalogLaunch {
                 "isolated PostgreSQL catalog requires a loopback listener".into(),
             ));
         }
-        let (router, api) = self.prepare().await?;
+        let (router, api) = self.prepare(Some(address)).await?;
         eprintln!("yoi-server: catalog listening on http://{address}");
         let result = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown)
