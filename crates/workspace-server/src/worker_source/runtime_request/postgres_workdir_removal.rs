@@ -41,8 +41,8 @@ use crate::{
     workdir_removal::{
         WorkdirRemovalAttemptOwner, WorkdirRemovalDisposition, WorkdirRemovalGuard,
         WorkdirRemovalIntent, WorkdirRemovalOperation, WorkdirRemovalOperationState,
-        require_matching_materialization, require_operation_materialization,
-        validate_failure_category, validate_intent,
+        WorkdirRemovalReservation, require_matching_materialization,
+        require_operation_materialization, validate_failure_category, validate_intent,
     },
 };
 
@@ -149,7 +149,7 @@ impl PostgresCatalog {
         account: &str,
         binding: &crate::store::WorkspaceRuntimeBinding,
         intent: &WorkdirRemovalIntent,
-    ) -> Result<WorkdirRemovalOperation> {
+    ) -> Result<WorkdirRemovalReservation> {
         validate_intent(intent)?;
         self.pool()
             .transact(async |tx| {
@@ -165,7 +165,7 @@ impl PostgresCatalog {
                 }
                 require_selected_runtime_on(tx, binding).await?;
                 if let Some(existing) = load_operation(tx, workspace, operation_id).await? {
-                    return check_replay(intent, existing);
+                    return check_replay(intent, existing).map(WorkdirRemovalReservation::Observed);
                 }
                 require_managed_workdir_admission_for_removal(tx, workspace, workdir).await?;
                 if let Some(pending) = pending_workdir_removal_operation_on(tx, workspace, workdir).await? {
@@ -195,14 +195,14 @@ impl PostgresCatalog {
                       &intent.source_actor, &intent.reason, &now],
                 ).await.map_err(unavailable)?;
                 if let Some(row) = row {
-                    return read_operation(&row);
+                    return read_operation(&row).map(WorkdirRemovalReservation::Inserted);
                 }
                 // A conflicting reuse can race under a *different* Workdir lock.
                 // Read the winning immutable intent in a new READ COMMITTED statement.
                 let existing = load_operation(tx, workspace, operation_id)
                     .await?
                     .ok_or_else(|| Error::Store("reserved Workdir removal operation is missing".into()))?;
-                check_replay(intent, existing)
+                check_replay(intent, existing).map(WorkdirRemovalReservation::Observed)
             })
             .await
     }

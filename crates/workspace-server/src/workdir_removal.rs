@@ -90,6 +90,21 @@ pub struct WorkdirRemovalOperation {
     pub completed_at: Option<String>,
 }
 
+/// A committed insert is distinct from observing a matching request. Only
+/// the inserter may resolve a definite refusal against its unclaimed preimage.
+pub(crate) enum WorkdirRemovalReservation {
+    Inserted(WorkdirRemovalOperation),
+    Observed(WorkdirRemovalOperation),
+}
+
+impl WorkdirRemovalReservation {
+    pub(crate) fn into_operation(self) -> WorkdirRemovalOperation {
+        match self {
+            Self::Inserted(operation) | Self::Observed(operation) => operation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkdirRemovalGuard {
     pub category: &'static str,

@@ -1594,6 +1594,15 @@ async fn product_postgres_workdir_inventory_reconciles_unobserved_registration()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_postgres_workdir_predispatch_refusal_is_terminal_without_cleanup() {
+    assert_workdir_refusal_is_terminal(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_workdir_claim_refusal_releases_unstarted_reservation() {
+    assert_workdir_refusal_is_terminal(false).await;
+}
+
+async fn assert_workdir_refusal_is_terminal(after_claim: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (mut fixture, _model, workdirs, base) = workdir_tool_fixture().await;
@@ -1633,18 +1642,26 @@ async fn product_postgres_workdir_predispatch_refusal_is_terminal_without_cleanu
     let id = create_tool_workdir(&fixture, &base).await;
     let url = format!("{base}/working-directories/{id}");
 
-    // Synthesize a current authorization refusal after the begin transaction.
-    // This is a single local fixture transition, not a timing-dependent race.
-    fixture.db.batch_execute(
+    // Synthesize membership loss at either committed boundary, not by a
+    // timing-dependent race. Both refusal paths must leave the checkout alone.
+    let (event, condition) = if after_claim {
+        (
+            "UPDATE OF attempt_id",
+            "WHEN (OLD.attempt_id IS NULL AND NEW.attempt_id IS NOT NULL)",
+        )
+    } else {
+        ("INSERT", "")
+    };
+    fixture.db.batch_execute(&format!(
         "CREATE FUNCTION yoi_catalog.fixture_deny_removal_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN DELETE FROM yoi_catalog.workspace_members WHERE workspace_id=NEW.workspace_id
             AND membership_key='refusal-fixture'; RETURN NEW; END $$;
-         CREATE TRIGGER fixture_deny_removal_attempt AFTER UPDATE OF attempt_id
+         CREATE TRIGGER fixture_deny_removal_attempt AFTER {event}
          ON yoi_catalog.workdir_removal_operations FOR EACH ROW
-         WHEN (OLD.attempt_id IS NULL AND NEW.attempt_id IS NOT NULL)
+         {condition}
          EXECUTE FUNCTION yoi_catalog.fixture_deny_removal_attempt();",
-    ).await.unwrap();
-    response_json(
+    )).await.unwrap();
+    let refusal = response_json(
         fixture
             .http
             .delete(&url)
@@ -1657,31 +1674,49 @@ async fn product_postgres_workdir_predispatch_refusal_is_terminal_without_cleanu
         "preserve original refusal",
     )
     .await;
+    assert!(
+        refusal
+            .to_string()
+            .contains("Workspace membership required"),
+        "{refusal}"
+    );
     let saved = async || {
-        let row = fixture.db.query_one(
-            "SELECT state,failure_category,retryable,attempt_id IS NOT NULL,attempt_owner_pid IS NULL
-             FROM yoi_catalog.workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2 AND state='failed'",
-            &[&fixture.workspace, &id],
-        ).await.unwrap();
+        let row = fixture
+            .db
+            .query_one(
+                "SELECT state,failure_category,retryable,attempt_id IS NOT NULL,
+                    attempt_owner_pid IS NULL AND attempt_owner_start_marker IS NULL
+             FROM yoi_catalog.workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2",
+                &[&fixture.workspace, &id],
+            )
+            .await
+            .unwrap();
         assert_eq!(
-            (row.get::<_, &str>(0), row.get::<_, &str>(1)),
-            ("failed", "authority_changed")
+            (row.get::<_, &str>(0), row.get::<_, Option<&str>>(1)),
+            ("failed", Some("authority_changed"))
         );
         assert!(!row.get::<_, bool>(2));
-        assert!(row.get::<_, bool>(3) && row.get::<_, bool>(4));
+        assert_eq!(row.get::<_, bool>(3), after_claim);
+        assert!(row.get::<_, bool>(4));
     };
     saved().await;
     assert_eq!(cleanup_calls.load(Ordering::SeqCst), 0);
     assert!(workdirs.join(&id).join("checkout").join(MARKER).is_file());
-    server.shutdown().unwrap();
-    let restarted = fixture.serve();
-    assert_eq!(ready(&restarted, &fixture.http).await, fixture.backend);
-    saved().await;
-    assert_eq!(
-        cleanup_calls.load(Ordering::SeqCst),
-        0,
-        "a terminal refusal is not a recovery candidate"
-    );
+    let server = if after_claim {
+        server.shutdown().unwrap();
+        let restarted = fixture.serve();
+        assert_eq!(ready(&restarted, &fixture.http).await, fixture.backend);
+        saved().await;
+        assert_eq!(
+            cleanup_calls.load(Ordering::SeqCst),
+            0,
+            "a terminal refusal is not a recovery candidate"
+        );
+        restarted
+    } else {
+        // The next authorized operation must be admitted without a restart.
+        server
+    };
 
     let later = response_json(
         fixture
@@ -1699,6 +1734,6 @@ async fn product_postgres_workdir_predispatch_refusal_is_terminal_without_cleanu
     assert_eq!(later["disposition"], "removed", "{later}");
     assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
     assert!(!workdirs.join(&id).exists());
-    restarted.shutdown().unwrap();
+    server.shutdown().unwrap();
     fixture.finish().await;
 }

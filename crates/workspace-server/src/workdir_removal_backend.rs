@@ -41,9 +41,11 @@ impl WorkdirRemovalStorage<'_> {
     pub(super) fn reserve_workdir_removal_operation(
         &self,
         intent: &WorkdirRemovalIntent,
-    ) -> Result<WorkdirRemovalOperation> {
+    ) -> Result<WorkdirRemovalReservation> {
         match self {
-            Self::Sqlite(store) => store.reserve_workdir_removal_operation(intent),
+            Self::Sqlite(store) => store
+                .reserve_workdir_removal_operation(intent)
+                .map(WorkdirRemovalReservation::Observed),
             #[cfg(unix)]
             Self::Postgres {
                 store,
@@ -230,7 +232,7 @@ impl workdir_creation_backend::PgWorkdirs {
             }
             let reason = validate_workdir_removal_reason(&request.reason)?;
             let owner = current_workdir_removal_attempt_owner()?;
-            let operation = reserve_requested_workdir_removal_on(
+            let reservation = reserve_requested_workdir_removal_on(
                 &store,
                 workspace,
                 &id,
@@ -239,9 +241,22 @@ impl workdir_creation_backend::PgWorkdirs {
                 &request.operation_id,
             )?;
             let provider = RuntimeRegistry::new(vec![Arc::new(self.runtime)]);
-            run_workdir_removal_on(&store, owner, operation, false, &provider, |operation| {
-                store.commit_workdir_removal_removed(operation)
-            })
+            let (operation, execution) = match reservation {
+                WorkdirRemovalReservation::Inserted(operation) => {
+                    (operation, WorkdirRemovalExecution::NewReservation)
+                }
+                WorkdirRemovalReservation::Observed(operation) => {
+                    (operation, WorkdirRemovalExecution::Request)
+                }
+            };
+            run_workdir_removal_on(
+                &store,
+                owner,
+                operation,
+                execution,
+                &provider,
+                |operation| store.commit_workdir_removal_removed(operation),
+            )
             .map(|operation| workdir_removal_response(&operation))
             .map_err(ApiError::from)
         })
@@ -273,9 +288,14 @@ pub(super) async fn recover_postgres_workdir_removals(
             executor: &executor,
         };
         recover_workdir_removals_on(&locks, &binding.workspace_id, operations, |operation| {
-            run_workdir_removal_on(&storage, owner, operation, true, &provider, |operation| {
-                storage.commit_workdir_removal_removed(operation)
-            })
+            run_workdir_removal_on(
+                &storage,
+                owner,
+                operation,
+                WorkdirRemovalExecution::Recovery,
+                &provider,
+                |operation| storage.commit_workdir_removal_removed(operation),
+            )
         });
         Ok(())
     })

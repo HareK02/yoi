@@ -302,7 +302,7 @@ use crate::store::{
 use crate::ticket_item_checker::{self, TicketItemCheckBodyReplacement, TicketItemCheckEdit};
 use crate::workdir_removal::{
     WorkdirRemovalAttemptOwner, WorkdirRemovalDisposition, WorkdirRemovalOperation,
-    WorkdirRemovalOperationState, workdir_removal_intent,
+    WorkdirRemovalOperationState, WorkdirRemovalReservation, workdir_removal_intent,
 };
 use crate::workspace_catalog::{WorkspaceCatalogService, WorkspaceCreateRequest};
 use crate::workspace_deletion::WorkspaceDeletionStore;
@@ -30854,17 +30854,28 @@ fn run_workdir_removal(
         &WorkdirRemovalStorage::Sqlite(&api.config_store),
         api.workdir_remove_attempt_owner,
         operation,
-        recovery,
+        if recovery {
+            WorkdirRemovalExecution::Recovery
+        } else {
+            WorkdirRemovalExecution::Request
+        },
         provider,
         confirm_absence,
     )
+}
+
+enum WorkdirRemovalExecution {
+    Request,
+    #[cfg(unix)]
+    NewReservation,
+    Recovery,
 }
 
 fn run_workdir_removal_on(
     store: &WorkdirRemovalStorage<'_>,
     owner: WorkdirRemovalAttemptOwner,
     operation: WorkdirRemovalOperation,
-    recovery: bool,
+    execution: WorkdirRemovalExecution,
     provider: &dyn WorkdirRemovalRuntimeProvider,
     confirm_absence: impl FnOnce(&WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
 ) -> Result<WorkdirRemovalOperation> {
@@ -30872,7 +30883,7 @@ fn run_workdir_removal_on(
         return Ok(operation);
     }
     let unstarted = operation.attempt_id.is_none();
-    let reconcile_only = recovery || !unstarted;
+    let reconcile_only = matches!(execution, WorkdirRemovalExecution::Recovery) || !unstarted;
     let operation = if reconcile_only {
         if !workdir_removal_attempt_is_orphaned(&operation)? {
             return Err(Error::WorkdirAttachmentConflict(format!(
@@ -30889,12 +30900,23 @@ fn run_workdir_removal_on(
             operation.attempt_id.as_deref(),
         )?
     } else {
-        store.begin_workdir_removal_attempt(
+        match store.begin_workdir_removal_attempt(
             &operation.workspace_id,
             &operation.operation_id,
             &operation.request_fingerprint,
             owner,
-        )?
+        ) {
+            // The claim was definitely refused. Only the reservation inserted
+            // by this request may be finished with the original, unclaimed CAS.
+            #[cfg(unix)]
+            Err(error @ Error::WorkspacePermissionDenied(_))
+                if matches!(execution, WorkdirRemovalExecution::NewReservation)
+                    && operation.attempt_owner.is_none() =>
+            {
+                return Err(finish_refused_workdir_removal(store, &operation, error));
+            }
+            result => result?,
+        }
     };
     if operation.state != WorkdirRemovalOperationState::Pending {
         return Ok(operation);
@@ -31096,6 +31118,7 @@ fn reserve_requested_workdir_removal(
         reason,
         request_id,
     )
+    .map(WorkdirRemovalReservation::into_operation)
 }
 
 fn reserve_requested_workdir_removal_on(
@@ -31105,7 +31128,7 @@ fn reserve_requested_workdir_removal_on(
     source_actor: &str,
     reason: &str,
     request_id: &str,
-) -> Result<WorkdirRemovalOperation> {
+) -> Result<WorkdirRemovalReservation> {
     let operation_id =
         crate::workdir_removal::workdir_removal_request_id(workspace, source_actor, request_id)?;
     if let Some(existing) = store.get_workdir_removal_operation(workspace, &operation_id)? {
@@ -31117,11 +31140,12 @@ fn reserve_requested_workdir_removal_on(
                 "Workdir removal request ID was reused with different input".into(),
             ));
         }
-        return Ok(existing);
+        return Ok(WorkdirRemovalReservation::Observed(existing));
     }
     let Some(workdir) = store.get_workdir_registry(workspace, working_directory_id)? else {
         return store
             .completed_workdir_removal(workspace, working_directory_id)?
+            .map(WorkdirRemovalReservation::Observed)
             .ok_or_else(|| {
                 Error::InvalidInput(format!("Unknown Workdir \x60{working_directory_id}\x60"))
             });
