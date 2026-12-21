@@ -883,3 +883,6 @@ async fn supported_synthetic_slice_import_starts_restarts_and_continues_numberin
         .await
         .expect("supported slice rehearsal deadline exceeded");
 }
+
+#[path = "ticket_metadata_import.rs"]
+mod ticket_metadata_import;

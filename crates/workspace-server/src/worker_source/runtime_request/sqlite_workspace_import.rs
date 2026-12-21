@@ -188,6 +188,10 @@ const TABLES: &[Table] = &[
     table!(worker_diagnostics_archives, Source::Empty; operation_id Text),
     table!(worker_tombstones, Source::Empty; operation_id Text),
     table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
+    table!(workspace_tags: workspace_id Text, tag_id Text, name Text, normalized_name Text, last_operation_key Text, deleted Bool),
+    table!(typed_ticket_tags: workspace_id Text, ticket_id Text, tag_id Text),
+    table!(typed_ticket_parent_links: workspace_id Text, ticket_id Text, parent_ticket_id Text, last_operation_key Text),
+    table!(typed_ticket_relations: workspace_id Text, ticket_id Text, kind Text, target Text, note Text, author Text, at Text),
     table!(typed_ticket_targets: workspace_id Text, ticket_id Text, ordinal Int, repository_key Text, ref_selector Text, access Text),
     table!(typed_ticket_labels: workspace_id Text, ticket_id Text, ordinal Int, label Text),
     table!(typed_ticket_risk_flags: workspace_id Text, ticket_id Text, ordinal Int, risk_flag Text),
@@ -196,6 +200,14 @@ const TABLES: &[Table] = &[
     table!(typed_ticket_case_metadata: workspace_id Text, ticket_id Text, closure_operation_key Text),
     table!(typed_ticket_case_history: workspace_id Text, ticket_id Text, ordinal Int, operation_key Text, request_fingerprint Text, judgment_json Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
+];
+
+// These receipts are independent of the live links and may describe removed
+// membership or a superseded parent. Preserve the original replay input and
+// result text; never regenerate a receipt from the current projection.
+const TICKET_OPERATION_TABLES: &[Table] = &[
+    table!(workspace_tag_operations: workspace_id Text, operation_key Text, kind Text, target_id Text, input_json Text, source_context_json Text, before_json Text, result_json Text, at Text),
+    table!(typed_ticket_parent_operations: workspace_id Text, operation_key Text, ticket_id Text, input_json Text, before_json Text, result_json Text, source_context_json Text, at Text),
 ];
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -631,6 +643,7 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
 
 struct Snapshot {
     tables: Vec<Rows>,
+    ticket_operations: Vec<Rows>,
     outbox_next: i64,
 }
 
@@ -639,6 +652,7 @@ impl Snapshot {
         let conn = open_archive(path)?;
         let mapped = TABLES
             .iter()
+            .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) => Some(name),
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
@@ -723,6 +737,10 @@ impl Snapshot {
             .optional()?;
         Ok(Self {
             tables,
+            ticket_operations: TICKET_OPERATION_TABLES
+                .iter()
+                .map(|t| t.read(&conn))
+                .collect::<Result<_>>()?,
             outbox_next: watermark.unwrap_or(0) + 1,
         })
     }
@@ -738,8 +756,15 @@ impl Snapshot {
             .0
             .transact(async |tx| {
                 initialize_import(tx, &id).await?;
+                let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
                     table.insert(tx, rows).await?;
+                }
+                if has_ticket_operations {
+                    for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations)
+                    {
+                        table.insert(tx, rows).await?;
+                    }
                 }
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
@@ -760,6 +785,11 @@ impl Snapshot {
         for (table, rows) in TABLES.iter().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }
+        if self.check_ticket_operation_destination(tx).await? {
+            for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations) {
+                table.reconcile(tx, rows).await?;
+            }
+        }
         let sequence = tx
             .query_one(
                 &format!("SELECT last_value,is_called FROM {OUTBOX_SEQUENCE}"),
@@ -775,6 +805,30 @@ impl Snapshot {
             ));
         }
         Ok(())
+    }
+
+    // Catalog v11 as adopted for Drive has neither receipt table. Require
+    // the pair before importing any part of an archive with Ticket receipts.
+    // Never infer support from a version assigned to another migration.
+    async fn check_ticket_operation_destination(&self, tx: &Transaction<'_>) -> Result<bool> {
+        let row = tx
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
+                        to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?;
+        match (
+            row.try_get(0).map_err(unavailable)?,
+            row.try_get(1).map_err(unavailable)?,
+        ) {
+            (true, true) => Ok(true),
+            (false, false) if self.ticket_operations.iter().all(Vec::is_empty) => Ok(false),
+            _ => Err(reject(
+                "PostgreSQL Ticket operation receipt tables are not both installed",
+            )),
+        }
     }
 }
 
