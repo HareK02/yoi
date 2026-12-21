@@ -399,6 +399,244 @@ async fn product_postgres_workdir_materializes_and_rechecks_authority_across_res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_postgres_worker_list_omits_unconfirmed_startup_workdir_reservation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut fixture = WorkerProduct::start(false).await;
+    let root = fixture.product.fixture.root().to_owned();
+    seed_repository(&fixture, &root.join("private-repository")).await;
+    configure_git_runtime(&mut fixture, &root.join("workdir-runtime")).await;
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let probe = create_calls.clone();
+    fixture.stop_listener().await;
+    fixture
+        .restart_listener_with(move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let probe = probe.clone();
+                    async move {
+                        if request.method() == axum::http::Method::POST
+                            && request.uri().path() == "/v1/workers"
+                            && probe.fetch_add(1, Ordering::SeqCst) > 0
+                        {
+                            return axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+        })
+        .await;
+    let server = fixture.serve();
+    let http = &fixture.http;
+    assert_eq!(ready(&server, http).await, fixture.backend);
+    let base = format!("{}/api/w/{}", fixture.backend, fixture.workspace);
+    let url = format!("{base}/workers");
+    let owner = fixture_owner(&fixture);
+    let workdir = create_tool_workdir(&fixture, &base).await;
+    let created = response_json(
+        http.post(&url)
+            .bearer_auth(owner)
+            .json(&account_create_payload("list-boundary-established")),
+        StatusCode::OK,
+        "create established Worker",
+    )
+    .await;
+    let list_established = async || {
+        let listed = response_json(
+            http.get(&url).bearer_auth(owner),
+            StatusCode::OK,
+            "list established Worker even with pending startup occupancy",
+        )
+        .await;
+        let [item] = listed["items"].as_array().unwrap().as_slice() else {
+            panic!("expected exactly one listed Worker");
+        };
+        assert_eq!(item["worker_id"], created["worker_id"]);
+        item["resource_key"].as_str().unwrap().to_owned()
+    };
+    let established_key = list_established().await;
+    assert!(established_key.starts_with("W-"));
+    let numbering = async || {
+        fixture
+            .db
+            .query_one(
+                "SELECT jsonb_build_array(
+                 (SELECT jsonb_agg(to_jsonb(k)) FROM yoi_catalog.workspace_resource_keys k
+                  WHERE workspace_id=$1 AND resource_kind='worker'),
+                 (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters
+                  WHERE workspace_id=$1 AND resource_kind='worker'))::text",
+                &[&fixture.workspace],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+    };
+    let numbering_before = numbering().await;
+    let claim = |operation| {
+        let mut payload = account_create_payload(operation);
+        payload["workdir_attachments"] = json!([{"alias":"main", "working_directory_id":workdir}]);
+        payload["authorization"]["assignment"]["grants"] = json!([{"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}}]);
+        http.post(&url).bearer_auth(owner).json(&payload)
+    };
+    assert_status(
+        claim("list-boundary-unconfirmed"),
+        StatusCode::BAD_GATEWAY,
+        "Runtime creation outcome not confirmed",
+    )
+    .await;
+    let retained_occupancy = async || {
+        fixture
+            .db
+            .query_one(
+                "SELECT r.worker_id,l.connection_id
+             FROM yoi_catalog.worker_registry r
+             JOIN yoi_catalog.worker_create_reservations s USING (workspace_id,runtime_id,worker_id)
+             JOIN yoi_catalog.worker_workdir_links l USING (workspace_id,runtime_id,worker_id)
+             WHERE r.workspace_id=$1 AND l.workdir_id=$2 AND l.unlinked_at IS NULL
+               AND s.state='reserved' AND s.allocation_key LIKE '%:list-boundary-unconfirmed'",
+                &[&fixture.workspace, &workdir],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(1)
+    };
+    let connection = retained_occupancy().await;
+    assert!(!connection.is_empty());
+    assert_eq!(numbering().await, numbering_before);
+    assert_eq!(list_established().await, established_key);
+    assert_eq!(create_calls.load(Ordering::SeqCst), 2);
+    server.shutdown().unwrap();
+
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, http).await, fixture.backend);
+    assert_eq!(list_established().await, established_key);
+    // A different operation still cannot acquire the occupied Workdir. The
+    // unconfirmed create itself is never resubmitted.
+    assert_status(
+        claim("list-boundary-contender"),
+        StatusCode::CONFLICT,
+        "unconfirmed reservation still protects the sole Workdir occupant",
+    )
+    .await;
+    assert_eq!(retained_occupancy().await, connection);
+    assert_eq!(numbering().await, numbering_before);
+    restarted.shutdown().unwrap();
+    assert_eq!(create_calls.load(Ordering::SeqCst), 2);
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_worker_list_distinguishes_reservations_and_missing_keys_at_limit() {
+    let fixture = WorkerProduct::start(false).await;
+    let owner_id = fixture.owner["user"]["account_id"].as_str().unwrap();
+    // Seed only projection inputs in this private catalog. The other test
+    // exercises a real launch; this one isolates list classification at the cap.
+    fixture
+        .db
+        .execute(
+            "INSERT INTO yoi_catalog.worker_registry
+            (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         SELECT $1,$2,'fixture-' || n,'Synthetic','normal','1',
+                CASE n WHEN 201 THEN '3' ELSE '2' END
+           FROM generate_series(1,201) AS n",
+            &[&fixture.workspace, &RUNTIME_ID],
+        )
+        .await
+        .unwrap();
+    fixture.db.execute(
+        "INSERT INTO yoi_catalog.worker_create_reservations
+            (workspace_id,allocation_key,runtime_id,worker_id,create_fingerprint,state,created_at,updated_at)
+         SELECT workspace_id,worker_id,runtime_id,worker_id,'synthetic','reserved','1','1'
+           FROM yoi_catalog.worker_registry WHERE workspace_id=$1 AND worker_id IN ('fixture-1','fixture-201')",
+        &[&fixture.workspace],
+    ).await.unwrap();
+    fixture
+        .db
+        .execute(
+            "INSERT INTO yoi_catalog.workspace_resource_keys
+         SELECT $1,'worker',upper(encode(convert_to($2,'UTF8'),'hex') || ':' ||
+                encode(convert_to('fixture-' || n,'UTF8'),'hex')),n,'W-' || n,'1'
+           FROM generate_series(1,200) AS n",
+            &[&fixture.workspace, &RUNTIME_ID],
+        )
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute(
+            "INSERT INTO yoi_catalog.core_worker_execution_grants
+            (workspace_id,grant_id,creation_operation_id,runtime_id,worker_id,grant_json,revoked)
+         VALUES ($1,'synthetic-grant','fixture-201',$2,'fixture-201','{}',0)",
+            &[&fixture.workspace, &RUNTIME_ID],
+        )
+        .await
+        .unwrap();
+    fixture.db.execute(
+        "INSERT INTO yoi_catalog.core_worker_launch_bindings
+            (workspace_id,operation_id,caller_account_id,caller_fingerprint,runtime_id,worker_id,grant_id,config_bundle_json)
+         VALUES ($1,'fixture-201',$3,'synthetic',$2,'fixture-201','synthetic-grant','{}')",
+        &[&fixture.workspace, &RUNTIME_ID, &owner_id],
+    ).await.unwrap();
+    fixture.db.execute(
+        "INSERT INTO yoi_catalog.workdir_registry
+            (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+         VALUES ($1,'synthetic-workdir','external_grant','synthetic','unknown','unknown','1','1')",
+        &[&fixture.workspace],
+    ).await.unwrap();
+    fixture
+        .db
+        .execute(
+            "INSERT INTO yoi_catalog.worker_workdir_links
+            (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,capabilities)
+         VALUES ($1,$2,'fixture-201','synthetic-workdir','main','1','read_only')",
+            &[&fixture.workspace, &RUNTIME_ID],
+        )
+        .await
+        .unwrap();
+
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let list = || {
+        fixture
+            .http
+            .get(format!(
+                "{}/api/w/{}/workers",
+                fixture.backend, fixture.workspace
+            ))
+            .bearer_auth(fixture_owner(&fixture))
+    };
+    let response = response_json(list(), StatusCode::OK, "list at the cap").await;
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), 200);
+    // The SQLite-style reserved row already has a W-key and is still visible.
+    assert_eq!(items[0]["worker_id"], "fixture-1");
+    assert_eq!(items[0]["resource_key"], "W-1");
+
+    // Losing the only live occupancy marker makes the unnumbered row an
+    // anomaly, not an omitted protective record. Only synthetic data is edited.
+    fixture
+        .db
+        .execute(
+            "UPDATE yoi_catalog.worker_workdir_links SET unlinked_at='4'
+          WHERE workspace_id=$1 AND worker_id='fixture-201'",
+            &[&fixture.workspace],
+        )
+        .await
+        .unwrap();
+    assert_status(
+        list(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "do not hide anomalous missing key",
+    )
+    .await;
+    server.shutdown().unwrap();
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn product_postgres_workdir_has_one_startup_occupant() {
     let mut fixture = WorkerProduct::start(false).await;
     let root = fixture.product.fixture.root().to_owned();

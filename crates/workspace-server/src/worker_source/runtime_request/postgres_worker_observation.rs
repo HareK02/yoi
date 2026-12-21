@@ -60,6 +60,10 @@ impl PostgresCatalog {
                 },
                 None => None,
             };
+            // An unfinished PG startup with Workdirs has a registry row for
+            // occupancy before it has a Worker key. Omit only that protective
+            // row before LIMIT. SQLite allocated keys at reservation time, so
+            // imported keyed reservations still list; other missing keys are errors.
             tx.query(r#"SELECT r.*, k.resource_key, o.availability, o.worker_json, o.observed_at
                 FROM worker_registry r
                 LEFT JOIN workspace_resource_keys k ON k.workspace_id=r.workspace_id
@@ -69,6 +73,16 @@ impl PostgresCatalog {
                 LEFT JOIN legacy_worker_registry_observations o
                     ON (o.workspace_id,o.runtime_id,o.worker_id) = (r.workspace_id,r.runtime_id,r.worker_id)
                 WHERE r.workspace_id=$1
+                  AND NOT (k.resource_key IS NULL
+                    AND EXISTS (SELECT 1 FROM worker_create_reservations s
+                                JOIN core_worker_launch_bindings b
+                                  ON (b.workspace_id,b.operation_id,b.runtime_id,b.worker_id) =
+                                     (s.workspace_id,s.allocation_key,s.runtime_id,s.worker_id)
+                                WHERE (s.workspace_id,s.runtime_id,s.worker_id) = (r.workspace_id,r.runtime_id,r.worker_id)
+                                  AND s.state='reserved')
+                    AND EXISTS (SELECT 1 FROM worker_workdir_links l
+                                WHERE (l.workspace_id,l.runtime_id,l.worker_id) = (r.workspace_id,r.runtime_id,r.worker_id)
+                                  AND l.unlinked_at IS NULL))
                 ORDER BY r.updated_at COLLATE "C" DESC, r.runtime_id COLLATE "C", r.worker_id COLLATE "C"
                 LIMIT $2"#, &[&workspace, &limit]).await.map_err(unavailable)?.into_iter().map(|row| {
                 let registry = WorkerRegistryRecord {
