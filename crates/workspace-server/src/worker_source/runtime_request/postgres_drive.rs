@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use server_api::RequestActor;
+use server_api::{RequestActor, ServerRuntimeSource, authorization::OperationAuthorizationRequest};
 use workspace_drive::Drive;
 
 use super::{
@@ -360,6 +360,136 @@ impl PostgresCatalog {
                     .with_publication_check(move || check()))
             })
             .await
+    }
+
+    pub(crate) async fn open_worker_drive(
+        self: &Arc<Self>,
+        workspace: &str,
+        source: &ServerRuntimeSource,
+        requests: Vec<OperationAuthorizationRequest>,
+        write: bool,
+    ) -> Result<Drive> {
+        let denied =
+            || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
+        for request in &requests {
+            request.validate().map_err(|_| denied())?;
+            if request.resource.workspace_id() != Some(workspace) {
+                return Err(denied());
+            }
+        }
+        if self.drive.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
+        let operations: Vec<&str> = requests
+            .iter()
+            .map(|request| request.operation.as_str())
+            .collect();
+        // Avoid opening local storage for an ineligible caller. The admission
+        // and publication checks below do not reuse this preliminary verdict.
+        self.require_worker_drive_authority(workspace, source, &operations)
+            .await?;
+        let runtime = tokio::runtime::Handle::current();
+        let catalog = self.clone();
+        let workspace = workspace.to_owned();
+        let source = source.clone();
+        let operations: Vec<String> = operations.into_iter().map(str::to_owned).collect();
+        DbExecutor::shared()
+            .run(move || {
+                let drive = catalog
+                    .drive
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?
+                    .open_drive(&workspace)?;
+                let check = Arc::new(move |project_write: bool| {
+                    let current = async {
+                        catalog
+                            .drive
+                            .as_ref()
+                            .ok_or(Error::DbExecutorUnavailable)?
+                            .verify_directories()?;
+                        let mut requested: Vec<&str> =
+                            operations.iter().map(String::as_str).collect();
+                        if project_write && !write {
+                            requested.extend(crate::server::DRIVE_WRITE_OPERATIONS);
+                        }
+                        catalog
+                            .require_worker_drive_authority(&workspace, &source, &requested)
+                            .await
+                    };
+                    runtime.block_on(current).map_err(|error| match error {
+                        Error::WorkspacePermissionDenied(_) => workspace_drive::Error::Denied,
+                        _ => workspace_drive::Error::Storage(
+                            feature_storage::FeatureStorageError::operation(
+                                "Drive catalog authority is unavailable",
+                            ),
+                        ),
+                    })
+                });
+                let admission = check.clone();
+                Ok(drive
+                    .with_authorizer(move |_, projecting| admission(projecting))
+                    .with_publication_check(move || check(false)))
+            })
+            .await
+    }
+
+    async fn require_worker_drive_authority(
+        &self,
+        workspace: &str,
+        source: &ServerRuntimeSource,
+        operations: &[&str],
+    ) -> Result<()> {
+        let denied =
+            || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
+        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        self.pool()
+            .transact(async |tx| {
+                let grant = super::worker_ticket::current_account_grant(
+                    tx,
+                    workspace,
+                    &source.runtime_id,
+                    worker,
+                    &source.authentication_binding_id,
+                    true,
+                )
+                .await?;
+                let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
+                if crate::server::account_grant_allows_operations(
+                    workspace, state, &grant, operations,
+                )? {
+                    Ok(())
+                } else {
+                    Err(denied())
+                }
+            })
+            .await
+    }
+
+    pub(super) async fn drive_authority_change<T, F, Fut>(
+        self: &Arc<Self>,
+        workspace: String,
+        effect: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(String) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        if self.drive.is_none() {
+            effect(workspace).await
+        } else {
+            self.with_drive_revocation_fence(workspace, effect).await
+        }
+    }
+
+    pub(super) async fn require_drive_writer(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+    ) -> Result<()> {
+        if self.drive.is_none() {
+            require_no_drive_placement(tx).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn with_drive_revocation_fence<T, F, Fut>(

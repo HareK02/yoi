@@ -403,6 +403,10 @@ struct WorkerProduct {
 
 impl WorkerProduct {
     async fn start(filesystem_runtime: bool) -> Self {
+        Self::start_with_drive(filesystem_runtime, None).await
+    }
+
+    async fn start_with_drive(filesystem_runtime: bool, drive_root: Option<&Path>) -> Self {
         use std::sync::Arc;
         use worker_runtime::http_server::{
             WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
@@ -422,6 +426,10 @@ impl WorkerProduct {
         let driver = tokio::spawn(connection);
         let product = Product::new();
         let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+        if let Some(root) = drive_root {
+            fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+            Product::set_drive_root(&config, root);
+        }
         let http = Client::builder()
             .timeout(WAIT)
             .no_proxy()

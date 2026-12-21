@@ -282,6 +282,9 @@ impl PostgresCatalog {
             ));
         }
         self.pool().transact(async |tx| {
+            // No product caller is mounted for this capability yet. Do not
+            // allow an unfenced store caller to revoke under a bound Drive.
+            super::drive::require_no_drive_placement(tx).await?;
             if !workspace_access_in_transaction(tx, workspace, account).await?
                 || tx.query_opt("SELECT 1 FROM workspaces WHERE workspace_id=$1 AND owner_account_id=$2 AND state='active' FOR SHARE", &[&workspace, &account])
                     .await.map_err(unavailable)?.is_none() {

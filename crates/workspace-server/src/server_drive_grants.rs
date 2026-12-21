@@ -49,7 +49,16 @@ fn mutation_error(error: Error) -> DriveHttpApiError {
         pre_error(error)
     }
 }
-fn worker_request(context: &ServerRequestContext) -> bool {
+pub(crate) const WRITE_CAPABILITY_OPERATIONS: [&str; 6] = [
+    "drive.create_folder",
+    "drive.create_text",
+    "drive.update_text",
+    "drive.delete",
+    "drive.relocate",
+    "drive.upload",
+];
+
+pub(super) fn worker_request(context: &ServerRequestContext) -> bool {
     context.runtime_source.is_some()
         || context.worker_source.is_some()
         || context.transport_headers.iter().any(|(name, _)| {
@@ -165,14 +174,7 @@ pub(super) async fn authorized_drive(
                 // A conservative Workspace-wide capability projection, never
                 // an execution grant or a union with Subject delegation.
                 if checking_write && !write {
-                    for operation in [
-                        "drive.create_folder",
-                        "drive.create_text",
-                        "drive.update_text",
-                        "drive.delete",
-                        "drive.relocate",
-                        "drive.upload",
-                    ] {
+                    for operation in WRITE_CAPABILITY_OPERATIONS {
                         subject_authorization::authorize(
                             &authority_api,
                             &worker,

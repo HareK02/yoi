@@ -72916,10 +72916,14 @@ impl From<subjektiv::api::OperationError> for ApiError {
 }
 
 #[cfg(unix)]
-pub(crate) fn account_grant_allows_ticket_relation(
+pub(crate) use drive_grants::WRITE_CAPABILITY_OPERATIONS as DRIVE_WRITE_OPERATIONS;
+
+#[cfg(unix)]
+pub(crate) fn account_grant_allows_operations(
     workspace: &str,
     state: crate::config_source::WorkspaceConfigState,
     grant: &server_api::authorization::CoreWorkerExecutionGrant,
+    operations: &[&str],
 ) -> Result<bool> {
     let schema = builtin_workspace_config_schema_registry().compose()?;
     crate::config_source::validate_current_evaluation(&state, schema)?;
@@ -72941,12 +72945,22 @@ pub(crate) fn account_grant_allows_ticket_relation(
         registry.host(),
         &crate::policy_config::source(&evaluation)?,
     )?;
-    subject_authorization::key_allowed_with_host(
-        workspace,
-        &registry,
-        &host,
-        "ticket.relation.read",
-        Some(&grant.effective_assignment()),
-    )
-    .map_err(|error| error.error)
+    let assignment = grant.effective_assignment();
+    for operation in operations {
+        let key =
+            feature_permissions::PermissionKey::parse(*operation).map_err(Error::InvalidInput)?;
+        if !grant.bounds_operation(&key)
+            || !subject_authorization::key_allowed_with_host(
+                workspace,
+                &registry,
+                &host,
+                operation,
+                Some(&assignment),
+            )
+            .map_err(|error| error.error)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

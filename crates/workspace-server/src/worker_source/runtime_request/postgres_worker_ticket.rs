@@ -1,7 +1,6 @@
 //! The verified proof is not a grant. Hold the current authority rows until
 //! the same transaction has constructed the bounded parent-link result.
 
-use feature_permissions::PermissionKey;
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
@@ -15,9 +14,7 @@ use crate::{
 };
 
 fn denied() -> Error {
-    Error::WorkspacePermissionDenied(
-        "Current Worker authority for Ticket parent read required".into(),
-    )
+    Error::WorkspacePermissionDenied("Current account-root Worker authority required".into())
 }
 
 impl PostgresCatalog {
@@ -32,9 +29,22 @@ impl PostgresCatalog {
         }
         self.pool()
             .transact(async |tx| {
-                let grant = current_account_grant(tx, workspace, source).await?;
+                let grant = current_account_grant(
+                    tx,
+                    workspace,
+                    &source.runtime_id,
+                    source.worker_id.as_deref().ok_or_else(denied)?,
+                    &source.authentication_binding_id,
+                    false,
+                )
+                .await?;
                 let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
-                if !crate::server::account_grant_allows_ticket_relation(workspace, state, &grant)? {
+                if !crate::server::account_grant_allows_operations(
+                    workspace,
+                    state,
+                    &grant,
+                    &["ticket.relation.read"],
+                )? {
                     return Err(denied());
                 }
                 // This account-root grant is a key-only grant; it carries no
@@ -60,19 +70,20 @@ impl PostgresCatalog {
     }
 }
 
-async fn current_account_grant(
+pub(super) async fn current_account_grant(
     tx: &Transaction<'_>,
     workspace: &str,
-    source: &VerifiedRuntimeRequestSource,
+    runtime: &str,
+    worker: &str,
+    binding: &str,
+    require_live_drive_worker: bool,
 ) -> Result<CoreWorkerExecutionGrant> {
-    let runtime = &source.runtime_id;
-    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
     tx.query_opt(
         "SELECT 1 FROM workspaces w JOIN workspace_runtime_bindings b USING (workspace_id)
          WHERE w.workspace_id=$1 AND w.state='active' AND b.runtime_id=$2
            AND b.binding_id=$3 AND b.revoked_at IS NULL
            AND b.authentication_mode='workspace_identity' FOR SHARE OF w, b",
-        &[&workspace, runtime, &source.authentication_binding_id],
+        &[&workspace, &runtime, &binding],
     )
     .await
     .map_err(unavailable)?
@@ -85,13 +96,13 @@ async fn current_account_grant(
         .query_opt(
             "SELECT state, singleton_key, singleton_generation, allocation_key FROM worker_create_reservations
          WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR SHARE",
-            &[&workspace, runtime, &worker],
+            &[&workspace, &runtime, &worker],
         )
         .await
         .map_err(unavailable)?;
     let registered = tx.query_opt(
         "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR SHARE",
-        &[&workspace, runtime, &worker],
+        &[&workspace, &runtime, &worker],
     ).await.map_err(unavailable)?.is_some();
     let Some(reservation) = reservation else {
         return Err(denied());
@@ -99,6 +110,15 @@ async fn current_account_grant(
     let state: &str = reservation.try_get(0).map_err(unavailable)?;
     if state == "removed" || (!registered && state != "reserved") {
         return Err(denied());
+    }
+    if require_live_drive_worker {
+        if !registered || state != "created" || tx.query_one(
+            "SELECT EXISTS (SELECT 1 FROM worker_removal_operations WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND state IN ('executing','failed','succeeded'))
+                OR EXISTS (SELECT 1 FROM worker_tombstones WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3)",
+            &[&workspace, &runtime, &worker],
+        ).await.map_err(unavailable)?.try_get::<_, bool>(0).map_err(unavailable)? {
+            return Err(denied());
+        }
     }
     let key: Option<&str> = reservation.try_get(1).map_err(unavailable)?;
     let generation: Option<i64> = reservation.try_get(2).map_err(unavailable)?;
@@ -110,7 +130,7 @@ async fn current_account_grant(
                 "SELECT 1 FROM worker_singleton_owners
                  WHERE workspace_id=$1 AND singleton_key=$2 AND generation=$3
                    AND runtime_id=$4 AND worker_id=$5 FOR SHARE",
-                &[&workspace, &key, &generation, runtime, &worker],
+                &[&workspace, &key, &generation, &runtime, &worker],
             )
             .await
             .map_err(unavailable)?
@@ -123,7 +143,7 @@ async fn current_account_grant(
             "SELECT grant_id, creation_operation_id, grant_json FROM core_worker_execution_grants
          WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND revoked=0
            AND policy_id IS NULL AND policy_authorization_key IS NULL FOR SHARE",
-            &[&workspace, runtime, &worker],
+            &[&workspace, &runtime, &worker],
         )
         .await
         .map_err(unavailable)?
@@ -135,16 +155,13 @@ async fn current_account_grant(
             .map_err(|_| Error::Store("invalid stored Worker execution grant".into()))?;
     if grant.validate().is_err()
         || grant.workspace_id != workspace
-        || grant.runtime_id != *runtime
+        || grant.runtime_id != runtime
         || grant.worker_id != worker
         || grant.grant_id != id
         || grant.creation_operation_id != creation
         || allocation != creation
         || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
         || !matches!(grant.source, CoreWorkerGrantSource::Account { .. })
-        || !grant.bounds_operation(
-            &PermissionKey::parse("ticket.relation.read").map_err(Error::InvalidInput)?,
-        )
     {
         return Err(denied());
     }

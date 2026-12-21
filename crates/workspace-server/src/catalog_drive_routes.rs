@@ -1,5 +1,5 @@
-//! PG caller admission for existing Drive HTTP operations. Unported Worker
-//! and Subject authority cannot fall back to browser credentials.
+//! PG caller admission for existing Drive HTTP operations. A signed Worker
+//! source is not a grant and cannot fall back to browser credentials.
 
 use super::*;
 use axum::{
@@ -12,7 +12,7 @@ use server_api::{
 };
 
 impl WorkspaceCatalogRoutes {
-    pub(in crate::server) fn postgres_drive_routes(&self) -> Router {
+    pub(in crate::server) fn postgres_drive_routes(&self, listen: std::net::SocketAddr) -> Router {
         let Self::Postgres { store, .. } = self else {
             unreachable!("only PostgreSQL startup mounts these Drive routes");
         };
@@ -41,7 +41,10 @@ impl WorkspaceCatalogRoutes {
             .merge(drive::streaming_router(drive::StreamingBackend::Postgres(
                 store.clone(),
             )))
-            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
+            .route_layer(middleware::from_fn_with_state(
+                (self.clone(), format!("http://{listen}")),
+                authenticate,
+            ))
             .layer(DefaultBodyLimit::max(512 * 1024))
             .layer(middleware::from_fn(drive::normalize_rejections))
             .with_state(store.clone())
@@ -49,16 +52,79 @@ impl WorkspaceCatalogRoutes {
 }
 
 async fn authenticate(
-    State(routes): State<WorkspaceCatalogRoutes>,
+    State((routes, audience)): State<(WorkspaceCatalogRoutes, String)>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let headers = request.headers();
     let rejected = || drive::error_response(drive::failure(403));
-    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
-        || headers.contains_key("x-yoi-runtime-id")
-        || headers.contains_key("x-yoi-worker-id")
-    {
+    use worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER;
+    if let Some(proof) = headers.get(RUNTIME_REQUEST_SOURCE_PROOF_HEADER) {
+        let Ok(proof) = proof.to_str().map(str::to_owned) else {
+            return rejected();
+        };
+        let WorkspaceCatalogRoutes::Postgres { store, .. } = &routes else {
+            unreachable!()
+        };
+        let method = request.method().as_str().to_owned();
+        let target = signed_request_target(request.uri()).to_owned();
+        let digest = match runtime_request_body_digest(&mut request).await {
+            Ok(digest) => digest,
+            Err(response) => return response,
+        };
+        let source = match store
+            .verify_workspace_worker_source(
+                &audience,
+                &proof,
+                &workspace_id,
+                &method,
+                &target,
+                &digest,
+            )
+            .await
+        {
+            Ok(source) => source,
+            Err(error) => {
+                return runtime_request_proof_rejection(&method, &target, &workspace_id, &error);
+            }
+        };
+        let Some(worker) = source.worker_id.as_ref() else {
+            return rejected();
+        };
+        let hints = [
+            ("x-yoi-runtime-id", &source.runtime_id),
+            ("x-yoi-worker-id", worker),
+        ];
+        if hints
+            .iter()
+            .any(|(key, _)| request.headers().contains_key(*key))
+            && !hints.iter().all(|(key, expected)| {
+                request
+                    .headers()
+                    .get(*key)
+                    .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+            })
+        {
+            return rejected();
+        }
+        request.extensions_mut().insert(ServerRequestContext {
+            actor: None,
+            worker_source: Some(server_api::ServerWorkerSource {
+                runtime_id: source.runtime_id.clone(),
+                worker_id: worker.clone(),
+            }),
+            runtime_source: Some(server_api::ServerRuntimeSource {
+                runtime_id: source.runtime_id,
+                worker_id: source.worker_id,
+                authentication_binding_id: source.authentication_binding_id,
+            }),
+            origin: None,
+            transport_headers: Vec::new(),
+        });
+        return next.run(request).await;
+    }
+    if headers.contains_key("x-yoi-runtime-id") || headers.contains_key("x-yoi-worker-id") {
         return rejected();
     }
     let actor = match routes.actor(headers).await {

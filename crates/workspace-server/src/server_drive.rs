@@ -97,11 +97,19 @@ async fn authorized_drive<'a>(
         }
         #[cfg(unix)]
         ContentBackend::Postgres(catalog) => {
-            let actor = drive_grants::browser_actor(context)?;
-            let drive = catalog
-                .open_authorized_drive(workspace, actor)
-                .await
-                .map_err(drive_grants::pre_error)?;
+            let drive = if drive_grants::worker_request(context) {
+                let source = context
+                    .runtime_source
+                    .as_ref()
+                    .ok_or_else(|| failure(403))?;
+                catalog
+                    .open_worker_drive(workspace, source, requests, write)
+                    .await
+            } else {
+                let actor = drive_grants::browser_actor(context)?;
+                catalog.open_authorized_drive(workspace, actor).await
+            }
+            .map_err(drive_grants::pre_error)?;
             drive_grants::check_authorized(crate::db_executor::DbExecutor::shared(), drive, write)
                 .await
         }

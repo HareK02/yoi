@@ -552,7 +552,7 @@ impl PostgresCatalog {
         .await
     }
 
-    pub(crate) async fn verify_ticket_worker_source(
+    pub(crate) async fn verify_workspace_worker_source(
         &self,
         audience: &str,
         proof: &str,

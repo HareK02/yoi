@@ -261,6 +261,34 @@ impl PostgresCatalog {
     /// None is an expectation of absence, not a wildcard. Fresh planning needs
     /// a positive Runtime inventory; retained execution does not use inventory.
     pub(crate) async fn admit_account_worker_removal(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        request: &WorkerRemovalPlanRequest,
+        inventory: Option<&WorkerRetentionInventory>,
+        expected_operation: Option<&str>,
+    ) -> Result<(PreparedWorkerRemoval, bool)> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let request = request.clone();
+        let inventory = inventory.cloned();
+        let expected_operation = expected_operation.map(str::to_owned);
+        self.drive_authority_change(request.workspace_id.clone(), move |_| async move {
+            catalog
+                .admit_removal(
+                    &account,
+                    &binding_id,
+                    &request,
+                    inventory.as_ref(),
+                    expected_operation.as_deref(),
+                )
+                .await
+        })
+        .await
+    }
+
+    async fn admit_removal(
         &self,
         account: &str,
         binding_id: &str,
@@ -276,6 +304,7 @@ impl PostgresCatalog {
             ));
         }
         self.pool().transact(async |tx| {
+            self.require_drive_writer(tx).await?;
             require_member(tx, workspace, account).await?;
             lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;
@@ -321,6 +350,26 @@ impl PostgresCatalog {
     /// The caller must have obtained a verified terminal result from the bound
     /// Runtime. This is an atomic commit or exact replay, not a Runtime probe.
     pub(crate) async fn complete_account_worker_removal(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        prepared: &PreparedWorkerRemoval,
+        result: &WorkerRetentionExecutionResult,
+    ) -> Result<()> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let prepared = prepared.clone();
+        let result = result.clone();
+        self.drive_authority_change(prepared.plan.workspace_id.clone(), move |_| async move {
+            catalog
+                .complete_removal(&account, &binding_id, &prepared, &result)
+                .await
+        })
+        .await
+    }
+
+    async fn complete_removal(
         &self,
         account: &str,
         binding_id: &str,
@@ -331,6 +380,7 @@ impl PostgresCatalog {
         let workspace = &plan.workspace_id;
         let worker = &plan.worker;
         self.pool().transact(async |tx| {
+            self.require_drive_writer(tx).await?;
             require_member(tx, workspace, account).await?;
             lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;

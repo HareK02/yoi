@@ -52,7 +52,7 @@ async fn get_parent(
     };
     let source = match route
         .store
-        .verify_ticket_worker_source(
+        .verify_workspace_worker_source(
             &route.audience,
             &proof,
             &workspace_id,

@@ -76,6 +76,7 @@ impl PostgresProofStore {
             .await
     }
 
+    #[cfg(test)]
     pub(in crate::worker_source::runtime_request) async fn revoke_workspace_runtime_binding_key(
         &self,
         workspace: &str,
@@ -84,6 +85,19 @@ impl PostgresProofStore {
         actor: &RequestActor,
         revoked_at: &str,
     ) -> Result<MutationResult> {
+        self.revoke_binding(workspace, runtime, expected, actor, revoked_at, false)
+            .await
+    }
+
+    async fn revoke_binding(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        expected: &str,
+        actor: &RequestActor,
+        revoked_at: &str,
+        drive_fenced: bool,
+    ) -> Result<MutationResult> {
         validate_identifier("workspace_id", workspace)?;
         validate_identifier("runtime_id", runtime)?;
         validate_identifier("actor_account_id", &actor.account_id)?;
@@ -91,6 +105,9 @@ impl PostgresProofStore {
         validate_non_empty("revoked_at", revoked_at)?;
         self.0
             .transact(async |tx| {
+                if !drive_fenced && self.0.catalog_identity.is_some() {
+                    super::drive::require_no_drive_placement(tx).await?;
+                }
                 require_current_owner(tx, workspace, actor).await?;
                 let mut existing =
                     lock_binding(tx, workspace, runtime).await?.ok_or_else(|| {
@@ -366,7 +383,7 @@ impl PostgresCatalog {
     }
 
     pub(crate) async fn revoke_runtime_trust(
-        &self,
+        self: &std::sync::Arc<Self>,
         workspace: &str,
         runtime: &str,
         actor: &RequestActor,
@@ -375,15 +392,25 @@ impl PostgresCatalog {
         WorkspaceRuntimeBinding,
         Vec<server_api::RuntimeTrustAuditEntry>,
     )> {
+        let catalog = self.clone();
+        let runtime_id = runtime.to_owned();
+        let actor_owned = actor.clone();
+        let expected = expected_binding_id.to_owned();
+        let fenced = self.drive.is_some();
         let (_, revoked) = self
-            .authority()
-            .revoke_workspace_runtime_binding_key(
-                workspace,
-                runtime,
-                expected_binding_id,
-                actor,
-                &crate::auth::now_rfc3339(),
-            )
+            .drive_authority_change(workspace.to_owned(), move |workspace| async move {
+                catalog
+                    .authority()
+                    .revoke_binding(
+                        &workspace,
+                        &runtime_id,
+                        &expected,
+                        &actor_owned,
+                        &crate::auth::now_rfc3339(),
+                        fenced,
+                    )
+                    .await
+            })
             .await?;
         // Observing the acknowledged generation and its audit is separate from
         // the committed decision. A failed read must not claim a rollback.
