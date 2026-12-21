@@ -372,3 +372,42 @@ async fn pg_failure_rejects_stale_backup_and_resumes_from_verified_backup() {
         .await
         .expect("PostgreSQL backup recovery rehearsal deadline exceeded");
 }
+
+#[test]
+fn backup_cli_rejects_host_lists_and_pins_private_credential_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = ProcessFixture::new("pg-cli-isolation").unwrap();
+    let root = fixture.root().canonicalize().unwrap();
+    for tool in ["pg_dump", "pg_restore"] {
+        let home = root.join(tool);
+        fs::create_dir(&home).unwrap();
+        let passfile = home.join("empty.pgpass");
+        // No child process is created even if the two components are absolute.
+        let split = format!(
+            "{},{}",
+            root.join("one").display(),
+            root.join("two").display()
+        );
+        let error = pg_fixture::database_tool_command(Path::new(tool), Path::new(&split), &home)
+            .expect_err("libpq host lists cannot be used as private sockets");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!passfile.exists());
+
+        let socket = root.join("single-socket");
+        let cmd = pg_fixture::database_tool_command(Path::new(tool), &socket, &home).unwrap();
+        let env = cmd.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(env[std::ffi::OsStr::new("HOME")], Some(home.as_os_str()));
+        assert_eq!(
+            env[std::ffi::OsStr::new("PGPASSFILE")],
+            Some(passfile.as_os_str())
+        );
+        let meta = fs::metadata(&passfile).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.len(), 0);
+        let args = cmd.get_args().collect::<Vec<_>>();
+        let i = args.iter().position(|arg| *arg == "--host").unwrap();
+        assert_eq!(args[i + 1], socket.as_os_str());
+    }
+    fixture.cleanup().unwrap();
+}

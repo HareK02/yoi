@@ -182,7 +182,7 @@ CARGO_BUILD_JOBS=1 timeout -k 20s 30m cargo test --offline --locked \
 
 ## 既存 Workspace 移行後の PostgreSQL 障害とバックアップ復旧 (T-1094 #16)
 
-前節の**独立した対応範囲の合成退避**を再利用する。未加工の旧製品退避を加工して通す試験ではない。前節と同じ製品・E2E feature と、同じ PostgreSQL 17 配布の `pg_dump` / `pg_restore` が必要。`postgres_catalog_startup` の全件に含まれ、診断時の単独 filter は `database_recovery::`。`--test-threads=1 --nocapture` で工程別の時間を記録する。
+前節の**独立した対応範囲の合成退避**を再利用する。未加工の旧製品退避を加工して通す試験ではない。前節と同じ製品・E2E feature と、同じ PostgreSQL 17 配布の `pg_dump` / `pg_restore` が必要。 両 CLI はカンマのない私有 Unix ソケットだけを指定し、私有 HOME と空の 0600 の `PGPASSFILE` で実ユーザーの設定・資格情報から隔離する。`postgres_catalog_startup` の全件に含まれ、診断時の単独 filter は `database_recovery::`。`--test-threads=1 --nocapture` で工程別の時間を記録する。
 
 1. 合成退避を新規の私有 Unix ソケット PG へ移行し、別接続で照合する。`pg_dump` で受付前のバックアップを取る。共有 SQLite を開けない製品で、旧 Workspace の既存 Ticket を権限別に読み、メンバー削除・再追加とクローズ済み Ticket 作成の成功応答を受ける。
 2. 唯一の逐次クライアントを止め、認可更新を含む全応答を回収済みの境界で、読み取り専用の別接続から `yoi_catalog` 内の全通常表の行（重複含む）と全 sequence の `last_value` / `is_called` を観測し、現在の論理バックアップを作る。表の観測は repeatable read、sequence の同時進行がないことは隔離・停止条件で担保する。

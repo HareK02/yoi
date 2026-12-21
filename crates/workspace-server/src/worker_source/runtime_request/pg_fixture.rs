@@ -3,7 +3,7 @@
 use std::{
     env, fs,
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
@@ -270,9 +270,8 @@ impl PgFixture {
             .tempdir_in(self.dir.path().parent().unwrap())
             .unwrap();
         let archive = dir.path().join("fixture.dump");
-        let mut dump = self.database_command("pg_dump");
-        dump.args(["--format=custom", "--no-password", "--file"])
-            .arg(&archive);
+        let mut dump = self.database_command("pg_dump", dir.path());
+        dump.args(["--format=custom", "--file"]).arg(&archive);
         run(dump, &archive.with_extension("log"), READY)
             .unwrap_or_else(|err| self.fail(&format!("pg_dump: {err}")));
         PgBackup {
@@ -287,29 +286,57 @@ impl PgFixture {
             backup.source,
             "restore requires a separate fixture"
         );
-        let mut restore = self.database_command("pg_restore");
+        let mut restore = self.database_command("pg_restore", self.dir.path());
         // Never use --clean; restore transactionally into a newly provisioned DB.
         restore
-            .args(["--no-password", "--single-transaction", "--exit-on-error"])
+            .args(["--single-transaction", "--exit-on-error"])
             .arg(backup.dir.path().join("fixture.dump"));
         run(restore, &self.dir.path().join("restore.log"), READY)
             .unwrap_or_else(|err| self.fail(&format!("pg_restore: {err}")));
     }
 
-    fn database_command(&self, name: &str) -> Command {
+    fn database_command(&self, name: &str, home: &Path) -> Command {
         let binary = self.pg_ctl.with_file_name(name);
         assert_eq!(
             binary.canonicalize().ok().as_deref(),
             Some(binary.as_path())
         );
-        let mut cmd = command(&binary, self.dir.path());
-        cmd.arg("--host")
-            .arg(self.dir.path())
-            .arg("--port")
-            .arg(PORT.to_string())
-            .args(["--username", OWNER, "--dbname", DATABASE]);
-        cmd
+        database_tool_command(&binary, self.dir.path(), home)
+            .unwrap_or_else(|err| self.fail(&format!("isolating {name}: {err}")))
     }
+}
+
+// Unlike tokio-postgres host_path, libpq's --host is a host list. Reject
+// ambiguous paths before constructing a runnable command or touching files.
+#[allow(dead_code)]
+pub(crate) fn database_tool_command(
+    binary: &Path,
+    socket: &Path,
+    home: &Path,
+) -> io::Result<Command> {
+    if !socket.is_absolute() || socket.as_os_str().as_encoded_bytes().contains(&b',') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PostgreSQL CLI requires one absolute socket directory without commas",
+        ));
+    }
+    let passfile = home.join("empty.pgpass");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&passfile)?;
+    let mut cmd = command(binary, home);
+    // --no-password disables prompting, not libpq's password-file search.
+    cmd.env("HOME", home)
+        .env("PGPASSFILE", passfile)
+        .arg("--no-password")
+        .arg("--host")
+        .arg(socket)
+        .arg("--port")
+        .arg(PORT.to_string())
+        .args(["--username", OWNER, "--dbname", DATABASE]);
+    Ok(cmd)
 }
 
 pub(crate) struct PgBackup {
