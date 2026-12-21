@@ -1,4 +1,4 @@
-//! PostgreSQL boundary for canonical Ticket creation and detail reads.
+//! PostgreSQL boundary for canonical Ticket creation and reads.
 
 use std::collections::HashSet;
 
@@ -20,8 +20,48 @@ use super::{
 };
 use crate::{Error, Result};
 
+#[path = "postgres_ticket_browse.rs"]
+mod browse;
+#[path = "postgres_ticket_list.rs"]
+mod list;
+#[path = "postgres_ticket_query.rs"]
+mod query;
 #[path = "postgres_ticket_read.rs"]
 mod read;
+
+const RECORD_AUTHORITY: &str = "workspace-postgres";
+
+async fn resolve_parent_filter(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    parent: &mut Option<ticket::TicketParentFilter>,
+) -> Result<()> {
+    if let Some(ticket::TicketParentFilter::Parent { ticket }) = parent {
+        if ticket.contains('\0') {
+            return Err(TicketError::NotFound(ticket.clone()).into());
+        }
+        let row = tx
+            .query_opt(
+                "WITH ordinary AS (
+                     SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=$2 OR slug=$2)
+                     UNION SELECT resource_id FROM workspace_resource_keys
+                         WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=$2
+                     LIMIT 2
+                 ), candidates AS (
+                     SELECT ticket_id FROM ordinary
+                     UNION ALL SELECT ticket_id FROM ticket_objective_origins
+                        WHERE workspace_id=$1 AND resource_key=$2 AND NOT EXISTS (SELECT 1 FROM ordinary)
+                 )
+                 SELECT ticket_id FROM candidates WHERE (SELECT count(*) FROM candidates)=1",
+                &[&workspace, ticket],
+            )
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| TicketError::NotFound(ticket.clone()))?;
+        *ticket = row.try_get(0).map_err(unavailable)?;
+    }
+    Ok(())
+}
 
 impl PostgresCatalog {
     pub(crate) async fn create_ticket(

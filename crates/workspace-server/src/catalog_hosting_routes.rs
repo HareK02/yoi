@@ -242,8 +242,19 @@ impl WorkspaceCatalogRoutes {
 #[cfg(unix)]
 impl WorkspaceCatalogRoutes {
     pub(super) fn postgres_ticket_routes(&self) -> Router {
-        use server_api::server_api_operations::{TicketCreateRecord, TicketGet, TicketShow};
+        use server_api::server_api_operations::{
+            TicketBrowse, TicketCreateRecord, TicketGet, TicketList, TicketQuery, TicketShow,
+        };
         Router::new()
+            .route(TicketList::METADATA.path, axum::routing::get(list_tickets))
+            .route(
+                TicketBrowse::METADATA.path,
+                axum::routing::post(browse_tickets),
+            )
+            .route(
+                TicketQuery::METADATA.path,
+                axum::routing::post(query_tickets),
+            )
             .route(
                 TicketCreateRecord::METADATA.path,
                 axum::routing::post(create_ticket),
@@ -445,6 +456,61 @@ async fn ticket_detail(
         .await
     {
         Ok(detail) => api_macros::axum::json_response(StatusCode::OK, detail),
+        Err(error) => catalog_error_response(contract_error(error)),
+    }
+}
+
+#[cfg(unix)]
+async fn list_tickets(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Query(query): Query<server_api::TicketListHttpQuery>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store.list_tickets(&workspace_id, &actor, query).await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn browse_tickets(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Json(query): Json<server_api::TicketBrowseQueryRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store.browse_tickets(&workspace_id, &actor, query).await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn query_tickets(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Json(query): Json<server_api::TicketQueryRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store.query_tickets(&workspace_id, &actor, query).await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn postgres_ticket_page<T: serde::Serialize>(
+    routes: WorkspaceCatalogRoutes,
+    read: impl AsyncFnOnce(&crate::worker_source::PostgresCatalog) -> Result<T>,
+) -> Response {
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        return server_error_response(Error::Config(
+            "PostgreSQL Ticket router has no PostgreSQL store".into(),
+        ));
+    };
+    match read(&store).await {
+        Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
         Err(error) => catalog_error_response(contract_error(error)),
     }
 }
