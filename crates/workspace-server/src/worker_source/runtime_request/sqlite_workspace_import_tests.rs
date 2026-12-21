@@ -36,6 +36,11 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
            ('gone-ws','gone-runtime','consumed-orphan',9999999999,'t3');
          INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('workspace','ticket','test','Original','open','task','P2','open',1);
+         INSERT INTO workspace_membership_changes VALUES ('workspace','grant-01');
+         INSERT INTO workspace_membership_operations
+           SELECT 'workspace','grant-01',account_id,'{}','{ \"ok\" : true }','t1' FROM accounts;
+         INSERT INTO typed_ticket_case_metadata VALUES ('workspace','ticket','close-01');
+         INSERT INTO typed_ticket_case_history VALUES ('workspace','ticket',0,'close-01','case-fingerprint','{ \"key\" : \"対照\" }');
          INSERT INTO workspace_resource_key_counters VALUES ('workspace','ticket',5), ('workspace','worker',1);
          INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','ticket',2,'T-2','t0');
          INSERT INTO typed_ticket_service_outbox VALUES (4,
@@ -154,6 +159,19 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             "UPDATE yoi_catalog.workspace_worker_retention_policy_snapshots SET diagnostics_disposition='retain' WHERE workspace_id='workspace'",
             None,
         ),
+        (
+            "UPDATE yoi_catalog.workspace_membership_operations SET receipt_json='{}'",
+            Some("workspace_membership_operations"),
+        ),
+        (
+            "INSERT INTO yoi_catalog.typed_ticket_case_history
+             VALUES ('workspace','ticket',1,'extra','case-fingerprint','{}')",
+            Some("typed_ticket_case_history"),
+        ),
+        (
+            "UPDATE yoi_catalog.typed_tickets SET workflow_state='impossible'",
+            None,
+        ),
     ] {
         let error = state
             .import(endpoint(&config), async |tx| {
@@ -245,6 +263,17 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             ("consumed-orphan", 9999999999, "t3")
         ]
     );
+    let retained = observer.query_one(
+        "SELECT o.receipt_json, m.last_operation_key, h.operation_key, h.request_fingerprint, h.judgment_json
+         FROM yoi_catalog.workspace_membership_operations o
+         JOIN yoi_catalog.workspace_membership_changes m USING (workspace_id)
+         JOIN yoi_catalog.typed_ticket_case_history h USING (workspace_id)", &[],
+    ).await.unwrap();
+    assert_eq!(retained.get::<_, &str>(0), r#"{ "ok" : true }"#);
+    assert_eq!(retained.get::<_, &str>(1), "grant-01");
+    assert_eq!(retained.get::<_, &str>(2), "close-01");
+    assert_eq!(retained.get::<_, &str>(3), "case-fingerprint");
+    assert_eq!(retained.get::<_, &str>(4), r#"{ "key" : "対照" }"#);
     let error = PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap_err();

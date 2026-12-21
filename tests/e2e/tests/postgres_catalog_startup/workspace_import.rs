@@ -21,9 +21,9 @@ use super::{
     token_hash, workspace_json,
 };
 
-const MEMBER: &str = "workspace-import-member";
+pub(super) const MEMBER: &str = "workspace-import-member";
 const OUTSIDER: &str = "workspace-import-outsider";
-const GRANT: &str = "workspace-import-grant";
+pub(super) const GRANT: &str = "workspace-import-grant";
 const SEARCH: &str = "Synthetic imported searchable anchor";
 const OPEN_BODY: &str = "Existing SQLite initial post";
 const CLOSED_BODY: &str = "Existing SQLite closed Ticket post";
@@ -43,13 +43,13 @@ fn workspace_intent() -> Value {
     })
 }
 
-fn membership_intent() -> Value {
+pub(super) fn membership_intent() -> Value {
     json!({"operation_key":GRANT,"expected_membership_change_key":null,"account_handle":MEMBER})
 }
 
-struct OrdinaryUser {
-    account: String,
-    token: String,
+pub(super) struct OrdinaryUser {
+    pub(super) account: String,
+    pub(super) token: String,
 }
 
 // Same public store setup as the Worker restore E2E, only while the product is
@@ -147,7 +147,7 @@ async fn denied(request: RequestBuilder, expected: StatusCode) {
     }
 }
 
-fn ticket_collection(url: &str, workspace_id: &str) -> String {
+pub(super) fn ticket_collection(url: &str, workspace_id: &str) -> String {
     format!("{url}/api/w/{workspace_id}/tickets")
 }
 
@@ -328,7 +328,7 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
     }
 }
 
-fn endpoint(pg: &Config) -> CatalogEndpoint<'_> {
+pub(super) fn endpoint(pg: &Config) -> CatalogEndpoint<'_> {
     let [Host::Unix(socket_dir)] = pg.get_hosts() else {
         panic!("expected fixture socket");
     };
@@ -552,8 +552,8 @@ async fn raw_product_sqlite_import_preserves_retention_and_continues_workspace()
 }
 
 // Independent positive control for a deliberately gapped Ticket allocator.
-const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
-const CONTROL_TICKET: &str = "000000000000A";
+pub(super) const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
+pub(super) const CONTROL_TICKET: &str = "000000000000A";
 
 fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUser) {
     let (member, outsider) = {
@@ -582,11 +582,6 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
     .unwrap();
     db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
         .unwrap();
-    db.execute(
-        "INSERT INTO workspace_members VALUES (?1,?2,?3)",
-        params![CONTROL_WS, member.account, GRANT],
-    )
-    .unwrap();
     db.execute("INSERT INTO workspace_runtime_bindings VALUES (?1,?2,'Embedded Runtime','in-process://embedded','synthetic-public','synthetic-fingerprint','legacy-generation','legacy_server_issuer',?3,?3,NULL)",
         params![CONTROL_WS, yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID, at]).unwrap();
     db.execute("INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,created_at,updated_at,workflow_state,workflow_state_explicit)
@@ -609,10 +604,26 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
         "UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox'; COMMIT",
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO worker_mutation_source_proof_jtis VALUES (?1,?2,'fixture-consumed',9999999999,?3)",
+        params![CONTROL_WS, yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID, at],
+    ).unwrap();
+    drop(db);
+    let receipt = SqliteWorkspaceStore::open(source)
+        .unwrap()
+        .workspace_members_add(
+            CONTROL_WS,
+            owner["user"]["account_id"].as_str().unwrap(),
+            &serde_json::from_value(membership_intent()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(receipt.account_id, member.account);
+    assert_eq!(receipt.membership_key.as_deref(), Some(GRANT));
+    assert!(!receipt.replayed);
     (member, outsider)
 }
 
-async fn check_scoped_reads(
+pub(super) async fn check_scoped_reads(
     http: &Client,
     url: &str,
     owner: &str,
@@ -633,20 +644,12 @@ async fn check_scoped_reads(
     assert_denied_reads(http, &collection, "T-2", &outsider.token).await;
 }
 
-async fn supported_slice() {
-    let product = Product::new();
-    let legacy = Legacy::new();
-    let http = Client::builder()
-        .timeout(WAIT)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let mut cluster = PgFixture::start().await;
-    let pg = cluster.config();
+pub(super) fn control_archive(
+    product: &Product,
+    legacy: &Legacy,
+) -> (PathBuf, Value, OrdinaryUser, OrdinaryUser) {
     let home = legacy.fixture.root().join("control-data");
-    let owner = bootstrap_owner(&product, &legacy, &home);
-    let token = owner["access_token"].as_str().unwrap();
+    let owner = bootstrap_owner(product, legacy, &home);
     let source = legacy_db(&home);
     let (member, outsider) = construct_control(&source, &owner);
     let archive = legacy.fixture.root().join("control-archive.db");
@@ -664,6 +667,22 @@ async fn supported_slice() {
             "delete"
         );
     }
+    (archive, owner, member, outsider)
+}
+
+async fn supported_slice() {
+    let product = Product::new();
+    let legacy = Legacy::new();
+    let http = Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut cluster = PgFixture::start().await;
+    let pg = cluster.config();
+    let (archive, owner, member, outsider) = control_archive(&product, &legacy);
+    let token = owner["access_token"].as_str().unwrap();
     let start = Instant::now();
     PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg))
         .await
