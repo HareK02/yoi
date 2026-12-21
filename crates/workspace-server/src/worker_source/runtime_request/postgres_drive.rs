@@ -14,7 +14,10 @@
 
 #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 use std::path::Path;
-#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    feature = "postgres-catalog-validation"
+))]
 use std::path::PathBuf;
 use std::{
     collections::HashMap,
