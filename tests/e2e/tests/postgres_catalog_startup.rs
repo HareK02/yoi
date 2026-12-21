@@ -712,12 +712,12 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_setup_v2_admin_and_reopens_catalog() {
+async fn product_refuses_retired_v2_catalog_without_modifying_setup_admin() {
     product_preserves_prior_catalog(2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v3_ticket_and_enables_v4_writes() {
+async fn product_preserves_v3_ticket_and_enables_current_writes() {
     product_preserves_prior_catalog(3).await;
 }
 
@@ -730,7 +730,7 @@ async fn product_preserves_prior_catalog(version: i32) {
     let config = product.config("prior-catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
 
-    // Use the prior catalog layout, not a v4 database with a relabelled marker.
+    // Use the prior catalog layout, not a current database with a relabelled marker.
     db.batch_execute(concat!(
         "CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_authority_schema.sql"),
@@ -799,20 +799,38 @@ async fn product_preserves_prior_catalog(version: i32) {
     );
     assert_eq!(snapshot_admin().await, before);
 
-    let existing = product.serve(&config, false);
-    let url = ready(&existing, &http).await;
-    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-    assert_eq!(snapshot_admin().await, before);
-    assert_eq!(
-        workspace_json(
-            http.get(format!("{url}{ACCESS}")).bearer_auth(token),
-            StatusCode::OK
-        )
-        .await,
-        json!({"is_admin": true})
-    );
-    assert!(last_used(&db, &hash).await.is_some());
-    if version == 3 {
+    if version == 2 {
+        product.refused(
+            product.serve(&config, false),
+            "unsupported PostgreSQL catalog schema version",
+        );
+        assert_eq!(catalog_version(&db).await, 2);
+        assert_eq!(snapshot_admin().await, before);
+        assert!(last_used(&db, &hash).await.is_none());
+        assert!(
+            db.query_one(
+                "SELECT to_regclass('yoi_catalog.typed_tickets') IS NULL
+                    AND to_regclass('yoi_catalog.core_worker_launch_bindings') IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+    } else {
+        let existing = product.serve(&config, false);
+        let url = ready(&existing, &http).await;
+        assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+        assert_eq!(snapshot_admin().await, before);
+        assert_eq!(
+            workspace_json(
+                http.get(format!("{url}{ACCESS}")).bearer_auth(token),
+                StatusCode::OK
+            )
+            .await,
+            json!({"is_admin": true})
+        );
+        assert!(last_used(&db, &hash).await.is_some());
         let ticket = format!("{url}/api/w/old-w/tickets/T-1");
         let response = http.get(&ticket).bearer_auth(token).send().await.unwrap();
         let status = response.status();
@@ -837,8 +855,8 @@ async fn product_preserves_prior_catalog(version: i32) {
             edited["initial_post"]["event_ref"],
             retained["initial_post"]["event_ref"]
         );
+        existing.shutdown().unwrap();
     }
-    existing.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();
