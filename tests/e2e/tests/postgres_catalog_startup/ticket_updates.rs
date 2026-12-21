@@ -1,0 +1,505 @@
+use std::path::PathBuf;
+
+use tokio::task::JoinHandle;
+
+use super::{
+    CATALOG_ID, Client, NoTls, PgFixture, Product, ProductCliProcess, RequestBuilder, StatusCode,
+    Value, WAIT, WORKSPACES, json, ready, workspace_json,
+};
+
+const ORIGINAL: &str = "original requirement marker";
+const COMMITTED: &str = "committed requirement marker";
+
+struct TicketFixture {
+    pg: PgFixture,
+    db: tokio_postgres::Client,
+    driver: JoinHandle<Result<(), tokio_postgres::Error>>,
+    product: Product,
+    config: PathBuf,
+    server: Option<ProductCliProcess>,
+    http: Client,
+    url: String,
+    workspace: String,
+    ticket: String,
+    id: String,
+    owner: Value,
+    member: Value,
+}
+
+impl TicketFixture {
+    async fn start() -> Self {
+        let pg = PgFixture::start().await;
+        let pg_config = pg.config();
+        let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let product = Product::new();
+        let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+        let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+        let server = product.serve(&config, true);
+        let url = ready(&server, &http).await;
+        let owner = product.hosting_admin(&config, "updates-owner");
+        let member = product.hosting_admin(&config, "updates-member");
+        let created = workspace_json(
+            http.post(format!("{url}{WORKSPACES}"))
+                .bearer_auth(token(&owner))
+                .json(&json!({"operation_key":"create-updates","display_name":"Ticket updates"})),
+            StatusCode::CREATED,
+        )
+        .await;
+        let workspace = text(&created["workspace"]["workspace_id"]).to_owned();
+        let created = workspace_json(
+            http.post(format!("{url}/api/w/{workspace}/tickets"))
+                .bearer_auth(token(&owner))
+                .json(&json!({
+                    "title":"Editable Ticket", "body":ORIGINAL, "kind":"task", "priority":"P2",
+                    "workflow_state":"open", "labels":[], "risk_flags":[], "targets":[]
+                })),
+            StatusCode::OK,
+        )
+        .await;
+        Self {
+            pg,
+            db,
+            driver,
+            product,
+            config,
+            server: Some(server),
+            http,
+            url,
+            workspace,
+            ticket: text(&created["resource_key"]).to_owned(),
+            id: text(&created["id"]).to_owned(),
+            owner,
+            member,
+        }
+    }
+
+    fn tickets_url(&self) -> String {
+        format!("{}/api/w/{}/tickets", self.url, self.workspace)
+    }
+
+    fn ticket_url(&self, suffix: &str) -> String {
+        format!("{}/{}{}", self.tickets_url(), self.ticket, suffix)
+    }
+
+    fn patch(&self, suffix: &str, actor: &Value, input: &Value) -> RequestBuilder {
+        self.http
+            .patch(self.ticket_url(suffix))
+            .bearer_auth(token(actor))
+            .json(input)
+    }
+
+    fn comment(&self, actor: &Value, input: &Value) -> RequestBuilder {
+        self.http
+            .post(self.ticket_url("/conversation-comments"))
+            .bearer_auth(token(actor))
+            .json(input)
+    }
+
+    fn case(&self, actor: &Value, input: &Value) -> RequestBuilder {
+        self.http
+            .post(format!(
+                "{}/workspaces/{}/tickets/{}/case",
+                self.url, self.workspace, self.ticket
+            ))
+            .bearer_auth(token(actor))
+            .json(input)
+    }
+
+    async fn detail(&self) -> Value {
+        workspace_json(
+            self.http
+                .get(self.ticket_url(""))
+                .bearer_auth(token(&self.owner)),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn add_member(&self) {
+        workspace_json(
+            self.http.post(format!("{}/api/w/{}/members", self.url, self.workspace))
+                .bearer_auth(token(&self.owner))
+                .json(&json!({"operation_key":"add-author", "expected_membership_change_key":null, "account_handle":"updates-member"})),
+            StatusCode::OK,
+        ).await;
+    }
+
+    async fn revoke_member(&self) {
+        workspace_json(
+            self.http.delete(format!("{}/api/w/{}/members/{}", self.url, self.workspace, account_id(&self.member)))
+                .bearer_auth(token(&self.owner))
+                .json(&json!({"operation_key":"revoke-author", "expected_membership_key":"add-author"})),
+            StatusCode::OK,
+        ).await;
+    }
+
+    async fn restart(&mut self) {
+        self.server.take().unwrap().shutdown().unwrap();
+        let server = self.product.serve(&self.config, false);
+        self.url = ready(&server, &self.http).await;
+        self.server = Some(server);
+    }
+
+    fn finish(mut self) {
+        self.server.take().unwrap().shutdown().unwrap();
+        drop(self.db);
+        self.driver.abort();
+        self.pg.stop();
+        self.product.finish();
+    }
+
+    async fn sql(&self, sql: &str) {
+        self.db.batch_execute(sql).await.unwrap();
+    }
+
+    async fn edit_history(&self) -> Vec<String> {
+        self.db
+            .query(
+                "SELECT change_id FROM yoi_catalog.typed_ticket_content_changes
+             WHERE workspace_id=$1 AND ticket_id=$2 ORDER BY change_id",
+                &[&self.workspace, &self.id],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    async fn outbox(&self) -> Vec<(String, String)> {
+        self.db.query(
+            "SELECT domain_event_ref, content_digest FROM yoi_catalog.typed_ticket_service_outbox
+             WHERE workspace_id=$1 AND ticket_id=$2 ORDER BY sequence",
+            &[&self.workspace, &self.id],
+        ).await.unwrap().iter().map(|row| (row.get(0), row.get(1))).collect()
+    }
+}
+
+fn text(value: &Value) -> &str {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("expected JSON string, got {value}"))
+}
+
+fn token(account: &Value) -> &str {
+    text(&account["access_token"])
+}
+
+fn account_id(account: &Value) -> &str {
+    text(&account["user"]["account_id"])
+}
+
+fn case_input(observed: &Value, key: &str, action: Value) -> Value {
+    json!({
+        "expected_content_digest":observed["content_digest"], "expected_state":observed["state"],
+        "expected_closure_operation_key":observed["closure_operation_key"], "operation_key":key,
+        "action":action, "explanation":format!("Case judgment {key}")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_edits_race_and_roll_back_on_postgres() {
+    let mut f = TicketFixture::start().await;
+    let initial = f.detail().await;
+    assert_eq!(initial["record_source"], "postgres_yoi_ticket");
+    let browser_item = json!({"old_string":ORIGINAL, "new_string":"browser requirement marker"});
+    workspace_json(f.patch("", &f.member, &browser_item), StatusCode::FORBIDDEN).await;
+    assert_eq!(f.detail().await, initial);
+    let browser_edited = workspace_json(f.patch("", &f.owner, &browser_item), StatusCode::OK).await;
+    assert_eq!(
+        browser_edited["initial_post"]["body"],
+        "browser requirement marker"
+    );
+
+    let item = json!({"title":"Edited Ticket", "body":COMMITTED});
+    let outbox_before = f.outbox().await;
+    let edits_before = f.edit_history().await;
+    assert_eq!(edits_before.len(), 1);
+    // Keep old rows readable, but fail the next source insert after the body/history writes.
+    f.sql(
+        "ALTER TABLE yoi_catalog.typed_ticket_service_outbox
+           ADD CONSTRAINT reject_test_source CHECK (false) NOT VALID",
+    )
+    .await;
+    workspace_json(
+        f.patch("/item", &f.owner, &item),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(f.detail().await, browser_edited);
+    assert_eq!(f.outbox().await, outbox_before);
+    assert_eq!(f.edit_history().await, edits_before);
+    f.sql("ALTER TABLE yoi_catalog.typed_ticket_service_outbox DROP CONSTRAINT reject_test_source")
+        .await;
+    let record = workspace_json(f.patch("/item", &f.owner, &item), StatusCode::OK).await;
+    assert_eq!(record["meta"]["title"], "Edited Ticket");
+    assert_eq!(record["document"]["body"], COMMITTED);
+
+    let before_race = f.detail().await;
+    let post = &before_race["initial_post"];
+    let post_route = format!("/posts/{}", text(&post["event_ref"]));
+    let browser_edit =
+        json!({"expected_body_digest":post["body_digest"], "body":"browser CAS winner marker"});
+    let record_edit = json!({
+        "event_ref":post["event_ref"], "expected_body":post["body"],
+        "body":"record CAS winner marker", "author":"client must not become editor"
+    });
+    let sources = f.outbox().await;
+    assert_eq!(sources.len(), outbox_before.len() + 1);
+    assert_eq!(
+        sources.last().unwrap().1,
+        text(&before_race["content_digest"])
+    );
+    // Concurrent product requests spend the *same* preimage through two adapters.
+    let (browser, record) = tokio::join!(
+        f.patch(&post_route, &f.owner, &browser_edit).send(),
+        f.patch("/posts", &f.owner, &record_edit).send(),
+    );
+    let (browser, record) = (browser.unwrap(), record.unwrap());
+    let winner = match (browser.status(), record.status()) {
+        (StatusCode::OK, StatusCode::CONFLICT) => text(&browser_edit["body"]),
+        (StatusCode::CONFLICT, StatusCode::OK) => {
+            let snapshots: Value = record.json().await.unwrap();
+            assert_eq!(snapshots[0]["document"]["body"], COMMITTED);
+            assert_eq!(snapshots[1]["document"]["body"], record_edit["body"]);
+            text(&record_edit["body"])
+        }
+        statuses => panic!("expected one successful post edit and one conflict, got {statuses:?}"),
+    };
+    let committed = f.detail().await;
+    assert_eq!(committed["initial_post"]["event_ref"], post["event_ref"]);
+    assert_eq!(committed["initial_post"]["body"], winner);
+    assert!(committed["initial_post"]["edited_by"].is_string());
+    assert_ne!(
+        committed["initial_post"]["edited_by"],
+        record_edit["author"]
+    );
+    assert_ne!(committed["content_digest"], before_race["content_digest"]);
+    let outbox = f.outbox().await;
+    assert_eq!(&outbox[..sources.len()], sources.as_slice());
+    assert_eq!(outbox.len(), sources.len() + 1);
+    assert_eq!(outbox.last().unwrap().1, text(&committed["content_digest"]));
+
+    let history = f.edit_history().await;
+    assert_eq!(history.len(), edits_before.len() + 2);
+    assert!(history.contains(&outbox.last().unwrap().0));
+
+    // Also verify the record endpoint's success contract regardless of who won the race.
+    let final_body = "final requirement marker";
+    let next = json!({
+        "event_ref":post["event_ref"], "expected_body":winner, "body":final_body,
+        "author":"client must not become editor"
+    });
+    let snapshots = workspace_json(f.patch("/posts", &f.owner, &next), StatusCode::OK).await;
+    assert_eq!(snapshots[0]["document"]["body"], winner);
+    assert_eq!(snapshots[1]["document"]["body"], final_body);
+    let committed = f.detail().await;
+    assert_eq!(committed["initial_post"]["body"], final_body);
+
+    f.restart().await;
+    assert_eq!(f.detail().await, committed);
+    for (term, matches) in [
+        (final_body, true),
+        (winner, false),
+        (ORIGINAL, false),
+        (COMMITTED, false),
+    ] {
+        let results = workspace_json(
+            f.http
+                .post(format!("{}/query", f.tickets_url()))
+                .bearer_auth(token(&f.owner))
+                .json(&json!({"query":term})),
+            StatusCode::OK,
+        )
+        .await;
+        let items = results["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            if matches { 1 } else { 0 },
+            "query {term:?}: {results}"
+        );
+        if matches {
+            assert_eq!(items[0]["id"], f.id);
+        }
+    }
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_comment_replay_and_case_judgments_survive_postgres_restart() {
+    let mut f = TicketFixture::start().await;
+    let initial = f.detail().await;
+    let comment = json!({
+        "operation_key":"comment-one", "body":"original discussion marker",
+        "mentions":[{"kind":"user", "account_id":account_id(&f.owner)}],
+        "reply_to":initial["initial_post"]["event_ref"]
+    });
+    let close = case_input(
+        &initial,
+        "close-one",
+        json!({"action":"close", "reason":"not_planned"}),
+    );
+    workspace_json(f.comment(&f.member, &comment), StatusCode::FORBIDDEN).await;
+    workspace_json(f.case(&f.member, &close), StatusCode::FORBIDDEN).await;
+    f.add_member().await;
+
+    let before_comment = f.outbox().await;
+    // A typed User mention requires a durable notification source in the post transaction.
+    f.sql(
+        "ALTER TABLE yoi_catalog.notification_sources
+           ADD CONSTRAINT reject_test_notification CHECK (false) NOT VALID",
+    )
+    .await;
+    workspace_json(
+        f.comment(&f.member, &comment),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(f.detail().await, initial);
+    assert_eq!(f.outbox().await, before_comment);
+    f.sql("ALTER TABLE yoi_catalog.notification_sources DROP CONSTRAINT reject_test_notification")
+        .await;
+    let receipt = workspace_json(f.comment(&f.member, &comment), StatusCode::OK).await;
+    assert_eq!(receipt["ticket_id"], f.id);
+    assert_eq!(receipt["operation_key"], comment["operation_key"]);
+    assert_eq!(receipt["body"], comment["body"]);
+    assert_eq!(receipt["mentions"], comment["mentions"]);
+    assert_eq!(receipt["reply_to"], comment["reply_to"]);
+    assert_eq!(
+        receipt["author"],
+        json!({"kind":"user", "account_id":account_id(&f.member)})
+    );
+    let event_ref = text(&receipt["event_ref"]);
+    let detail = f.detail().await;
+    assert_eq!(detail["events"][0]["event_ref"], event_ref);
+    let comment_route = format!("/posts/{event_ref}");
+    let edit = json!({"expected_body_digest":detail["events"][0]["body_digest"], "body":"edited discussion marker"});
+    // Even the Workspace owner cannot edit another User's discussion post.
+    workspace_json(
+        f.patch(&comment_route, &f.owner, &edit),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let edited = workspace_json(f.patch(&comment_route, &f.member, &edit), StatusCode::OK).await;
+    assert_eq!(edited["events"][0]["event_ref"], event_ref);
+    assert_eq!(edited["events"][0]["body"], edit["body"]);
+    assert_eq!(edited["events"][0]["author"], detail["events"][0]["author"]);
+    assert_eq!(edited["content_digest"], detail["content_digest"]);
+
+    let before_replay = f.outbox().await;
+    assert_eq!(
+        workspace_json(f.comment(&f.member, &comment), StatusCode::OK).await,
+        receipt
+    );
+    let mut changed = comment.clone();
+    changed["body"] = json!("different input for the same operation");
+    workspace_json(f.comment(&f.member, &changed), StatusCode::CONFLICT).await;
+    workspace_json(f.comment(&f.owner, &comment), StatusCode::CONFLICT).await;
+    assert_eq!(f.outbox().await, before_replay);
+    let notices: i64 =
+        f.db.query_one(
+            "SELECT count(*) FROM yoi_catalog.notification_sources
+         WHERE workspace_id=$1 AND ticket_id=$2 AND role='conversation_user'
+           AND facts_json::jsonb #>> '{conversation,post_ref}' = $3",
+            &[&f.workspace, &f.id, &event_ref],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        notices, 1,
+        "edit and replay must not create another notification source"
+    );
+
+    let before_case = f.detail().await;
+    let close = case_input(&before_case, "close-one", close["action"].clone());
+    f.sql(
+        "ALTER TABLE yoi_catalog.typed_ticket_service_outbox
+           ADD CONSTRAINT reject_test_case_source CHECK (false) NOT VALID",
+    )
+    .await;
+    workspace_json(f.case(&f.owner, &close), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(f.detail().await, before_case);
+    assert_eq!(f.outbox().await, before_replay);
+    f.sql("ALTER TABLE yoi_catalog.typed_ticket_service_outbox DROP CONSTRAINT reject_test_case_source").await;
+    let closed = workspace_json(f.case(&f.owner, &close), StatusCode::OK).await;
+    assert_eq!(closed["workflow_state"], "closed");
+    let closed = f.detail().await;
+    assert_eq!(closed["current_closure"]["reason"], "not_planned");
+    let reopen = case_input(&closed, "reopen-one", json!({"action":"reopen"}));
+    let reopened = workspace_json(f.case(&f.owner, &reopen), StatusCode::OK).await;
+    assert_eq!(reopened["workflow_state"], "open");
+    let reopened = f.detail().await;
+    assert_eq!(reopened["closure_operation_key"], "close-one");
+    assert_eq!(reopened["current_closure"], Value::Null);
+    let replay = workspace_json(f.case(&f.owner, &close), StatusCode::OK).await;
+    assert_eq!(
+        replay["workflow_state"], "open",
+        "case replay returns current state"
+    );
+    let mut stale = close.clone();
+    stale["operation_key"] = json!("stale-after-reopen");
+    workspace_json(f.case(&f.owner, &stale), StatusCode::CONFLICT).await;
+    assert_eq!(f.detail().await, reopened);
+
+    let close_again = case_input(
+        &reopened,
+        "close-two",
+        json!({"action":"close", "reason":"completed"}),
+    );
+    workspace_json(f.case(&f.owner, &close_again), StatusCode::OK).await;
+    let closed_again = f.detail().await;
+    let correction = case_input(
+        &closed_again,
+        "correct-two",
+        json!({"action":"correct_closure", "reason":"duplicate"}),
+    );
+    workspace_json(f.case(&f.owner, &correction), StatusCode::OK).await;
+    let corrected = f.detail().await;
+    assert_eq!(corrected["state"], "closed");
+    assert_eq!(corrected["closure_operation_key"], "correct-two");
+    assert_eq!(corrected["current_closure"]["reason"], "duplicate");
+    let history = corrected["closure_history"].as_array().unwrap();
+    let keys: Vec<_> = history
+        .iter()
+        .map(|entry| text(&entry["operation_key"]))
+        .collect();
+    assert_eq!(
+        keys,
+        ["close-one", "reopen-one", "close-two", "correct-two"]
+    );
+    assert_eq!(history[0], closed["closure_history"][0]);
+    assert_eq!(history[2]["action"]["reason"], "completed");
+    assert_eq!(history[3]["previous_closure_operation_key"], "close-two");
+
+    f.restart().await;
+    assert_eq!(f.detail().await, corrected);
+    assert_eq!(
+        workspace_json(f.comment(&f.member, &comment), StatusCode::OK).await,
+        receipt
+    );
+    f.revoke_member().await;
+    workspace_json(f.comment(&f.member, &comment), StatusCode::FORBIDDEN).await;
+    let current_edit = json!({"expected_body_digest":corrected["events"][0]["body_digest"], "body":"revoked author edit"});
+    workspace_json(
+        f.patch(&comment_route, &f.member, &current_edit),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let after_revoke = f.detail().await;
+    assert_eq!(
+        after_revoke["current_closure"],
+        corrected["current_closure"]
+    );
+    assert_eq!(after_revoke["event_count"], corrected["event_count"]);
+    let post = after_revoke["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|post| post["event_ref"] == event_ref)
+        .unwrap();
+    assert_eq!(post["body"], edit["body"]);
+    assert_eq!(f.outbox().await.len(), before_replay.len() + 4);
+    f.finish();
+}

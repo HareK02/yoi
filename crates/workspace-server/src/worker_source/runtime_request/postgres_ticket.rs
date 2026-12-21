@@ -29,6 +29,60 @@ mod query;
 #[path = "postgres_ticket_read.rs"]
 mod read;
 
+#[path = "postgres_ticket_case.rs"]
+mod case;
+#[path = "postgres_ticket_comment.rs"]
+mod comment;
+#[path = "postgres_ticket_edit.rs"]
+mod edit;
+
+// Resolve as the canonical read does, then take the exclusive per-Ticket
+// writer fence. Load the preimage in a later statement so it sees the commit
+// of a writer that held the lock while this request waited.
+async fn lock_ticket(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+) -> Result<read::TicketCore> {
+    if reference.contains('\0') {
+        return Err(TicketError::NotFound(reference.into()).into());
+    }
+    let mut selection = Some(ticket::TicketParentFilter::Parent {
+        ticket: reference.into(),
+    });
+    resolve_parent_filter(tx, workspace, &mut selection).await?;
+    let Some(ticket::TicketParentFilter::Parent { ticket: id }) = selection else {
+        unreachable!()
+    };
+    if tx
+        .query_opt(
+            "SELECT 1 FROM typed_tickets WHERE workspace_id=$1 AND ticket_id=$2 FOR NO KEY UPDATE",
+            &[&workspace, &id],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_none()
+    {
+        return Err(TicketError::NotFound(reference.into()).into());
+    }
+    let current = read::load_core(tx, workspace, reference).await?;
+    if current.id != id {
+        return Err(TicketError::Conflict("Ticket reference changed during update".into()).into());
+    }
+    Ok(current)
+}
+
+// Conversation receipts look across all events in a Workspace. Order their
+// observation against even the Ticket-local case writers without serializing
+// different keys or imposing new Workspace-wide uniqueness on case receipts.
+async fn lock_operation_key(tx: &Transaction<'_>, workspace: &str, key: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,$2::text)::text, 4850181373283756372))",
+        &[&workspace, &key],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}
+
 const RECORD_AUTHORITY: &str = "workspace-postgres";
 
 async fn resolve_parent_filter(

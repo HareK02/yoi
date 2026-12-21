@@ -22,6 +22,11 @@ pub(crate) struct TicketCore {
     pub(crate) id: String,
     pub(crate) resource_key: String,
     pub(crate) title: String,
+    slug: String,
+    kind: String,
+    status: String,
+    labels: Vec<String>,
+    workflow_state_explicit: bool,
     pub(crate) state: TicketState,
     pub(crate) priority: String,
     pub(crate) created_by: Option<String>,
@@ -55,6 +60,69 @@ struct RelationFact {
 }
 
 impl TicketCore {
+    pub(super) fn into_ticket(self) -> ticket::Ticket {
+        let current_closure = ticket::current_ticket_closure(self.state, &self.case_history);
+        let states = self
+            .relation_facts
+            .iter()
+            .filter_map(|fact| Some((fact.peer_id.clone(), fact.peer_state?)))
+            .collect::<HashMap<_, _>>();
+        let edges = self
+            .relation_facts
+            .into_iter()
+            .map(|fact| fact.record)
+            .collect::<Vec<_>>();
+        let relations = relation_view_from_records(&self.id, &edges, &states);
+        ticket::Ticket {
+            tags: self.tags,
+            meta: ticket::TicketMeta {
+                id: self.id,
+                resource_key: Some(self.resource_key),
+                slug: self.slug,
+                title: self.title,
+                status: ticket::ExtensibleTicketStatus::from(self.status.as_str()),
+                kind: self.kind,
+                priority: self.priority,
+                labels: self.labels,
+                created_at: self.created_at,
+                created_by: self.created_by,
+                updated_at: self.updated_at,
+                readiness: self.readiness,
+                risk_flags: self.risk_flags,
+                workflow_state: self.state,
+                workflow_state_explicit: self.workflow_state_explicit,
+                queued_by: self.queued_by,
+                queued_at: self.queued_at,
+                targets: self.targets,
+                raw: BTreeMap::new(),
+            },
+            document: ticket::TicketDocument {
+                body: self.initial_post.body.clone().into(),
+                raw_frontmatter: BTreeMap::new(),
+            },
+            events: std::iter::once(self.initial_post.into_domain(true))
+                .chain(
+                    self.events
+                        .into_iter()
+                        .map(|event| event.into_domain(false)),
+                )
+                .collect(),
+            artifacts: self
+                .artifacts
+                .into_iter()
+                .map(|path| ticket::TicketArtifactRef {
+                    relative_path: path.into(),
+                })
+                .collect(),
+            relations,
+            resolution: self.resolution.map(Into::into),
+            closure_operation_key: self.closure_operation_key,
+            current_closure,
+            case_history: self.case_history,
+            legacy_workflow_snapshot: self.legacy_handoff,
+        }
+    }
+
     pub(crate) fn relations(&self) -> records::TicketRelationView {
         let states = self
             .relation_facts
@@ -184,7 +252,11 @@ impl StoredMergeRequest {
     }
 }
 
-async fn load_core(tx: &Transaction<'_>, workspace: &str, reference: &str) -> Result<TicketCore> {
+pub(super) async fn load_core(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+) -> Result<TicketCore> {
     let row = tx
         .query_opt(
             CORE_SQL,
@@ -235,7 +307,7 @@ impl TicketCore {
 }
 
 impl StoredEvent {
-    fn into_domain(self, is_initial: bool) -> TicketEvent {
+    pub(super) fn into_domain(self, is_initial: bool) -> TicketEvent {
         TicketEvent {
             event_ref: self.event_ref,
             is_initial,
@@ -272,22 +344,35 @@ impl PostgresCatalog {
                 let core = load_core(tx, workspace, reference).await?;
                 let mut detail = core.into_detail(request)?;
                 project_post_identities(tx, workspace, &mut detail).await?;
+                super::edit::project_editable(actor, &mut detail)?;
                 Ok(detail)
             })
             .await
     }
 }
 
-async fn project_post_identities(
+pub(super) async fn project_post_identities(
     tx: &Transaction<'_>,
     workspace: &str,
     detail: &mut TicketDetail,
 ) -> Result<()> {
+    let mut posts = std::iter::once(&mut detail.initial_post)
+        .chain(detail.events.iter_mut())
+        .collect::<Vec<_>>();
+    project_posts(tx, workspace, &detail.id, &mut posts).await
+}
+
+pub(super) async fn project_posts(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+    posts: &mut [&mut server_api::TicketEventDetail],
+) -> Result<()> {
     use crate::authority::ticket_post_identity::{apply_worker_keys, worker_identities};
     use crate::server::ticket_conversation;
 
-    let posts = || std::iter::once(&detail.initial_post).chain(detail.events.iter());
-    let workers = worker_identities(posts());
+    let read_posts = || posts.iter().map(|post| &**post);
+    let workers = worker_identities(read_posts());
     let resource_ids = workers
         .iter()
         .map(crate::store::worker_resource_id)
@@ -309,7 +394,7 @@ async fn project_post_identities(
         .zip(resource_ids)
         .filter_map(|(worker, id)| Some((worker, retained.remove(&id)?)))
         .collect();
-    let users = posts()
+    let users = read_posts()
         .flat_map(ticket_conversation::post_principals)
         .filter_map(|principal| match principal {
             TicketConversationPrincipal::User { account_id } => Some(account_id),
@@ -319,10 +404,9 @@ async fn project_post_identities(
         .into_iter()
         .collect::<Vec<_>>();
     let labels = super::super::membership::visible_account_labels(tx, workspace, &users).await?;
-    let posts = std::iter::once(&mut detail.initial_post).chain(detail.events.iter_mut());
     for post in posts {
-        apply_worker_keys(std::iter::once(&mut *post), &keys);
-        ticket_conversation::project_post_labels(workspace, &detail.id, post, |principal| {
+        apply_worker_keys(std::iter::once(&mut **post), &keys);
+        ticket_conversation::project_post_labels(workspace, id, post, |principal| {
             match principal {
                 TicketConversationPrincipal::User { account_id } => labels.get(account_id).cloned(),
                 // Catalog startup has no configured Subject authority. Preserve the
@@ -335,7 +419,7 @@ async fn project_post_identities(
 }
 
 impl TicketCore {
-    fn into_detail(self, request: TicketShowRequest) -> Result<TicketDetail> {
+    pub(super) fn into_detail(self, request: TicketShowRequest) -> Result<TicketDetail> {
         use crate::authority::{
             UnresolvedTicketSourceCommitResolver, ticket_event_detail, ticket_event_page,
             ticket_evidence_event, ticket_evidence_summary, ticket_merge_request_summary,

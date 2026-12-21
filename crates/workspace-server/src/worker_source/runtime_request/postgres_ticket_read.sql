@@ -47,6 +47,9 @@ SELECT jsonb_build_object(
     'id', t.ticket_id,
     'resource_key', (SELECT resource_key FROM workspace_resource_keys
         WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_id=t.ticket_id),
+    'slug',t.slug, 'kind',t.kind, 'status',t.status, 'workflow_state_explicit',t.workflow_state_explicit,
+    'labels', COALESCE((SELECT jsonb_agg(label ORDER BY ordinal) FROM typed_ticket_labels
+        WHERE workspace_id=$1 AND ticket_id=t.ticket_id), '[]'::jsonb),
     'title',t.title, 'state',t.workflow_state, 'priority',t.priority, 'created_by',t.created_by,
     'created_at',t.created_at, 'updated_at',t.updated_at, 'readiness',t.readiness,
     'queued_by',t.queued_by, 'queued_at',t.queued_at, 'resolution',t.resolution,
