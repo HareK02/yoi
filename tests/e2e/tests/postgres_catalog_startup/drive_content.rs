@@ -331,16 +331,19 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
     product.finish();
 }
 
+#[cfg(feature = "fixture-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
     assert_drive_cutover(true).await;
 }
 
+#[cfg(feature = "fixture-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
     assert_drive_cutover(false).await;
 }
 
+#[cfg(feature = "fixture-support")]
 async fn assert_drive_cutover(preexisting_drive: bool) {
     use super::{recovery::Legacy, workspace_import};
     use yoi_workspace_server::worker_source::PostgresCatalog;
