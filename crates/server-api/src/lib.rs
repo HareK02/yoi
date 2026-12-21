@@ -8003,6 +8003,9 @@ pub struct WorkingDirectoryRemovalRequest {
     /// Stable for an exact resend; a new explicit request uses a new identity.
     pub operation_id: String,
     pub reason: String,
+    /// Explicit consent to discard a managed partial checkout when Runtime cannot verify cleanliness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_partial: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -16199,6 +16202,23 @@ mod openapi_artifact_tests {
             generated, checked_in,
             "regenerate with `cargo run -p server-api --example export_openapi -- openapi/server-api.json`",
         );
+    }
+
+    #[test]
+    fn workdir_removal_requests_require_a_typed_opt_in() {
+        let ordinary =
+            serde_json::json!({"operation_id": "request-1", "reason": "discard_partial=true"});
+        let request: WorkingDirectoryRemovalRequest =
+            serde_json::from_value(ordinary.clone()).unwrap();
+        assert!(!request.discard_partial);
+        assert_eq!(serde_json::to_value(request).unwrap(), ordinary);
+        let mut body = ordinary;
+        body["discard_partial"] = serde_json::json!(true);
+        let request: WorkingDirectoryRemovalRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(request.discard_partial);
+        assert_eq!(serde_json::to_value(request).unwrap(), body);
+        body["discard_partial"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<WorkingDirectoryRemovalRequest>(body).is_err());
     }
 
     #[test]

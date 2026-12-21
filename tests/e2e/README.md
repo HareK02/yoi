@@ -261,3 +261,9 @@ Runtime を使った詳細へのアクセスは許可しない。処理済み削
 `sqlite_workspace_import::workdir_six_tables_preserve_saved_authority_boundaries` は別の合成試料で
 6表すべてを非空にし、接続 ID・取消済み grant・解放履歴・占有・未確定の管理操作を照合する。
 これらは実 Runtime の復元、実データの変換、または本番切替の証明ではない。
+
+## 旧 Drive grant を含む退避の切替・論理復旧 (T-1094 #23/#34)
+
+`legacy_drive_import::` は旧製品 `6d5912b5e` の通常 API で合成 Workspace・Worker・ファイルを作り、旧式 Drive grant を発行・取消する。この旧製品は SQLite 154。旧 listener を止め、合成ライブ DB のみを採用版の通常の SQLite `migrate` で 157 へ更新する。更新後の読み取り専用 preflight を通った DB を Backup API で退避し、その退避の行・ledger は更新・加工しない。旧 grant の `revoked=false` も監査上の元の値であり、現在の Worker や Subject に操作を許可しない。採番は現存最大 ID から推定せず、旧 `sqlite_sequence` の有無と値をそのまま保存する。PG での grant 発行には使用しない。
+
+前節と同じ隔離環境・feature・低並列設定で、`YOI_E2E_SERVER_BIN` に新製品、`YOI_E2E_LEGACY_DRIVE_SERVER_BIN` に上記旧版の別ビルドを指定する。`pg_dump` / `pg_restore` を含む固定 PG 配布を PATH に用意し、`--test postgres_catalog_startup legacy_drive_import:: -- --ignored --test-threads=1 --nocapture` を有限時間で実行する。別接続照合・物理配置の検証後に共有 SQLite だけを別の位置に保全し、旧専用ストアと blob を同じ位置に残す。PG の再起動と空クラスタへの論理復元では、旧 API の監査結果、Drive の node・受領票・ファイル内容を正規の読取経路で確認する。これは合成環境の論理復旧であり、専用ストア自体の障害復旧や実稼働の切替を立証しない。

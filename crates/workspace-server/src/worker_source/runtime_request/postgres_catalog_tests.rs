@@ -11,7 +11,7 @@ use crate::{
     auth::token_hash,
     worker_source::runtime_request::postgres::{
         PgSession,
-        catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+        catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog, VERSION},
     },
 };
 
@@ -768,7 +768,9 @@ async fn v10_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
             (SELECT next_sequence FROM workspace_resource_key_counters
              WHERE workspace_id='existing' AND resource_kind='ticket'),
             (SELECT expires_at FROM worker_mutation_source_proof_jtis
-             WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti')
+             WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti'),
+            to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL,
+            to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
             FROM catalog_identity",
                 &[],
             )
@@ -780,16 +782,21 @@ async fn v10_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
             row.get::<_, bool>(2),
             row.get::<_, i64>(3),
             row.get::<_, i64>(4),
+            row.get::<_, bool>(5),
+            row.get::<_, bool>(6),
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (10, true, false, 11, 12345));
+    assert_eq!(observe().await, (10, true, false, 11, 12345, false, false));
     db.batch_execute("DROP TABLE typed_ticket_parent_operations")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (super::VERSION, true, true, 11, 12345));
+    assert_eq!(
+        observe().await,
+        (VERSION, true, true, 11, 12345, true, true)
+    );
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -870,10 +877,7 @@ async fn adopted_v10_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        (row.get::<_, i32>(0), row.get::<_, i64>(1)),
-        (super::VERSION, 0)
-    );
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (VERSION, 0));
     fixture.stop();
 }
 

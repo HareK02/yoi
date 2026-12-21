@@ -8,16 +8,29 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, Default)]
 pub(super) struct Occupancy {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
-    generations: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    generations: Arc<Mutex<HashMap<String, Arc<GenerationState>>>>,
 }
 
 /// Passive bindings identify a materialization generation, not merely its ID.
 #[derive(Clone, Debug)]
-pub(super) struct Generation(Arc<Mutex<()>>);
+pub(super) struct Generation(Arc<GenerationState>);
+
+#[derive(Debug, Default)]
+struct GenerationState {
+    checkout: Arc<Mutex<()>>,
+    record: Mutex<()>,
+}
 
 impl Generation {
+    pub(super) fn lock_record(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0
+            .record
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     pub(super) fn checkout_lock(&self) -> Arc<Mutex<()>> {
-        self.0.clone()
+        self.0.checkout.clone()
     }
 }
 
@@ -79,12 +92,7 @@ impl Occupancy {
             .generations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        Generation(
-            generations
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone(),
-        )
+        Generation(generations.entry(id.to_string()).or_default().clone())
     }
 
     // Called only after successful removal, while exclusive cleanup is held.
