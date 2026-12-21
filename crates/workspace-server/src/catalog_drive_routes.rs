@@ -1,7 +1,7 @@
 //! PG caller admission for existing Drive HTTP operations. A signed Worker
 //! source is not a grant and cannot fall back to browser credentials.
 
-use super::*;
+use super::{catalog_worker_create::PostgresWorkerCreate, *};
 use axum::{
     Extension,
     extract::{DefaultBodyLimit, Query},
@@ -15,7 +15,11 @@ use server_api::{
 };
 
 impl WorkspaceCatalogRoutes {
-    pub(in crate::server) fn postgres_drive_routes(&self, listen: std::net::SocketAddr) -> Router {
+    pub(in crate::server) fn postgres_drive_routes(
+        &self,
+        listen: std::net::SocketAddr,
+        worker_runtime: Arc<PostgresWorkerCreate>,
+    ) -> Router {
         let Self::Postgres { store, .. } = self else {
             unreachable!("only PostgreSQL startup mounts these Drive routes");
         };
@@ -46,7 +50,7 @@ impl WorkspaceCatalogRoutes {
             )))
             .layer(middleware::from_fn(drive::normalize_rejections))
             .route_layer(middleware::from_fn_with_state(
-                (self.clone(), format!("http://{listen}")),
+                (self.clone(), format!("http://{listen}"), worker_runtime),
                 authenticate,
             ))
             .layer(DefaultBodyLimit::max(512 * 1024))
@@ -55,7 +59,11 @@ impl WorkspaceCatalogRoutes {
 }
 
 async fn authenticate(
-    State((routes, audience)): State<(WorkspaceCatalogRoutes, String)>,
+    State((routes, audience, runtime)): State<(
+        WorkspaceCatalogRoutes,
+        String,
+        Arc<PostgresWorkerCreate>,
+    )>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
     next: Next,
@@ -113,6 +121,9 @@ async fn authenticate(
         {
             return rejected();
         }
+        if let Err(error) = runtime.observe_drive_worker(&workspace_id, &source).await {
+            return drive::error_response(drive_grants::pre_error(error));
+        }
         request.extensions_mut().insert(ServerRequestContext {
             actor: None,
             worker_source: Some(server_api::ServerWorkerSource {
@@ -164,6 +175,7 @@ type Store = Arc<crate::worker_source::PostgresCatalog>;
 // scope is a check result, and the content effect must authorize again.
 pub(super) async fn authorize_drive_operation(
     store: &Store,
+    runtime: &PostgresWorkerCreate,
     workspace_id: &str,
     source: &crate::worker_source::VerifiedRuntimeRequestSource,
     input: OperationAuthorizationRequest,
@@ -176,6 +188,7 @@ pub(super) async fn authorize_drive_operation(
         {
             return Err(denied());
         }
+        runtime.observe_drive_worker(workspace_id, source).await?;
         let runtime_source = server_api::ServerRuntimeSource {
             runtime_id: source.runtime_id.clone(),
             worker_id: source.worker_id.clone(),

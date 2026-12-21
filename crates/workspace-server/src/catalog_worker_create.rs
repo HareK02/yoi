@@ -114,6 +114,45 @@ impl PostgresWorkerCreate {
         }
     }
 
+    /// Observe the exact signed source in the selected Runtime before a Drive
+    /// effect. This is not authority: the effect must still recheck the binding,
+    /// registration and grants under its publication fence.
+    pub(super) async fn observe_drive_worker(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<()> {
+        let denied = || Error::WorkspacePermissionDenied("current Runtime Worker required".into());
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| {
+                native.binding.workspace_id == workspace
+                    && native.binding.runtime_id == source.runtime_id
+                    && native.binding.binding_id == source.authentication_binding_id
+            })
+            .ok_or_else(denied)?;
+        let caller = RuntimeWorkerRef::new(
+            &source.runtime_id,
+            source.worker_id.as_deref().ok_or_else(denied)?,
+        );
+        let worker_id = caller.worker_id.clone();
+        let runtime = native.runtime.clone();
+        let lookup = tokio::task::spawn_blocking(move || runtime.worker(&worker_id))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?;
+        match lookup.outcome {
+            WorkerLookupOutcome::Found { worker }
+                if worker.worker == caller
+                    && worker.workspace.workspace_id.as_deref() == Some(workspace) =>
+            {
+                Ok(())
+            }
+            WorkerLookupOutcome::Found { .. } | WorkerLookupOutcome::Missing => Err(denied()),
+            WorkerLookupOutcome::Failed { .. } => Err(Error::DbExecutorUnavailable),
+        }
+    }
+
     pub(super) async fn recover_workdir_removals(&self) -> Result<()> {
         let Some(native) = &self.native else {
             return Ok(());

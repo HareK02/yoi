@@ -307,6 +307,7 @@ async fn authorize_operation(
         _ => {
             super::drive_routes::authorize_drive_operation(
                 &route.store,
+                &route.create,
                 &workspace_id,
                 &source,
                 input,

@@ -5,6 +5,9 @@
 #[path = "worker_authority/create_faults.rs"]
 mod create_faults;
 
+#[path = "worker_authority/drive_observation.rs"]
+mod drive_observation;
+
 #[path = "worker_retirement.rs"]
 mod worker_retirement;
 
