@@ -684,3 +684,113 @@ async fn objective_origin_key_is_only_a_workspace_local_fallback_for_ticket_deta
     ));
     pg.stop();
 }
+
+// Keep the unnumbered MR fragment off the v12 startup path. This test applies
+// both halves in a private catalog transaction and exercises the real Ticket
+// reader; it is not a test of a numbered upgrade or of an MR HTTP operation.
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket_projection() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    timeout(Duration::from_secs(20), async {
+        let catalog = catalog(&config).await;
+        let mut db = connect(&config).await;
+        let actor = seed(&db.client).await;
+        let ticket = catalog
+            .create_ticket(A, &actor, NewTicket::new("Synthetic MR link"))
+            .await
+            .unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        tx.batch_execute(include_str!("postgres_mr_schema.sql"))
+            .await
+            .unwrap();
+        tx.batch_execute(include_str!("postgres_mr_notifications.sql"))
+            .await
+            .unwrap();
+        tx.execute(
+            "INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+             VALUES ($1,'synthetic-repo','fixture','git','fixture-repo.git',$2,$2,'local','fixture-repo.git','fixture')",
+            &[&A, &AT],
+        ).await.unwrap();
+        tx.execute(
+            "INSERT INTO merge_requests(workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at)
+             VALUES ($1,'synthetic-mr','synthetic-repo','fixture-source','fixture-target',$2,$2)",
+            &[&A, &AT],
+        ).await.unwrap();
+        tx.execute(
+            "INSERT INTO merge_request_ticket_relations VALUES ($1,'synthetic-mr',$2,'implements',$3)",
+            &[&A, &ticket.id, &AT],
+        ).await.unwrap();
+        let owner = merge_request::WorkerAssignedEvent {
+            event_id: "assigned".into(),
+            sequence: 1,
+            operation_id: "owner-op".into(),
+            previous_operation_id: None,
+            worker: Some(merge_request::WorkerIdentity {
+                runtime_id: "fixture-runtime".into(),
+                worker_id: "fixture-worker".into(),
+            }),
+            assigned_by: merge_request::WorkerIdentity {
+                runtime_id: "fixture-runtime".into(),
+                worker_id: "fixture-assigner".into(),
+            },
+            created_at: AT.parse().unwrap(),
+        };
+        tx.execute(
+            "INSERT INTO merge_request_thread_events VALUES ($1,'synthetic-mr','assigned',1,'worker_assigned',$2,'owner-op',$3)",
+            &[&A,&serde_json::to_string(&owner).unwrap(),&AT],
+        ).await.unwrap();
+        tx.execute(
+            "INSERT INTO merge_request_source_observations(workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
+             VALUES ($1,'synthetic-mr','before',NULL,$2), ($1,'synthetic-mr','after','before',$2)",
+            &[&A,&AT],
+        ).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // A capture error is not an ignorable duplicate. Fail at the existing
+        // notification ledger after a Ticket post has also been written.
+        db.client.batch_execute(
+            "ALTER TABLE notification_sources ADD CHECK (kind <> 'mr_comment')",
+        ).await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        tx.execute(
+            "INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,heading,body,event_ref)
+             VALUES ($1,$2,50,'comment','fixture','must roll back','fixture-fault')",
+            &[&A,&ticket.id],
+        ).await.unwrap();
+        let error = tx.execute(
+            "INSERT INTO merge_request_thread_events VALUES ($1,'synthetic-mr','rejected',2,'comment','{}','comment-op',$2)",
+            &[&A,&AT],
+        ).await.unwrap_err();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+        tx.rollback().await.unwrap();
+        let counts = db.client.query_one(
+            "SELECT (SELECT count(*) FROM merge_request_thread_events),
+                    (SELECT count(*) FROM typed_ticket_events WHERE event_ref='fixture-fault')",
+            &[],
+        ).await.unwrap();
+        assert_eq!((counts.get::<_,i64>(0), counts.get::<_,i64>(1)), (1, 0));
+        let sources = db.client.query(
+            "SELECT kind,actor,mr_owner_operation_id,facts_json::jsonb->>'worker_id'
+             FROM notification_sources WHERE ticket_id=$1 AND role='mr_worker' ORDER BY sequence",
+            &[&ticket.id],
+        ).await.unwrap().into_iter().map(|r| (
+            r.get::<_,String>(0), r.get::<_,Option<String>>(1), r.get::<_,String>(2), r.get::<_,String>(3)
+        )).collect::<Vec<_>>();
+        assert_eq!(sources, vec![
+            ("mr_worker_assigned".into(),Some("worker:fixture-runtime/fixture-assigner".into()),"owner-op".into(),"fixture-worker".into()),
+            ("mr_source_changed".into(),None,"owner-op".into(),"fixture-worker".into()),
+        ]);
+        drop(catalog);
+        let reopened = open_catalog(&config, OpenCatalog::Existing).await;
+        let detail = reopened.read_ticket_detail(A, &actor, "T-1", server_api::TicketShowRequest {
+            event_limit: Some(10), event_cursor: None,
+        }).await.unwrap();
+        assert_eq!(detail.merge_requests.len(), 1);
+        assert_eq!(detail.merge_requests[0].merge_request_id, "synthetic-mr");
+        assert_eq!(detail.merge_requests[0].repository_key, "fixture");
+        assert_eq!(detail.merge_requests[0].state, merge_request::MergeRequestState::Implementation {});
+    }).await.expect("MR catalog fragment test watchdog expired");
+    fixture.stop();
+}
