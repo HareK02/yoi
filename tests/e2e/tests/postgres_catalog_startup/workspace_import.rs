@@ -1,14 +1,17 @@
-//! A real legacy product adds Worker retention data outside the import slice.
+//! Import a standalone Backup of a Workspace created by the SQLite product.
 //! Only the sequential loopback caller and the owned Server can write the source.
 
-use std::time::Instant;
+use std::{fs, time::Instant};
 
 use rusqlite::backup::{Backup, StepResult};
+use sha2::{Digest, Sha256};
+use worker_runtime::retention::DiagnosticsDisposition;
 use yoi_workspace_server::{
     ControlPlaneStore, SqliteWorkspaceStore,
     auth::{mint_secret, new_id},
+    retention::{ArchiveRetention, WorkerRetentionPolicy, WorkerRetentionPolicyUpdate},
     store::{AccountRecord, ApiTokenRecord, UserRecord},
-    worker_source::{CatalogEndpoint, PostgresCatalog},
+    worker_source::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
 };
 
 use super::{
@@ -113,7 +116,7 @@ fn bootstrap_owner(product: &Product, legacy: &Legacy, home: &Path) -> Value {
     owner
 }
 
-async fn create_ticket(
+pub(super) async fn create_ticket(
     http: &Client,
     collection: &str,
     token: &str,
@@ -148,7 +151,60 @@ pub(super) fn ticket_collection(url: &str, workspace_id: &str) -> String {
     format!("{url}/api/w/{workspace_id}/tickets")
 }
 
-async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> PathBuf {
+pub(super) struct ArchivedWorkspace {
+    pub(super) path: PathBuf,
+    owner: Value,
+    pub(super) member: OrdinaryUser,
+    pub(super) grant_receipt: Value,
+    outsider: OrdinaryUser,
+    pub(super) id: String,
+    open: Value,
+    closed: Value,
+    policies: [WorkerRetentionPolicy; 2],
+    pub(super) outbox_next: i64,
+    outage: Instant,
+}
+
+impl ArchivedWorkspace {
+    pub(super) fn owner_token(&self) -> &str {
+        self.owner["access_token"].as_str().unwrap()
+    }
+
+    pub(super) fn archive_digest(&self) -> [u8; 32] {
+        Sha256::digest(fs::read(&self.path).unwrap()).into()
+    }
+}
+
+fn set_fixture_policies(source: &Path, id: &str) -> [WorkerRetentionPolicy; 2] {
+    // The legacy settings store has no public HTTP endpoint. Update the
+    // synthetic source while its Server is stopped; never edit the Backup.
+    let store = SqliteWorkspaceStore::open(source).unwrap();
+    let initial = store.worker_retention_policy(id).unwrap().unwrap();
+    let saved = store
+        .update_worker_retention_policy(
+            id,
+            &initial.policy_digest,
+            &WorkerRetentionPolicyUpdate {
+                policy_id: "fixture-保持".into(),
+                session_disposition: initial.session_disposition,
+                metadata_disposition: initial.metadata_disposition,
+                archive_retention: ArchiveRetention::ForSeconds {
+                    seconds: 4_294_967_297,
+                },
+                diagnostics_disposition: DiagnosticsDisposition::Retain,
+                diagnostics_retention_seconds: Some(77),
+            },
+        )
+        .unwrap();
+    assert_ne!(saved.policy_digest, initial.policy_digest);
+    [initial, saved]
+}
+
+pub(super) async fn stop_and_archive(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
     let source = legacy_db(&home);
@@ -222,8 +278,18 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
 
     let outage_started = Instant::now();
     old.fence(false).await;
+    let policies = set_fixture_policies(&source, id);
+    // Retain an existing consumed record in the imported and recovered
+    // catalog. This synthetic row does not exercise proof authentication.
+    {
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute(
+            "INSERT INTO worker_mutation_source_proof_jtis VALUES (?1,?2,'fixture-consumed',9999999999,?3)",
+            rusqlite::params![id, yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID, "2025-01-02T03:04:05Z"],
+        ).unwrap();
+    }
     stamp(
-        "SQLite listener stopped and owned writers drained",
+        "SQLite listener stopped and final offline fixture write completed",
         outage_started,
     );
 
@@ -242,10 +308,10 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
             .unwrap();
         assert_eq!(mode, "delete");
     }
-    // This is a genuine legacy product side effect, not an artificially
-    // binding-free source. The distinct blocked domain is Worker retention.
+    // Read the untouched Backup on its own connection before parking the source.
     stamp("legacy Backup and archive preflight", start);
-    let embedded: i64 = checked_sqlite(&archive)
+    let archived = checked_sqlite(&archive);
+    let embedded: i64 = archived
         .query_row(
             "SELECT count(*) FROM workspace_runtime_bindings
          WHERE workspace_id=?1 AND runtime_id=?2 AND base_url='in-process://embedded'
@@ -255,14 +321,36 @@ async fn stop_and_archive(product: &Product, legacy: &Legacy, http: &Client) -> 
         )
         .unwrap();
     assert_eq!(embedded, 1);
-    let (current, snapshots): (i64, i64) = checked_sqlite(&archive).query_row(
+    let (pointers, snapshots): (i64, i64) = archived.query_row(
         "SELECT (SELECT count(*) FROM workspace_worker_retention_policies WHERE workspace_id=?1),
                 (SELECT count(*) FROM workspace_worker_retention_policy_snapshots WHERE workspace_id=?1)",
         [id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
-    assert_eq!(current, 1);
-    assert!(snapshots >= 1);
-    archive
+    assert_eq!((pointers, snapshots), (1, 2));
+    let (worker_next, worker_keys, ticket_next, outbox_next): (i64, i64, i64, i64) = archived.query_row(
+        "SELECT (SELECT next_sequence FROM workspace_resource_key_counters WHERE workspace_id=?1 AND resource_kind='worker'),
+                (SELECT count(*) FROM workspace_resource_keys WHERE resource_kind='worker'),
+                (SELECT next_sequence FROM workspace_resource_key_counters WHERE workspace_id=?1 AND resource_kind='ticket'),
+                (SELECT seq+1 FROM sqlite_sequence WHERE name='typed_ticket_service_outbox')",
+        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!((worker_next, worker_keys, ticket_next), (1, 0, 3));
+    drop(archived);
+    fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
+    assert!(!home.exists());
+    ArchivedWorkspace {
+        path: archive,
+        id: id.into(),
+        owner,
+        member,
+        grant_receipt: membership,
+        outsider,
+        open,
+        closed,
+        policies,
+        outbox_next,
+        outage: outage_started,
+    }
 }
 
 pub(super) fn endpoint(pg: &Config) -> CatalogEndpoint<'_> {
@@ -304,6 +392,81 @@ async fn assert_denied_reads(http: &Client, collection: &str, key: &str, outside
     }
 }
 
+pub(super) async fn check_archived_reads(http: &Client, url: &str, source: &ArchivedWorkspace) {
+    let collection = ticket_collection(url, &source.id);
+    let owner = source.owner_token();
+    for token in [owner, &source.member.token] {
+        for (key, expected) in [("T-1", &source.open), ("T-2", &source.closed)] {
+            let got = workspace_json(
+                http.get(format!("{collection}/{key}")).bearer_auth(token),
+                StatusCode::OK,
+            )
+            .await;
+            for field in ["id", "resource_key", "current_closure", "targets"] {
+                assert_eq!(got[field], expected[field], "{key}: {field}");
+            }
+            // SQLite adds two redundant attributes on read, not in storage.
+            // Compare the canonical event reference and the rest of the post
+            // verbatim, including the stored actor attributes.
+            let mut sqlite_post = expected["initial_post"].clone();
+            let reference = sqlite_post["event_ref"].clone();
+            let attrs = sqlite_post["attributes"].as_object_mut().unwrap();
+            assert_eq!(attrs.remove("event_id"), Some(reference));
+            assert_eq!(attrs.remove("event_sequence"), Some(json!("-1")));
+            assert_eq!(got["initial_post"], sqlite_post, "{key}: initial_post");
+        }
+        assert_search(http, &collection, token, "T-1", &source.open).await;
+    }
+    assert_denied_reads(http, &collection, "T-1", &source.outsider.token).await;
+}
+
+pub(super) async fn check_archived_policies(pg: &Config, source: &ArchivedWorkspace) {
+    let catalog = PostgresCatalog::open(endpoint(pg), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let owner = source.owner["user"]["account_id"].as_str().unwrap();
+    assert_eq!(
+        catalog
+            .worker_retention_policy(&source.id, owner)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&source.policies[1])
+    );
+    for expected in &source.policies {
+        let pinned = catalog
+            .worker_retention_policy_snapshot(
+                &source.id,
+                owner,
+                &expected.policy_id,
+                &expected.policy_digest,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.workspace_id, source.id);
+        assert_eq!(pinned.policy_digest, expected.policy_digest);
+        assert_eq!(pinned.created_at, expected.created_at);
+        assert_eq!(
+            pinned.policy,
+            WorkerRetentionPolicyUpdate {
+                policy_id: expected.policy_id.clone(),
+                session_disposition: expected.session_disposition,
+                metadata_disposition: expected.metadata_disposition,
+                archive_retention: expected.archive_retention,
+                diagnostics_disposition: expected.diagnostics_disposition,
+                diagnostics_retention_seconds: expected.diagnostics_retention_seconds,
+            }
+        );
+    }
+    assert!(matches!(
+        catalog
+            .worker_retention_policy(&source.id, &source.member.account)
+            .await,
+        Err(yoi_workspace_server::Error::WorkspacePermissionDenied(_))
+    ));
+}
+
 async fn rehearse() {
     let product = Product::new();
     let legacy = Legacy::new();
@@ -317,48 +480,105 @@ async fn rehearse() {
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
     stamp("private PG provision", start);
-    let archive = stop_and_archive(&product, &legacy, &http).await;
+    let source = stop_and_archive(&product, &legacy, &http).await;
+    let digest = source.archive_digest();
 
     let start = Instant::now();
-    let error = PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg))
+    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint(&pg))
         .await
-        .expect_err("legacy Worker retention policy must not be dropped");
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported nonempty SQLite table: workspace_worker_retention_policies")
+        .unwrap();
+    stamp("raw SQLite archive SQL import", start);
+    let start = Instant::now();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&source.path, endpoint(&pg))
+        .await
+        .unwrap();
+    stamp("raw SQLite archive independent SQL verification", start);
+    assert_eq!(source.archive_digest(), digest);
+
+    let config = product.config("raw-workspace-import.toml", &pg, CATALOG_ID);
+    let first = Listener::ready(product.serve(&config, false), &http).await;
+    check_archived_reads(&http, &first.url, &source).await;
+    stamp(
+        "verified product admission and scoped reads from source fence",
+        source.outage,
     );
+    check_archived_policies(&pg, &source).await;
+    first.fence(false).await;
+
+    let start = Instant::now();
+    let restarted = Listener::ready(product.serve(&config, false), &http).await;
+    check_archived_reads(&http, &restarted.url, &source).await;
+    check_archived_policies(&pg, &source).await;
+    let members = format!("{}/api/w/{}/members", restarted.url, source.id);
+    denied(
+        http.post(&members)
+            .bearer_auth(&source.member.token)
+            .json(&membership_intent()),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let receipt = workspace_json(
+        http.post(&members)
+            .bearer_auth(source.owner_token())
+            .json(&membership_intent()),
+        StatusCode::OK,
+    )
+    .await;
+    let mut expected = source.grant_receipt.clone();
+    expected["replayed"] = json!(true);
+    assert_eq!(receipt, expected);
+
+    let collection = ticket_collection(&restarted.url, &source.id);
+    let created = create_ticket(
+        &http,
+        &collection,
+        &source.member.token,
+        "After raw import",
+        "Next Ticket",
+        "open",
+    )
+    .await;
+    assert_eq!(created["resource_key"], "T-3");
     let (observer, connection) = pg.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    assert!(
-        observer
-            .query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
-            .await
-            .unwrap()
-            .get::<_, bool>(0)
+    let row = observer.query_one("SELECT (SELECT sequence FROM yoi_catalog.typed_ticket_service_outbox WHERE ticket_id=$1),
+        (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE workspace_id=$2 AND resource_kind='ticket'),
+        (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE workspace_id=$2 AND resource_kind='worker'),
+        (SELECT count(*) FROM yoi_catalog.workspace_resource_keys WHERE workspace_id=$2 AND resource_kind='worker')",
+        &[&created["id"].as_str().unwrap(), &source.id]).await.unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, i64>(3)
+        ),
+        (source.outbox_next, 4, 1, 0)
     );
     drop(observer);
     driver.await.unwrap().unwrap();
     stamp(
-        "unsupported retention rejected and empty PG verified",
+        "product restart, scoped reads, membership replay and next allocations",
         start,
     );
+    restarted.fence(false).await;
+    assert!(!legacy.fixture.root().join("source-data").exists());
+    assert_eq!(source.archive_digest(), digest);
     cluster.stop();
     product.finish();
     legacy.fixture.cleanup().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_sqlite_retention_policy_stops_import_before_pg_publication() {
+async fn raw_product_sqlite_import_preserves_retention_and_continues_workspace() {
     tokio::time::timeout(Duration::from_secs(90), rehearse())
         .await
-        .expect("synthetic Workspace rejection rehearsal deadline exceeded");
+        .expect("raw synthetic Workspace import rehearsal deadline exceeded");
 }
 
-// An independent positive control for the representable slice, never an
-// archive made by removing data from the real-product rejection case.
-pub(super) const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
-pub(super) const CONTROL_TICKET: &str = "000000000000A";
+// Independent positive control for a deliberately gapped Ticket allocator.
+const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
+const CONTROL_TICKET: &str = "000000000000A";
 
 fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUser) {
     let (member, outsider) = {
@@ -372,8 +592,8 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
     use rusqlite::{config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, params};
     let at = "2025-01-02T03:04:05Z";
     db.execute_batch("PRAGMA foreign_keys=ON; BEGIN").unwrap();
-    // Only this synthetic INSERT omits the Worker retention trigger. Its real
-    // product facts must not be discarded, as verified by the other case.
+    // This allocator control does not model the product-created Workspace,
+    // whose retention is covered by the raw case.
     db.set_db_config(SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
         .unwrap();
     db.execute(
@@ -428,7 +648,7 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
     (member, outsider)
 }
 
-pub(super) async fn check_scoped_reads(
+async fn check_scoped_reads(
     http: &Client,
     url: &str,
     owner: &str,
@@ -449,7 +669,7 @@ pub(super) async fn check_scoped_reads(
     assert_denied_reads(http, &collection, "T-2", &outsider.token).await;
 }
 
-pub(super) fn control_archive(
+fn control_archive(
     product: &Product,
     legacy: &Legacy,
 ) -> (PathBuf, Value, OrdinaryUser, OrdinaryUser) {

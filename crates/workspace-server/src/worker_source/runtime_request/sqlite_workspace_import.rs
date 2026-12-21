@@ -81,6 +81,10 @@ const TABLES: &[Table] = &[
     table!(hosting_administrators: user_id Text, created_at Text),
     table!(api_tokens: token_id Text, token_hash Text, user_id Text, label Text, created_at Text, expires_at Text, revoked_at Text, last_used_at Text),
     table!(workspaces: workspace_id Text, display_name Text, state Text, created_at Text, updated_at Text, owner_account_id Text),
+    // Copy immutable versions before their current pointers. Do not seed
+    // defaults or regenerate IDs, digests or timestamps for imported Workspaces.
+    table!(workspace_worker_retention_policy_snapshots: workspace_id Text, policy_id Text, policy_digest Text, session_disposition Text, metadata_disposition Text, archive_retention_kind Text, archive_retention_seconds Int, diagnostics_disposition Text, diagnostics_retention_seconds Int, created_at Text),
+    table!(workspace_worker_retention_policies: workspace_id Text, policy_id Text, policy_digest Text, updated_at Text),
     // Retained authority facts, not a registration, grant, or Runtime startup.
     table!(workspace_runtime_bindings: workspace_id Text, runtime_id Text, display_name Text, base_url Text, public_key Text, public_key_fingerprint Text, binding_id Text, authentication_mode Text, created_at Text, updated_at Text, revoked_at Text),
     table!(workspace_runtime_binding_audit: workspace_id Text, runtime_id Text, actor_account_id Text, action Text, old_fingerprint Text, new_fingerprint Text, binding_id Text, at Text),
@@ -290,8 +294,22 @@ impl Snapshot {
                 "unsupported pending Workspace signing material",
             ),
             (
-                "SELECT EXISTS(SELECT 1 FROM main.workspace_resource_keys WHERE resource_kind <> 'ticket') OR EXISTS(SELECT 1 FROM main.workspace_resource_key_counters WHERE resource_kind <> 'ticket')",
+                // SQLite seeds worker=1 even when no Worker has ever been
+                // allocated. A higher watermark is history even without a key row.
+                "SELECT EXISTS(SELECT 1 FROM main.workspace_resource_keys WHERE resource_kind <> 'ticket')
+                     OR EXISTS(SELECT 1 FROM main.workspace_resource_key_counters
+                               WHERE resource_kind <> 'ticket'
+                                 AND NOT (resource_kind='worker' AND next_sequence=1))",
                 "unsupported non-Ticket resource allocation",
+            ),
+            (
+                // SQLite 157 does not constrain these pairs as strictly as PG.
+                "SELECT EXISTS(SELECT 1 FROM main.workspace_worker_retention_policy_snapshots
+                  WHERE (archive_retention_kind='forever' AND archive_retention_seconds IS NOT NULL)
+                     OR (archive_retention_kind='for_seconds' AND (archive_retention_seconds IS NULL OR archive_retention_seconds <= 0))
+                     OR (diagnostics_disposition='purge' AND diagnostics_retention_seconds IS NOT NULL)
+                     OR (diagnostics_disposition='retain' AND (diagnostics_retention_seconds IS NULL OR diagnostics_retention_seconds <= 0)))",
+                "unsupported SQLite Worker retention duration"
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",
