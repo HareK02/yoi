@@ -7,11 +7,7 @@ use protocol::subscription::{
     SubscriptionEventPayload, SubscriptionSnapshot, SubscriptionWorkerAvailability,
 };
 
-use super::{
-    catalog::PostgresCatalog,
-    unavailable,
-    workdir::{require_access, require_selected_runtime_on},
-};
+use super::{catalog::PostgresCatalog, unavailable, workdir::require_access};
 use crate::{
     Error, Result,
     runtime_subscription::BrokerSubscriptionEvent,
@@ -20,6 +16,31 @@ use crate::{
         decode_worker_observation,
     },
 };
+
+// Recheck the exact generation selected at startup under the transaction's
+// lock. Like startup, this admits an imported Runtime only after owner CAS;
+// it does not change the narrower Workdir or Worker execution admission.
+async fn require_observation_binding(
+    tx: &tokio_postgres::Transaction<'_>,
+    expected: &WorkspaceRuntimeBinding,
+) -> Result<()> {
+    let binding = tx.query_opt(
+        "SELECT b.workspace_id,b.runtime_id,b.display_name,b.base_url,b.public_key,
+                b.public_key_fingerprint,b.binding_id,b.authentication_mode,b.created_at,b.updated_at,b.revoked_at
+         FROM workspace_runtime_bindings b
+         JOIN workspaces w ON w.workspace_id=b.workspace_id AND w.state='active'
+         WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
+           AND b.authentication_mode='workspace_identity'
+           AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                           WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)
+         FOR SHARE OF b, w",
+        &[&expected.workspace_id, &expected.runtime_id],
+    ).await.map_err(unavailable)?.map(super::binding::read_binding).transpose()?;
+    if binding.as_ref() != Some(expected) {
+        return Err(Error::UnknownRuntime(expected.runtime_id.clone()));
+    }
+    Ok(())
+}
 
 impl PostgresCatalog {
     pub(crate) async fn list_worker_observations(
@@ -32,7 +53,7 @@ impl PostgresCatalog {
         self.pool().transact(async |tx| {
             require_access(tx, workspace, account).await?;
             let selected = match selected.filter(|binding| binding.workspace_id == workspace) {
-                Some(binding) => match require_selected_runtime_on(tx, binding).await {
+                Some(binding) => match require_observation_binding(tx, binding).await {
                     Ok(()) => Some(binding.runtime_id.as_str()),
                     Err(Error::UnknownRuntime(_)) => None,
                     Err(error) => return Err(error),
@@ -45,7 +66,7 @@ impl PostgresCatalog {
                     AND k.resource_kind='worker'
                     AND k.resource_id=upper(encode(convert_to(r.runtime_id, 'UTF8'), 'hex') || ':' ||
                         encode(convert_to(r.worker_id, 'UTF8'), 'hex'))
-                LEFT JOIN worker_registry_observations o
+                LEFT JOIN legacy_worker_registry_observations o
                     ON (o.workspace_id,o.runtime_id,o.worker_id) = (r.workspace_id,r.runtime_id,r.worker_id)
                 WHERE r.workspace_id=$1
                 ORDER BY r.updated_at COLLATE "C" DESC, r.runtime_id COLLATE "C", r.worker_id COLLATE "C"
@@ -133,14 +154,14 @@ impl PostgresCatalog {
 
         self.pool()
             .transact(async |tx| {
-                require_selected_runtime_on(tx, binding).await?;
+                require_observation_binding(tx, binding).await?;
                 // Drive the write from the catalog, ignoring orphan payloads.
                 // Key-share locks serialize with concurrent deletion of the exact
                 // registry rows; a later deletion cascades to their observations.
                 // A NULL sample preserves stored JSON and the first unavailable
                 // timestamp. An explicit sample refreshes both as in SQLite.
                 tx.execute(
-                    r#"INSERT INTO worker_registry_observations AS o
+                    r#"INSERT INTO legacy_worker_registry_observations AS o
                            (workspace_id, runtime_id, worker_id, availability, worker_json, observed_at)
                        SELECT r.workspace_id, r.runtime_id, r.worker_id,
                               COALESCE(s.availability, 'unavailable'), s.worker_json, $7

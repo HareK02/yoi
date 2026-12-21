@@ -1,4 +1,4 @@
-//! Offline conversion of the supported synthetic Workspace rehearsal slice.
+//! Offline conversion of the synthetic Workspace/Ticket rehearsal slice only.
 
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
@@ -28,9 +28,8 @@ impl PostgresCatalog {
     /// database. The caller must exclude **all** writers, retain the archive and
     /// arrange the separate Workspace signing-material store before admission.
     /// Worker rows are retained evidence, not authorization, startup or an
-    /// instruction to complete/replay a launch. Workdir operations and links
-    /// are copied without dispatch, granting authority, or reconciling attempts.
-    /// The inventory gate refuses archives with unsupported lifecycle facts.
+    /// instruction to complete/replay a launch. The inventory gate still
+    /// refuses archives with unsupported lifecycle facts.
     /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
     pub async fn import_synthetic_sqlite_workspace(
         archive: &Path,
@@ -111,7 +110,7 @@ const TABLES: &[Table] = &[
     table!(workspace_worker_retention_policies: workspace_id Text, policy_id Text, policy_digest Text, updated_at Text),
     // Retained authority facts, not a registration, grant, or Runtime startup.
     table!(workspace_runtime_bindings: workspace_id Text, runtime_id Text, display_name Text, base_url Text, public_key Text, public_key_fingerprint Text, binding_id Text, authentication_mode Text, created_at Text, updated_at Text, revoked_at Text),
-    table!(legacy_workspace_runtime_bindings, Source::WorkspaceIdentityBindings; workspace_id Text, runtime_id Text),
+    table!(legacy_workspace_runtime_bindings, Source::WorkspaceIdentityBindings; workspace_id Text, runtime_id Text, reauthorized Bool),
     table!(workspace_runtime_binding_audit: workspace_id Text, runtime_id Text, actor_account_id Text, action Text, old_fingerprint Text, new_fingerprint Text, binding_id Text, at Text),
     // No join or expiry filter: a consumed proof can outlive the binding.
     table!(worker_mutation_source_proof_jtis: workspace_id Text, runtime_id Text, jti Text, expires_at Int, consumed_at Text),
@@ -130,9 +129,6 @@ const TABLES: &[Table] = &[
     table!(workspace_resource_key_counters: workspace_id Text, resource_kind Text, next_sequence Int),
     table!(workspace_resource_keys: workspace_id Text, resource_kind Text, resource_id Text, sequence Int, resource_key Text, allocated_at Text),
     table!(worker_registry: workspace_id Text, runtime_id Text, worker_id Text, display_name Text, profile Text, retention_state Text, transcript_ref Text, session_ref Text, summary_ref Text, diagnostics_ref Text, created_at Text, updated_at Text),
-    // Availability and the previous observed JSON are independent saved facts.
-    // The canonical Worker registry, grants and Workdir links are not derived from either.
-    table!(worker_registry_observations: workspace_id Text, runtime_id Text, worker_id Text, availability Text, worker_json Text, observed_at Text),
     table!(worker_create_reservations: workspace_id Text, allocation_key Text, worker_id Text, runtime_id Text, create_fingerprint Text, state Text, created_at Text, updated_at Text, request_fingerprint Text, initialization_binding Text, subjektiv_memory_language Text, singleton_key Text, singleton_generation Int, startup_failure_json Text, feature_initialization_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
@@ -143,16 +139,24 @@ const TABLES: &[Table] = &[
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
-    // Repository Workdir state only. Preserve the checkout identities and the
-    // original operations even when the registry row has since been deleted.
-    // Link timestamps, capabilities and reservation/attempt owners are saved
-    // facts, not permission to reattach, run, or finish an external operation.
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
     table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
     table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text),
     table!(worker_workdir_links: workspace_id Text, runtime_id Text, worker_id Text, workdir_id Text, alias Text, linked_at Text, unlinked_at Text, connection_id Text, capabilities Text),
     table!(worker_workdir_attachment_reservations: workspace_id Text, workdir_id Text, reservation_id Text, reserved_at Text),
     table!(managed_worker_workdir_operations: workspace_id Text, operation_id Text, source_namespace Text, request_json Text, runtime_request_json Text, state_json Text),
+    table!(legacy_worker_registry_observations, Source::Table("worker_registry_observations"); workspace_id Text, runtime_id Text, worker_id Text, availability Text, worker_json Text, observed_at Text),
+    table!(legacy_worker_removal_operations, Source::Table("worker_removal_operations"); operation_id Text, plan_id Text, input_fingerprint Text, workspace_id Text, runtime_id Text, worker_id Text, worker_updated_at Text, policy_id Text, policy_digest Text, session_disposition Text, metadata_disposition Text, archive_retention_kind Text, archive_retention_seconds Int, diagnostics_disposition Text, diagnostics_retention_seconds Int, archive_id Text, blockers_json Text, state Text, reason Text, failure_category Text, created_at Text, updated_at Text, journal_removal_json Text),
+    table!(legacy_worker_retention_audit_events, Source::Table("worker_retention_audit_events"); event_id Text, operation_id Text, workspace_id Text, event_kind Text, detail Text, created_at Text),
+    table!(legacy_worker_session_archives, Source::Table("worker_session_archives"); archive_id Text, workspace_id Text, runtime_id Text, worker_id Text, session_id Text, checksum_sha256 Text, content_bytes Int, policy_id Text, policy_digest Text, operation_id Text, committed_at Text, expires_at Text),
+    table!(legacy_worker_diagnostics_archives, Source::Table("worker_diagnostics_archives"); operation_id Text, workspace_id Text, runtime_id Text, worker_id Text, policy_id Text, policy_digest Text, committed_at Text, expires_at Text),
+    table!(legacy_worker_tombstones, Source::Table("worker_tombstones"); workspace_id Text, runtime_id Text, worker_id Text, display_name Text, profile Text, worker_created_at Text, removed_at Text, archive_id Text, policy_id Text, policy_digest Text, operation_id Text),
+    table!(legacy_worker_session_archive_observe_grants, Source::Table("worker_session_archive_observe_grants"); workspace_id Text, archive_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, source_grant_id Text, granted_at Text, revoked_at Text),
+    table!(worker_removal_operations, Source::Empty; operation_id Text),
+    table!(worker_retention_audit_events, Source::Empty; event_id Text),
+    table!(worker_session_archives, Source::Empty; archive_id Text),
+    table!(worker_diagnostics_archives, Source::Empty; operation_id Text),
+    table!(worker_tombstones, Source::Empty; operation_id Text),
     table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
     table!(typed_ticket_targets: workspace_id Text, ticket_id Text, ordinal Int, repository_key Text, ref_selector Text, access Text),
     table!(typed_ticket_labels: workspace_id Text, ticket_id Text, ordinal Int, label Text),
@@ -195,7 +199,7 @@ impl Table {
     }
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
-        let extra = match self.source {
+        let sql = match self.source {
             Source::Table(name) => {
                 let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
                 let actual = shape
@@ -209,15 +213,17 @@ impl Table {
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
                 }
-                name
+                format!("SELECT {} FROM main.{name}", self.column_list())
             }
-            Source::WorkspaceIdentityBindings => {
-                "workspace_runtime_bindings WHERE authentication_mode='workspace_identity'"
-            }
+            // The old schema has no reauthorization state. Every imported
+            // marker, including a revoked binding, must start quarantined.
+            // Compare the explicit FALSE on both sides of the commit.
+            Source::WorkspaceIdentityBindings =>
+                "SELECT workspace_id,runtime_id,0 AS reauthorized FROM main.workspace_runtime_bindings
+                 WHERE authentication_mode='workspace_identity'".into(),
             Source::Empty => return Ok(Vec::new()),
         };
-        let mut statement =
-            conn.prepare(&format!("SELECT {} FROM main.{extra}", self.column_list(),))?;
+        let mut statement = conn.prepare(&sql)?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
         while let Some(row) = query.next()? {
@@ -511,6 +517,83 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Read the same plan shape as the SQLite owner. In particular, a failed or
+// stale plan may have reached the Runtime, but is not a completion receipt.
+fn validate_worker_removal_snapshot(conn: &Connection) -> Result<()> {
+    for (sql, reason) in [
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_removal_operations r
+              WHERE r.journal_removal_json IS NOT NULL OR NOT EXISTS (
+                SELECT 1 FROM main.core_worker_launch_bindings l
+                WHERE (l.workspace_id,l.runtime_id,l.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id)))",
+            "unsupported SQLite Worker removal outside the ordinary Worker lifecycle",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_removal_operations r
+              WHERE r.state='succeeded' AND (
+                EXISTS (SELECT 1 FROM main.worker_registry w
+                  WHERE (w.workspace_id,w.runtime_id,w.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id))
+                OR NOT EXISTS (SELECT 1 FROM main.worker_create_reservations s
+                  WHERE (s.workspace_id,s.runtime_id,s.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id)
+                    AND s.state='removed')
+                OR NOT EXISTS (SELECT 1 FROM main.worker_registry_projection_removals p
+                  WHERE (p.workspace_id,p.runtime_id,p.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id))))",
+            "SQLite successful Worker removal contradicts retained registration or projection",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_retention_audit_events e
+              JOIN main.worker_removal_operations r USING (operation_id)
+              WHERE e.workspace_id<>r.workspace_id)",
+            "SQLite Worker removal audit references another Workspace",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_session_archives a
+              JOIN main.worker_removal_operations r USING (operation_id)
+              WHERE (a.workspace_id,a.runtime_id,a.worker_id,a.policy_id,a.policy_digest)
+                  <>(r.workspace_id,r.runtime_id,r.worker_id,r.policy_id,r.policy_digest)
+                 OR a.archive_id IS NOT r.archive_id OR r.state<>'succeeded')",
+            "SQLite Worker session archive does not match successful removal",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_diagnostics_archives a
+              JOIN main.worker_removal_operations r USING (operation_id)
+              WHERE (a.workspace_id,a.runtime_id,a.worker_id,a.policy_id,a.policy_digest)
+                  <>(r.workspace_id,r.runtime_id,r.worker_id,r.policy_id,r.policy_digest)
+                 OR r.state<>'succeeded')",
+            "SQLite Worker diagnostics archive does not match successful removal",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_tombstones t
+              JOIN main.worker_removal_operations r USING (operation_id)
+              WHERE (t.workspace_id,t.runtime_id,t.worker_id,t.policy_id,t.policy_digest)
+                  <>(r.workspace_id,r.runtime_id,r.worker_id,r.policy_id,r.policy_digest)
+                 OR (t.archive_id IS NOT NULL AND t.archive_id IS NOT r.archive_id)
+                 OR r.state<>'succeeded')",
+            "SQLite Worker tombstone does not match successful removal",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_session_archive_observe_grants g
+              JOIN main.worker_session_archives a USING (archive_id)
+              WHERE (g.workspace_id,g.subject_runtime_id,g.subject_worker_id)
+                  <>(a.workspace_id,a.runtime_id,a.worker_id))",
+            "SQLite Worker archive observation grant does not match its subject",
+        ),
+    ] {
+        if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
+            return Err(reject(reason));
+        }
+    }
+    let mut plans = conn.prepare("SELECT blockers_json FROM main.worker_removal_operations")?;
+    let mut rows = plans.query([])?;
+    while let Some(row) = rows.next()? {
+        let _: Vec<crate::retention::WorkerRemovalBlocker> = decode_worker_json(
+            &row.get::<_, String>(0)?,
+            "worker_removal_operations.blockers_json",
+        )?;
+    }
+    Ok(())
+}
+
 // Validate typed content without replacing the exact original JSON in the snapshot.
 fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
@@ -567,13 +650,6 @@ impl Snapshot {
                 "unsupported SQLite Worker retention duration"
             ),
             (
-                // PG v9 supports the repository source only. Nonempty grant,
-                // candidate and key-retention tables are separately refused by
-                // the inventory gate; never detach their references here.
-                "SELECT EXISTS(SELECT 1 FROM main.workdir_registry WHERE source_kind <> 'repository')",
-                "unsupported SQLite non-repository Workdir source",
-            ),
-            (
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",
                 "unsupported Ticket outbox sequence or Workspace",
             ),
@@ -605,6 +681,7 @@ impl Snapshot {
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
         validate_worker_snapshot(&conn)?;
+        validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
         // allocation even after higher rows were deleted. Preflight validates it.
         let watermark: Option<i64> = conn

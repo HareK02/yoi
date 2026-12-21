@@ -1,4 +1,4 @@
-//! Offline synthetic rehearsal: current SQLite 157 -> PostgreSQL catalog v6.
+//! Offline synthetic rehearsal: current SQLite 157 -> PostgreSQL catalog.
 //! No product CLI/HTTP entry point and no admission decision for real cutover.
 
 use std::{fs, path::Path, time::Duration};

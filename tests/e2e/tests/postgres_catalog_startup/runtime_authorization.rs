@@ -286,6 +286,15 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
 // the Runtime product HTTP router/verification, not a fake ping responder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_postgres_startup_uses_signed_ping_to_isolated_runtime() {
+    product_postgres_isolated_runtime_startup(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_rejects_unrepresentable_imported_runtime_origin_before_cas() {
+    product_postgres_isolated_runtime_startup(true).await;
+}
+
+async fn product_postgres_isolated_runtime_startup(replace_imported: bool) {
     use worker_runtime::http_server::{
         WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
     };
@@ -367,6 +376,13 @@ async fn product_postgres_startup_uses_signed_ping_to_isolated_runtime() {
             .status()
             .is_success()
     );
+    // The previous key is only an imported fact; startup verifies the actual
+    // successor with the key submitted by the Workspace Owner below.
+    let archived_key = if replace_imported {
+        RuntimeIdentityMaterial::generate(runtime_id).unwrap()
+    } else {
+        runtime_key.clone()
+    };
     db.execute(
         "INSERT INTO yoi_catalog.workspace_runtime_bindings
          (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
@@ -377,15 +393,69 @@ async fn product_postgres_startup_uses_signed_ping_to_isolated_runtime() {
             &workspace,
             &runtime_id,
             &runtime_url,
-            &runtime_key.public_key,
+            &archived_key.public_key,
             &yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
-                &runtime_key.public_key,
+                &archived_key.public_key,
             )
             .unwrap(),
         ],
     )
     .await
     .unwrap();
+    if replace_imported {
+        db.execute(
+            "INSERT INTO yoi_catalog.legacy_workspace_runtime_bindings VALUES ($1,$2,FALSE)",
+            &[&workspace, &runtime_id],
+        )
+        .await
+        .unwrap();
+        let snapshot = || async {
+            db.query_one("SELECT jsonb_build_array(to_jsonb(b),to_jsonb(l),
+                (SELECT count(*) FROM yoi_catalog.workspace_runtime_binding_audit a
+                 WHERE a.workspace_id=b.workspace_id AND a.runtime_id=b.runtime_id))::text
+                FROM yoi_catalog.workspace_runtime_bindings b JOIN yoi_catalog.legacy_workspace_runtime_bindings l
+                USING (workspace_id,runtime_id) WHERE b.workspace_id=$1 AND b.runtime_id=$2", &[&workspace, &runtime_id])
+                .await.unwrap().get::<_, String>(0)
+        };
+        let frozen = snapshot().await;
+        let register = |origin| {
+            http.post(format!("{backend}/api/w/{workspace}/runtimes"))
+                .bearer_auth(owner["access_token"].as_str().unwrap())
+                .json(
+                    &json!({"endpoint":origin,"expected_binding_id":"generation-1",
+                "public_bundle":{"identity_id":runtime_id,"public_key":runtime_key.public_key}}),
+                )
+        };
+        for origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:80",
+            "http://[::1]:80",
+            "http://127.0.0.1:0",
+        ] {
+            let response = register(origin).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{origin}");
+            assert_eq!(
+                snapshot().await,
+                frozen,
+                "rejection must not consume the historical generation"
+            );
+        }
+        let accepted: server_api::WorkspaceRuntimeResource = serde_json::from_value(
+            workspace_json(register(runtime_url.as_str()), StatusCode::OK).await,
+        )
+        .unwrap();
+        let generation = accepted.management.binding.unwrap().binding_id;
+        assert_ne!(generation, "generation-1");
+        let saved = db.query_one("SELECT b.binding_id,b.base_url,l.reauthorized,
+            (SELECT count(*) FROM yoi_catalog.workspace_runtime_binding_audit a
+             WHERE a.workspace_id=b.workspace_id AND a.runtime_id=b.runtime_id AND a.binding_id=b.binding_id)
+            FROM yoi_catalog.workspace_runtime_bindings b JOIN yoi_catalog.legacy_workspace_runtime_bindings l
+            USING (workspace_id,runtime_id) WHERE b.workspace_id=$1 AND b.runtime_id=$2", &[&workspace, &runtime_id]).await.unwrap();
+        assert_eq!(saved.get::<_, &str>(0), generation);
+        assert_eq!(saved.get::<_, &str>(1), runtime_url);
+        assert!(saved.get::<_, bool>(2));
+        assert_eq!(saved.get::<_, i64>(3), 1);
+    }
     server.shutdown().unwrap();
     product.refused(
         product.serve(&config, false),

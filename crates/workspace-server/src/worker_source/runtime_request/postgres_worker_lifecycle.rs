@@ -1171,7 +1171,7 @@ async fn require_launch_binding(
         "SELECT 1 FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2
            AND binding_id=$3 AND revoked_at IS NULL AND authentication_mode='workspace_identity'
            AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
-               WHERE l.workspace_id=$1 AND l.runtime_id=$2)
+               WHERE l.workspace_id=$1 AND l.runtime_id=$2 AND NOT l.reauthorized)
          FOR SHARE",
         &[&workspace, &runtime, &binding_id],
     )

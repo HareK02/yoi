@@ -1,7 +1,7 @@
-//! T-1094 repository Workdir migration: the legacy Server owns all lifecycle
-//! writes, and a private real Runtime materializes a local Git repository. The
-//! validation target starts real Server processes against the SQLite source and
-//! an isolated PostgreSQL catalog; it requires Git and a private YOI_RUNTIME_DIR.
+//! T-1094 Workdir and Worker retirement migration: the legacy Server owns the
+//! lifecycle writes, and a private real Runtime materializes a local Git
+//! repository. Real Server processes use the SQLite source and an isolated
+//! PostgreSQL catalog; the fixture requires Git and a private YOI_RUNTIME_DIR.
 //! YOI_E2E_LEGACY_WORKDIR_SERVER_BIN optionally selects a separate SQLite binary.
 
 use std::{
@@ -49,21 +49,57 @@ const RUNTIME: &str = "legacy-workdir-import-runtime";
 const REPO: &str = "private-workdir-import-repository";
 const SELECTOR: &str = "refs/heads/main";
 const WORKER_NAME: &str = "legacy-workdir-worker";
+const RETIRED_WORKER_NAME: &str = "legacy-workdir-retired-worker";
 const REVOKE: &str = "legacy-workdir-fixture-revoke";
 const REMOVE: &str = "legacy-workdir-fixture-remove";
 const UNCERTAIN_REMOVE: &str = "legacy-workdir-fixture-uncertain-remove";
 const MARKER: &str = "private-fixture.txt";
 const CONTENTS: &[u8] = b"Isolated Workdir archive fixture\n";
-const TABLES: [&str; 9] = [
-    "workdir_registry",
-    "worker_workdir_links",
-    "worker_workdir_attachment_reservations",
-    "workdir_create_operations",
-    "managed_worker_workdir_operations",
-    "workdir_removal_operations",
-    "worker_registry_observations",
-    "core_worker_execution_grants",
-    "core_worker_grant_revocations",
+const TABLES: &[(&str, &str)] = &[
+    ("workdir_registry", "workdir_registry"),
+    ("worker_workdir_links", "worker_workdir_links"),
+    (
+        "worker_workdir_attachment_reservations",
+        "worker_workdir_attachment_reservations",
+    ),
+    ("workdir_create_operations", "workdir_create_operations"),
+    (
+        "managed_worker_workdir_operations",
+        "managed_worker_workdir_operations",
+    ),
+    ("workdir_removal_operations", "workdir_removal_operations"),
+    (
+        "worker_registry_observations",
+        "legacy_worker_registry_observations",
+    ),
+    (
+        "core_worker_execution_grants",
+        "core_worker_execution_grants",
+    ),
+    (
+        "core_worker_grant_revocations",
+        "core_worker_grant_revocations",
+    ),
+];
+const RETIREMENT_TABLES: &[(&str, &str)] = &[
+    (
+        "worker_removal_operations",
+        "legacy_worker_removal_operations",
+    ),
+    (
+        "worker_retention_audit_events",
+        "legacy_worker_retention_audit_events",
+    ),
+    ("worker_session_archives", "legacy_worker_session_archives"),
+    (
+        "worker_diagnostics_archives",
+        "legacy_worker_diagnostics_archives",
+    ),
+    ("worker_tombstones", "legacy_worker_tombstones"),
+    (
+        "worker_session_archive_observe_grants",
+        "legacy_worker_session_archive_observe_grants",
+    ),
 ];
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -321,6 +357,61 @@ impl LegacyApi<'_> {
         result["worker_id"].as_str().unwrap().into()
     }
 
+    async fn retire_worker(&self, worker: &str) {
+        let runtime = format!(
+            "{}/api/w/{}/runtimes/{RUNTIME}",
+            self.origin, self.workspace
+        );
+        let stopped = reply(
+            self.http
+                .post(format!("{runtime}/workers/{worker}/stop"))
+                .bearer_auth(self.owner_token)
+                .json(&json!({"reason": "private retirement import fixture"})),
+            StatusCode::OK,
+            "legacy Worker stop before retirement",
+        )
+        .await;
+        assert_eq!(stopped["state"], "accepted");
+
+        let plan = reply(
+            self.http
+                .get(format!("{runtime}/cleanup-plan"))
+                .bearer_auth(self.owner_token),
+            StatusCode::OK,
+            "legacy Runtime cleanup preview",
+        )
+        .await;
+        assert_eq!(plan["workspace_id"], self.workspace);
+        assert_eq!(plan["runtime_id"], RUNTIME);
+        let target = plan["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["worker_id"] == worker)
+            .expect("stopped Worker must appear in the legacy cleanup plan");
+        assert!(target["blocking_reason"].is_null());
+        assert!(target["removal_operation_id"].is_null());
+        let target_id = target["target_id"].as_str().unwrap();
+        let digest = plan["digest"].as_str().unwrap();
+
+        // Submit the selected retirement once. An unconfirmed outcome is a
+        // fixture failure, not permission to reissue the cleanup operation.
+        let cleanup = reply(
+            self.http
+                .post(format!("{runtime}/cleanup-executions"))
+                .bearer_auth(self.owner_token)
+                .json(&json!({"expected_plan_digest": digest, "worker_target_ids": [target_id]})),
+            StatusCode::OK,
+            "legacy Runtime cleanup execution",
+        )
+        .await;
+        let [result] = cleanup["results"].as_array().unwrap().as_slice() else {
+            panic!("expected one legacy Worker cleanup result");
+        };
+        assert_eq!(result["target_id"], target_id);
+        assert_eq!(result["status"], "deleted");
+    }
+
     fn attachment_path(&self) -> String {
         format!("/api/w/{}/workers/self/workdir-attachments", self.workspace)
     }
@@ -411,8 +502,9 @@ type Snapshot = BTreeMap<&'static str, Vec<Row>>;
 fn sqlite_snapshot(path: &Path) -> Snapshot {
     let db = checked_sqlite(path);
     TABLES
-        .into_iter()
-        .map(|table| {
+        .iter()
+        .chain(RETIREMENT_TABLES)
+        .map(|&(table, _)| {
             let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
             let columns: Vec<_> = statement
                 .column_names()
@@ -461,10 +553,34 @@ async fn compare_catalog(pg: &Config, expected: &Snapshot, workspace: &str, stag
     tx.batch_execute("SET LOCAL statement_timeout = '5s'")
         .await
         .unwrap();
-    for table in TABLES {
+    let no_live_observation_table: bool = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.worker_registry_observations') IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        no_live_observation_table,
+        "{stage}: duplicate live observation table"
+    );
+    let native_removals: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM yoi_catalog.worker_removal_operations",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        native_removals, 0,
+        "{stage}: legacy retirement became native"
+    );
+    for &(table, destination) in TABLES.iter().chain(RETIREMENT_TABLES) {
         let mut actual: Vec<Row> = tx
             .query(
-                &format!("SELECT row_to_json(r)::text FROM yoi_catalog.{table} r"),
+                &format!("SELECT row_to_json(r)::text FROM yoi_catalog.{destination} r"),
                 &[],
             )
             .await
@@ -502,6 +618,48 @@ async fn compare_catalog(pg: &Config, expected: &Snapshot, workspace: &str, stag
     tx.commit().await.unwrap();
     drop(db);
     driver.await.unwrap().unwrap();
+}
+
+fn check_retirement(snapshot: &Snapshot, workspace: &str, worker: Option<&str>) {
+    let Some(worker) = worker else {
+        for &(table, _) in RETIREMENT_TABLES {
+            assert!(snapshot[table].is_empty(), "no-Worker control: {table}");
+        }
+        return;
+    };
+    let [plan] = snapshot["worker_removal_operations"].as_slice() else {
+        panic!("expected one saved legacy Worker retirement operation");
+    };
+    assert_eq!(plan["workspace_id"], workspace);
+    assert_eq!(plan["runtime_id"], RUNTIME);
+    assert_eq!(plan["worker_id"], worker);
+    assert_eq!(plan["state"], "succeeded");
+    assert!(plan["operation_id"].is_string());
+    assert!(plan["plan_id"].is_string());
+
+    // The ordinary default policy archives the Session and tombstones the
+    // Worker. Diagnostics are purged, and this fixture grants no observer.
+    for table in [
+        "worker_retention_audit_events",
+        "worker_session_archives",
+        "worker_tombstones",
+    ] {
+        let [row] = snapshot[table].as_slice() else {
+            panic!("expected one legacy retirement row in {table}");
+        };
+        assert_eq!(row["workspace_id"], workspace);
+        assert_eq!(row["operation_id"], plan["operation_id"]);
+        if table == "worker_retention_audit_events" {
+            assert_eq!(row["event_kind"], "worker_removed");
+        } else {
+            assert_eq!(row["runtime_id"], RUNTIME);
+            assert_eq!(row["worker_id"], worker);
+            assert!(row["archive_id"].is_string());
+            assert_eq!(row["archive_id"], plan["archive_id"]);
+        }
+    }
+    assert!(snapshot["worker_diagnostics_archives"].is_empty());
+    assert!(snapshot["worker_session_archive_observe_grants"].is_empty());
 }
 
 struct Workdirs {
@@ -705,6 +863,16 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
         workspace,
         owner_token: token,
     };
+    // The attachment subject must survive with its occupied Workdir and
+    // revocation evidence intact. Retire a separate, unattached Worker in
+    // the same Workspace and archive, using only the legacy product routes.
+    let retired_worker = if with_worker {
+        let worker = api.create_worker(RETIRED_WORKER_NAME).await;
+        api.retire_worker(&worker).await;
+        Some(worker)
+    } else {
+        None
+    };
     let ids = Workdirs {
         occupied: api.create_workdir("legacy-workdir-occupied", &commit).await,
         released: api.create_workdir("legacy-workdir-released", &commit).await,
@@ -849,6 +1017,7 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
             .unwrap();
     }
     let observed = sqlite_snapshot(&source_db);
+    check_retirement(&observed, workspace, retired_worker.as_deref());
     assert_eq!(observed["workdir_registry"].len(), 3);
     assert_eq!(observed["workdir_create_operations"].len(), 4);
     assert!(
@@ -861,9 +1030,10 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     let grants = &observed["core_worker_execution_grants"];
     let revocations = &observed["core_worker_grant_revocations"];
     assert_eq!(links.len(), if with_worker { 2 } else { 0 });
-    for rows in [observations, grants, revocations] {
+    for rows in [observations, revocations] {
         assert_eq!(rows.len(), if with_worker { 1 } else { 0 });
     }
+    assert_eq!(grants.len(), if with_worker { 2 } else { 0 });
     if let Some((worker, released_connection, occupied_connection)) = &worker_links {
         let observation = &observations[0];
         assert_eq!(observation["workspace_id"], workspace);
@@ -875,7 +1045,10 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
         if observation["availability"] == "observed" {
             assert!(observation["worker_json"].is_string());
         }
-        let grant = &grants[0];
+        let grant = grants
+            .iter()
+            .find(|row| row["worker_id"] == worker.as_str())
+            .expect("attachment Worker's saved grant");
         assert_eq!(grant["workspace_id"], workspace);
         assert_eq!(grant["runtime_id"], RUNTIME);
         assert_eq!(grant["worker_id"], worker.as_str());
@@ -920,6 +1093,17 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     assert!(uncertain["completed_at"].is_null());
 
     let runtime_requests = runtime.runtime_requests.lock().unwrap().clone();
+    if let Some(worker) = &retired_worker {
+        let execute = format!("/v1/workers/{worker}/retention/execute");
+        assert_eq!(
+            runtime_requests
+                .iter()
+                .filter(|(method, path)| *method == Method::POST && path == &execute)
+                .count(),
+            1,
+            "ordinary legacy retirement must dispatch exactly once"
+        );
+    }
     for id in [&ids.removed, &ids.uncertain] {
         assert_eq!(
             runtime_requests
