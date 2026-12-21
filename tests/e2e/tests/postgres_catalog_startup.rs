@@ -1157,6 +1157,23 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
         integrated["merge_request"]["review_excerpt"],
         "Saved approval"
     );
+    // This older fixture review attests the MR result but has no linked
+    // Ticket review snapshot; aggregate Ticket evidence stays pending.
+    assert_eq!(integrated["evidence"]["review_status"], "pending");
+    let query = format!("{url}/api/w/{a}/tickets/query");
+    let evidence = workspace_json(
+        http.post(&query)
+            .bearer_auth(owner_token)
+            .json(&json!({"evidence":["merge_request","commit"], "review_status":"pending"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(evidence["items"][0]["id"], id);
+    assert_eq!(evidence["items"][0]["evidence"], integrated["evidence"]);
+    assert_eq!(
+        evidence["items"][0]["merge_requests"],
+        integrated["merge_requests"]
+    );
     let revoked = json!({"event_id":"revoked", "sequence":4, "review_event_id":"review", "subject_ref":source,
         "reason":"Fixture revoked", "revoked_by":reviewer, "created_at":date}).to_string();
     db.execute(
@@ -1176,6 +1193,14 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     assert_eq!(invalid["merge_request"]["review_status"], "unknown");
     assert!(invalid["merge_request"]["integration_evidence_error"].is_string());
     assert_eq!(invalid["evidence"]["approved_current_subject"], false);
+    let no_longer_pending = workspace_json(
+        http.post(&query)
+            .bearer_auth(owner_token)
+            .json(&json!({"review_status":"pending"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(no_longer_pending["items"], json!([]));
 
     db.batch_execute(
         "ALTER TABLE yoi_catalog.merge_request_thread_events RENAME TO fixture_mr_unavailable",
@@ -1189,6 +1214,13 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     .await;
     assert!(failure.get("merge_requests").is_none());
     assert!(!failure.to_string().contains("Saved discussion"));
+    let failed_query = workspace_json(
+        http.post(&query).bearer_auth(owner_token).json(&json!({})),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert!(failed_query.get("items").is_none());
+    assert!(!failed_query.to_string().contains("Saved discussion"));
     db.batch_execute(
         "ALTER TABLE yoi_catalog.fixture_mr_unavailable RENAME TO merge_request_thread_events",
     )
@@ -1500,3 +1532,338 @@ async fn product_workspace_membership_over_http_without_shared_sqlite() {
 #[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/recovery.rs"]
 mod recovery;
+
+// The same public routes used by the scoped clients, on fresh product processes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let server = product.serve(&config, true);
+    let url = ready(&server, &http).await;
+    let owner = product.hosting_admin(&config, "collection-owner");
+    let member = product.hosting_admin(&config, "collection-member");
+    let owner_token = owner["access_token"].as_str().unwrap();
+    let member_token = member["access_token"].as_str().unwrap();
+    let member_account = member["user"]["account_id"].as_str().unwrap();
+    let mut workspaces = Vec::new();
+    for name in ["one", "two"] {
+        let response = workspace_json(
+            http.post(format!("{url}{WORKSPACES}")).bearer_auth(owner_token).json(&json!({
+                "operation_key":name, "display_name":name,
+                "repository":{"repository_key":"fixture","uri":"https://example.invalid/query.git"}
+            })), StatusCode::CREATED,
+        ).await;
+        workspaces.push(
+            response["workspace"]["workspace_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let [a, b] = workspaces.as_slice() else {
+        unreachable!()
+    };
+    let mut created = Vec::new();
+    let collection = |url: &str, ws: &str| format!("{url}/api/w/{ws}/tickets");
+    for (ws, title, body, state) in [
+        (a, "Article Ä%_", "parent text", "open"),
+        (a, "Child", "Body Ä%_", "closed"),
+        (a, "Third", "plain body", "open"),
+        (a, "Fourth", "plain body", "open"),
+        (b, "Foreign Ä%_", "another Workspace", "open"),
+    ] {
+        created.push(workspace_json(http.post(collection(&url, ws)).bearer_auth(owner_token).json(&json!({
+            "title":title,"body":body,"kind":"task","priority":"P2","workflow_state":state,"labels":[],"risk_flags":[],"targets":[]
+        })), StatusCode::OK).await);
+    }
+    let id = |idx: usize| created[idx]["id"].as_str().unwrap();
+    // Set exact tie/NULL boundaries and seed normal source rows for related
+    // metadata (their writes are outside this PostgreSQL slice).
+    db.execute("UPDATE yoi_catalog.typed_tickets SET updated_at=CASE WHEN ticket_id=$2 THEN NULL ELSE '2026-01-01T00:00:00Z' END WHERE workspace_id=$1", &[a,&id(3)]).await.unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_parent_links VALUES ($1,$2,$3,'parent-op')",
+        &[a, &id(1), &id(0)],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO yoi_catalog.typed_ticket_relations VALUES ($1,$2,'depends_on',$3,'fixture','fixture','2026-01-01T00:00:00Z')", &[a,&id(1),&id(0)]).await.unwrap();
+    db.execute("INSERT INTO yoi_catalog.workspace_tags VALUES ($1,'active','Active','active','tag-op',false),($1,'removed','Removed','removed','tag-op',true)", &[a]).await.unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_tags VALUES ($1,$2,'active'),($1,$2,'removed')",
+        &[a, &id(1)],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_events
+        (workspace_id,ticket_id,event_index,event_ref,kind,body,archived)
+        VALUES ($1,$2,0,$2||':0','comment','Discussion Ω marker',false),
+               ($1,$3,0,$3||':0','comment','Archived Ω marker',true)",
+        &[a, &id(1), &id(2)],
+    )
+    .await
+    .unwrap();
+
+    let list_url = |endpoint: &str, cursor: Option<&str>| {
+        let mut url = reqwest::Url::parse(endpoint).unwrap();
+        url.query_pairs_mut().append_pair("limit", "2");
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        url
+    };
+    let endpoint = collection(&url, a);
+    for request in [
+        http.get(&endpoint),
+        http.post(format!("{endpoint}/browse")).json(&json!({})),
+        http.post(format!("{endpoint}/query")).json(&json!({})),
+    ] {
+        let denied = workspace_json(request.bearer_auth(member_token), StatusCode::FORBIDDEN).await;
+        assert!(denied.get("items").is_none());
+    }
+    let added = workspace_json(
+        http.post(format!("{url}/api/w/{a}/members")).bearer_auth(owner_token)
+            .json(&json!({"operation_key":"collection-grant","expected_membership_change_key":null,"account_handle":"collection-member"})),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(added["account_id"], member_account);
+    let membership_key = added["membership_key"].as_str().unwrap();
+    let first_list = workspace_json(
+        http.get(list_url(&endpoint, None))
+            .bearer_auth(member_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first_list["record_authority"], "workspace-postgres");
+    let page_ids = |page: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let cursor = |page: &Value| page["page"]["next_cursor"].as_str().unwrap().to_owned();
+    let mut open_tied = [id(0), id(2)];
+    open_tied.sort_unstable();
+    assert_eq!(page_ids(&first_list), open_tied);
+    let first_browse = workspace_json(
+        http.post(format!("{endpoint}/browse"))
+            .bearer_auth(member_token)
+            .json(&json!({"limit":1,"query":"Ä%_"})),
+        StatusCode::OK,
+    )
+    .await;
+    let mut search_tied = [id(0), id(1)];
+    search_tied.sort_unstable();
+    assert_eq!(page_ids(&first_browse), search_tied[..1]);
+    assert_eq!(first_browse["state_totals"], json!({"open":1,"closed":1}));
+    let first_rich = workspace_json(
+        http.post(format!("{endpoint}/query"))
+            .bearer_auth(member_token)
+            .json(&json!({"limit":1,"query":"Ä%_"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&first_rich), [id(0)]); // title outranks body at an equal timestamp
+    assert_eq!(first_rich["page"]["sort"], "relevance");
+    assert!(
+        first_rich["items"][0]["matched_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("title"))
+    );
+
+    server.shutdown().unwrap();
+    let server = product.serve(&config, false);
+    let url = ready(&server, &http).await;
+    let endpoint = collection(&url, a);
+    let browse = format!("{endpoint}/browse");
+    let rich = format!("{endpoint}/query");
+    let list_next = workspace_json(
+        http.get(list_url(&endpoint, Some(&cursor(&first_list))))
+            .bearer_auth(member_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&list_next), [id(3), id(1)]);
+    assert_eq!(list_next["items"][1]["tags"][0]["id"], "active");
+    assert_eq!(list_next["items"][1]["tags"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_next["items"][1]["current_closure"]["operation_key"],
+        format!("create-closed:{}", id(1))
+    );
+    assert_eq!(list_next["page"]["next_cursor"], Value::Null);
+    let browse_next = workspace_json(
+        http.post(&browse)
+            .bearer_auth(member_token)
+            .json(&json!({"limit":1,"query":"ä%_","cursor":cursor(&first_browse)})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&browse_next), search_tied[1..]);
+    assert_eq!(browse_next["page"]["next_cursor"], Value::Null);
+    let numbered = workspace_json(
+        http.post(&browse)
+            .bearer_auth(member_token)
+            .json(&json!({"limit":1,"query":"Ä%_","page_number":99})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&numbered), search_tied[1..]);
+    assert_eq!(numbered["pagination"]["page_number"], 2);
+    assert_eq!(numbered["pagination"]["total_items"], 2);
+    let rich_next = workspace_json(
+        http.post(&rich)
+            .bearer_auth(member_token)
+            .json(&json!({"limit":1,"query":"Ä%_","cursor":cursor(&first_rich)})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&rich_next), [id(1)]);
+    assert_eq!(rich_next["page"]["next_cursor"], Value::Null);
+    let relations = workspace_json(http.post(&rich).bearer_auth(member_token).json(&json!({
+        "query":"ω marker","parent":{"kind":"parent","ticket":"T-1"},"states":["closed"],
+        "tag_ids_any":["active"],"tag_ids_none":["removed"],"event_kinds":["comment"],"relation_kind":"depends_on"
+    })), StatusCode::OK).await;
+    assert_eq!(page_ids(&relations), [id(1)]);
+    assert_eq!(relations["items"][0]["relation_count"], 1);
+    let children = workspace_json(
+        http.post(&browse).bearer_auth(member_token).json(&json!({
+            "parent":{"kind":"parent","ticket":"T-1"}, "tag_ids":["active"], "states":["closed"]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(page_ids(&children), [id(1)]);
+    for route in [&browse, &rich] {
+        let archived = workspace_json(
+            http.post(route)
+                .bearer_auth(member_token)
+                .json(&json!({"query":"Archived Ω marker"})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(archived["items"], json!([]));
+    }
+    // Evidence is deliberately evaluated after bounded candidate selection. A
+    // page with no evidence matches is not necessarily the end of the scan.
+    let mut after = None;
+    for more in [true, false] {
+        let sparse = workspace_json(
+            http.post(&rich)
+                .bearer_auth(member_token)
+                .json(&json!({"limit":1,"evidence":["merge_request"],"cursor":after})),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(page_ids(&sparse).is_empty());
+        assert_eq!(sparse["page"]["has_more"], more);
+        assert_eq!(sparse["page"]["source_truncated"], more);
+        after = sparse["page"]["next_cursor"].as_str().map(str::to_owned);
+        assert_eq!(after.is_some(), more);
+    }
+
+    for (url, body, status) in [
+        (
+            &browse,
+            json!({"cursor":cursor(&first_browse),"query":"other"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            &rich,
+            json!({"cursor":cursor(&first_rich),"query":"other"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        workspace_json(http.post(url).bearer_auth(member_token).json(&body), status).await;
+    }
+    workspace_json(
+        http.get(list_url(&collection(&url, b), Some(&cursor(&first_list))))
+            .bearer_auth(owner_token),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    workspace_json(
+        http.post(format!("{}/browse", collection(&url, b)))
+            .bearer_auth(member_token)
+            .json(&json!({})),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    // Even an owner authorized for both Workspaces cannot reuse a cursor
+    // issued for a different Workspace.
+    for (path, original, status) in [
+        ("browse", &first_browse, StatusCode::BAD_REQUEST),
+        ("query", &first_rich, StatusCode::NOT_FOUND),
+    ] {
+        workspace_json(
+            http.post(format!("{}/{path}", collection(&url, b)))
+                .bearer_auth(owner_token)
+                .json(&json!({"cursor":cursor(original),"query":"Ä%_"})),
+            status,
+        )
+        .await;
+    }
+    workspace_json(http.get(&endpoint), StatusCode::UNAUTHORIZED).await;
+    workspace_json(
+        http.post(&rich)
+            .bearer_auth(member_token)
+            .header("x-yoi-worker-id", "unverified")
+            .json(&json!({})),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.workspace_members RENAME TO fixture_members_unavailable",
+    )
+    .await
+    .unwrap();
+    workspace_json(
+        http.post(&browse)
+            .bearer_auth(member_token)
+            .json(&json!({})),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.fixture_members_unavailable RENAME TO workspace_members",
+    )
+    .await
+    .unwrap();
+    let removed = workspace_json(
+        http.delete(format!("{url}/api/w/{a}/members/{member_account}")).bearer_auth(owner_token)
+            .json(&json!({"operation_key":"collection-revoke","expected_membership_key":membership_key})),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(removed["present"], false);
+    for request in [
+        http.get(list_url(&endpoint, Some(&cursor(&first_list)))),
+        http.post(&browse)
+            .json(&json!({"cursor":cursor(&first_browse),"query":"Ä%_"})),
+        http.post(&rich)
+            .json(&json!({"cursor":cursor(&first_rich),"query":"Ä%_"})),
+    ] {
+        let denied = workspace_json(request.bearer_auth(member_token), StatusCode::FORBIDDEN).await;
+        assert!(denied.get("items").is_none());
+        assert!(denied.get("state_totals").is_none());
+    }
+    assert_eq!(
+        page_ids(
+            &workspace_json(http.get(&endpoint).bearer_auth(owner_token), StatusCode::OK).await
+        )
+        .len(),
+        4
+    );
+    server.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
