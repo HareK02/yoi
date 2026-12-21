@@ -1738,8 +1738,8 @@ fn bad(k: &str, v: &str) -> rusqlite::Error {
 }
 fn decode_session(value: &str) -> Option<SessionDisposition> {
     match value {
-        "archive" => SessionDisposition::Archive,
-        "purge" => SessionDisposition::Purge,
+        "archive" => Some(SessionDisposition::Archive),
+        "purge" => Some(SessionDisposition::Purge),
         _ => None,
     }
 }
@@ -1748,8 +1748,8 @@ fn parse_s(value: &str) -> rusqlite::Result<SessionDisposition> {
 }
 fn decode_metadata(value: &str) -> Option<MetadataDisposition> {
     match value {
-        "tombstone" => MetadataDisposition::Tombstone,
-        "purge" => MetadataDisposition::Purge,
+        "tombstone" => Some(MetadataDisposition::Tombstone),
+        "purge" => Some(MetadataDisposition::Purge),
         _ => None,
     }
 }
@@ -1758,8 +1758,8 @@ fn parse_m(value: &str) -> rusqlite::Result<MetadataDisposition> {
 }
 fn decode_diagnostics(value: &str) -> Option<DiagnosticsDisposition> {
     match value {
-        "purge" => DiagnosticsDisposition::Purge,
-        "retain" => DiagnosticsDisposition::Retain,
+        "purge" => Some(DiagnosticsDisposition::Purge),
+        "retain" => Some(DiagnosticsDisposition::Retain),
         _ => None,
     }
 }
