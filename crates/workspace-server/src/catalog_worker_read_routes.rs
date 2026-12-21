@@ -4,7 +4,8 @@ use super::*;
 use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
-    SubjektivRecordSession, SubjektivWorkerConnection, TicketParentGet,
+    BoundOperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
+    SubjektivWorkerConnection, TicketParentGet,
 };
 
 #[derive(Clone)]
@@ -29,6 +30,14 @@ pub(in crate::server) fn postgres_worker_read_router(
         .route(
             SubjektivRecordSession::METADATA.path,
             axum::routing::post(record_subject_session),
+        )
+        .route(
+            BoundOperationAuthorize::METADATA.path,
+            axum::routing::post(authorize_subject_resident),
+        )
+        .route(
+            SubjektivMemoryBackend::METADATA.path,
+            axum::routing::post(read_subject_resident),
         )
         .with_state(WorkerReadRoutes {
             store,
@@ -169,5 +178,86 @@ async fn record_subject_session(
     {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
         Err(error) => catalog_error_response(error.into_repository_api_error()),
+    }
+}
+
+async fn authorize_subject_resident(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    use server_api::authorization::{
+        BoundAuthorizationTarget, BoundOperationAuthorizationRequest,
+        OperationAuthorizationResponse,
+    };
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Authorization requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(request)) =
+        Json::<BoundOperationAuthorizationRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    let authorized = match request.target {
+        BoundAuthorizationTarget::Subject {} => {
+            route
+                .store
+                .authorize_subject_resident(workspace_id, source, request.operation)
+                .await
+        }
+        _ => Err(Error::WorkspacePermissionDenied(
+            "Bound authorization target is not available on this catalog".into(),
+        )),
+    };
+    match authorized {
+        Ok(scope) => api_macros::axum::json_response(
+            StatusCode::OK,
+            OperationAuthorizationResponse { scope: Some(scope) },
+        ),
+        Err(error) => catalog_error_response(subject_authorization::http_authorization_error(
+            error.into(),
+            workdir::authorization::HostAuthorizationVerification::RequestVerified,
+        )),
+    }
+}
+
+async fn read_subject_resident(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Resident context requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(request)) =
+        Json::<server_api::SubjektivMemoryBackendRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match route
+        .store
+        .read_subject_resident(workspace_id, source, request.operation)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
     }
 }

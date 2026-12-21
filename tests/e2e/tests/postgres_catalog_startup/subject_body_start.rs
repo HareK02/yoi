@@ -183,12 +183,15 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         subject
     };
     // Policy mutation is not mounted in the isolated catalog. Seed only the
-    // existing canonical policy for the mandatory callback (no delegated keys).
+    // existing canonical execution permissions for mandatory startup reads and registration.
     let policy = AdoptedSubjectPolicy {
         source: SubjectAssignmentSource {
             subject_id: subject.clone(),
             execution: serde_json::from_value::<AssignmentSource>(json!({
-                "namespaces":[{"namespace":"session","keys":["session.record"]}]
+                "namespaces":[
+                    {"namespace":"session","keys":["session.record"]},
+                    {"namespace":"memory","keys":["memory.resident.read","memory.resident.supply"]}
+                ]
             }))
             .unwrap(),
             delegation: AssignmentSource::default(),

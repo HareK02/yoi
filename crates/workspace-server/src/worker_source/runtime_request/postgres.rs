@@ -29,6 +29,8 @@ pub(crate) use subject_body::SubjectBodyStartAdmission;
 mod subject_lifecycle;
 #[path = "postgres_subject_plugin_read.rs"]
 mod subject_plugin_read;
+#[path = "postgres_subject_resident.rs"]
+mod subject_resident;
 #[path = "postgres_subject_session.rs"]
 mod subject_session;
 #[cfg(all(test, feature = "postgres-catalog-validation"))]

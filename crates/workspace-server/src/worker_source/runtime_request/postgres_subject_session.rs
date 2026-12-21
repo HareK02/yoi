@@ -35,7 +35,7 @@ use crate::{
 
 const RECORD: Judgment = Judgment::SessionRecord;
 
-async fn current_body(
+pub(super) async fn current_body(
     tx: &impl GenericClient,
     workspace: &str,
     source: &VerifiedRuntimeRequestSource,
