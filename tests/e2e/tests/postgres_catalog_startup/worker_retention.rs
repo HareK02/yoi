@@ -5,6 +5,7 @@ use super::{
     CATALOG_ID, Client, Config, Host, NoTls, PgFixture, Product, StatusCode, WAIT, WORKSPACES,
     json, ready, workspace_json,
 };
+use worker_runtime::retention::DiagnosticsDisposition;
 use yoi_workspace_server::{
     Error,
     retention::{
@@ -82,6 +83,8 @@ async fn product_worker_retention_cas_keeps_pinned_policy_across_restart() {
     ).await.unwrap();
     let update = WorkerRetentionPolicyUpdate {
         metadata_disposition: MetadataDisposition::Purge,
+        diagnostics_disposition: DiagnosticsDisposition::Retain,
+        diagnostics_retention_seconds: Some(1234),
         archive_retention: ArchiveRetention::ForSeconds {
             seconds: 4_294_967_297,
         },
@@ -141,6 +144,22 @@ async fn product_worker_retention_cas_keeps_pinned_policy_across_restart() {
             .await.unwrap().get(0)
     };
     assert_eq!(snapshots().await, 1);
+    let invalid = WorkerRetentionPolicyUpdate {
+        diagnostics_retention_seconds: None,
+        ..update.clone()
+    };
+    assert!(matches!(
+        catalog
+            .update_worker_retention_policy(
+                workspace,
+                owner_account,
+                &current.policy_digest,
+                &invalid
+            )
+            .await,
+        Err(WorkerRetentionError::Invalid(_))
+    ));
+    assert_eq!(snapshots().await, 1);
     let rival = WorkerRetentionPolicyUpdate {
         policy_id: "rival-policy".into(),
         ..pin.policy.clone()
@@ -173,6 +192,14 @@ async fn product_worker_retention_cas_keeps_pinned_policy_across_restart() {
         .await
         .unwrap();
     assert_eq!(finite.archive_retention, update.archive_retention);
+    assert_eq!(
+        finite.diagnostics_disposition,
+        update.diagnostics_disposition
+    );
+    assert_eq!(
+        finite.diagnostics_retention_seconds,
+        update.diagnostics_retention_seconds
+    );
     let snap_count = snapshots().await;
     let identical = catalog
         .update_worker_retention_policy(workspace, owner_account, &finite.policy_digest, &update)

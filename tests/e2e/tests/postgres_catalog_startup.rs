@@ -799,6 +799,30 @@ async fn product_preserves_prior_catalog(version: i32) {
         .get::<_, bool>(0)
     );
     assert_eq!(snapshot_admin().await, before);
+    if version == 3 {
+        // Fail the second retention DDL after both the v4 DDL and the new
+        // snapshot table have run in the same startup transaction.
+        db.batch_execute("CREATE TABLE workspace_worker_retention_policies (injected_fault BOOL)")
+            .await
+            .unwrap();
+        product.refused(product.serve(&config, false), "DB executor unavailable");
+        let observe = db
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL,
+                    to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL,
+                    (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(observe.get::<_, bool>(0) && observe.get::<_, bool>(1));
+        assert_eq!(observe.get::<_, &str>(2), "old v3 body");
+        assert_eq!(catalog_version(&db).await, version);
+        assert_eq!(snapshot_admin().await, before);
+        db.batch_execute("DROP TABLE workspace_worker_retention_policies")
+            .await
+            .unwrap();
+    }
 
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
