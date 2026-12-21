@@ -23,17 +23,18 @@ use server_api::subject_policy::{
     SubjectPermissionPolicyMutationResponse,
 };
 
+use crate::config_source::WorkspaceConfigState;
 use crate::policy_config::{self, AdoptedSubjectPolicy, AssignmentSource};
 use crate::{Error, Result, SqliteWorkspaceStore};
 
 pub(crate) const SCHEMA: &str = include_str!("subject_policy.sql");
 pub(crate) const MIGRATION_NAME: &str = "Dedicated Subject permission operations and enrollment";
 
-fn json(value: &impl Serialize) -> Result<String> {
+pub(crate) fn json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|error| Error::Store(error.to_string()))
 }
 
-fn decode<T: DeserializeOwned>(raw: &str) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|error| Error::RegistryInconsistency(error.to_string()))
 }
 
@@ -55,7 +56,7 @@ fn require_owner(connection: &Connection, workspace: &str, account: &str) -> Res
     Ok(())
 }
 
-fn require_host(workspace: &str, host: &PermissionHost) -> Result<()> {
+pub(crate) fn require_host(workspace: &str, host: &PermissionHost) -> Result<()> {
     if host.catalog().workspace.as_str() != workspace {
         return Err(Error::WorkspaceIdMismatch);
     }
@@ -74,8 +75,15 @@ pub(crate) fn current(
             |row| row.get(0),
         )
         .optional()?;
+    decode_current(subject, raw.as_deref())
+}
+
+pub(crate) fn decode_current(
+    subject: &str,
+    raw: Option<&str>,
+) -> Result<Option<CurrentSubjectPolicy>> {
     raw.map(|raw| {
-        let saved: AdoptedSubjectPolicy = decode(&raw)?;
+        let saved: AdoptedSubjectPolicy = decode(raw)?;
         if saved.source.subject_id != subject {
             return Err(Error::RegistryInconsistency(
                 "Subject policy identity mismatch".into(),
@@ -136,6 +144,15 @@ pub(crate) fn configured_host(
     require_host(workspace, host)?;
     let state = crate::config_source::load_state(connection, workspace)?
         .ok_or_else(|| Error::RegistryInconsistency("Workspace source not materialized".into()))?;
+    configured_host_from_state(workspace, host, state)
+}
+
+pub(crate) fn configured_host_from_state(
+    workspace: &str,
+    host: &PermissionHost,
+    state: WorkspaceConfigState,
+) -> Result<PermissionHost> {
+    require_host(workspace, host)?;
     let evaluation = config_source::SnapshotEnvironment::new(state.snapshot)
         .evaluate_contract(&state.contract)
         .map_err(|error| {
@@ -151,12 +168,95 @@ pub(crate) fn configured_host(
     policy_config::configured_host(host, &policy_config::source(&evaluation)?)
 }
 
-fn validate_policy(host: &PermissionHost, policy: &CurrentSubjectPolicy) -> Result<()> {
+pub(crate) fn validate_policy(host: &PermissionHost, policy: &CurrentSubjectPolicy) -> Result<()> {
     policy_config::validate_assignment(
         host,
         &AssignmentSource::from_assignment(&policy.execution),
     )?;
     policy_config::validate_assignment(host, &AssignmentSource::from_assignment(&policy.delegation))
+}
+
+/// Backend-independent input, exact replay and replacement rules. The caller
+/// supplies observations under its writer lock and commits state and receipt
+/// together. The configured Host is needed only for a new replacement.
+pub(crate) fn mutation_input(
+    workspace: &str,
+    subject: &str,
+    request: &SubjectPermissionPolicyMutation,
+    host: &PermissionHost,
+) -> Result<String> {
+    server_api::authorization::validate_authorization_identifier(subject)
+        .map_err(Error::InvalidInput)?;
+    server_api::authorization::validate_authorization_identifier(&request.operation_id)
+        .map_err(Error::InvalidInput)?;
+    require_host(workspace, host)?;
+    json(request)
+}
+
+pub(crate) fn replay_mutation(
+    subject: &str,
+    account: &str,
+    request_json: &str,
+    saved: (String, String, String, String),
+) -> Result<SubjectPermissionPolicyMutationResponse> {
+    let (saved_subject, saved_account, saved_request, result) = saved;
+    if saved_subject != subject || saved_account != account || saved_request != request_json {
+        return Err(conflict(
+            "Subject permission operation ID was reused with different input",
+        ));
+    }
+    decode(&result)
+}
+
+pub(crate) fn require_expected_change(
+    observed: &Option<String>,
+    request: &SubjectPermissionPolicyMutation,
+) -> Result<()> {
+    if observed != &request.expected_change_id {
+        return Err(conflict(
+            "Subject permission policy changed; reload before a new operation",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn replacement_policy(
+    change_id: &str,
+    execution: &feature_permissions::PermissionAssignment,
+    delegation: &feature_permissions::PermissionAssignment,
+    previous: Option<CurrentSubjectPolicy>,
+    host: &PermissionHost,
+) -> Result<CurrentSubjectPolicy> {
+    let policy = CurrentSubjectPolicy {
+        change_id: change_id.into(),
+        execution: execution.clone(),
+        delegation: delegation.clone(),
+        legacy_constraints: previous.and_then(|policy| policy.legacy_constraints),
+        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+    };
+    validate_policy(host, &policy)?;
+    Ok(policy)
+}
+
+pub(crate) fn check_enrollment_source(consumed: &str, requested: &str) -> Result<()> {
+    if consumed != requested {
+        return Err(conflict(
+            "Subject creation enrollment source changed after consumption",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn enrollment_policy(
+    subject: &str,
+    source: &SubjectPolicySource,
+) -> Result<CurrentSubjectPolicy> {
+    let SubjectPolicySource::Feature(policy) = source else {
+        return Err(Error::InvalidInput(
+            "Legacy creation enrollment requires explicit Subject permission replacement; no default was issued".into(),
+        ));
+    };
+    Ok(AdoptedSubjectPolicy::from_current(subject, policy).current())
 }
 
 impl SqliteWorkspaceStore {
@@ -218,12 +318,7 @@ impl SqliteWorkspaceStore {
     ) -> Result<SubjectPermissionPolicyMutationResponse> {
         self.with_immediate_transaction(|transaction| {
             require_owner(transaction, workspace, account)?;
-            server_api::authorization::validate_authorization_identifier(subject)
-                .map_err(Error::InvalidInput)?;
-            server_api::authorization::validate_authorization_identifier(&request.operation_id)
-                .map_err(Error::InvalidInput)?;
-            require_host(workspace, host)?;
-            let request_json = json(request)?;
+            let request_json = mutation_input(workspace, subject, request, host)?;
             let saved: Option<(String, String, String, String)> = transaction
                 .query_row(
                     "SELECT subject_id,account_id,request_json,result_json FROM subject_permission_operations WHERE workspace_id=?1 AND operation_id=?2",
@@ -231,18 +326,11 @@ impl SqliteWorkspaceStore {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            if let Some((saved_subject, saved_account, saved_request, result)) = saved {
-                if saved_subject != subject || saved_account != account || saved_request != request_json {
-                    return Err(conflict("Subject permission operation ID was reused with different input"));
-                }
-                return decode(&result);
+            if let Some(saved) = saved {
+                return replay_mutation(subject, account, &request_json, saved);
             }
             let (observed_change_id, previous) = state(transaction, workspace, subject)?;
-            if observed_change_id != request.expected_change_id {
-                return Err(conflict(
-                    "Subject permission policy changed; reload before a new operation",
-                ));
-            }
+            require_expected_change(&observed_change_id, request)?;
             let change_id = uuid::Uuid::new_v4().to_string();
             let policy = match &request.action {
                 SubjectPermissionPolicyAction::Replace {
@@ -250,14 +338,7 @@ impl SqliteWorkspaceStore {
                     delegation,
                 } => {
                     let host = configured_host(transaction, workspace, host)?;
-                    let policy = CurrentSubjectPolicy {
-                        change_id: change_id.clone(),
-                        execution: execution.clone(),
-                        delegation: delegation.clone(),
-                        legacy_constraints: previous.and_then(|policy| policy.legacy_constraints),
-                        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
-                    };
-                    validate_policy(&host, &policy)?;
+                    let policy = replacement_policy(&change_id, execution, delegation, previous, &host)?;
                     save(transaction, workspace, subject, &policy)?;
                     Some(policy)
                 }
@@ -360,11 +441,7 @@ fn enroll(
         )
         .optional()?;
     if let Some(consumed) = consumed {
-        if consumed != source_json {
-            return Err(conflict(
-                "Subject creation enrollment source changed after consumption",
-            ));
-        }
+        check_enrollment_source(&consumed, &source_json)?;
         return current(connection, workspace, subject);
     }
     let previous = current(connection, workspace, subject)?;
@@ -376,12 +453,7 @@ fn enroll(
     let policy = if previous.is_some() || decided {
         previous
     } else {
-        let SubjectPolicySource::Feature(policy) = enrollment else {
-            return Err(Error::InvalidInput(
-                "Legacy creation enrollment requires explicit Subject permission replacement; no default was issued".into(),
-            ));
-        };
-        let policy = AdoptedSubjectPolicy::from_current(subject, policy).current();
+        let policy = enrollment_policy(subject, enrollment)?;
         let host = configured_host(connection, workspace, host)?;
         validate_policy(&host, &policy)?;
         save(connection, workspace, subject, &policy)?;
@@ -392,6 +464,66 @@ fn enroll(
         params![workspace, subject, source_json],
     )?;
     Ok(policy)
+}
+
+/// Recover the uninterrupted chain from the current canonical policy back to
+/// issuance. Receipt ordering is immaterial, but a removal breaks continuity
+/// even when a later replacement grants the same permissions again.
+pub(crate) fn continuous_policies(
+    subject_id: &str,
+    source_change_id: &str,
+    current: CurrentSubjectPolicy,
+    records: Vec<(String, String)>,
+) -> Result<Vec<CurrentSubjectPolicy>> {
+    if current.change_id == source_change_id {
+        return Ok(vec![current]);
+    }
+    let denied = |message: &str| Error::WorkspacePermissionDenied(message.into());
+    let mut changes = std::collections::HashMap::new();
+    for (request, response) in records {
+        let request: SubjectPermissionPolicyMutation = serde_json::from_str(&request)
+            .map_err(|_| denied("invalid Subject policy continuity request"))?;
+        let response: SubjectPermissionPolicyMutationResponse = serde_json::from_str(&response)
+            .map_err(|_| denied("invalid Subject policy continuity response"))?;
+        let change_id = response
+            .change_id
+            .ok_or_else(|| denied("missing Subject policy change identity"))?;
+        // Receipts retain request reference order; the current-policy store
+        // groups Set references before Namespace references. Compare the
+        // same storage projection, not those incidental wire orderings.
+        let policy = response.policy.map(|policy| {
+            crate::policy_config::AdoptedSubjectPolicy::from_current(subject_id, &policy).current()
+        });
+        if changes
+            .insert(change_id, (request.expected_change_id, policy))
+            .is_some()
+        {
+            return Err(denied("ambiguous Subject policy continuity history"));
+        }
+    }
+    let mut policies = vec![current];
+    loop {
+        let policy = policies.last().expect("current policy is present");
+        // Removing entries both bounds traversal by the retained history and
+        // rejects cycles. Do not order opaque change IDs or use timestamps.
+        let (previous, saved) = changes
+            .remove(&policy.change_id)
+            .ok_or_else(|| denied("Subject policy continuity history is incomplete"))?;
+        if saved.as_ref() != Some(policy) {
+            return Err(denied("Subject policy continuity evidence does not match"));
+        }
+        let previous =
+            previous.ok_or_else(|| denied("Subject policy continuity does not reach issuance"))?;
+        if previous == source_change_id {
+            return Ok(policies);
+        }
+        let prior = changes
+            .get(&previous)
+            .and_then(|(_, policy)| policy.as_ref())
+            .filter(|policy| policy.change_id == previous)
+            .ok_or_else(|| denied("Subject policy was removed or continuity history is missing"))?;
+        policies.push(prior.clone());
+    }
 }
 
 #[cfg(test)]

@@ -14,10 +14,14 @@ pub(super) mod catalog;
 mod drive;
 #[path = "postgres_drive_grants.rs"]
 mod drive_grants;
+#[path = "postgres_feature_worker_launch.rs"]
+mod feature_worker_launch;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_subject_policy.rs"]
+mod subject_policy;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
 #[path = "postgres_worker_lifecycle.rs"]

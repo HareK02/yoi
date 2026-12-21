@@ -29,7 +29,14 @@ const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
 const TICKET_UPDATES_SCHEMA: &str = include_str!("postgres_catalog_v4.sql");
 const WORKER_RETENTION_SCHEMA: &str = include_str!("postgres_catalog_v5.sql");
 const WORKER_AUTHORITY_SCHEMA: &str = include_str!("postgres_catalog_v6.sql");
-const DRIVE_GRANT_AUDIT_SCHEMA: &str = include_str!("postgres_catalog_v7.sql");
+// This next schema is still local; rebase its DDL on the adopted catalog before publication.
+const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
+    include_str!("postgres_catalog_v7.sql"),
+    "\n",
+    include_str!("postgres_subject_policy.sql"),
+    "\n",
+    include_str!("postgres_feature_worker_launch.sql")
+);
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -254,7 +261,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(DRIVE_GRANT_AUDIT_SCHEMA)
+    tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -349,7 +356,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
     tx.batch_execute(WORKER_AUTHORITY_SCHEMA)
         .await
         .map_err(unavailable)?;
-    tx.batch_execute(DRIVE_GRANT_AUDIT_SCHEMA)
+    tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
