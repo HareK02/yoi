@@ -167,6 +167,12 @@ pub(crate) use subject_release_input_handoff_store::{
 
 #[path = "store/feature_initialization.rs"]
 mod feature_initialization;
+#[cfg(all(
+    unix,
+    feature = "test-support",
+    feature = "postgres-catalog-validation"
+))]
+pub(crate) use feature_initialization::validate_imported_worker_initialization;
 
 #[path = "passkey_addition_code.rs"]
 mod passkey_addition_code;

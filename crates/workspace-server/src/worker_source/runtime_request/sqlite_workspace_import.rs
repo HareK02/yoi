@@ -3,14 +3,22 @@
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use server_api::authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource};
 use tokio_postgres::{Transaction, types::ToSql};
+use worker_runtime::{
+    catalog::ProfileSelector, config_bundle::ConfigBundle, identity::RuntimeWorkerRef,
+};
 
 use super::{
     CatalogEndpoint, PostgresCatalog, PostgresProofStore, check_catalog,
     sqlite_admin_import::{initialize_import, open_archive, reject, require_supported_inventory},
     unavailable,
 };
-use crate::{Result, hosts::EMBEDDED_RUNTIME_ID};
+use crate::{
+    Result,
+    hosts::EMBEDDED_RUNTIME_ID,
+    store::{validate_imported_worker_initialization, worker_resource_id},
+};
 
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
@@ -19,6 +27,9 @@ impl PostgresCatalog {
     /// Import a sealed synthetic archive into an owned, empty, private-socket PG
     /// database. The caller must exclude **all** writers, retain the archive and
     /// arrange the separate Workspace signing-material store before admission.
+    /// Worker rows are retained evidence, not authorization, startup or an
+    /// instruction to complete/replay a launch. The inventory gate still
+    /// refuses archives with unsupported lifecycle facts.
     /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
     pub async fn import_synthetic_sqlite_workspace(
         archive: &Path,
@@ -59,17 +70,29 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 enum Kind {
     Text,
     Int,
+    Flag,
     Bool,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Table(&'static str),
+    WorkspaceIdentityBindings,
+    Empty,
 }
 
 struct Table {
     name: &'static str,
+    source: Source,
     columns: &'static [(&'static str, Kind)],
 }
 
 macro_rules! table {
     ($name:ident: $($col:ident $kind:ident),+ $(,)?) => {
-        Table { name: stringify!($name), columns: &[$((stringify!($col), Kind::$kind)),+] }
+        table!($name, Source::Table(stringify!($name)); $($col $kind),+)
+    };
+    ($name:ident, $source:expr; $($col:ident $kind:ident),+ $(,)?) => {
+        Table { name: stringify!($name), source: $source, columns: &[$((stringify!($col), Kind::$kind)),+] }
     };
 }
 
@@ -87,6 +110,7 @@ const TABLES: &[Table] = &[
     table!(workspace_worker_retention_policies: workspace_id Text, policy_id Text, policy_digest Text, updated_at Text),
     // Retained authority facts, not a registration, grant, or Runtime startup.
     table!(workspace_runtime_bindings: workspace_id Text, runtime_id Text, display_name Text, base_url Text, public_key Text, public_key_fingerprint Text, binding_id Text, authentication_mode Text, created_at Text, updated_at Text, revoked_at Text),
+    table!(legacy_workspace_runtime_bindings, Source::WorkspaceIdentityBindings; workspace_id Text, runtime_id Text),
     table!(workspace_runtime_binding_audit: workspace_id Text, runtime_id Text, actor_account_id Text, action Text, old_fingerprint Text, new_fingerprint Text, binding_id Text, at Text),
     // No join or expiry filter: a consumed proof can outlive the binding.
     table!(worker_mutation_source_proof_jtis: workspace_id Text, runtime_id Text, jti Text, expires_at Int, consumed_at Text),
@@ -104,6 +128,17 @@ const TABLES: &[Table] = &[
     table!(subjektiv_memory_settings: workspace_id Text, language Text, created_at Text, updated_at Text),
     table!(workspace_resource_key_counters: workspace_id Text, resource_kind Text, next_sequence Int),
     table!(workspace_resource_keys: workspace_id Text, resource_kind Text, resource_id Text, sequence Int, resource_key Text, allocated_at Text),
+    table!(worker_registry: workspace_id Text, runtime_id Text, worker_id Text, display_name Text, profile Text, retention_state Text, transcript_ref Text, session_ref Text, summary_ref Text, diagnostics_ref Text, created_at Text, updated_at Text),
+    table!(worker_create_reservations: workspace_id Text, allocation_key Text, worker_id Text, runtime_id Text, create_fingerprint Text, state Text, created_at Text, updated_at Text, request_fingerprint Text, initialization_binding Text, subjektiv_memory_language Text, singleton_key Text, singleton_generation Int, startup_failure_json Text, feature_initialization_json Text),
+    table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
+    table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
+    table!(core_worker_grant_revocations: workspace_id Text, operation_key Text, actor_account_id Text, grant_id Text),
+    table!(legacy_core_worker_launch_bindings, Source::Table("core_worker_launch_bindings"); workspace_id Text, operation_id Text, caller_fingerprint Text, runtime_id Text, worker_id Text, config_bundle_json Text),
+    // No SQLite row represents a native launch, not even a created Worker.
+    table!(core_worker_launch_bindings, Source::Empty; workspace_id Text, operation_id Text),
+    table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
+    table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
+    table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
     table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
     table!(typed_ticket_targets: workspace_id Text, ticket_id Text, ordinal Int, repository_key Text, ref_selector Text, access Text),
     table!(typed_ticket_labels: workspace_id Text, ticket_id Text, ordinal Int, label Text),
@@ -119,6 +154,7 @@ const TABLES: &[Table] = &[
 enum Cell {
     Text(Option<String>),
     Int(Option<i64>),
+    Flag(i32),
     Bool(Option<bool>),
 }
 
@@ -127,6 +163,7 @@ impl Cell {
         match self {
             Self::Text(v) => v,
             Self::Int(v) => v,
+            Self::Flag(v) => v,
             Self::Bool(v) => v,
         }
     }
@@ -144,27 +181,29 @@ impl Table {
     }
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
-        let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
-        let actual = shape
-            .query_map([self.name], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        let declared = self
-            .columns
-            .iter()
-            .map(|(name, _)| *name)
-            .collect::<BTreeSet<_>>();
-        if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
-            return Err(reject(format!(
-                "unsupported SQLite columns in {}",
-                self.name
-            )));
-        }
-
-        let mut statement = conn.prepare(&format!(
-            "SELECT {} FROM main.{}",
-            self.column_list(),
-            self.name
-        ))?;
+        let extra = match self.source {
+            Source::Table(name) => {
+                let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
+                let actual = shape
+                    .query_map([name], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                let declared = self
+                    .columns
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<BTreeSet<_>>();
+                if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
+                    return Err(reject(format!("unsupported SQLite columns in {name}")));
+                }
+                name
+            }
+            Source::WorkspaceIdentityBindings => {
+                "workspace_runtime_bindings WHERE authentication_mode='workspace_identity'"
+            }
+            Source::Empty => return Ok(Vec::new()),
+        };
+        let mut statement =
+            conn.prepare(&format!("SELECT {} FROM main.{extra}", self.column_list(),))?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
         while let Some(row) = query.next()? {
@@ -190,6 +229,7 @@ impl Table {
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
+                        (Kind::Flag, ValueRef::Integer(n @ (0 | 1))) => Cell::Flag(n as i32),
                         (Kind::Bool, ValueRef::Integer(n @ (0 | 1))) => Cell::Bool(Some(n == 1)),
                         (Kind::Bool, ValueRef::Null) => Cell::Bool(None),
                         _ => return Err(invalid()),
@@ -252,6 +292,7 @@ impl Table {
                     Ok(match kind {
                         Kind::Text => Cell::Text(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
+                        Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
                     })
                 })
@@ -270,6 +311,197 @@ impl Table {
     }
 }
 
+// Limit admission to the ordinary bound Core Worker lifecycle. Registry and
+// allocator rows never decide whether a reservation is completed: compensation
+// may leave gaps and an unresolved reservation may have a registry projection.
+fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
+    for (sql, reason) in [
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_create_reservations r
+                WHERE NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
+                    WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
+                          (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id)))",
+            "unsupported SQLite Worker reservation without a matching legacy launch",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_launch_bindings l
+                WHERE length(l.caller_fingerprint)=0
+                OR NOT EXISTS (SELECT 1 FROM main.worker_create_reservations r
+                    WHERE (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id) =
+                          (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id))
+                OR NOT EXISTS (SELECT 1 FROM main.core_worker_execution_grants g
+                    WHERE (g.workspace_id,g.creation_operation_id,g.runtime_id,g.worker_id) =
+                          (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id))
+                OR NOT EXISTS (SELECT 1 FROM main.workspace_runtime_bindings b
+                    WHERE (b.workspace_id,b.runtime_id) = (l.workspace_id,l.runtime_id)))",
+            "unsupported SQLite legacy launch relationship",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_execution_grants g
+                WHERE g.policy_id IS NOT NULL OR g.policy_authorization_key IS NOT NULL
+                OR NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
+                    WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
+                          (g.workspace_id,g.creation_operation_id,g.runtime_id,g.worker_id)))",
+            "unsupported SQLite Core Worker grant without a matching ordinary legacy launch",
+        ),
+        (
+            // A recorded revocation cannot leave its grant active. Grants
+            // may also be revoked by a lifecycle path with no such receipt.
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_grant_revocations r
+                JOIN main.core_worker_execution_grants g
+                  ON (g.workspace_id,g.grant_id)=(r.workspace_id,r.grant_id)
+                WHERE g.revoked IS NOT 1)",
+            "SQLite Core Worker revocation receipt contradicts the grant state",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_registry w
+                WHERE NOT EXISTS (SELECT 1 FROM main.worker_create_reservations r
+                    WHERE (r.workspace_id,r.runtime_id,r.worker_id) =
+                          (w.workspace_id,w.runtime_id,w.worker_id)))",
+            "unsupported SQLite Worker registry identity without a matching reservation",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_singleton_owners s
+                WHERE NOT EXISTS (SELECT 1 FROM main.worker_create_reservations r
+                    WHERE (r.workspace_id,r.runtime_id,r.worker_id,r.singleton_key,r.singleton_generation) =
+                          (s.workspace_id,s.runtime_id,s.worker_id,s.singleton_key,s.generation)))",
+            "unsupported SQLite Worker singleton owner relationship",
+        ),
+        (
+            // The owner pointer can advance after a removal. A nonterminal
+            // reservation, however, must still fence the singleton key.
+            "SELECT EXISTS(SELECT 1 FROM main.worker_create_reservations r
+                WHERE r.state IN ('reserved','created')
+                  AND (r.singleton_key IS NOT NULL OR r.singleton_generation IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM main.worker_singleton_owners s
+                    WHERE (s.workspace_id,s.runtime_id,s.worker_id,s.singleton_key,s.generation) =
+                          (r.workspace_id,r.runtime_id,r.worker_id,r.singleton_key,r.singleton_generation)))",
+            "SQLite nonterminal Worker singleton reservation has no matching owner",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.worker_plugin_launches p
+                WHERE p.plan_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM main.worker_create_reservations r
+                    WHERE (r.workspace_id,r.runtime_id,r.worker_id) =
+                          (p.workspace_id,p.runtime_id,p.worker_id)))",
+            "unsupported SQLite Worker Plugin launch relationship or non-NULL plan",
+        ),
+        (
+            // SQLite's delete trigger permits only the continued side to
+            // outlive its registry endpoint; don't discard those records.
+            "SELECT EXISTS(SELECT 1 FROM main.worker_control_grants g
+                WHERE (g.continuation_side IS NOT 'controller' AND NOT EXISTS (SELECT 1 FROM main.worker_registry w
+                    WHERE (w.workspace_id,w.runtime_id,w.worker_id) =
+                          (g.workspace_id,g.controller_runtime_id,g.controller_worker_id)))
+                   OR (g.continuation_side IS NOT 'recipient' AND NOT EXISTS (SELECT 1 FROM main.worker_registry w
+                    WHERE (w.workspace_id,w.runtime_id,w.worker_id) =
+                          (g.workspace_id,g.subject_runtime_id,g.subject_worker_id))))",
+            "unsupported SQLite Worker control grant endpoint",
+        ),
+    ] {
+        if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
+            return Err(reject(reason));
+        }
+    }
+
+    let mut launches = conn.prepare(
+        "SELECT g.workspace_id,g.grant_id,g.creation_operation_id,g.runtime_id,g.worker_id,
+                g.grant_json,l.config_bundle_json,r.state,l.caller_fingerprint,r.request_fingerprint
+           FROM main.core_worker_execution_grants g JOIN main.core_worker_launch_bindings l
+             ON (l.workspace_id,l.operation_id) = (g.workspace_id,g.creation_operation_id)
+           JOIN main.worker_create_reservations r
+             ON (r.workspace_id,r.allocation_key) = (l.workspace_id,l.operation_id)",
+    )?;
+    let mut rows = launches.query([])?;
+    while let Some(row) = rows.next()? {
+        let grant: CoreWorkerExecutionGrant = decode_worker_json(
+            &row.get::<_, String>(5)?,
+            "core_worker_execution_grants.grant_json",
+        )?;
+        grant
+            .validate()
+            .map_err(|_| reject("invalid SQLite Core Worker grant"))?;
+        if !matches!(&grant.source, CoreWorkerGrantSource::Account { .. })
+            || grant.workspace_id != row.get::<_, String>(0)?
+            || grant.grant_id != row.get::<_, String>(1)?
+            || grant.creation_operation_id != row.get::<_, String>(2)?
+            || grant.runtime_id != row.get::<_, String>(3)?
+            || grant.worker_id != row.get::<_, String>(4)?
+        {
+            return Err(reject(
+                "unsupported SQLite Core Worker grant provenance or identity",
+            ));
+        }
+        let bundle: ConfigBundle = decode_worker_json(
+            &row.get::<_, String>(6)?,
+            "core_worker_launch_bindings.config_bundle_json",
+        )?;
+        let selector = if grant.profile.starts_with("builtin:") {
+            ProfileSelector::Builtin(grant.profile.clone())
+        } else {
+            ProfileSelector::Named(grant.profile.clone())
+        };
+        if bundle.metadata.workspace_id != grant.workspace_id
+            || bundle.metadata.digest != grant.profile_digest
+            || bundle.computed_digest() != grant.profile_digest
+            || !bundle.contains_profile(&selector)
+        {
+            return Err(reject(
+                "SQLite legacy launch bundle does not match its grant",
+            ));
+        }
+
+        // Historical reserved/removed rows are not eligible for a compatibility
+        // response, even when they retain a key or a registry projection.
+        if row.get::<_, String>(7)? == "created" {
+            let worker = RuntimeWorkerRef::new(&grant.runtime_id, &grant.worker_id);
+            let (registered, keyed): (bool, bool) = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.worker_registry
+                    WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3),
+                        EXISTS(SELECT 1 FROM main.workspace_resource_keys
+                    WHERE workspace_id=?1 AND resource_kind='worker' AND resource_id=?4)",
+                rusqlite::params![
+                    grant.workspace_id,
+                    worker.runtime_id,
+                    worker.worker_id,
+                    worker_resource_id(&worker),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !registered || !keyed {
+                return Err(reject(
+                    "SQLite completed Worker has no matching registration or resource key",
+                ));
+            }
+            validate_imported_worker_initialization(conn, &grant.workspace_id, &grant.creation_operation_id)
+                .map_err(|_| reject("SQLite completed Worker has missing or invalid Feature initialization evidence"))?;
+            // Ordinary account creation supplied the same input fingerprint to
+            // both owners; either row alone is insufficient replay evidence.
+            if row.get::<_, Option<String>>(9)?.as_deref()
+                != Some(row.get::<_, String>(8)?.as_str())
+            {
+                return Err(reject(
+                    "SQLite completed Worker caller fingerprint differs from its reservation",
+                ));
+            }
+        }
+    }
+
+    let mut controls = conn.prepare("SELECT permissions_json FROM main.worker_control_grants")?;
+    let mut rows = controls.query([])?;
+    while let Some(row) = rows.next()? {
+        let _: Vec<String> = decode_worker_json(
+            &row.get::<_, String>(0)?,
+            "worker_control_grants.permissions_json",
+        )?;
+    }
+    Ok(())
+}
+
+// Validate typed content without replacing the exact original JSON in the snapshot.
+fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -> Result<T> {
+    serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
+}
+
 struct Snapshot {
     tables: Vec<Rows>,
     outbox_next: i64,
@@ -278,7 +510,13 @@ struct Snapshot {
 impl Snapshot {
     fn read(path: &Path) -> Result<Self> {
         let conn = open_archive(path)?;
-        let mapped = TABLES.iter().map(|t| t.name).collect::<Vec<_>>();
+        let mapped = TABLES
+            .iter()
+            .filter_map(|t| match t.source {
+                Source::Table(name) => Some(name),
+                Source::WorkspaceIdentityBindings | Source::Empty => None,
+            })
+            .collect::<Vec<_>>();
         require_supported_inventory(&conn, &mapped, Some(OUTBOX))?;
         for (sql, reason) in [
             (
@@ -294,13 +532,16 @@ impl Snapshot {
                 "unsupported pending Workspace signing material",
             ),
             (
-                // SQLite seeds worker=1 even when no Worker has ever been
-                // allocated. A higher watermark is history even without a key row.
-                "SELECT EXISTS(SELECT 1 FROM main.workspace_resource_keys WHERE resource_kind <> 'ticket')
-                     OR EXISTS(SELECT 1 FROM main.workspace_resource_key_counters
-                               WHERE resource_kind <> 'ticket'
-                                 AND NOT (resource_kind='worker' AND next_sequence=1))",
-                "unsupported non-Ticket resource allocation",
+                "SELECT EXISTS(SELECT 1 FROM main.workspace_resource_keys WHERE resource_kind NOT IN ('ticket','worker'))
+                     OR EXISTS(SELECT 1 FROM main.workspace_resource_key_counters WHERE resource_kind NOT IN ('ticket','worker'))",
+                "unsupported resource allocation other than Ticket or Worker",
+            ),
+            (
+                // Source preflight checks the counter against surviving keys.
+                // A surviving Worker key must also have the allocator's spelling.
+                "SELECT EXISTS(SELECT 1 FROM main.workspace_resource_keys
+                               WHERE resource_kind='worker' AND resource_key <> 'W-' || sequence)",
+                "unsupported Worker resource key spelling",
             ),
             (
                 // SQLite 157 does not constrain these pairs as strictly as PG.
@@ -320,18 +561,29 @@ impl Snapshot {
                 return Err(reject(reason));
             }
         }
-        // Only the product-owned in-process binding is in this rehearsal.
-        // Do not migrate ordinary Runtime registrations into live credentials.
+        // A workspace_identity binding is preserved verbatim and separately
+        // marked as legacy, including when revoked. The original embedded
+        // binding keeps its existing shape and is not marked.
         let unsupported_binding: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.workspace_runtime_bindings
-             WHERE runtime_id <> ?1 OR base_url <> 'in-process://embedded'
-                OR authentication_mode <> 'legacy_server_issuer')",
+                WHERE CASE WHEN runtime_id = ?1
+                    THEN base_url <> 'in-process://embedded'
+                      OR authentication_mode <> 'legacy_server_issuer'
+                    ELSE base_url = 'in-process://embedded'
+                      OR authentication_mode <> 'workspace_identity' END)",
             [EMBEDDED_RUNTIME_ID],
             |r| r.get(0),
         )?;
         if unsupported_binding {
-            return Err(reject("unsupported non-embedded SQLite Runtime binding"));
+            return Err(reject(
+                "unsupported SQLite Runtime binding identity or mode",
+            ));
         }
+        let tables = TABLES
+            .iter()
+            .map(|t| t.read(&conn))
+            .collect::<Result<_>>()?;
+        validate_worker_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
         // allocation even after higher rows were deleted. Preflight validates it.
         let watermark: Option<i64> = conn
@@ -342,10 +594,7 @@ impl Snapshot {
             )
             .optional()?;
         Ok(Self {
-            tables: TABLES
-                .iter()
-                .map(|t| t.read(&conn))
-                .collect::<Result<_>>()?,
+            tables,
             outbox_next: watermark.unwrap_or(0) + 1,
         })
     }

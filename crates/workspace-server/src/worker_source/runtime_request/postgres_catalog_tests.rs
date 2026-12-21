@@ -118,7 +118,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
     assert!(row.get::<_, bool>(1), "opening does not record a token use");
     drop(reopened);
 
-    for unsupported in [3_i32, 7] {
+    for unsupported in [4_i32, i32::MAX] {
         observer
             .client
             .execute(
@@ -721,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v5_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
+async fn v6_legacy_worker_evidence_upgrade_is_atomic_and_does_not_mint_authority() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -739,27 +739,28 @@ async fn v5_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
         include_str!("postgres_catalog_v3.sql"),
         include_str!("postgres_catalog_v4.sql"),
         include_str!("postgres_catalog_v5.sql"),
+        include_str!("postgres_catalog_v6.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 5)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 6)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v5-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v6-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
-        CREATE TABLE core_worker_launch_bindings (fixture_blocker BOOL);").await.unwrap();
+        ALTER TABLE core_worker_launch_bindings RENAME COLUMN runtime_binding_id TO fixture_blocker;").await.unwrap();
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     let observe = async || {
         let row = db
             .query_one(
                 "SELECT schema_version,
             to_regclass('yoi_catalog.worker_registry') IS NOT NULL,
-            to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_core_worker_launch_bindings') IS NOT NULL,
             (SELECT next_sequence FROM workspace_resource_key_counters
              WHERE workspace_id='existing' AND resource_kind='ticket'),
             (SELECT expires_at FROM worker_mutation_source_proof_jtis
@@ -778,13 +779,13 @@ async fn v5_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (5, false, true, 11, 12345));
-    db.batch_execute("DROP TABLE core_worker_launch_bindings")
+    assert_eq!(observe().await, (6, true, false, 11, 12345));
+    db.batch_execute("ALTER TABLE core_worker_launch_bindings RENAME COLUMN fixture_blocker TO runtime_binding_id")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (7, true, true, 11, 12345));
+    assert_eq!(observe().await, (8, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -801,7 +802,7 @@ async fn v5_worker_authority_upgrade_is_atomic_and_does_not_mint_authority() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v5_upgrade_preserves_notification_and_cursor() {
+async fn adopted_v6_upgrade_preserves_notification_and_cursor() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -819,24 +820,25 @@ async fn adopted_v5_upgrade_preserves_notification_and_cursor() {
         include_str!("postgres_catalog_v3.sql"),
         include_str!("postgres_catalog_v4.sql"),
         include_str!("postgres_catalog_v5.sql"),
+        include_str!("postgres_catalog_v6.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 5)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 6)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v5-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v6-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
-        VALUES ('existing','owner','ticket','v5-event','{}','1');").await.unwrap();
+        VALUES ('existing','owner','ticket','v6-event','{}','1');").await.unwrap();
     let snapshot = async || {
         db.query_one(
             "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c))::text
              FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
-             WHERE n.source_event_id='v5-event'",
+             WHERE n.source_event_id='v6-event'",
             &[],
         )
         .await
@@ -860,7 +862,7 @@ async fn adopted_v5_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (7, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (8, 0));
     fixture.stop();
 }
 
