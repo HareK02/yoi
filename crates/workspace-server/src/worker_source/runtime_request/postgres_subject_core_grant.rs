@@ -16,8 +16,7 @@ use worker::feature::permissions::FeaturePermissionRegistry;
 use super::{
     catalog::PostgresCatalog,
     subject_lifecycle::subject_release_pending,
-    subject_policy,
-    unavailable,
+    subject_policy, unavailable,
     worker_lifecycle::lock_worker_authority,
     worker_ticket::{current_core_grant, current_worker_origin},
     workspace_bootstrap::read_config,
@@ -72,7 +71,8 @@ pub(super) async fn prepare_subject_assignment(
     )
     .await?;
 
-    let current_grant = current_core_grant(tx, workspace, runtime, worker, &origin.allocation).await?;
+    let current_grant =
+        current_core_grant(tx, workspace, runtime, worker, &origin.allocation).await?;
     let (parent, subject, grants, policies) = match current_grant {
         Some(grant) => {
             let lineage = load_lineage(tx, workspace, &grant).await?;
@@ -133,7 +133,9 @@ pub(super) async fn prepare_subject_assignment(
     let (registry, config) = permission_inputs(tx, catalog, workspace).await?;
     let permissions = Permissions::new(workspace, registry, &config)?;
     permissions.require_subject_create(&subject, &policies)?;
-    if !grants.is_empty() && !permissions.delegated_key_allowed(&grants, &policies, WORKER_CREATE)? {
+    if !grants.is_empty()
+        && !permissions.delegated_key_allowed(&grants, &policies, WORKER_CREATE)?
+    {
         return Err(denied("parent no longer has Worker creation permission"));
     }
 
@@ -390,11 +392,25 @@ impl<'a> Permissions<'a> {
         })
     }
 
-    fn key_allowed(&self, operation: &str, assignment: Option<&PermissionAssignment>) -> Result<bool> {
-        key_allowed_with_host(self.workspace, &self.registry, &self.host, operation, assignment)
+    fn key_allowed(
+        &self,
+        operation: &str,
+        assignment: Option<&PermissionAssignment>,
+    ) -> Result<bool> {
+        key_allowed_with_host(
+            self.workspace,
+            &self.registry,
+            &self.host,
+            operation,
+            assignment,
+        )
     }
 
-    fn require_subject_create(&self, subject: &str, policies: &[CurrentSubjectPolicy]) -> Result<()> {
+    fn require_subject_create(
+        &self,
+        subject: &str,
+        policies: &[CurrentSubjectPolicy],
+    ) -> Result<()> {
         let needed = ScopedPermission {
             operation: WORKER_CREATE.into(),
             resource: PermissionResource::Workspace {

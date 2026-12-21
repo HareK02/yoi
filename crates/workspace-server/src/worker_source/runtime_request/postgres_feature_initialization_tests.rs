@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     SqliteWorkspaceStore,
+    plugin_plan::{WorkerPluginExecutionPlan, worker_launch_fingerprint},
     server::subjektiv_worker_initialization::fixture_subject_initialization,
     store::{ControlPlaneStore, WorkspaceRecord},
     worker_source::runtime_request::{
@@ -13,8 +14,38 @@ use crate::{
         postgres_tests::pg_fixture::PgFixture,
     },
 };
-use tokio_postgres::config::Host;
+use tokio_postgres::{Client, config::Host};
 use uuid::Uuid;
+
+const CANONICAL_PLAN_JSON: &str =
+    include_str!("../../../../plugin-plan/src/fixtures/canonical-plan.json");
+const CANONICAL_PLAN_FINGERPRINT: &str =
+    "sha256:00ee15d79098f4afa137da5d4b0b9b78acde48a6157fdda0f3327d8c122bd889";
+
+// Test-only saved rows: no live Plugin resolution, admission, or pin writer.
+async fn seed_saved_plugin_selection(
+    db: &Client,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+    fingerprint: &str,
+    json: &str,
+) {
+    db.execute(
+        "INSERT INTO plugin_execution_plans
+            (workspace_id,plan_id,actor,operation_key,fingerprint,plan_json,pin_state)
+         VALUES ($1,'pep-fixture','server-plugin-launch','operation',$2,$3,'active')",
+        &[&workspace, &fingerprint, &json],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO worker_plugin_launches (workspace_id,runtime_id,worker_id,plan_id)
+         VALUES ($1,$2,$3,'pep-fixture')",
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    )
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
@@ -241,6 +272,161 @@ async fn existing_initialization_binding_has_sqlite_replay_and_retention_semanti
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn saved_nonempty_plan_binds_active_and_retained_feature_initialization() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let [Host::Unix(socket_dir)] = config.get_hosts() else {
+        panic!("fixture requires a private local socket")
+    };
+    let catalog = PostgresCatalog::open(
+        CatalogEndpoint {
+            socket_dir,
+            port: config.get_ports()[0],
+            database: config.get_dbname().unwrap(),
+            user: config.get_user().unwrap(),
+            catalog_id: Uuid::from_u128(1),
+        },
+        OpenCatalog::InitializeEmpty,
+    )
+    .await
+    .unwrap();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute(
+        "SET search_path = yoi_catalog;
+         INSERT INTO accounts VALUES ('owner-account','user','owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('workspace','Workspace','active','1','1','owner-account');",
+    )
+    .await
+    .unwrap();
+    // Use the canonical fixture's exact workspace, execution identity, bytes and digest.
+    let workspace = "workspace";
+    let worker = RuntimeWorkerRef::new("runtime", "worker");
+    let operation = "nonempty";
+    let allocation = "manual:nonempty";
+    let caller = "full-input";
+    let request = "bound-input";
+    let initialization = fixture_subject_initialization(workspace, "subject-a").unwrap();
+    let raw = serde_json::to_string(&initialization).unwrap();
+    let settings = manifest::SubjektivMemorySettingsSnapshot {
+        workspace_id: workspace.into(),
+        language: "en".into(),
+    };
+    let base =
+        crate::store::bound_worker_create_fingerprint(request, workspace, Some(&settings), &raw);
+    let create = worker_launch_fingerprint(&base, CANONICAL_PLAN_FINGERPRINT).unwrap();
+    let binding = CreateEvidence {
+        workspace,
+        worker: &worker,
+        request,
+        create: &create,
+        initialization: &raw,
+        memory_language: Some(&settings.language),
+        plugin_plan: Some(CANONICAL_PLAN_FINGERPRINT),
+    }
+    .fingerprint();
+    db.execute(
+        "INSERT INTO worker_create_reservations
+            (workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,
+             created_at,updated_at,request_fingerprint,initialization_binding,
+             feature_initialization_json,subjektiv_memory_language)
+         VALUES ($1,$2,$3,$4,$5,'created','1','1',$6,$7,$8,$9)",
+        &[
+            &workspace,
+            &allocation,
+            &worker.worker_id,
+            &worker.runtime_id,
+            &create,
+            &request,
+            &binding,
+            &raw,
+            &settings.language,
+        ],
+    )
+    .await
+    .unwrap();
+    seed_saved_plugin_selection(
+        db,
+        workspace,
+        &worker,
+        CANONICAL_PLAN_FINGERPRINT,
+        CANONICAL_PLAN_JSON.trim_end(),
+    )
+    .await;
+    let mut bundle = super::tests::frozen_bundle();
+    bundle.metadata.workspace_id = workspace.into();
+    bundle.metadata.digest = bundle.computed_digest();
+    catalog
+        .pool()
+        .transact(async |tx| {
+            bind_feature_worker_operation(
+                tx,
+                workspace,
+                operation,
+                caller,
+                allocation,
+                "builtin:async-chat",
+                &bundle,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let replay = async || {
+        catalog
+            .pool()
+            .transact(async |tx| {
+                saved_feature_worker_launch(tx, workspace, operation, caller).await
+            })
+            .await
+    };
+    let origin = async || {
+        catalog
+            .pool()
+            .transact(async |tx| worker_feature_initializations(tx, workspace, &worker).await)
+            .await
+    };
+    assert_eq!(
+        replay().await.unwrap().unwrap().initialization,
+        initialization
+    );
+    assert_eq!(origin().await.unwrap(), Some(initialization.clone()));
+
+    db.batch_execute("UPDATE worker_plugin_launches SET plan_id=NULL")
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay().await, Err(Error::RepositoryConflict(reason)) if reason.contains("does not bind"))
+    );
+    db.batch_execute(
+        "UPDATE worker_plugin_launches SET plan_id='pep-fixture';
+         UPDATE plugin_execution_plans SET fingerprint='sha256:' || repeat('0',64);",
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(replay().await, Err(Error::Store(reason)) if reason.contains("Plugin execution plan integrity mismatch"))
+    );
+    db.execute(
+        "UPDATE plugin_execution_plans SET fingerprint=$1,pin_state='released'",
+        &[&CANONICAL_PLAN_FINGERPRINT],
+    )
+    .await
+    .unwrap();
+    db.batch_execute("UPDATE worker_create_reservations SET state='removed'")
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay().await, Err(Error::RepositoryConflict(reason)) if reason.contains("terminally removed"))
+    );
+    assert_eq!(origin().await.unwrap(), Some(initialization));
+    drop(observer);
+    drop(catalog);
+    pg.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn subject_reservation_seals_empty_plan_and_replay_does_not_follow_successor() {
     use crate::worker_source::runtime_request::postgres::worker_lifecycle::allocate_worker_key;
 
@@ -399,9 +585,69 @@ async fn subject_reservation_seals_empty_plan_and_replay_does_not_follow_success
     else {
         panic!("completed evidence did not resolve to the original lease")
     };
-    assert_eq!(saved.reservation.singleton, Some(lease));
+    assert_eq!(saved.reservation.singleton, Some(lease.clone()));
     assert_eq!(saved.reservation.feature_initialization, initialization);
     assert_eq!(saved.profile.bundle, bundle);
+
+    db.execute(
+        "DELETE FROM worker_plugin_launches WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+        &[&workspace, &runtime, &worker.worker_id],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay(input.caller_fingerprint).await.unwrap(),
+        SubjectFeatureLaunchReplay::Unresolved
+    ));
+
+    // Rebind the fixture plan to this Subject's UUIDv7 identity. The exact
+    // unmodified fixture is exercised separately above.
+    let fixture: WorkerPluginExecutionPlan = serde_json::from_str(CANONICAL_PLAN_JSON).unwrap();
+    let mut plan_input = fixture.input().clone();
+    plan_input.workspace_id = workspace.into();
+    plan_input.execution.runtime_id = runtime.into();
+    plan_input.execution.worker_id = worker.worker_id.clone();
+    let plan = WorkerPluginExecutionPlan::canonicalize(plan_input).unwrap();
+    let plan_fingerprint = plan.fingerprint().unwrap();
+    let create = worker_launch_fingerprint(&fingerprint, &plan_fingerprint).unwrap();
+    let binding = CreateEvidence {
+        workspace,
+        worker: &worker,
+        request: input.request_fingerprint,
+        create: &create,
+        initialization: &initialization_json,
+        memory_language: Some(&settings.language),
+        plugin_plan: Some(&plan_fingerprint),
+    }
+    .fingerprint();
+    seed_saved_plugin_selection(
+        db,
+        workspace,
+        &worker,
+        &plan_fingerprint,
+        &plan.canonical_json().unwrap(),
+    )
+    .await;
+    // A selection row alone cannot turn inconsistent evidence into completion.
+    assert!(matches!(
+        replay(input.caller_fingerprint).await,
+        Err(Error::RepositoryConflict(reason)) if reason.contains("does not bind")
+    ));
+    db.execute(
+        "UPDATE worker_create_reservations SET create_fingerprint=$4,initialization_binding=$5
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+        &[&workspace, &runtime, &worker.worker_id, &create, &binding],
+    )
+    .await
+    .unwrap();
+    let SubjectFeatureLaunchReplay::Current(saved) =
+        replay(input.caller_fingerprint).await.unwrap()
+    else {
+        panic!("completed nonempty selection did not resolve to the original lease")
+    };
+    assert_eq!(saved.reservation.singleton, Some(lease));
+    assert_eq!(saved.reservation.create_fingerprint, create);
+    assert_eq!(saved.reservation.feature_initialization, initialization);
     db.execute(
         "UPDATE worker_singleton_owners SET generation=2
          WHERE workspace_id=$1 AND singleton_key=$2",

@@ -6,7 +6,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client as PgClient;
 
-async fn wait_for_pg_lock(db: &PgClient, query: &str) -> i32 {
+pub(super) async fn wait_for_pg_lock(db: &PgClient, query: &str) -> i32 {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if let Some(row) = db.query_opt("SELECT pid FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE $1 LIMIT 1", &[&query]).await.unwrap() {

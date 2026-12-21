@@ -142,7 +142,8 @@ mod tests {
         const PLAN_ID: &str = "pep-fixture";
         const FINGERPRINT: &str =
             "sha256:00ee15d79098f4afa137da5d4b0b9b78acde48a6157fdda0f3327d8c122bd889";
-        let raw = include_str!("../../../../plugin-plan/src/fixtures/canonical-plan.json").trim_end();
+        let raw =
+            include_str!("../../../../plugin-plan/src/fixtures/canonical-plan.json").trim_end();
         let plan: WorkerPluginExecutionPlan = serde_json::from_str(raw).unwrap();
         assert!(!plan.plugins().is_empty());
         let expected = StoredPluginPlan {

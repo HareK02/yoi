@@ -346,7 +346,7 @@ impl PostgresWorkerCreate {
             &source.runtime_id,
             source.worker_id.as_deref().ok_or_else(denied)?,
         );
-        let (_, operation) = worker_control_creation_operation(&caller, &request)?;
+        let (public_operation, operation) = worker_control_creation_operation(&caller, &request)?;
         let WorkerCreationAuthorization::Assignment { assignment } = &request.authorization else {
             return Err(Error::WorkspacePermissionDenied(
                 "This catalog supports only Subject assignment launches".into(),
@@ -448,17 +448,29 @@ impl PostgresWorkerCreate {
                 )
                 .await?
         };
-        self.finish_launch(
-            native,
-            workspace,
-            mode,
-            request,
-            operation,
-            launch,
-            dispatch,
-            Vec::new(),
-        )
-        .await
+        let response = self
+            .finish_launch(
+                native,
+                workspace.clone(),
+                mode,
+                request,
+                operation.clone(),
+                launch,
+                dispatch,
+                Vec::new(),
+            )
+            .await?;
+        self.store
+            .persist_subject_spawn_control(
+                &workspace,
+                &source,
+                &operation,
+                &public_operation,
+                &native.binding.binding_id,
+                &RuntimeWorkerRef::new(&response.runtime_id, &response.worker_id),
+            )
+            .await?;
+        Ok(response)
     }
 
     async fn load_launch(

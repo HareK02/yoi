@@ -1,6 +1,11 @@
 //! Real catalog Subject Body Start and native Session publication, followed by
 //! direct Drive operations from that signed Worker and an owner policy change.
 
+#[path = "subject_delegation_helpers.rs"]
+mod subject_delegation_helpers;
+
+use self::subject_delegation_helpers::SubjectDelegation;
+use super::drive_content::wait_for_pg_lock;
 use super::worker_authority::{IsolatedWorkerRuntime, RUNTIME_ID};
 use super::*;
 use reqwest::Method;
@@ -155,15 +160,21 @@ async fn replace_subject_policy(
     operation_id: &str,
     expected_change_id: Option<String>,
     drive_keys: &[&str],
+    delegate_keys: &[&str],
 ) -> SubjectPermissionPolicyMutationResponse {
     // Preserve the startup read/registration keys in both policy versions.
     let execution: AssignmentSource = serde_json::from_value(json!({
         "namespaces":[
             {"namespace":"session","keys":["session.record"]},
+            {"namespace":"worker","keys":["worker.create"]},
             {"namespace":"journal","keys":["journal.startup.read","journal.startup.supply"]},
             {"namespace":"memory","keys":["memory.resident.read","memory.resident.supply"]},
             {"namespace":"drive","keys":drive_keys}
         ]
+    }))
+    .unwrap();
+    let delegation: AssignmentSource = serde_json::from_value(json!({
+        "namespaces":[{"namespace":"drive","keys":delegate_keys}]
     }))
     .unwrap();
     let request = SubjectPermissionPolicyMutation {
@@ -171,7 +182,7 @@ async fn replace_subject_policy(
         expected_change_id,
         action: SubjectPermissionPolicyAction::Replace {
             execution: execution.assignment(),
-            delegation: Default::default(),
+            delegation: delegation.assignment(),
         },
     };
     let result: SubjectPermissionPolicyMutationResponse =
@@ -193,7 +204,7 @@ async fn expect_drive_denied(request: RequestBuilder, operation: &str, stage: &s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_subject_body_start_publishes_session_and_replays_after_server_restart() {
+async fn product_subject_body_and_delegated_drive_use_current_policy_across_restart() {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -290,6 +301,7 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
             "drive.read_text",
             "drive.request_status",
         ],
+        &["drive.metadata", "drive.read_text"],
     )
     .await;
 
@@ -387,6 +399,48 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     assert_eq!(read.text, text);
     assert!(!read.truncated);
 
+    let delegation = SubjectDelegation::new(&http, &backend, &runtime, &started);
+    let child = delegation.spawn("initial delegation").await;
+    let control_history = || async {
+        db.query(
+            "SELECT relation,origin,operation_id,grant_id FROM yoi_catalog.worker_control_grants
+             WHERE workspace_id=$1 AND controller_runtime_id=$2 AND subject_runtime_id=$2
+             AND ((controller_worker_id=$3 AND subject_worker_id=$4)
+                OR (controller_worker_id=$4 AND subject_worker_id=$3)) ORDER BY relation",
+            &[
+                &workspace,
+                &current.runtime_id,
+                &current.worker_id,
+                &child.worker_id,
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+                row.get::<_, String>(3),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let issued_control = control_history().await;
+    assert_eq!(issued_control.len(), 2);
+    assert_eq!(
+        (issued_control[0].0.as_str(), issued_control[0].1.as_str()),
+        ("reply", "execution_grant")
+    );
+    assert_eq!(
+        (issued_control[1].0.as_str(), issued_control[1].1.as_str()),
+        ("spawned", "worker_spawn")
+    );
+    delegation
+        .assert_drive_access(&child, &file, Some(text), "initial delegation")
+        .await;
+
     let next_create = DriveMutationRequest {
         request_id: "subject-body-drive-create-after-revoke".into(),
         mutation: DriveMutation::CreateText {
@@ -426,25 +480,55 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         )
     );
 
-    // The owner PUT must finish before the next signed CreateText is sent.
-    // Keep receipt access so the same Worker can reconcile both requests.
-    let revoked = replace_subject_policy(
+    // Let the product policy PUT take the native Subject writer first. Pause
+    // it on the per-intent PG lock (not the policy lock: Drive never takes
+    // this lock). The signed write must not publish on the old policy while
+    // the revocation holds native authority admission.
+    const REVOKE: &str = "revoke-body-drive-read-and-create-text";
+    const INTENT_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,$2::text)::text, 3678109058338411140))";
+    let (mut locker, lock_driver) = pg_config.connect(NoTls).await.unwrap();
+    let lock_driver = tokio::spawn(lock_driver);
+    let lock = locker.transaction().await.unwrap();
+    lock.query_one(INTENT_LOCK, &[&workspace, &REVOKE])
+        .await
+        .unwrap();
+    let replacing = tokio::spawn(replace_subject_policy(
         put_policy(),
-        "revoke-body-drive-read-and-create-text",
+        REVOKE,
         initial_policy.change_id,
         &["drive.root", "drive.metadata", "drive.request_status"],
-    )
-    .await;
-    expect_drive_denied(
+        &["drive.metadata"],
+    ));
+    wait_for_pg_lock(&db, INTENT_LOCK).await;
+    let source_proof_count = || async {
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.worker_mutation_source_proof_jtis WHERE workspace_id=$1 AND runtime_id=$2",
+            &[&workspace, &current.runtime_id],
+        ).await.unwrap().get::<_, i64>(0)
+    };
+    let before_write = source_proof_count().await;
+    let writing = tokio::spawn(expect_drive_denied(
         signed_drive(
             Method::POST,
             "mutate",
             Some(serde_json::to_vec(&next_create).unwrap()),
         ),
         "mutate",
-        "Subject Body Drive create text after revocation",
-    )
-    .await;
+        "Subject Body Drive create text racing with revocation",
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while source_proof_count().await == before_write {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the real Drive request reached signed-source verification");
+    assert!(!writing.is_finished());
+    lock.commit().await.unwrap();
+    let revoked = replacing.await.unwrap();
+    writing.await.unwrap();
+    drop(locker);
+    lock_driver.abort();
     // The typed denial, not an uncommitted snapshot by itself, establishes
     // the outcome. The receipt lookup checks that nothing was published.
     assert_eq!(receipts().await, before_revocation);
@@ -454,6 +538,11 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         "Subject Body Drive read text after revocation",
     )
     .await;
+
+    delegation
+        .assert_drive_access(&child, &file, None, "revoked delegation")
+        .await;
+    delegation.assert_spawn_denied("revoked delegation").await;
 
     server.shutdown().unwrap();
     let native = native_session_evidence(&parked_catalog, workspace, &subject, current);
@@ -476,10 +565,14 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     let replay_workers = runtime.runtime.list_workers().unwrap();
     assert_eq!(
         replay_workers.len(),
-        1,
-        "replay cannot dispatch a second Worker"
+        2,
+        "replay cannot dispatch a second Subject Body"
     );
-    assert_eq!(replay_workers[0].worker_ref, worker.worker_ref);
+    assert!(
+        replay_workers
+            .iter()
+            .any(|w| w.worker_ref == worker.worker_ref)
+    );
 
     let retained_policy: SubjectPermissionPolicyResponse =
         checked_json(get_policy(), StatusCode::OK, "Subject policy after restart").await;
@@ -508,6 +601,27 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     .await;
     assert_eq!(owner_read.entry, file);
     assert_eq!(owner_read.text, text);
+
+    delegation
+        .assert_drive_access(&child, &file, None, "after restart")
+        .await;
+    replace_subject_policy(
+        put_policy(),
+        "regrant-delegated-read-text",
+        revoked.change_id,
+        &["drive.root", "drive.metadata", "drive.request_status"],
+        &["drive.metadata", "drive.read_text"],
+    )
+    .await;
+    delegation
+        .assert_drive_access(&child, &file, None, "old grant after regrant")
+        .await;
+    let fresh = delegation.spawn("fresh delegation after regrant").await;
+    delegation
+        .assert_drive_access(&fresh, &file, Some(text), "fresh delegation after regrant")
+        .await;
+
+    assert_eq!(control_history().await, issued_control);
 
     restarted.shutdown().unwrap();
     assert_eq!(

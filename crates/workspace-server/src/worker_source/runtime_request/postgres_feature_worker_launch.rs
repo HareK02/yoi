@@ -12,7 +12,10 @@ use worker_runtime::{
     identity::{RuntimeWorkerRef, WorkerId},
 };
 
-use super::{unavailable, worker_lifecycle::lock_worker_authority};
+use super::{
+    subject_plugin_read::load_worker_plugin_plan, unavailable,
+    worker_lifecycle::lock_worker_authority,
+};
 use crate::{
     Error, Result,
     auth::now_rfc3339,
@@ -72,9 +75,9 @@ pub(super) struct SavedFeatureWorkerLaunch {
     pub(super) initialization: FeatureInitializations,
 }
 
-/// Read the exact alias and original resolution from one statement snapshot,
-/// including when a second public operation reused the same singleton. A
-/// caller must still recheck identity and current authority under admission.
+/// Read the exact alias and its original reservation together, including when
+/// a second public operation reused the same singleton. A caller must still
+/// recheck identity and current authority under admission.
 pub(super) async fn saved_feature_worker_launch(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -111,7 +114,7 @@ pub(super) async fn saved_feature_worker_launch(
     }
     // As in SQLite, deny an unbound initialization before returning any
     // frozen Profile evidence for replay.
-    let initialization = decode_initialization(workspace, &row, false)?;
+    let initialization = decode_initialization(tx, workspace, &row, false).await?;
     let profile = decode_profile(
         workspace,
         row.try_get(8).map_err(unavailable)?,
@@ -177,9 +180,12 @@ pub(super) async fn saved_worker_feature_initialization(
         )
         .await
         .map_err(unavailable)?;
-    saved
-        .map(|row| decode_initialization(workspace, &row, false))
-        .transpose()
+    match saved {
+        Some(row) => decode_initialization(tx, workspace, &row, false)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Immutable Worker origin evidence. A removed origin is not replay authority.
@@ -195,12 +201,16 @@ pub(super) async fn worker_feature_initializations(
          WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND feature_initialization_json IS NOT NULL",
         &[&workspace, &worker.runtime_id, &worker.worker_id],
     ).await.map_err(unavailable)?;
-    saved
-        .map(|row| decode_initialization(workspace, &row, true))
-        .transpose()
+    match saved {
+        Some(row) => decode_initialization(tx, workspace, &row, true)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
 }
 
-fn decode_initialization(
+async fn decode_initialization(
+    tx: &Transaction<'_>,
     workspace: &str,
     row: &Row,
     retained: bool,
@@ -217,6 +227,11 @@ fn decode_initialization(
         row.try_get::<_, &str>(1).map_err(unavailable)?,
     );
     let (initialization, canonical) = decode_saved(row.try_get(6).map_err(unavailable)?)?;
+    // As in SQLite, both missing and sealed empty selections contribute no
+    // fingerprint here. A Released plan still binds the original evidence.
+    let plan = load_worker_plugin_plan(tx, workspace, &worker.runtime_id, &worker.worker_id)
+        .await?
+        .flatten();
     let expected = CreateEvidence {
         workspace,
         worker: &worker,
@@ -224,9 +239,7 @@ fn decode_initialization(
         create: row.try_get(4).map_err(unavailable)?,
         initialization: &canonical,
         memory_language: row.try_get(7).map_err(unavailable)?,
-        // The current PG launch path has no Plugin plan. A binding that
-        // included a plan fingerprint will fail, not bypass verification.
-        plugin_plan: None,
+        plugin_plan: plan.as_ref().map(|plan| plan.fingerprint.as_str()),
     }
     .fingerprint();
     require_binding(row.try_get(5).map_err(unavailable)?, &expected)?;
@@ -304,7 +317,7 @@ pub(super) async fn current_subject_feature_launch(
         .ok_or_else(|| Error::RepositoryConflict(
             "worker_create_legacy_profile_missing: live Subject singleton has no original frozen Backend Profile evidence".into(),
         ))?;
-    let initialization = decode_initialization(workspace, &row, false)?;
+    let initialization = decode_initialization(tx, workspace, &row, false).await?;
     require_subject_body_initialization(workspace, &expected.key, &initialization)?;
     let request_fingerprint = row
         .try_get::<_, Option<String>>(3)
@@ -456,11 +469,13 @@ pub(super) async fn read_subject_feature_launch_replay(
     if state != "created" || !row.try_get::<_, bool>(3).map_err(unavailable)? {
         return Ok(SubjectFeatureLaunchReplay::Unresolved);
     }
-    // An absent row is unknown legacy evidence, never a NULL selection.
+    // An absent row is unknown legacy evidence, never a sealed empty selection.
+    // Either saved selection can prove completion; replay verifies the binding
+    // below and does not dispatch or admit the plan.
     if tx
         .query_opt(
             "SELECT 1 FROM worker_plugin_launches
-         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND plan_id IS NULL FOR SHARE",
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR SHARE",
             &[&workspace, &worker.runtime_id, &worker.worker_id],
         )
         .await
