@@ -44,26 +44,31 @@ fn decide(pg_never_started: bool, unchanged: bool, committed: bool) -> Recovery 
     }
 }
 
-struct Legacy {
-    fixture: ProcessFixture,
+pub(super) struct Legacy {
+    pub(super) fixture: ProcessFixture,
     config: PathBuf,
 }
 
 impl Legacy {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let fixture = ProcessFixture::new("sqlite-recovery").unwrap();
         let config = fixture.root().join("server.toml");
         fs::write(&config, "[browser]\npublic_urls = [\"http://localhost\"]\n").unwrap();
         Self { fixture, config }
     }
 
-    fn command(&self, product: &Product, home: &Path, args: &[&str]) -> ProductCliProcess {
+    pub(super) fn command(
+        &self,
+        product: &Product,
+        home: &Path,
+        args: &[&str],
+    ) -> ProductCliProcess {
         self.fixture
             .spawn_private_product(&product.binary, args, home)
             .unwrap()
     }
 
-    async fn serve(&self, product: &Product, home: &Path, http: &Client) -> Listener {
+    pub(super) async fn serve(&self, product: &Product, home: &Path, http: &Client) -> Listener {
         Listener::ready(
             self.command(
                 product,
@@ -82,14 +87,14 @@ impl Legacy {
     }
 }
 
-struct Listener {
+pub(super) struct Listener {
     child: ProductCliProcess,
-    url: String,
+    pub(super) url: String,
     address: SocketAddr,
 }
 
 impl Listener {
-    async fn ready(child: ProductCliProcess, http: &Client) -> Self {
+    pub(super) async fn ready(child: ProductCliProcess, http: &Client) -> Self {
         let address: SocketAddr = child
             .wait_for_address("catalog listening on ", WAIT)
             .unwrap()
@@ -109,7 +114,7 @@ impl Listener {
         }
     }
 
-    async fn fence(self, crash: bool) {
+    pub(super) async fn fence(self, crash: bool) {
         if crash {
             self.child.kill_for_test().unwrap();
         } else {
@@ -127,11 +132,11 @@ async fn assert_closed(address: SocketAddr) {
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
-fn legacy_db(home: &Path) -> PathBuf {
+pub(super) fn legacy_db(home: &Path) -> PathBuf {
     home.join("yoi/server/server.db")
 }
 
-fn checked_sqlite(path: &Path) -> Connection {
+pub(super) fn checked_sqlite(path: &Path) -> Connection {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     conn.execute_batch("BEGIN").unwrap();
     verify_current_sqlite_source(&conn).unwrap();
