@@ -15,9 +15,7 @@ use crate::{
 };
 
 fn denied() -> Error {
-    Error::WorkspacePermissionDenied(
-        "Current Worker authority for Ticket parent read required".into(),
-    )
+    Error::WorkspacePermissionDenied("Current account Worker authority required".into())
 }
 
 impl PostgresCatalog {
@@ -32,7 +30,8 @@ impl PostgresCatalog {
         }
         self.pool()
             .transact(async |tx| {
-                let grant = current_account_grant(tx, workspace, source).await?;
+                let grant =
+                    current_account_grant(tx, workspace, source, "ticket.relation.read").await?;
                 let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
                 if !crate::server::account_grant_allows_ticket_relation(workspace, state, &grant)? {
                     return Err(denied());
@@ -60,10 +59,51 @@ impl PostgresCatalog {
     }
 }
 
+impl PostgresCatalog {
+    pub(crate) async fn with_current_account_workdir_authority<T: Send>(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        workdir: &str,
+        operation: &str,
+        check: impl FnOnce(
+            CoreWorkerExecutionGrant,
+            crate::config_source::WorkspaceConfigState,
+            crate::store::WorkdirRegistryRecord,
+            crate::store::WorkerWorkdirLinkRecord,
+        ) -> Result<T>
+        + Send,
+    ) -> Result<T> {
+        let denied = || {
+            Error::WorkspacePermissionDenied(
+                "Current Worker grant and Workdir attachment required".into(),
+            )
+        };
+        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        crate::store::validate_identifier("working_directory_id", workdir)?;
+        self.pool()
+            .transact(async move |tx| {
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, worker).await?;
+                let grant = current_account_grant(tx, workspace, source, operation).await?;
+                super::workdir::lock_workdir(tx, workspace, workdir).await?;
+                let config = super::workspace_bootstrap::read_config(tx, workspace).await?;
+                let registry = super::workdir::load_registry(tx, workspace, workdir)
+                    .await?
+                    .ok_or_else(denied)?;
+                let link = super::workdir_links::active_workdir_link_on(tx, workspace, workdir)
+                    .await?
+                    .ok_or_else(denied)?;
+                check(grant, config, registry, link)
+            })
+            .await
+    }
+}
+
 async fn current_account_grant(
     tx: &Transaction<'_>,
     workspace: &str,
     source: &VerifiedRuntimeRequestSource,
+    operation: &str,
 ) -> Result<CoreWorkerExecutionGrant> {
     let runtime = &source.runtime_id;
     let worker = source.worker_id.as_deref().ok_or_else(denied)?;
@@ -142,9 +182,7 @@ async fn current_account_grant(
         || allocation != creation
         || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
         || !matches!(grant.source, CoreWorkerGrantSource::Account { .. })
-        || !grant.bounds_operation(
-            &PermissionKey::parse("ticket.relation.read").map_err(Error::InvalidInput)?,
-        )
+        || !grant.bounds_operation(&PermissionKey::parse(operation).map_err(Error::InvalidInput)?)
     {
         return Err(denied());
     }

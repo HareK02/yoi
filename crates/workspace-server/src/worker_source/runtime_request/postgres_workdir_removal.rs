@@ -1,0 +1,792 @@
+//! Storage for the existing repository Workdir removal workflow. Runtime and
+//! provider calls, process liveness/orphan proof and proof of absence belong to
+//! the caller, outside these transactions. Recovery claims authorize observation,
+//! not redispatch. A lost commit acknowledgement must be reconciled by a read.
+//!
+//! Integration: all conflicting writers must use the same transaction-scoped
+//! `workdir::lock_workdir`, including when there is no registry row. Preserve
+//! their existing pending-removal admission checks under that lock. The managed
+//! admission seam must implement SQLite's durable attachment fence (Accepted,
+//! Unknown and Settling; current, expected, desired and Runtime-planned links),
+//! with no owner bypass for removal. Its reads run under the existing Workdir
+//! lock; it must not acquire a Worker lock in reverse order. Share the policy
+//! with SQLite; neither the ordinary link/reservation queries below nor the
+//! lock alone implements it.
+//! Before enabling writes, retain the SQLite INSERT/UPDATE fence against
+//! Runtime removal in `pending` or `cleanup_pending` (SQLite enforces this in
+//! triggers, not in the methods ported here). Runtime and repository removal,
+//! registry import, and binding/attachment writers must keep their existing
+//! reciprocal admission rules; this module does not replace those paths.
+//!
+//! SQL uses the v157 columns: text identities/timestamps, nullable BIGINT
+//! attempt-owner fields and a native PostgreSQL boolean for `retryable`. Keep
+//! the workspace-scoped operation key and the partial unique pending index on
+//! (workspace_id, workdir_id). Operation history must survive registry deletion.
+
+use chrono::Utc;
+use tokio_postgres::{Row, Transaction, types::FromSql};
+
+use super::{
+    catalog::PostgresCatalog, managed_workdirs::require_managed_workdir_admission_for_removal,
+    unavailable, workdir::lock_workdir,
+};
+use crate::{
+    Error,
+    Result,
+    store::{WorkdirRegistryRecord, WorkdirRegistrySource},
+    // These backend-independent checks are currently private to SQLite. Expose
+    // or extract them unchanged before mounting this module.
+    workdir_removal::{
+        WorkdirRemovalAttemptOwner, WorkdirRemovalDisposition, WorkdirRemovalGuard,
+        WorkdirRemovalIntent, WorkdirRemovalOperation, WorkdirRemovalOperationState,
+        require_matching_materialization, require_operation_materialization,
+        validate_failure_category, validate_intent,
+    },
+};
+
+const COLUMNS: &str = "operation_id, request_fingerprint, workspace_id, workdir_id, runtime_id,
+    repository_id, materialization_fingerprint, source_actor, reason, state,
+    attempt_id, retryable, disposition, failure_category, attempt_owner_pid,
+    attempt_owner_start_marker, created_at, updated_at, completed_at";
+
+// Use the exact nullable attempt preimage (including an absent owner after an
+// unknown outcome), never timestamps or retryable as a substitute for fencing.
+const ATTEMPT_CAS: &str = "workspace_id=$1 AND operation_id=$2 AND request_fingerprint=$3
+    AND state='pending' AND attempt_id IS NOT DISTINCT FROM $4
+    AND attempt_owner_pid IS NOT DISTINCT FROM $5
+    AND attempt_owner_start_marker IS NOT DISTINCT FROM $6";
+
+type RecoveryExpectation<'a> = (Option<WorkdirRemovalAttemptOwner>, Option<&'a str>);
+
+impl PostgresCatalog {
+    pub(crate) async fn get_workdir_removal_operation(
+        &self,
+        workspace: &str,
+        operation_id: &str,
+    ) -> Result<Option<WorkdirRemovalOperation>> {
+        self.pool()
+            .transact(async |tx| load_operation(tx, workspace, operation_id).await)
+            .await
+    }
+
+    pub(crate) async fn completed_workdir_removal(
+        &self,
+        workspace: &str,
+        workdir: &str,
+    ) -> Result<Option<WorkdirRemovalOperation>> {
+        self.pool()
+            .transact(async |tx| {
+                tx.query_opt(
+                    &format!(
+                        "SELECT {COLUMNS} FROM workdir_removal_operations
+                         WHERE workspace_id=$1 AND workdir_id=$2
+                           AND state='completed' AND disposition='removed'
+                         ORDER BY completed_at COLLATE \"C\" DESC NULLS LAST,
+                                  operation_id COLLATE \"C\" DESC LIMIT 1"
+                    ),
+                    &[&workspace, &workdir],
+                )
+                .await
+                .map_err(unavailable)?
+                .as_ref()
+                .map(read_operation)
+                .transpose()
+            })
+            .await
+    }
+
+    pub(crate) async fn recoverable_workdir_removal_operations(
+        &self,
+        workspace: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkdirRemovalOperation>> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| Error::InvalidInput("Workdir removal limit is out of range".into()))?;
+        self.pool()
+            .transact(async |tx| {
+                tx.query(
+                    &format!(
+                        "SELECT {COLUMNS} FROM workdir_removal_operations
+                         WHERE workspace_id=$1 AND state='pending'
+                         ORDER BY updated_at COLLATE \"C\" ASC, operation_id COLLATE \"C\" ASC
+                         LIMIT $2"
+                    ),
+                    &[&workspace, &limit],
+                )
+                .await
+                .map_err(unavailable)?
+                .iter()
+                .map(read_operation)
+                .collect()
+            })
+            .await
+    }
+
+    pub(crate) async fn reserve_workdir_removal_operation(
+        &self,
+        intent: &WorkdirRemovalIntent,
+    ) -> Result<WorkdirRemovalOperation> {
+        validate_intent(intent)?;
+        self.pool()
+            .transact(async |tx| {
+                let workspace = intent.workspace_id.as_str();
+                let workdir = intent.working_directory_id.as_str();
+                let operation_id = intent.operation_id.as_str();
+                lock_workdir(tx, workspace, workdir).await?;
+                if let Some(existing) = load_operation(tx, workspace, operation_id).await? {
+                    return check_replay(intent, existing);
+                }
+                require_managed_workdir_admission_for_removal(tx, workspace, workdir).await?;
+                if let Some(pending) = pending_workdir_removal_operation_on(tx, workspace, workdir).await? {
+                    return Err(Error::WorkdirAttachmentConflict(format!(
+                        "Workdir removal operation `{pending}` is already pending"
+                    )));
+                }
+                let record = load_repository_workdir(tx, workspace, workdir)
+                    .await?
+                    .ok_or_else(|| unknown_workdir(workdir))?;
+                require_matching_materialization(intent, &record)?;
+                require_repository(tx, workspace, &intent.repository_id).await?;
+
+                let now = Utc::now().to_rfc3339();
+                let row = tx.query_opt(
+                    &format!(
+                        "INSERT INTO workdir_removal_operations (
+                            workspace_id, operation_id, request_fingerprint, workdir_id, runtime_id,
+                            repository_id, materialization_fingerprint, source_actor, reason, state,
+                            attempt_id, retryable, disposition, failure_category, attempt_owner_pid,
+                            attempt_owner_start_marker, created_at, updated_at, completed_at
+                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',NULL,TRUE,NULL,NULL,NULL,NULL,$10,$10,NULL)
+                         ON CONFLICT (workspace_id, operation_id) DO NOTHING RETURNING {COLUMNS}"
+                    ),
+                    &[&workspace, &operation_id, &intent.request_fingerprint, &workdir,
+                      &intent.runtime_id, &intent.repository_id, &intent.materialization_fingerprint,
+                      &intent.source_actor, &intent.reason, &now],
+                ).await.map_err(unavailable)?;
+                if let Some(row) = row {
+                    return read_operation(&row);
+                }
+                // A conflicting reuse can race under a *different* Workdir lock.
+                // Read the winning immutable intent in a new READ COMMITTED statement.
+                let existing = load_operation(tx, workspace, operation_id)
+                    .await?
+                    .ok_or_else(|| Error::Store("reserved Workdir removal operation is missing".into()))?;
+                check_replay(intent, existing)
+            })
+            .await
+    }
+
+    pub(crate) async fn begin_workdir_removal_attempt(
+        &self,
+        workspace: &str,
+        operation_id: &str,
+        request_fingerprint: &str,
+        owner: WorkdirRemovalAttemptOwner,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.claim_workdir_removal_attempt(
+            workspace,
+            operation_id,
+            request_fingerprint,
+            owner,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn reclaim_workdir_removal_attempt_for_recovery(
+        &self,
+        workspace: &str,
+        operation_id: &str,
+        request_fingerprint: &str,
+        owner: WorkdirRemovalAttemptOwner,
+        expected_prior_owner: Option<WorkdirRemovalAttemptOwner>,
+        expected_attempt_id: Option<&str>,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.claim_workdir_removal_attempt(
+            workspace,
+            operation_id,
+            request_fingerprint,
+            owner,
+            Some((expected_prior_owner, expected_attempt_id)),
+        )
+        .await
+    }
+
+    async fn claim_workdir_removal_attempt(
+        &self,
+        workspace: &str,
+        operation_id: &str,
+        request_fingerprint: &str,
+        owner: WorkdirRemovalAttemptOwner,
+        recovery: Option<RecoveryExpectation<'_>>,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.pool()
+            .transact(async |tx| {
+                let current =
+                    locked_operation(tx, workspace, operation_id, request_fingerprint).await?;
+                if current.state != WorkdirRemovalOperationState::Pending {
+                    return Ok(current);
+                }
+                if let Some((expected_owner, expected_attempt_id)) = recovery {
+                    if current.attempt_owner != expected_owner
+                        || current.attempt_id.as_deref() != expected_attempt_id
+                    {
+                        return Err(orphan_proof_changed(operation_id));
+                    }
+                } else if current.attempt_id.is_some() {
+                    return Err(Error::WorkdirAttachmentConflict(format!(
+                        "Workdir removal operation `{operation_id}` already has an active attempt"
+                    )));
+                }
+                require_managed_workdir_admission_for_removal(
+                    tx,
+                    workspace,
+                    &current.working_directory_id,
+                )
+                .await?;
+                let (prior_pid, prior_start) = owner_columns(current.attempt_owner)?;
+                let (pid, start) = owner_columns(Some(owner))?;
+                let attempt_id = uuid::Uuid::now_v7().to_string();
+                let now = Utc::now().to_rfc3339();
+                let row = tx
+                    .query_opt(
+                        &format!(
+                            "UPDATE workdir_removal_operations SET attempt_id=$7, retryable=TRUE,
+                            failure_category=NULL, disposition=NULL, attempt_owner_pid=$8,
+                            attempt_owner_start_marker=$9, updated_at=$10, completed_at=NULL
+                         WHERE {ATTEMPT_CAS} RETURNING {COLUMNS}"
+                        ),
+                        &[
+                            &workspace,
+                            &operation_id,
+                            &request_fingerprint,
+                            &current.attempt_id,
+                            &prior_pid,
+                            &prior_start,
+                            &attempt_id,
+                            &pid,
+                            &start,
+                            &now,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(|| {
+                        if recovery.is_some() {
+                            orphan_proof_changed(operation_id)
+                        } else {
+                            attempt_changed(operation_id)
+                        }
+                    })?;
+                read_operation(&row)
+            })
+            .await
+    }
+
+    pub(crate) async fn workdir_removal_guards(
+        &self,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<Vec<WorkdirRemovalGuard>> {
+        self.pool()
+            .transact(async |tx| {
+                let workspace = operation.workspace_id.as_str();
+                let workdir = operation.working_directory_id.as_str();
+                lock_workdir(tx, workspace, workdir).await?;
+                let record = load_repository_workdir(tx, workspace, workdir)
+                    .await?
+                    .ok_or_else(|| unknown_workdir(workdir))?;
+                require_operation_materialization(operation, &record)?;
+                require_repository(tx, workspace, &operation.repository_id).await?;
+                let row = tx
+                    .query_one(
+                        "SELECT
+                       EXISTS(SELECT 1 FROM worker_workdir_links
+                         WHERE workspace_id=$1 AND workdir_id=$2 AND unlinked_at IS NULL),
+                       EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations
+                         WHERE workspace_id=$1 AND workdir_id=$2),
+                       EXISTS(SELECT 1 FROM worker_workdir_links AS link
+                         JOIN worker_registry AS worker USING (workspace_id, runtime_id, worker_id)
+                         WHERE link.workspace_id=$1 AND link.workdir_id=$2
+                           AND link.unlinked_at IS NULL AND worker.retention_state='pinned'),
+                       EXISTS(SELECT 1 FROM workdir_create_operations
+                         WHERE workspace_id=$1 AND working_directory_id=$2 AND state='pending')",
+                        &[&workspace, &workdir],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let mut guards = Vec::new();
+                for (index, (category, detail)) in [
+                    (
+                        "active_attachment",
+                        "Workdir has an active Worker attachment",
+                    ),
+                    (
+                        "pending_attachment",
+                        "Workdir has a pending Worker attachment reservation",
+                    ),
+                    ("retention_hold", "Workdir is bound to a retained Worker"),
+                    (
+                        "materialization_pending",
+                        "Workdir materialization is still pending",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if row.try_get::<_, bool>(index).map_err(unavailable)? {
+                        guards.push(WorkdirRemovalGuard { category, detail });
+                    }
+                }
+                Ok(guards)
+            })
+            .await
+    }
+
+    pub(crate) async fn complete_workdir_removal_retained(
+        &self,
+        operation: &WorkdirRemovalOperation,
+        disposition: WorkdirRemovalDisposition,
+        category: &str,
+    ) -> Result<WorkdirRemovalOperation> {
+        validate_failure_category(category)?;
+        let disposition = match disposition {
+            WorkdirRemovalDisposition::Retained => "retained",
+            WorkdirRemovalDisposition::AttentionRequired => "attention_required",
+            WorkdirRemovalDisposition::Removed => {
+                return Err(Error::InvalidInput(
+                    "retained completion cannot use removed disposition".into(),
+                ));
+            }
+        };
+        self.finish_workdir_removal(
+            operation,
+            AttemptOutcome::Retained {
+                disposition,
+                category,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn fail_workdir_removal_operation(
+        &self,
+        operation: &WorkdirRemovalOperation,
+        category: &str,
+        retryable: bool,
+    ) -> Result<WorkdirRemovalOperation> {
+        validate_failure_category(category)?;
+        self.finish_workdir_removal(
+            operation,
+            AttemptOutcome::Failed {
+                retryable,
+                category,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn record_workdir_removal_unknown(
+        &self,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.finish_workdir_removal(operation, AttemptOutcome::Unknown)
+            .await
+    }
+
+    /// The caller has observed provider absence. Persist the deletion and
+    /// confirmed result atomically, not the provider observation itself.
+    pub(crate) async fn commit_workdir_removal_removed(
+        &self,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.finish_workdir_removal(operation, AttemptOutcome::Removed)
+            .await
+    }
+
+    async fn finish_workdir_removal(
+        &self,
+        operation: &WorkdirRemovalOperation,
+        outcome: AttemptOutcome<'_>,
+    ) -> Result<WorkdirRemovalOperation> {
+        self.pool()
+            .transact(async |tx| {
+                let workspace = operation.workspace_id.as_str();
+                let operation_id = operation.operation_id.as_str();
+                let current =
+                    locked_operation(tx, workspace, operation_id, &operation.request_fingerprint)
+                        .await?;
+                if current.state != WorkdirRemovalOperationState::Pending {
+                    return Ok(current);
+                }
+                if current.attempt_id != operation.attempt_id
+                    || current.attempt_owner != operation.attempt_owner
+                {
+                    return Err(attempt_changed(operation_id));
+                }
+                let (state, retryable, disposition, category) = match outcome {
+                    AttemptOutcome::Unknown => (
+                        "pending",
+                        false,
+                        "attention_required",
+                        Some("provider_cleanup_outcome_unknown"),
+                    ),
+                    AttemptOutcome::Failed {
+                        retryable,
+                        category,
+                    } => ("failed", retryable, "attention_required", Some(category)),
+                    AttemptOutcome::Retained {
+                        disposition,
+                        category,
+                    } => ("completed", true, disposition, Some(category)),
+                    AttemptOutcome::Removed => {
+                        delete_registry_for_completion(tx, &current).await?;
+                        ("completed", false, "removed", None)
+                    }
+                };
+                let (pid, start) = owner_columns(operation.attempt_owner)?;
+                let now = Utc::now().to_rfc3339();
+                let row = tx
+                    .query_opt(
+                        &format!(
+                            "UPDATE workdir_removal_operations SET state=$7, retryable=$8,
+                            disposition=$9, failure_category=$10, attempt_owner_pid=NULL,
+                            attempt_owner_start_marker=NULL, updated_at=$11,
+                            completed_at=CASE WHEN $7='completed' THEN $11 ELSE completed_at END
+                         WHERE {ATTEMPT_CAS} RETURNING {COLUMNS}"
+                        ),
+                        &[
+                            &workspace,
+                            &operation_id,
+                            &operation.request_fingerprint,
+                            &operation.attempt_id,
+                            &pid,
+                            &start,
+                            &state,
+                            &retryable,
+                            &disposition,
+                            &category,
+                            &now,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(|| attempt_changed(operation_id))?;
+                read_operation(&row)
+            })
+            .await
+    }
+}
+
+enum AttemptOutcome<'a> {
+    Unknown,
+    Failed {
+        retryable: bool,
+        category: &'a str,
+    },
+    Retained {
+        disposition: &'static str,
+        category: &'a str,
+    },
+    Removed,
+}
+
+/// For existing attachment/materialization admissions that check the durable
+/// removal fence. The caller holds the shared Workdir lock through its write.
+pub(super) async fn pending_workdir_removal_operation_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<Option<String>> {
+    tx.query_opt(
+        "SELECT operation_id FROM workdir_removal_operations
+         WHERE workspace_id=$1 AND workdir_id=$2 AND state='pending' LIMIT 1",
+        &[&workspace, &workdir],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| get(row, "operation_id"))
+    .transpose()
+}
+
+async fn delete_registry_for_completion(
+    tx: &Transaction<'_>,
+    operation: &WorkdirRemovalOperation,
+) -> Result<()> {
+    let workspace = operation.workspace_id.as_str();
+    let workdir = operation.working_directory_id.as_str();
+    require_managed_workdir_admission_for_removal(tx, workspace, workdir).await?;
+    if let Some(record) = load_repository_workdir(tx, workspace, workdir).await? {
+        require_operation_materialization(operation, &record)?;
+        let blocked: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                SELECT 1 FROM worker_workdir_links
+                 WHERE workspace_id=$1 AND workdir_id=$2 AND unlinked_at IS NULL
+                UNION ALL
+                SELECT 1 FROM worker_workdir_attachment_reservations
+                 WHERE workspace_id=$1 AND workdir_id=$2
+                UNION ALL
+                SELECT 1 FROM workdir_create_operations
+                 WHERE workspace_id=$1 AND working_directory_id=$2 AND state='pending'
+            )",
+                &[&workspace, &workdir],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get(0)
+            .map_err(unavailable)?;
+        if blocked {
+            return Err(Error::WorkdirAttachmentConflict(format!(
+                "Workdir {workdir} acquired active attachment or materialization authority during removal"
+            )));
+        }
+        tx.execute(
+            "DELETE FROM workdir_registry WHERE workspace_id=$1 AND workdir_id=$2",
+            &[&workspace, &workdir],
+        )
+        .await
+        .map_err(unavailable)?;
+    } else {
+        let removed: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM workdir_removal_operations
+              WHERE workspace_id=$1 AND workdir_id=$2 AND materialization_fingerprint=$3
+                AND state='completed' AND disposition='removed')",
+                &[&workspace, &workdir, &operation.materialization_fingerprint],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get(0)
+            .map_err(unavailable)?;
+        if !removed {
+            return Err(Error::RegistryInconsistency(
+                "Workdir registry disappeared without confirmed removal".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn require_repository(tx: &Transaction<'_>, workspace: &str, repository: &str) -> Result<()> {
+    let exists: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM repositories WHERE workspace_id=$1 AND repository_id=$2)",
+            &[&workspace, &repository],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if !exists {
+        return Err(Error::RegistryInconsistency(
+            "Workdir Repository authority is missing".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn load_repository_workdir(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<Option<WorkdirRegistryRecord>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT workspace_id, workdir_id, display_name, source_kind, runtime_id, repository_id,
+                creation_selector, creation_ref, creation_tree, current_selector, current_ref,
+                current_tree, observed_at_epoch_seconds, materialization_status, cleanliness,
+                created_at, updated_at
+         FROM workdir_registry WHERE workspace_id=$1 AND workdir_id=$2",
+            &[&workspace, &workdir],
+        )
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    if get::<&str>(&row, "source_kind")? != "repository" {
+        return Err(Error::Store(
+            "Invalid Workdir registry source for repository removal".into(),
+        ));
+    }
+    Ok(Some(WorkdirRegistryRecord {
+        workspace_id: get(&row, "workspace_id")?,
+        workdir_id: get(&row, "workdir_id")?,
+        display_name: get(&row, "display_name")?,
+        source: WorkdirRegistrySource::Repository {
+            runtime_id: get(&row, "runtime_id")?,
+            repository_id: get(&row, "repository_id")?,
+        },
+        creation_selector: get(&row, "creation_selector")?,
+        creation_ref: get(&row, "creation_ref")?,
+        creation_tree: get(&row, "creation_tree")?,
+        current_selector: get(&row, "current_selector")?,
+        current_ref: get(&row, "current_ref")?,
+        current_tree: get(&row, "current_tree")?,
+        observed_at_epoch_seconds: get::<Option<i64>>(&row, "observed_at_epoch_seconds")?
+            .map(|value| value as u64),
+        materialization_status: get(&row, "materialization_status")?,
+        cleanliness: get(&row, "cleanliness")?,
+        created_at: get(&row, "created_at")?,
+        updated_at: get(&row, "updated_at")?,
+    }))
+}
+
+async fn load_operation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation_id: &str,
+) -> Result<Option<WorkdirRemovalOperation>> {
+    tx.query_opt(
+        &format!("SELECT {COLUMNS} FROM workdir_removal_operations WHERE workspace_id=$1 AND operation_id=$2"),
+        &[&workspace, &operation_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(read_operation)
+    .transpose()
+}
+
+async fn require_operation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation_id: &str,
+    fingerprint: &str,
+) -> Result<WorkdirRemovalOperation> {
+    let operation = load_operation(tx, workspace, operation_id)
+        .await?
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "Unknown Workdir removal operation `{operation_id}`"
+            ))
+        })?;
+    if operation.request_fingerprint != fingerprint {
+        return Err(Error::WorkdirAttachmentConflict(format!(
+            "Workdir removal operation `{operation_id}` fingerprint mismatch"
+        )));
+    }
+    Ok(operation)
+}
+
+async fn locked_operation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation_id: &str,
+    fingerprint: &str,
+) -> Result<WorkdirRemovalOperation> {
+    // Derive the lock from immutable persisted intent, not the caller's copy.
+    // The first read is only for routing; only the post-lock observation can
+    // authorize a CAS. Operations are never recycled or rewritten to new intent.
+    let observed = require_operation(tx, workspace, operation_id, fingerprint).await?;
+    lock_workdir(tx, workspace, &observed.working_directory_id).await?;
+    require_operation(tx, workspace, operation_id, fingerprint).await
+}
+
+fn check_replay(
+    intent: &WorkdirRemovalIntent,
+    existing: WorkdirRemovalOperation,
+) -> Result<WorkdirRemovalOperation> {
+    if existing.request_fingerprint != intent.request_fingerprint
+        || existing.working_directory_id != intent.working_directory_id
+        || existing.runtime_id != intent.runtime_id
+        || existing.repository_id != intent.repository_id
+        || existing.materialization_fingerprint != intent.materialization_fingerprint
+        || existing.source_actor != intent.source_actor
+        || existing.reason != intent.reason
+    {
+        return Err(Error::WorkdirAttachmentConflict(format!(
+            "Workdir removal operation `{}` was reused with different intent",
+            intent.operation_id
+        )));
+    }
+    Ok(existing)
+}
+
+fn owner_columns(owner: Option<WorkdirRemovalAttemptOwner>) -> Result<(Option<i64>, Option<i64>)> {
+    match owner {
+        None => Ok((None, None)),
+        Some(owner) => Ok((
+            Some(i64::from(owner.process_id)),
+            Some(i64::try_from(owner.process_start_marker).map_err(|_| {
+                Error::InvalidInput("process start marker is out of PostgreSQL BIGINT range".into())
+            })?),
+        )),
+    }
+}
+
+fn read_operation(row: &Row) -> Result<WorkdirRemovalOperation> {
+    let state = match get::<&str>(row, "state")? {
+        "pending" => WorkdirRemovalOperationState::Pending,
+        "failed" => WorkdirRemovalOperationState::Failed,
+        "completed" => WorkdirRemovalOperationState::Completed,
+        _ => return Err(Error::Store("Invalid Workdir removal state".into())),
+    };
+    let disposition = match get::<Option<&str>>(row, "disposition")? {
+        None => None,
+        Some("removed") => Some(WorkdirRemovalDisposition::Removed),
+        Some("retained") => Some(WorkdirRemovalDisposition::Retained),
+        Some("attention_required") => Some(WorkdirRemovalDisposition::AttentionRequired),
+        Some(_) => return Err(Error::Store("Invalid Workdir removal disposition".into())),
+    };
+    let attempt_owner = match (
+        get::<Option<i64>>(row, "attempt_owner_pid")?,
+        get::<Option<i64>>(row, "attempt_owner_start_marker")?,
+    ) {
+        (None, None) => None,
+        (Some(pid), Some(start)) => Some(WorkdirRemovalAttemptOwner {
+            process_id: pid
+                .try_into()
+                .map_err(|_| Error::Store("Invalid Workdir removal PID".into()))?,
+            process_start_marker: start
+                .try_into()
+                .map_err(|_| Error::Store("Invalid Workdir removal process start marker".into()))?,
+        }),
+        _ => {
+            return Err(Error::Store(
+                "Incomplete Workdir removal attempt owner".into(),
+            ));
+        }
+    };
+    Ok(WorkdirRemovalOperation {
+        operation_id: get(row, "operation_id")?,
+        request_fingerprint: get(row, "request_fingerprint")?,
+        workspace_id: get(row, "workspace_id")?,
+        working_directory_id: get(row, "workdir_id")?,
+        runtime_id: get(row, "runtime_id")?,
+        repository_id: get(row, "repository_id")?,
+        materialization_fingerprint: get(row, "materialization_fingerprint")?,
+        source_actor: get(row, "source_actor")?,
+        reason: get(row, "reason")?,
+        state,
+        attempt_id: get(row, "attempt_id")?,
+        retryable: get(row, "retryable")?,
+        disposition,
+        failure_category: get(row, "failure_category")?,
+        attempt_owner,
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
+        completed_at: get(row, "completed_at")?,
+    })
+}
+
+fn get<'a, T: FromSql<'a>>(row: &'a Row, column: &str) -> Result<T> {
+    row.try_get(column).map_err(unavailable)
+}
+
+fn unknown_workdir(workdir: &str) -> Error {
+    Error::InvalidInput(format!("Unknown Workdir `{workdir}`"))
+}
+
+fn attempt_changed(operation_id: &str) -> Error {
+    Error::WorkdirAttachmentConflict(format!(
+        "Workdir removal operation `{operation_id}` execution attempt changed"
+    ))
+}
+
+fn orphan_proof_changed(operation_id: &str) -> Error {
+    Error::WorkdirAttachmentConflict(format!(
+        "Workdir removal operation `{operation_id}` changed after orphan proof"
+    ))
+}

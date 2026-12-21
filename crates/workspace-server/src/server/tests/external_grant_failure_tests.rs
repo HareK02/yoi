@@ -1024,7 +1024,10 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
     );
     assert!(
         client
-            .workspace_workdir_list(TEST_WORKSPACE_ID.into())
+            .workspace_workdir_list(
+                server_request_context(None, None, None, None, &HeaderMap::new()),
+                TEST_WORKSPACE_ID.into()
+            )
             .await
             .unwrap()
             .items
@@ -1052,7 +1055,10 @@ async fn external_grant_session_grace_expiry_hides_pending_cleanup_then_releases
     assert_registration_storage(api, &pending, false);
     assert!(
         client
-            .workspace_workdir_list(TEST_WORKSPACE_ID.into())
+            .workspace_workdir_list(
+                server_request_context(None, None, None, None, &HeaderMap::new()),
+                TEST_WORKSPACE_ID.into()
+            )
             .await
             .unwrap()
             .items
@@ -1237,7 +1243,10 @@ async fn external_grant_session_workspace_restart_preserves_deadlines_and_expire
     assert_retired_reread(&reopened, &client, &terminal).await;
     assert!(
         client
-            .workspace_workdir_list(TEST_WORKSPACE_ID.into())
+            .workspace_workdir_list(
+                server_request_context(None, None, None, None, &HeaderMap::new()),
+                TEST_WORKSPACE_ID.into()
+            )
             .await
             .unwrap()
             .items
@@ -3888,7 +3897,10 @@ async fn external_grant_unknown_child_does_not_block_workspace_reopen_or_authori
     let (client, _server, base, _) = client(&reopened).await;
     assert!(
         client
-            .workspace_workdir_list(TEST_WORKSPACE_ID.into())
+            .workspace_workdir_list(
+                server_request_context(None, None, None, None, &HeaderMap::new()),
+                TEST_WORKSPACE_ID.into()
+            )
             .await
             .unwrap()
             .items
@@ -3913,7 +3925,10 @@ async fn external_grant_unknown_child_does_not_block_workspace_reopen_or_authori
     let mut socket = register_provider(&reopened, &base, &fresh).await;
     registered(&mut socket).await;
     let inventory = client
-        .workspace_workdir_list(TEST_WORKSPACE_ID.into())
+        .workspace_workdir_list(
+            server_request_context(None, None, None, None, &HeaderMap::new()),
+            TEST_WORKSPACE_ID.into(),
+        )
         .await
         .unwrap();
     assert!(

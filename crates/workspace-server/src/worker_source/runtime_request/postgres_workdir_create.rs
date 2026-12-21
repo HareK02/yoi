@@ -119,3 +119,162 @@ pub(super) async fn reserve_create(
 #[cfg(test)]
 #[path = "postgres_workdir_create_tests.rs"]
 mod tests;
+
+use super::{
+    catalog::PostgresCatalog,
+    workdir::{load_registry, require_access, upsert_registry_on},
+};
+use crate::store::WorkdirRegistryRecord;
+
+impl PostgresCatalog {
+    pub(crate) async fn load_workdir_create(
+        &self,
+        workspace: &str,
+        account: &str,
+        operation_id: &str,
+    ) -> Result<Option<WorkdirCreateOperationRecord>> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                load_create(tx, workspace, operation_id).await
+            })
+            .await
+    }
+
+    pub(crate) async fn reserve_workdir_create(
+        &self,
+        account: &str,
+        record: &WorkdirCreateOperationRecord,
+    ) -> Result<WorkdirCreateOperationRecord> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, &record.workspace_id, account).await?;
+                Ok(reserve_create(tx, record).await?.0)
+            })
+            .await
+    }
+
+    pub(crate) async fn retry_workdir_create(
+        &self,
+        account: &str,
+        record: &WorkdirCreateOperationRecord,
+        updated_at: &str,
+    ) -> Result<WorkdirCreateOperationRecord> {
+        let workspace = record.workspace_id.as_str();
+        let op = record.operation_id.as_str();
+        self.pool().transact(async |tx| {
+            require_access(tx, workspace, account).await?;
+            lock_workdir(tx, workspace, &record.working_directory_id).await?;
+            let saved = check_create_reservation_identity(load_create(tx, workspace, op).await?, record)?;
+            if saved.state != "failed" {
+                return Err(Error::WorkdirAttachmentConflict(format!("Workdir create operation `{op}` is not a failed retry")));
+            }
+            require_no_pending_removal(tx, workspace, &saved.working_directory_id).await?;
+            let changed = tx.execute("UPDATE workdir_create_operations SET state='pending',failure=NULL,updated_at=$3
+                WHERE workspace_id=$1 AND operation_id=$2 AND state='failed'", &[&workspace,&op,&updated_at]).await.map_err(unavailable)?;
+            if changed != 1 {
+                return Err(Error::WorkdirAttachmentConflict(format!("Workdir create operation `{op}` retry was claimed concurrently")));
+            }
+            check_create_reservation_identity(load_create(tx, workspace, op).await?, record)
+        }).await
+    }
+
+    pub(crate) async fn finish_repository_workdir_create(
+        &self,
+        account: &str,
+        intent: &WorkdirCreateOperationRecord,
+        observation: Option<&WorkdirRegistryRecord>,
+        failure: Option<&str>,
+        remove_registry: bool,
+        updated_at: &str,
+    ) -> Result<()> {
+        let workspace = intent.workspace_id.as_str();
+        let workdir = intent.working_directory_id.as_str();
+        let op = intent.operation_id.as_str();
+        let state = if observation.is_some() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                lock_workdir(tx, workspace, workdir).await?;
+                let saved = check_create_reservation_identity(
+                    load_create(tx, workspace, op).await?,
+                    intent,
+                )?;
+                if saved.state != "pending" {
+                    if saved.state == state
+                        && crate::workdir_create_operations::same_failure_observation(
+                            saved.failure.as_deref(),
+                            failure,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    return Err(Error::WorkdirAttachmentConflict(
+                        "A completed Workdir create cannot be finalized into another state".into(),
+                    ));
+                }
+                require_no_pending_removal(tx, workspace, workdir).await?;
+                if let Some(observed) = observation {
+                    if observed.workdir_id != workdir
+                        || observed.workspace_id != workspace
+                        || observed.source.runtime_id() != Some(saved.resolved_runtime_id.as_str())
+                        || observed.source.repository_id() != Some(saved.repository_id.as_str())
+                    {
+                        return Err(Error::RegistryInconsistency(
+                            "Runtime returned a different Workdir identity".into(),
+                        ));
+                    }
+                    upsert_registry_on(tx, observed).await?;
+                } else if remove_registry
+                    && load_registry(tx, workspace, workdir)
+                        .await?
+                        .is_some_and(|r| {
+                            matches!(
+                                r.source,
+                                crate::store::WorkdirRegistrySource::Repository { .. }
+                            )
+                        })
+                {
+                    tx.execute(
+                        "DELETE FROM workdir_registry WHERE workspace_id=$1 AND workdir_id=$2",
+                        &[&workspace, &workdir],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                }
+                let changed = tx
+                    .execute(
+                        "UPDATE workdir_create_operations SET state=$3,failure=$4,updated_at=$5
+                WHERE workspace_id=$1 AND operation_id=$2 AND state='pending'",
+                        &[&workspace, &op, &state, &failure, &updated_at],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if changed != 1 {
+                    return Err(Error::RegistryInconsistency(format!(
+                        "Workdir create operation `{op}` could not be finalized"
+                    )));
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+pub(super) async fn require_no_pending_removal(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<()> {
+    let pending: bool = tx.query_one("SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2 AND state='pending')", &[&workspace, &workdir]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+    if pending {
+        return Err(Error::WorkdirAttachmentConflict(format!(
+            "Workdir {workdir} has a pending durable removal operation"
+        )));
+    }
+    Ok(())
+}

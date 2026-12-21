@@ -706,7 +706,7 @@ fn require_no_removal_blockers(
     Ok(())
 }
 
-fn validate_intent(intent: &WorkdirRemovalIntent) -> Result<()> {
+pub(crate) fn validate_intent(intent: &WorkdirRemovalIntent) -> Result<()> {
     for (label, value) in [
         ("operation id", intent.operation_id.as_str()),
         ("request fingerprint", intent.request_fingerprint.as_str()),
@@ -734,7 +734,7 @@ fn validate_bounded(label: &str, value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_failure_category(category: &str) -> Result<()> {
+pub(crate) fn validate_failure_category(category: &str) -> Result<()> {
     if category.is_empty()
         || category.len() > MAX_FAILURE_CATEGORY_BYTES
         || !category
@@ -748,7 +748,7 @@ fn validate_failure_category(category: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_matching_materialization(
+pub(crate) fn require_matching_materialization(
     intent: &WorkdirRemovalIntent,
     record: &WorkdirRegistryRecord,
 ) -> Result<()> {
@@ -764,7 +764,7 @@ fn require_matching_materialization(
     Ok(())
 }
 
-fn require_operation_materialization(
+pub(crate) fn require_operation_materialization(
     operation: &WorkdirRemovalOperation,
     record: &WorkdirRegistryRecord,
 ) -> Result<()> {

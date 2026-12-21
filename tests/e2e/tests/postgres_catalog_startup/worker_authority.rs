@@ -983,3 +983,6 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     pg.stop();
     product.finish();
 }
+
+#[path = "workdir_operations.rs"]
+mod workdir_operations;

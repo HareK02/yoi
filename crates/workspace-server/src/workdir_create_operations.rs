@@ -140,7 +140,7 @@ impl WorkdirCreateOperationRecord {
     }
 }
 
-fn same_failure_observation(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn same_failure_observation(a: Option<&str>, b: Option<&str>) -> bool {
     if a == b {
         return true;
     }

@@ -178,7 +178,14 @@ impl CatalogLaunch {
                     signing_materials,
                 };
                 let create_router = creation
-                    .map(|create| create.router(workspace_routes.clone()))
+                    .map(|create| {
+                        create.router(workspace_routes.clone()).merge(
+                            super::catalog_hosting_routes::postgres_workdir_authorization_router(
+                                postgres.clone(),
+                                listen,
+                            ),
+                        )
+                    })
                     .unwrap_or_default();
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())

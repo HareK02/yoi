@@ -3513,6 +3513,7 @@ pub trait ServerApi {
     )]
     async fn runtime_workdir_list(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] runtime_id: String,
     ) -> Result<WorkingDirectoryListResponse, WorkdirManagementApiError>;
@@ -3530,6 +3531,7 @@ pub trait ServerApi {
     )]
     async fn runtime_workdir_create(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[body] request: WorkingDirectoryCreateRequest,
@@ -3547,6 +3549,7 @@ pub trait ServerApi {
     )]
     async fn runtime_workdir_detail(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] working_directory_id: String,
@@ -3998,6 +4001,7 @@ pub trait ServerApi {
     )]
     async fn workspace_workdir_list(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
     ) -> Result<WorkingDirectoryListResponse, WorkdirManagementApiError>;
 
@@ -4014,6 +4018,7 @@ pub trait ServerApi {
     )]
     async fn workspace_workdir_create(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[body] request: WorkingDirectoryCreateRequest,
     ) -> Result<WorkingDirectoryCreateResponse, WorkdirManagementApiError>;
@@ -4030,6 +4035,7 @@ pub trait ServerApi {
     )]
     async fn workspace_workdir_detail(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] working_directory_id: String,
     ) -> Result<WorkingDirectoryDetailResponse, WorkdirManagementApiError>;
