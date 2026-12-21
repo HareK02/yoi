@@ -1,17 +1,25 @@
-//! Real catalog Subject Body Start through the Runtime Profile factory. Only
-//! prerequisites are provisioned; the signed Runtime Session callback must
-//! publish the native attribution and Journal writer before Start is accepted.
+//! Real catalog Subject Body Start and native Session publication, followed by
+//! direct Drive operations from that signed Worker and an owner policy change.
 
 use super::worker_authority::{IsolatedWorkerRuntime, RUNTIME_ID};
 use super::*;
+use reqwest::Method;
 use server_api::{
+    DriveEntry, DriveMutation, DriveMutationRequest, DriveMutationResponse, DriveReadTextResponse,
     SubjectBodyDisposition, SubjectBodyMutationResponse, SubjectBodyObservation, SubjectBodyRef,
     SubjectBodyResponse, SubjectBodyStartRequest,
-    authorization::{PermissionReferenceEncoding, SUBJECT_CONVERSATION_PROFILE},
+    authorization::SUBJECT_CONVERSATION_PROFILE,
+    subject_policy::{
+        SubjectPermissionPolicyAction, SubjectPermissionPolicyMutation,
+        SubjectPermissionPolicyMutationResponse, SubjectPermissionPolicyResponse,
+    },
+};
+use worker_runtime::auth::{
+    RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeRequestSourceSigner, WORKSPACE_REQUEST_PERMISSION,
 };
 use yoi_workspace_server::{
     FeatureStorage, WorkspaceFeatureStorage,
-    policy_config::{AdoptedSubjectPolicy, AssignmentSource, SubjectAssignmentSource},
+    policy_config::AssignmentSource,
     subjektiv::{
         SubjectRole, SubjectSessionAttribution, SubjektivStore,
         journal::{JournalHostContext, JournalWriterBinding},
@@ -126,6 +134,63 @@ fn observed_body<'a>(
     (current, &worker.resource_key)
 }
 
+async fn checked_json<T: serde::de::DeserializeOwned>(
+    request: RequestBuilder,
+    expected: StatusCode,
+    stage: &str,
+) -> T {
+    let response = request
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("{stage}: {error}"));
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, expected, "{stage}: {body}");
+    serde_json::from_str(&body).unwrap_or_else(|error| panic!("{stage}: {error}: {body}"))
+}
+
+async fn replace_subject_policy(
+    put: RequestBuilder,
+    operation_id: &str,
+    expected_change_id: Option<String>,
+    drive_keys: &[&str],
+) -> SubjectPermissionPolicyMutationResponse {
+    // Preserve the startup read/registration keys in both policy versions.
+    let execution: AssignmentSource = serde_json::from_value(json!({
+        "namespaces":[
+            {"namespace":"session","keys":["session.record"]},
+            {"namespace":"journal","keys":["journal.startup.read","journal.startup.supply"]},
+            {"namespace":"memory","keys":["memory.resident.read","memory.resident.supply"]},
+            {"namespace":"drive","keys":drive_keys}
+        ]
+    }))
+    .unwrap();
+    let request = SubjectPermissionPolicyMutation {
+        operation_id: operation_id.into(),
+        expected_change_id,
+        action: SubjectPermissionPolicyAction::Replace {
+            execution: execution.assignment(),
+            delegation: Default::default(),
+        },
+    };
+    let result: SubjectPermissionPolicyMutationResponse =
+        checked_json(put.json(&request), StatusCode::OK, operation_id).await;
+    let policy = result.policy.as_ref().expect("saved replacement policy");
+    assert_eq!(result.change_id.as_deref(), Some(policy.change_id.as_str()));
+    assert_ne!(result.change_id, request.expected_change_id);
+    result
+}
+
+async fn expect_drive_text_denied(request: RequestBuilder, stage: &str) {
+    let error: Value = checked_json(request, StatusCode::FORBIDDEN, stage).await;
+    // A generic proof rejection is not evidence of an authorized Worker being
+    // denied by the Drive operation. Require the operation's public error.
+    let details = &error["yoi_failure"]["details"];
+    assert_eq!(details["operation"], "read_text", "{stage}: {error}");
+    assert_eq!(details["code"], "denied", "{stage}: {error}");
+    assert!(details.get("storage").is_none(), "{stage}: {error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_subject_body_start_publishes_session_and_replays_after_server_restart() {
     let mut pg = PgFixture::start().await;
@@ -182,36 +247,6 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         );
         subject
     };
-    // Policy mutation is not mounted in the isolated catalog. Seed only the
-    // existing canonical execution permissions for mandatory startup reads and registration.
-    let policy = AdoptedSubjectPolicy {
-        source: SubjectAssignmentSource {
-            subject_id: subject.clone(),
-            execution: serde_json::from_value::<AssignmentSource>(json!({
-                "namespaces":[
-                    {"namespace":"session","keys":["session.record"]},
-                    {"namespace":"journal","keys":["journal.startup.read","journal.startup.supply"]},
-                    {"namespace":"memory","keys":["memory.resident.read","memory.resident.supply"]}
-                ]
-            }))
-            .unwrap(),
-            delegation: AssignmentSource::default(),
-        },
-        change_id: "subject-body-session-policy".into(),
-        legacy_constraints: None,
-        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
-    };
-    let policy = serde_json::to_string(&policy).unwrap();
-    assert_eq!(
-        db.execute(
-            "INSERT INTO yoi_catalog.workspace_configuration_policies
-                (workspace_id,subject_id,policy_json) VALUES ($1,$2,$3)",
-            &[&workspace, &subject, &policy],
-        )
-        .await
-        .unwrap(),
-        1
-    );
     let runtime = IsolatedWorkerRuntime::start(&db, workspace, &backend, true).await;
     runtime.configure(&config);
     assert!(runtime.runtime.list_workers().unwrap().is_empty());
@@ -227,11 +262,35 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
             config.to_str().unwrap(),
         ])
     };
-    let url = format!("{backend}/api/w/{workspace}/subjektiv/subjects/{subject}/body");
-    let get = || http.get(&url).bearer_auth(token);
-    let post_start = || http.post(format!("{url}/start")).bearer_auth(token);
+    let subject_url = format!("{backend}/api/w/{workspace}/subjektiv/subjects/{subject}");
+    let policy_url = format!("{subject_url}/permission-policy");
+    let get_policy = || http.get(&policy_url).bearer_auth(token);
+    let put_policy = || http.put(&policy_url).bearer_auth(token);
+    let get = || http.get(format!("{subject_url}/body")).bearer_auth(token);
+    let post_start = || {
+        http.post(format!("{subject_url}/body/start"))
+            .bearer_auth(token)
+    };
     let server = serve();
     assert_eq!(ready(&server, &http).await, backend);
+
+    let prior: SubjectPermissionPolicyResponse =
+        checked_json(get_policy(), StatusCode::OK, "initial Subject policy").await;
+    assert!(prior.can_manage);
+    assert!(prior.policy.is_none());
+    let initial_policy = replace_subject_policy(
+        put_policy(),
+        "allow-body-drive",
+        prior.change_id,
+        &[
+            "drive.root",
+            "drive.create_text",
+            "drive.metadata",
+            "drive.read_text",
+        ],
+    )
+    .await;
+
     let before: SubjectBodyResponse =
         serde_json::from_value(workspace_json(get(), StatusCode::OK).await).unwrap();
     assert!(before.can_start, "owner and Runtime must be available");
@@ -252,6 +311,93 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
     assert_eq!(worker.worker_id.to_string(), current.worker_id);
     assert_eq!(worker.workspace_id.as_deref(), Some(workspace));
     assert_eq!(worker.lifecycle, protocol::WorkerLifecycleState::Active);
+
+    let drive_scope = format!("/api/w/{workspace}/drive");
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime.runtime_key);
+    let signed_drive = |method: Method, suffix: &str, body: Option<Vec<u8>>| {
+        let target = format!("{drive_scope}/{suffix}");
+        // Sign the actual method, path + query, and bytes sent. Each call
+        // issues a fresh proof from the fixture's trusted Runtime identity;
+        // this does not borrow the owner's bearer or a Drive audit grant.
+        let proof = signer
+            .issue(
+                &backend,
+                workspace,
+                Some(&current.worker_id),
+                WORKSPACE_REQUEST_PERMISSION,
+                method.as_str(),
+                &target,
+                body.as_deref().unwrap_or_default(),
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap();
+        let request = http
+            .request(method, format!("{backend}{target}"))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof);
+        match body {
+            Some(bytes) => request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes),
+            None => request,
+        }
+    };
+    let root: DriveEntry = checked_json(
+        signed_drive(Method::GET, "root", None),
+        StatusCode::OK,
+        "Subject Body Drive root",
+    )
+    .await;
+    assert_eq!(root.entry.workspace_id, workspace);
+    let text = "Written by the isolated Subject Body.";
+    let create = DriveMutationRequest {
+        request_id: "subject-body-drive-create".into(),
+        mutation: DriveMutation::CreateText {
+            parent: root.entry,
+            name: "subject-body.txt".into(),
+            text: text.into(),
+            content_type: "text/plain".into(),
+        },
+    };
+    let saved: DriveMutationResponse = checked_json(
+        signed_drive(
+            Method::POST,
+            "mutate",
+            Some(serde_json::to_vec(&create).unwrap()),
+        ),
+        StatusCode::OK,
+        "Subject Body Drive create text",
+    )
+    .await;
+    assert_eq!(saved.request_id, create.request_id);
+    let file = saved.entry.expect("committed Drive file");
+    assert_eq!(file.entry.workspace_id, workspace);
+    assert_eq!(file.last_mutation_id, create.request_id);
+    let entry_query = format!("entry_workspace_id={workspace}&id={}", file.entry.node_id);
+    let read_text = format!("read-text?{entry_query}&max_bytes=4096");
+    let read: DriveReadTextResponse = checked_json(
+        signed_drive(Method::GET, &read_text, None),
+        StatusCode::OK,
+        "Subject Body Drive read text before revocation",
+    )
+    .await;
+    assert_eq!(read.entry, file);
+    assert_eq!(read.text, text);
+    assert!(!read.truncated);
+
+    let revoked = replace_subject_policy(
+        put_policy(),
+        "revoke-body-drive-read-text",
+        initial_policy.change_id,
+        &["drive.root", "drive.create_text", "drive.metadata"],
+    )
+    .await;
+    expect_drive_text_denied(
+        signed_drive(Method::GET, &read_text, None),
+        "Subject Body Drive read text after revocation",
+    )
+    .await;
+
     server.shutdown().unwrap();
     let native = native_session_evidence(&parked_catalog, workspace, &subject, current);
 
@@ -277,6 +423,33 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
         "replay cannot dispatch a second Worker"
     );
     assert_eq!(replay_workers[0].worker_ref, worker.worker_ref);
+
+    let retained_policy: SubjectPermissionPolicyResponse =
+        checked_json(get_policy(), StatusCode::OK, "Subject policy after restart").await;
+    assert_eq!(retained_policy.change_id, revoked.change_id);
+    assert_eq!(retained_policy.policy, revoked.policy);
+    expect_drive_text_denied(
+        signed_drive(Method::GET, &read_text, None),
+        "Subject Body Drive read text after restart",
+    )
+    .await;
+    let metadata: DriveEntry = checked_json(
+        signed_drive(Method::GET, &format!("metadata?{entry_query}"), None),
+        StatusCode::OK,
+        "same Subject Body can still read the file metadata",
+    )
+    .await;
+    assert_eq!(metadata, file);
+    let owner_read: DriveReadTextResponse = checked_json(
+        http.get(format!("{backend}{drive_scope}/{read_text}"))
+            .bearer_auth(token),
+        StatusCode::OK,
+        "owner can still read the committed Drive text",
+    )
+    .await;
+    assert_eq!(owner_read.entry, file);
+    assert_eq!(owner_read.text, text);
+
     restarted.shutdown().unwrap();
     assert_eq!(
         native_session_evidence(&parked_catalog, workspace, &subject, current),

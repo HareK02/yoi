@@ -104,7 +104,9 @@ impl PolicyStore {
         self.catalog
             .pool()
             .transact(async |tx| {
-                mutate(tx, &self.workspace, account, SUBJECT, request, &self.host).await
+                mutate(tx, &self.workspace, account, SUBJECT, request, &self.host)
+                    .await
+                    .map(|(response, _)| response)
             })
             .await
     }

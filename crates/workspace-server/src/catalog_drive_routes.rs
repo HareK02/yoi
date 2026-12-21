@@ -163,7 +163,7 @@ type Store = Arc<crate::worker_source::PostgresCatalog>;
 // Only Drive's existing operation/resource pairs are wired here; the returned
 // scope is a check result, and the content effect must authorize again.
 pub(super) async fn authorize_drive_operation(
-    store: &crate::worker_source::PostgresCatalog,
+    store: &Store,
     workspace_id: &str,
     source: &crate::worker_source::VerifiedRuntimeRequestSource,
     input: OperationAuthorizationRequest,
@@ -182,7 +182,11 @@ pub(super) async fn authorize_drive_operation(
             authentication_binding_id: source.authentication_binding_id.clone(),
         };
         store
-            .require_worker_drive_authority(workspace_id, &runtime_source, &[&input.operation])
+            .require_worker_drive_authority(
+                workspace_id,
+                &runtime_source,
+                std::slice::from_ref(&input),
+            )
             .await?;
         Ok(OperationAuthorizationResponse {
             scope: Some(input.resource),

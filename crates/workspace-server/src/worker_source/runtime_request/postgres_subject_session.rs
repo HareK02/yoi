@@ -14,7 +14,6 @@ use tokio_postgres::GenericClient;
 use super::{
     catalog::PostgresCatalog,
     subject_lifecycle::{lock_subject_publication, subject_release_pending},
-    subject_plugin_read::read_permission_declarations,
     subject_policy,
     worker_lifecycle::lock_worker_authority,
     worker_ticket::current_worker_origin,
@@ -22,7 +21,7 @@ use super::{
 use crate::{
     Error, Result,
     server::{
-        ApiResult, ServerConfig, read_exact_subject_session_attribution,
+        ApiResult, read_exact_subject_session_attribution,
         session_registration::{self, Judgment},
         subject_session_attribution,
         subjektiv_journal::publish_session_registration,
@@ -73,19 +72,11 @@ pub(super) async fn require_body_operation(
         .native_subjects
         .as_ref()
         .ok_or(Error::DbExecutorUnavailable)?;
-    let root = ServerConfig::server_data_root_for_data_dir(placement.host_data_root())
-        .join("plugin-artifacts");
     subject_policy::policy_lock(tx, workspace, subject, true).await?;
     let policy = subject_policy::current(tx, workspace, subject)
         .await?
         .ok_or_else(|| Error::WorkspacePermissionDenied("Subject permissions are unset".into()))?;
-    let mut registry = worker::feature::permissions::builtin_permission_registry(
-        feature_permissions::WorkspaceId::parse(workspace).map_err(Error::InvalidInput)?,
-    )
-    .map_err(|error| Error::Config(error.to_string()))?;
-    read_permission_declarations(tx, &root, workspace)
-        .await?
-        .reconcile(&mut registry)?;
+    let registry = subject_policy::permission_registry(tx, placement, workspace).await?;
     let host = subject_policy::configured_host(tx, workspace, registry.host()).await?;
     if canonical_allows(
         &policy,

@@ -124,6 +124,26 @@ pub(super) async fn configured_host(
     policy::configured_host_from_state(workspace, host, read_config(tx, workspace).await?)
 }
 
+// Keep the same live, verified declarations for policy editing and execution.
+// A saved Plugin plan is not a replacement for the current declarations.
+pub(super) async fn permission_registry(
+    tx: &impl tokio_postgres::GenericClient,
+    placement: &NativeSubjectPlacement,
+    workspace: &str,
+) -> Result<worker::feature::permissions::FeaturePermissionRegistry> {
+    let mut registry = worker::feature::permissions::builtin_permission_registry(
+        feature_permissions::WorkspaceId::parse(workspace).map_err(Error::InvalidInput)?,
+    )
+    .map_err(|error| Error::Config(error.to_string()))?;
+    let root =
+        crate::server::ServerConfig::server_data_root_for_data_dir(placement.host_data_root())
+            .join("plugin-artifacts");
+    super::subject_plugin_read::read_permission_declarations(tx, &root, workspace)
+        .await?
+        .reconcile(&mut registry)?;
+    Ok(registry)
+}
+
 pub(super) async fn view(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -186,7 +206,7 @@ pub(super) async fn mutate(
     subject: &str,
     request: &SubjectPermissionPolicyMutation,
     host: &PermissionHost,
-) -> Result<SubjectPermissionPolicyMutationResponse> {
+) -> Result<(SubjectPermissionPolicyMutationResponse, bool)> {
     require_owner_writer(tx, workspace, account).await?;
     let request_json = policy::mutation_input(workspace, subject, request, host)?;
     // Operation IDs are unique Workspace-wide, including across Subjects.
@@ -206,11 +226,13 @@ pub(super) async fn mutate(
             account,
             &request_json,
             read(saved).map_err(unavailable)?,
-        );
+        )
+        .map(|receipt| (receipt, false));
     }
     let (observed, previous) = state(tx, workspace, subject).await?;
     policy::require_expected_change(&observed, request)?;
     let change_id = uuid::Uuid::new_v4().to_string();
+    let had_policy = previous.is_some();
     let new = match &request.action {
         SubjectPermissionPolicyAction::Replace {
             execution,
@@ -243,7 +265,8 @@ pub(super) async fn mutate(
         "INSERT INTO subject_permission_operations(workspace_id,operation_id,subject_id,account_id,request_json,result_json) VALUES($1,$2,$3,$4,$5,$6)",
         &[&workspace, &request.operation_id, &subject, &account, &request_json, &policy::json(&response)?],
     ).await.map_err(unavailable)?;
-    Ok(response)
+    let changed = had_policy || response.policy.is_some();
+    Ok((response, changed))
 }
 
 /// Consume only the existing enrollment evidence obtained from the pinned
@@ -310,7 +333,7 @@ impl NativeSubjectPlacement {
             .map_err(crate::server::subjektiv_store_error)
     }
 
-    fn database(&self, workspace: &str) -> Result<feature_storage::FeatureDatabase> {
+    pub(super) fn database(&self, workspace: &str) -> Result<feature_storage::FeatureDatabase> {
         self.host.verify_directories()?;
         let scope = self.host.workspace_storage(workspace)?;
         let registration = {
@@ -388,11 +411,8 @@ impl PostgresCatalog {
         let catalog = self.clone();
         let runtime = tokio::runtime::Handle::current();
         executor.run(move || {
-            let native = catalog
-                .native_subjects
-                .as_ref()
-                .ok_or(Error::DbExecutorUnavailable)?
-                .open(&workspace)?;
+            let placement = catalog.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?;
+            let native = placement.open(&workspace)?;
             let identity = native.database_identity().map_err(crate::server::subjektiv_store_error)?;
             native.with_permission_authority_guard(&identity, |authority| {
                 // The ordinary Workspace authority check below still denies on
@@ -407,13 +427,105 @@ impl PostgresCatalog {
                         "SELECT owner_account_id=$2 FROM workspaces WHERE workspace_id=$1 FOR SHARE",
                         &[&workspace, &actor.account_id],
                     ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
-                    let registry = worker::feature::permissions::builtin_permission_registry(
-                        feature_permissions::WorkspaceId::parse(&workspace).map_err(Error::InvalidInput)?,
-                    ).map_err(|error| Error::Config(error.to_string()))?;
+                    let registry = permission_registry(tx, placement, &workspace).await?;
                     let (change, current, host) = view(tx, &workspace, &subject, registry.host()).await?;
                     Ok(policy::view_response(change, current, can_manage, &host))
                 })))
             }).map_err(crate::server::subjektiv_store_error)?
+        }).await
+    }
+
+    pub(crate) async fn set_subject_policy(
+        self: &Arc<Self>,
+        workspace: &str,
+        subject: &str,
+        actor: server_api::RequestActor,
+        request: SubjectPermissionPolicyMutation,
+    ) -> Result<(SubjectPermissionPolicyMutationResponse, bool)> {
+        let account = actor.account_id;
+        // Untrusted callers don't provision or probe native storage.
+        self.pool()
+            .transact(async |tx| require_owner_writer(tx, workspace, &account).await)
+            .await?;
+        let executor = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
+            .executor()?;
+        let workspace = workspace.to_owned();
+        let subject = subject.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        let catalog = self.clone();
+        executor
+            .run(move || {
+                let placement = catalog
+                    .native_subjects
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?;
+                let native = placement.open(&workspace)?;
+                let identity = native
+                    .database_identity()
+                    .map_err(crate::server::subjektiv_store_error)?;
+                native
+                    .with_permission_authority_guard(&identity, |authority| {
+                        let exists = authority
+                            .require_subject(&subject)
+                            .map_err(crate::server::subjektiv_store_error);
+                        // Subject Drive effects reserve the same native writer
+                        // before their Drive transaction. The shared Workspace
+                        // lifecycle lease cannot be upgraded to the exclusive
+                        // lease used by account-wide revocation. The PG policy
+                        // lock fences a COMMIT that outlives this reservation.
+                        Ok(runtime.block_on(catalog.pool().transact(async |tx| {
+                            require_owner_writer(tx, &workspace, &account).await?;
+                            exists?;
+                            catalog.require_drive_writer(tx).await?;
+                            let registry = permission_registry(tx, placement, &workspace).await?;
+                            mutate(
+                                tx,
+                                &workspace,
+                                &account,
+                                &subject,
+                                &request,
+                                registry.host(),
+                            )
+                            .await
+                        })))
+                    })
+                    .map_err(crate::server::subjektiv_store_error)?
+            })
+            .await
+    }
+
+    /// Post-commit targets for the old best-effort interruption. Database
+    /// admission, not Runtime cancellation, orders revocation against effects.
+    pub(crate) async fn subject_policy_interruption_targets(
+        self: &Arc<Self>,
+        workspace: &str,
+        subject: &str,
+    ) -> Result<std::collections::BTreeSet<(String, String)>> {
+        let placement = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?;
+        let catalog = self.clone();
+        let workspace = workspace.to_owned();
+        let subject = subject.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        placement.executor()?.run(move || {
+            let native = catalog.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?.open(&workspace)?;
+            let mut workers: std::collections::BTreeSet<_> = native.list_subject_worker_execution_grants(&subject)
+                .map_err(crate::server::subjektiv_store_error)?.into_iter()
+                .map(|grant| (grant.runtime_id, grant.worker_id)).collect();
+            let key = crate::subjektiv::subject_worker_singleton_key(&subject).map_err(crate::server::subjektiv_store_error)?;
+            if let Some(body) = runtime.block_on(catalog.pool().transact(async |tx| {
+                tx.query_opt("SELECT runtime_id,worker_id FROM worker_singleton_owners WHERE workspace_id=$1 AND singleton_key=$2", &[&workspace, &key])
+                    .await.map_err(unavailable)?.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose().map_err(unavailable)
+            }))? {
+                workers.insert(body);
+            }
+            Ok(workers)
         }).await
     }
 }

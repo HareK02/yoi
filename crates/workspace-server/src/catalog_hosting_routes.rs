@@ -1,6 +1,8 @@
 //! Catalog HTTP boundaries common to normal startup and the migration slice.
 
 use super::*;
+#[cfg(unix)]
+use crate::hosts::WorkspaceWorkerRuntime;
 use api_macros::Operation;
 use server_api::server_api_operations::{Health, HostingAccess};
 
@@ -130,14 +132,17 @@ pub(super) enum WorkspaceCatalogRoutes {
 }
 
 impl WorkspaceCatalogRoutes {
-    /// The existing policy read on the isolated catalog. Policy writes and
-    /// Worker launch are not mounted here until their full lifecycle is wired.
     #[cfg(unix)]
-    pub(super) fn postgres_subject_policy_routes(&self) -> Router {
+    pub(super) fn postgres_subject_policy_routes(
+        &self,
+        native: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+    ) -> Router {
         Router::new()
             .route(
                 server_api::server_api_operations::SubjektivSubjectPolicyGet::METADATA.path,
-                get(postgres_subject_policy_view),
+                get(postgres_subject_policy_view).put(move |state, actor, path, headers, input| {
+                    postgres_subject_policy_set(state, actor, path, headers, input, native.clone())
+                }),
             )
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
@@ -761,20 +766,8 @@ async fn postgres_subject_policy_view(
     AxumPath((workspace, subject)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let denied = || {
-        catalog_error_response(contract_error(Error::WorkspacePermissionDenied(
-            "Subject permission administration requires an authenticated non-Worker actor".into(),
-        )))
-    };
-    // Do not turn an ambiguous Runtime/Worker source into browser authority.
-    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
-        || headers.contains_key("x-yoi-runtime-id")
-        || headers.contains_key("x-yoi-worker-id")
-    {
-        return denied();
-    }
-    let Some(actor) = actor else {
-        return denied();
+    let Ok(actor) = postgres_subject_policy_actor(actor, &headers) else {
+        return postgres_subject_policy_actor_denied();
     };
     let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
         unreachable!()
@@ -783,4 +776,75 @@ async fn postgres_subject_policy_view(
         Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
         Err(error) => catalog_error_response(contract_error(error)),
     }
+}
+
+#[cfg(unix)]
+fn postgres_subject_policy_actor_denied() -> Response {
+    catalog_error_response(contract_error(Error::WorkspacePermissionDenied(
+        "Subject permission administration requires an authenticated non-Worker actor".into(),
+    )))
+}
+
+#[cfg(unix)]
+fn postgres_subject_policy_actor(
+    actor: Option<RequestActor>,
+    headers: &HeaderMap,
+) -> std::result::Result<RequestActor, ()> {
+    // A signed or ambiguous Worker request is not an administration actor.
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return Err(());
+    }
+    actor.ok_or(())
+}
+
+#[cfg(unix)]
+async fn postgres_subject_policy_set(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, subject)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<server_api::SubjectPermissionPolicyMutation>,
+    native: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+) -> Response {
+    let Ok(actor) = postgres_subject_policy_actor(actor, &headers) else {
+        return postgres_subject_policy_actor_denied();
+    };
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        unreachable!()
+    };
+    let (receipt, changed) = match store
+        .set_subject_policy(&workspace, &subject, actor, input)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return catalog_error_response(contract_error(error)),
+    };
+    if changed
+        && let Some(native) = native.filter(|native| native.binding.workspace_id == workspace)
+    {
+        match store
+            .subject_policy_interruption_targets(&workspace, &subject)
+            .await
+        {
+            Ok(targets) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (runtime_id, worker_id) in targets {
+                        if runtime_id == native.binding.runtime_id {
+                            let _ = native.runtime.cancel_worker(&worker_id, WorkerLifecycleRequest {
+                                stop_intent: None,
+                                reason: Some("Subject permission assignment changed; new operations are fenced".into()),
+                            });
+                        }
+                    }
+                }).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "permissions committed; interruption targets unavailable")
+            }
+        }
+    }
+    api_macros::axum::json_response(StatusCode::OK, receipt)
 }

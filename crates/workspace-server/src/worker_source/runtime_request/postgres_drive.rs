@@ -9,7 +9,8 @@
 //! for this one effect: the native lease still orders cooperating writers
 //! against the local commit. Never treat an unconfirmed observation that way.
 //! The isolated catalog has no Workspace deletion execution, account
-//! suspension/deletion or Subject Drive authorization route.
+//! suspension/deletion execution. Subject effects acquire the native Subject
+//! writer before the Drive lease, as in the SQLite adapter.
 
 #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 use std::path::Path;
@@ -20,7 +21,15 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use server_api::{RequestActor, ServerRuntimeSource, authorization::OperationAuthorizationRequest};
+use server_api::{
+    RequestActor, ServerRuntimeSource,
+    authorization::{
+        CoreWorkerExecutionGrant, CoreWorkerGrantSource, OperationAuthorizationRequest,
+        PermissionResource, ScopedPermission,
+    },
+};
+use subjektiv::{SubjektivStore, api::HostOperationContext};
+use tokio_postgres::Transaction;
 use workspace_drive::Drive;
 
 #[cfg(all(test, feature = "postgres-catalog-validation"))]
@@ -28,7 +37,11 @@ use super::catalog::feature_storage_root;
 use super::{
     catalog::{HostFeaturePlacement, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
+    subject_lifecycle::subject_release_pending,
+    subject_session::require_body_operation,
     unavailable,
+    worker_lifecycle::lock_worker_authority,
+    worker_ticket::{current_core_grant, current_worker_origin},
 };
 #[cfg(all(test, feature = "postgres-catalog-validation"))]
 use crate::server::ServerConfig;
@@ -311,30 +324,13 @@ impl PostgresCatalog {
         requests: Vec<OperationAuthorizationRequest>,
         write: bool,
     ) -> Result<Drive> {
-        let denied =
-            || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
-        for request in &requests {
-            request.validate().map_err(|_| denied())?;
-            if request.resource.workspace_id() != Some(workspace) {
-                return Err(denied());
-            }
-        }
-        if self.drive.is_none() {
-            return Err(Error::DbExecutorUnavailable);
-        }
-        let operations: Vec<&str> = requests
-            .iter()
-            .map(|request| request.operation.as_str())
-            .collect();
-        // Avoid opening local storage for an ineligible caller. The admission
-        // and publication checks below do not reuse this preliminary verdict.
-        self.require_worker_drive_authority(workspace, source, &operations)
+        let subject = self
+            .require_worker_drive_authority(workspace, source, &requests)
             .await?;
         let runtime = tokio::runtime::Handle::current();
         let catalog = self.clone();
         let workspace = workspace.to_owned();
         let source = source.clone();
-        let operations: Vec<String> = operations.into_iter().map(str::to_owned).collect();
         DbExecutor::shared()
             .run(move || {
                 let drive = catalog
@@ -342,6 +338,24 @@ impl PostgresCatalog {
                     .as_ref()
                     .ok_or(Error::DbExecutorUnavailable)?
                     .open_drive(&workspace)?;
+                // The initial observation selects the lock order, not the grant.
+                let native = subject
+                    .as_ref()
+                    .map(|_| {
+                        catalog
+                            .native_subjects
+                            .as_ref()
+                            .ok_or(Error::DbExecutorUnavailable)?
+                            .database(&workspace)
+                    })
+                    .transpose()?;
+                let reader = native
+                    .as_ref()
+                    .map(|database| {
+                        SubjektivStore::from_database(database.query_reader()?)
+                            .map_err(crate::server::subjektiv_store_error)
+                    })
+                    .transpose()?;
                 let check = Arc::new(move |project_write: bool| {
                     let current = async {
                         catalog
@@ -349,13 +363,30 @@ impl PostgresCatalog {
                             .as_ref()
                             .ok_or(Error::DbExecutorUnavailable)?
                             .verify_directories()?;
-                        let mut requested: Vec<&str> =
-                            operations.iter().map(String::as_str).collect();
+                        let mut requested = requests.clone();
                         if project_write && !write {
-                            requested.extend(crate::server::DRIVE_WRITE_OPERATIONS);
+                            requested.extend(crate::server::DRIVE_WRITE_OPERATIONS.iter().map(
+                                |key| OperationAuthorizationRequest {
+                                    operation: (*key).into(),
+                                    resource: PermissionResource::Workspace {
+                                        workspace_id: workspace.clone(),
+                                    },
+                                },
+                            ));
                         }
                         catalog
-                            .require_worker_drive_authority(&workspace, &source, &requested)
+                            .pool()
+                            .transact(async |tx| {
+                                catalog
+                                    .check_drive_requests(
+                                        tx,
+                                        &workspace,
+                                        &source,
+                                        &requested,
+                                        subject.as_deref().zip(reader.as_ref()),
+                                    )
+                                    .await
+                            })
                             .await
                     };
                     runtime.block_on(current).map_err(|error| match error {
@@ -369,6 +400,9 @@ impl PostgresCatalog {
                 });
                 let admission = check.clone();
                 Ok(drive
+                    .with_authority_fence(move || {
+                        Ok(native.as_ref().map(|db| db.writer_fence()).transpose()?)
+                    })
                     .with_authorizer(move |_, projecting| admission(projecting))
                     .with_publication_check(move || check(false)))
             })
@@ -376,38 +410,93 @@ impl PostgresCatalog {
     }
 
     pub(crate) async fn require_worker_drive_authority(
-        &self,
+        self: &Arc<Self>,
         workspace: &str,
         source: &ServerRuntimeSource,
-        operations: &[&str],
-    ) -> Result<()> {
-        let denied =
-            || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
-        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        requests: &[OperationAuthorizationRequest],
+    ) -> Result<Option<String>> {
+        for request in requests {
+            request.validate().map_err(|_| denied_worker_drive())?;
+            if request.resource.workspace_id() != Some(workspace) {
+                return Err(denied_worker_drive());
+            }
+        }
         if self.drive.is_none() {
             return Err(Error::DbExecutorUnavailable);
         }
-        self.pool()
-            .transact(async |tx| {
-                let grant = super::worker_ticket::current_account_grant(
-                    tx,
-                    workspace,
-                    &source.runtime_id,
-                    worker,
-                    &source.authentication_binding_id,
-                    true,
-                )
+        // Avoid opening a native DB without a current Subject origin.
+        let subject = self
+            .pool()
+            .transact(
+                async |tx| match drive_origin(tx, workspace, source).await? {
+                    DriveOrigin::Account(grant) => {
+                        check_account_drive(tx, workspace, &grant, requests).await?;
+                        Ok(None)
+                    }
+                    DriveOrigin::Subject(subject) => Ok(Some(subject)),
+                },
+            )
+            .await?;
+        if let Some(subject) = &subject {
+            let catalog = self.clone();
+            let workspace = workspace.to_owned();
+            let source = source.clone();
+            let requests = requests.to_vec();
+            let subject = subject.clone();
+            let runtime = tokio::runtime::Handle::current();
+            self.native_subjects
+                .as_ref()
+                .ok_or(Error::DbExecutorUnavailable)?
+                .executor()?
+                .run(move || {
+                    catalog
+                        .native_subjects
+                        .as_ref()
+                        .ok_or(Error::DbExecutorUnavailable)?
+                        .with_writer_fence(&workspace, |native| {
+                            runtime.block_on(catalog.pool().transact(async |tx| {
+                                catalog
+                                    .check_drive_requests(
+                                        tx,
+                                        &workspace,
+                                        &source,
+                                        &requests,
+                                        Some((&subject, native)),
+                                    )
+                                    .await
+                            }))
+                        })
+                })
                 .await?;
-                let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
-                if crate::server::account_grant_allows_operations(
-                    workspace, state, &grant, operations,
-                )? {
-                    Ok(())
-                } else {
-                    Err(denied())
+        }
+        Ok(subject)
+    }
+
+    async fn check_drive_requests(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        source: &ServerRuntimeSource,
+        requests: &[OperationAuthorizationRequest],
+        native: Option<(&str, &SubjektivStore)>,
+    ) -> Result<()> {
+        match (drive_origin(tx, workspace, source).await?, native) {
+            (DriveOrigin::Account(grant), None) => {
+                check_account_drive(tx, workspace, &grant, requests).await
+            }
+            (DriveOrigin::Subject(subject), Some((expected, native))) if subject == expected => {
+                HostOperationContext::validated_body(native, &subject, None)?;
+                for request in requests {
+                    let needed = ScopedPermission {
+                        operation: request.operation.clone(),
+                        resource: request.resource.clone(),
+                    };
+                    require_body_operation(tx, self, workspace, &subject, &needed).await?;
                 }
-            })
-            .await
+                Ok(())
+            }
+            _ => Err(denied_worker_drive()),
+        }
     }
 
     pub(super) async fn drive_authority_change<T, F, Fut>(
@@ -467,6 +556,80 @@ impl PostgresCatalog {
                 runtime.block_on(effect(workspace))
             })
             .await
+    }
+}
+
+enum DriveOrigin {
+    Account(CoreWorkerExecutionGrant),
+    Subject(String),
+}
+
+fn denied_worker_drive() -> Error {
+    Error::WorkspacePermissionDenied("current Worker Drive authority required".into())
+}
+
+async fn drive_origin(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &ServerRuntimeSource,
+) -> Result<DriveOrigin> {
+    let worker = source
+        .worker_id
+        .as_deref()
+        .ok_or_else(denied_worker_drive)?;
+    lock_worker_authority(tx, workspace, worker).await?;
+    let origin = current_worker_origin(
+        tx,
+        workspace,
+        &source.runtime_id,
+        worker,
+        &source.authentication_binding_id,
+        true,
+    )
+    .await?;
+    if let Some(grant) = current_core_grant(
+        tx,
+        workspace,
+        &source.runtime_id,
+        worker,
+        &origin.allocation,
+    )
+    .await?
+    {
+        return match grant.source {
+            CoreWorkerGrantSource::Account { .. } => Ok(DriveOrigin::Account(grant)),
+            _ => Err(denied_worker_drive()),
+        };
+    }
+    let lease = origin.singleton.ok_or_else(denied_worker_drive)?;
+    if !lease
+        .key
+        .starts_with(crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX)
+        || subject_release_pending(tx, workspace, &lease.worker).await?
+    {
+        return Err(denied_worker_drive());
+    }
+    crate::server::subjektiv_worker_initialization::subject_body_connection(workspace, &lease.key)?
+        .subject_id
+        .map(DriveOrigin::Subject)
+        .ok_or_else(denied_worker_drive)
+}
+
+async fn check_account_drive(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    grant: &CoreWorkerExecutionGrant,
+    requests: &[OperationAuthorizationRequest],
+) -> Result<()> {
+    let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
+    let operations: Vec<_> = requests
+        .iter()
+        .map(|request| request.operation.as_str())
+        .collect();
+    if crate::server::account_grant_allows_operations(workspace, state, grant, &operations)? {
+        Ok(())
+    } else {
+        Err(denied_worker_drive())
     }
 }
 

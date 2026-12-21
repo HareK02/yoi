@@ -188,8 +188,10 @@ impl CatalogLaunch {
                         native,
                     ))
                 });
-                let create =
-                    catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation);
+                let create = catalog_worker_create::PostgresWorkerCreate::new(
+                    postgres.clone(),
+                    creation.clone(),
+                );
                 create.recover_workdir_removals().await?;
                 let mut create_router = create.router(workspace_routes.clone());
                 let workdir_enabled = attachments.is_some();
@@ -209,7 +211,7 @@ impl CatalogLaunch {
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
                         .merge(workspace_routes.postgres_drive_routes(listen))
-                        .merge(workspace_routes.postgres_subject_policy_routes())
+                        .merge(workspace_routes.postgres_subject_policy_routes(creation))
                         .merge(workspace_routes.postgres_runtime_trust_routes())
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(super::catalog_hosting_routes::postgres_worker_read_router(
