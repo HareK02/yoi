@@ -188,6 +188,10 @@ pub(super) fn preimage_error(
     {
         return Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into();
     }
+    preimage_unavailable()
+}
+
+pub(super) fn preimage_unavailable() -> ApiError {
     read_failure(
         "ticket_post_preimage_unavailable",
         "Could not read the Ticket before editing; this edit was not attempted.",

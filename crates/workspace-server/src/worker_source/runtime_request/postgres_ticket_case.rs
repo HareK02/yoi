@@ -10,8 +10,8 @@ use ticket::{
 use tokio_postgres::Transaction;
 
 use super::{
-    PostgresCatalog, lock_operation_key, lock_ticket, read::load_core, record_changed,
-    require_workspace_access, unavailable,
+    PostgresCatalog, TicketWritePreimage, lock_operation_key, lock_ticket, read::load_core,
+    record_changed, require_workspace_access, unavailable,
 };
 use crate::{Error, Result, server::ticket_user_author};
 
@@ -26,7 +26,7 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
-                let previous = lock_ticket(tx, workspace, reference).await?.into_ticket();
+                let previous = lock_ticket(tx, workspace, reference, TicketWritePreimage::Scoped).await?.into_ticket();
                 let id = &previous.meta.id;
 
                 // The auth proof and transport are not replay identity. The

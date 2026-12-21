@@ -51,7 +51,7 @@ impl TicketFixture {
             http.post(format!("{url}/api/w/{workspace}/tickets"))
                 .bearer_auth(token(&owner))
                 .json(&json!({
-                    "title":"Editable Ticket", "body":ORIGINAL, "kind":"task", "priority":"P2",
+                    "title":"Editable Ticket", "slug":"editable-ticket", "body":ORIGINAL, "kind":"task", "priority":"P2",
                     "workflow_state":"open", "labels":[], "risk_flags":[], "targets":[]
                 })),
             StatusCode::OK,
@@ -107,9 +107,13 @@ impl TicketFixture {
     }
 
     async fn detail(&self) -> Value {
+        self.detail_for(&self.ticket).await
+    }
+
+    async fn detail_for(&self, key: &str) -> Value {
         workspace_json(
             self.http
-                .get(self.ticket_url(""))
+                .get(format!("{}/{key}", self.tickets_url()))
                 .bearer_auth(token(&self.owner)),
             StatusCode::OK,
         )
@@ -154,11 +158,15 @@ impl TicketFixture {
     }
 
     async fn edit_history(&self) -> Vec<String> {
+        self.edit_history_for(&self.id).await
+    }
+
+    async fn edit_history_for(&self, id: &str) -> Vec<String> {
         self.db
             .query(
                 "SELECT change_id FROM yoi_catalog.typed_ticket_content_changes
              WHERE workspace_id=$1 AND ticket_id=$2 ORDER BY change_id",
-                &[&self.workspace, &self.id],
+                &[&self.workspace, &id],
             )
             .await
             .unwrap()
@@ -168,10 +176,14 @@ impl TicketFixture {
     }
 
     async fn outbox(&self) -> Vec<(String, String)> {
+        self.outbox_for(&self.id).await
+    }
+
+    async fn outbox_for(&self, id: &str) -> Vec<(String, String)> {
         self.db.query(
             "SELECT domain_event_ref, content_digest FROM yoi_catalog.typed_ticket_service_outbox
              WHERE workspace_id=$1 AND ticket_id=$2 ORDER BY sequence",
-            &[&self.workspace, &self.id],
+            &[&self.workspace, &id],
         ).await.unwrap().iter().map(|row| (row.get(0), row.get(1))).collect()
     }
 }
@@ -598,5 +610,154 @@ async fn product_post_size_failures_keep_the_existing_http_diagnostic() {
     );
     let denied = workspace_json(get(&f.member), StatusCode::FORBIDDEN).await;
     assert!(!denied.to_string().contains("ticket_post_too_large"));
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_writes_preserve_route_specific_ambiguity() {
+    let f = TicketFixture::start().await;
+    let created = workspace_json(
+        f.http.post(f.tickets_url()).bearer_auth(token(&f.owner)).json(&json!({
+            "title":"Second Ticket with the same slug", "slug":"editable-ticket", "body":"separate body",
+            "kind":"task", "priority":"P2", "workflow_state":"open", "labels":[], "risk_flags":[], "targets":[]
+        })),
+        StatusCode::OK,
+    ).await;
+    let other_id = text(&created["id"]);
+    let other_key = text(&created["resource_key"]);
+    let mut before = Vec::new();
+    for (id, key) in [(f.id.as_str(), f.ticket.as_str()), (other_id, other_key)] {
+        before.push((
+            f.detail_for(key).await,
+            f.edit_history_for(id).await,
+            f.outbox_for(id).await,
+        ));
+    }
+    let item = json!({"body":"must not change either ticket"});
+    let event = json!({"role":"comment", "body":"must not append to either ticket"});
+    let base = format!("{}/editable-ticket", f.tickets_url());
+    for request in [
+        f.http.patch(format!("{base}/item")).json(&item),
+        f.http.patch(&base).json(&item),
+        f.http.post(format!("{base}/events")).json(&event),
+    ] {
+        let denied = workspace_json(
+            request.try_clone().unwrap().bearer_auth(token(&f.member)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert!(!denied.to_string().contains("ticket_ambiguous"));
+        let rejected =
+            workspace_json(request.bearer_auth(token(&f.owner)), StatusCode::CONFLICT).await;
+        assert_eq!(rejected["diagnostics"][0]["code"], "ticket_ambiguous");
+    }
+    let case = case_input(
+        &before[0].0,
+        "ambiguous-case",
+        json!({"action":"close","reason":"completed"}),
+    );
+    for request in [
+        f.http
+            .patch(format!("{}/no-such-slug/item", f.tickets_url()))
+            .json(&item),
+        f.http
+            .post(format!("{base}/conversation-comments"))
+            .json(&json!({"body":"not written","operation_key":"ambiguous-comment"})),
+        f.http
+            .post(format!(
+                "{}/workspaces/{}/tickets/editable-ticket/case",
+                f.url, f.workspace
+            ))
+            .json(&case),
+    ] {
+        let rejected =
+            workspace_json(request.bearer_auth(token(&f.owner)), StatusCode::NOT_FOUND).await;
+        assert_eq!(rejected["diagnostics"][0]["code"], "ticket_not_found");
+    }
+    for ((id, key), observed) in [(f.id.as_str(), f.ticket.as_str()), (other_id, other_key)]
+        .into_iter()
+        .zip(before)
+    {
+        assert_eq!(
+            (
+                f.detail_for(key).await,
+                f.edit_history_for(id).await,
+                f.outbox_for(id).await
+            ),
+            observed
+        );
+    }
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_record_post_distinguishes_unavailable_preimage_from_write_failure() {
+    let f = TicketFixture::start().await;
+    let before = f.detail().await;
+    let post = &before["initial_post"];
+    let edit = json!({"event_ref":post["event_ref"], "expected_body":post["body"], "body":"not written", "author":"ignored"});
+    let outbox = f.outbox().await;
+    let history = f.edit_history().await;
+    // First fail after a successful preimage read and entry to the write path.
+    f.sql("ALTER TABLE yoi_catalog.typed_ticket_service_outbox ADD CONSTRAINT reject_test_post_source CHECK (false) NOT VALID").await;
+    let rejected = workspace_json(
+        f.patch("/posts", &f.owner, &edit),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert!(
+        !rejected
+            .to_string()
+            .contains("ticket_post_preimage_unavailable")
+    );
+    assert_eq!(f.detail().await, before);
+    assert_eq!(f.edit_history().await, history);
+    assert_eq!(f.outbox().await, outbox);
+    f.sql("ALTER TABLE yoi_catalog.typed_ticket_service_outbox DROP CONSTRAINT reject_test_post_source").await;
+
+    // Fail the mandatory pre-edit projection for only this Ticket, not its identity lookup or writer lock.
+    f.db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_case_history (workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json)
+         VALUES ($1,$2,0,'invalid-fixture','fixture','{}')",
+         &[&f.workspace, &f.id],
+    ).await.unwrap();
+    let denied = workspace_json(f.patch("/posts", &f.member, &edit), StatusCode::FORBIDDEN).await;
+    assert!(
+        !denied
+            .to_string()
+            .contains("ticket_post_preimage_unavailable")
+    );
+    let absent = workspace_json(
+        f.http
+            .patch(format!("{}/no-such-slug/posts", f.tickets_url()))
+            .bearer_auth(token(&f.owner))
+            .json(&edit),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(absent["diagnostics"][0]["code"], "ticket_not_found");
+    let rejected = workspace_json(
+        f.patch("/posts", &f.owner, &edit),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        rejected["diagnostics"][0]["code"],
+        "ticket_post_preimage_unavailable"
+    );
+    assert_eq!(rejected["diagnostics"][0]["severity"], "error");
+    assert_eq!(
+        rejected["diagnostics"][0]["message"],
+        "Could not read the Ticket before editing; this edit was not attempted."
+    );
+    // Leave the immutable synthetic history untouched; check the body directly
+    // because the product projection for this Ticket is deliberately unreadable.
+    let stored: String = f.db.query_one(
+        "SELECT body FROM yoi_catalog.typed_ticket_events WHERE workspace_id=$1 AND ticket_id=$2 AND event_index=-1",
+        &[&f.workspace, &f.id],
+    ).await.unwrap().get(0);
+    assert_eq!(stored, text(&post["body"]));
+    assert_eq!(f.edit_history().await, history);
+    assert_eq!(f.outbox().await, outbox);
     f.finish();
 }

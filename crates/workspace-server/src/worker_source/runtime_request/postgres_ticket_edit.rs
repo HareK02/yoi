@@ -10,7 +10,7 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 
 use super::{
-    PostgresCatalog, lock_ticket,
+    PostgresCatalog, TicketWritePreimage, lock_ticket,
     read::{self, TicketCore},
     record_changed, require_workspace_access, unavailable, validate_targets,
 };
@@ -94,7 +94,15 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
-                let previous = lock_ticket(tx, workspace, reference).await?;
+                let previous = lock_ticket(
+                    tx,
+                    workspace,
+                    reference,
+                    TicketWritePreimage::RecordPost {
+                        event_ref: &edit.event_ref,
+                    },
+                )
+                .await?;
                 let current = edit_post(
                     tx,
                     workspace,
@@ -127,7 +135,8 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
                 check_ticket_post_body_size(&request.body, "Ticket post exceeds the edit limit")?;
-                let previous = lock_ticket(tx, workspace, reference).await?;
+                let previous =
+                    lock_ticket(tx, workspace, reference, TicketWritePreimage::Scoped).await?;
                 let current = edit_post(
                     tx,
                     workspace,
@@ -205,7 +214,7 @@ async fn edit_item(
         Some(TicketTargetsEdit::Clear) => Some(&[][..]),
         None => None,
     };
-    let previous = lock_ticket(tx, workspace, reference).await?;
+    let previous = lock_ticket(tx, workspace, reference, TicketWritePreimage::Item).await?;
     let id = &previous.id;
     let body = edit.apply_body(&previous.initial_post.body)?;
     let title = edit

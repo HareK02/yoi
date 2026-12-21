@@ -10,8 +10,8 @@ use ticket::{
 
 use super::super::membership::visible_account_labels;
 use super::{
-    Error, PostgresCatalog, RequestActor, Result, TicketError, Transaction, lock_operation_key,
-    record_changed, require_workspace_access, unavailable,
+    AmbiguousReference, Error, PostgresCatalog, RequestActor, Result, TicketError, Transaction,
+    lock_operation_key, lock_ticket_row, record_changed, require_workspace_access, unavailable,
 };
 use crate::user_notifications::Target;
 
@@ -27,7 +27,7 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
-                let ticket = LockedTicket::load(tx, workspace, reference).await?;
+                let ticket = LockedTicket::load(tx, workspace, reference, AmbiguousReference::ReportConflict).await?;
                 if event.kind != TicketEventKind::Comment {
                     return Err(TicketError::Conflict("Expected an ordinary comment".into()).into());
                 }
@@ -67,7 +67,7 @@ impl PostgresCatalog {
                 let accounts = user_recipients(&comment)?;
                 // Eligibility applies even to exact replay; no saved receipt grants access.
                 authorize_conversation(tx, workspace, &actor.account_id, &accounts).await?;
-                let ticket = LockedTicket::load(tx, workspace, reference).await?;
+                let ticket = LockedTicket::load(tx, workspace, reference, AmbiguousReference::HideAsNotFound).await?;
                 if let Some(receipt) = replay(tx, workspace, &ticket.id, &comment).await? {
                     return Ok((receipt, false));
                 }
@@ -179,28 +179,13 @@ struct WrittenPost {
 }
 
 impl LockedTicket {
-    async fn load(tx: &Transaction<'_>, workspace: &str, reference: &str) -> Result<Self> {
-        let not_found = || TicketError::NotFound(reference.to_owned());
-        if reference.contains('\0') {
-            return Err(not_found().into());
-        }
-        // Use the read path's alias and ambiguity rules, then lock the parent row
-        // before allocating an event index. All writers to this Ticket share it.
-        let row = tx.query_opt(
-            "WITH ordinary AS (
-                 SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=$2 OR slug=$2)
-                 UNION SELECT resource_id FROM workspace_resource_keys
-                     WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=$2
-                 LIMIT 2
-             ), candidates AS (
-                 SELECT ticket_id FROM ordinary
-                 UNION ALL SELECT ticket_id FROM ticket_objective_origins
-                     WHERE workspace_id=$1 AND resource_key=$2 AND NOT EXISTS (SELECT 1 FROM ordinary)
-             )
-             SELECT t.ticket_id,t.workflow_state,t.title FROM typed_tickets t JOIN candidates c USING(ticket_id)
-             WHERE t.workspace_id=$1 AND (SELECT count(*) FROM candidates)=1 FOR NO KEY UPDATE OF t",
-            &[&workspace, &reference],
-        ).await.map_err(unavailable)?.ok_or_else(not_found)?;
+    async fn load(
+        tx: &Transaction<'_>,
+        workspace: &str,
+        reference: &str,
+        ambiguity: AmbiguousReference,
+    ) -> Result<Self> {
+        let row = lock_ticket_row(tx, workspace, reference, ambiguity).await?;
         Ok(Self {
             id: row.try_get(0).map_err(unavailable)?,
             case_state: row.try_get(1).map_err(unavailable)?,

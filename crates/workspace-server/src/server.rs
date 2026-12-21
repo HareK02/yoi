@@ -39396,8 +39396,14 @@ impl From<Error> for server_api::RuntimeManagementApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
-        if let Error::TicketPostTooLarge(message) = error {
-            return settings_bad_request("ticket_post_too_large", message);
+        match error {
+            Error::TicketPostTooLarge(message) => {
+                return settings_bad_request("ticket_post_too_large", message);
+            }
+            Error::TicketPostPreimageUnavailable => {
+                return ticket_post_edit::preimage_unavailable();
+            }
+            _ => {}
         }
         let diagnostics = match &error {
             Error::RepositoryLookup(cause) => vec![RuntimeDiagnostic {

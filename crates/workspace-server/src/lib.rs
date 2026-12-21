@@ -136,6 +136,8 @@ pub enum Error {
     InvalidInput(String),
     #[error("ticket_post_too_large: {0}")]
     TicketPostTooLarge(&'static str),
+    #[error("Ticket post preimage unavailable")]
+    TicketPostPreimageUnavailable,
     #[error(transparent)]
     FlowSource(#[from] flow_source_failure::FlowSourceFailure),
     #[error("invalid project record id `{0}`")]
