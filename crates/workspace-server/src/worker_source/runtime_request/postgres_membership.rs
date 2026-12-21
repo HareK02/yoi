@@ -1,18 +1,99 @@
-//! Unwired shared-catalog membership. A Workspace lock fences changes to the
+//! Shared-catalog membership. A Workspace lock fences changes to the
 //! owner, lifecycle, and membership collection; account and user locks fence
 //! identity and activation. No Workspace bootstrap or deletion is done here.
 
 use server_api::{
-    WorkspaceMember, WorkspaceMemberAddRequest, WorkspaceMemberListQuery,
+    RequestActor, WorkspaceMember, WorkspaceMemberAddRequest, WorkspaceMemberListQuery,
     WorkspaceMemberListResponse, WorkspaceMemberMutationResponse, WorkspaceMemberRemoveRequest,
 };
 use tokio_postgres::Transaction;
 
-use super::{PostgresProofStore, unavailable};
+use super::{PostgresProofStore, catalog::PostgresCatalog, unavailable};
 use crate::{
     Error, Result,
     auth::{normalize_handle, now_rfc3339},
 };
+
+impl PostgresCatalog {
+    // The scoped HTTP admission check precedes decoding the payload. Each store
+    // operation separately checks current owner authority under its own locks.
+    pub(crate) async fn authorize_membership_management(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+    ) -> Result<()> {
+        let account = &actor.account_id;
+        self.pool()
+            .transact(async |tx| {
+                if !workspace_access_in_transaction(tx, workspace, account).await? {
+                    if workspace_deleting_owner_in_transaction(
+                        tx,
+                        workspace,
+                        account,
+                        &actor.user_id,
+                    )
+                    .await?
+                    {
+                        return Err(Error::RepositoryConflict(
+                            "Workspace is deleting and no longer accepts requests".into(),
+                        ));
+                    }
+                    return Err(Error::WorkspacePermissionDenied(
+                        "Workspace membership required".into(),
+                    ));
+                }
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM workspaces WHERE workspace_id=$1 AND owner_account_id=$2",
+                        &[&workspace, &account],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .is_none()
+                {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "Workspace settings require the owner account".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub(crate) async fn list_workspace_members(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        query: &WorkspaceMemberListQuery,
+    ) -> Result<WorkspaceMemberListResponse> {
+        self.authority()
+            .list_workspace_members(workspace, &actor.account_id, query)
+            .await
+    }
+
+    pub(crate) async fn add_workspace_member(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        request: &WorkspaceMemberAddRequest,
+    ) -> Result<WorkspaceMemberMutationResponse> {
+        self.authority()
+            .add_workspace_member(workspace, &actor.account_id, request)
+            .await
+    }
+
+    pub(crate) async fn remove_workspace_member(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        account: &str,
+        request: &WorkspaceMemberRemoveRequest,
+    ) -> Result<WorkspaceMemberMutationResponse> {
+        self.authority()
+            .remove_workspace_member(workspace, &actor.account_id, account, request)
+            .await
+    }
+}
 
 impl PostgresProofStore {
     /// A standalone observation. A protected caller must use the check and
