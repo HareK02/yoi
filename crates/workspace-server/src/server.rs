@@ -18144,7 +18144,15 @@ async fn scoped_append_ticket_event(
         .await
 }
 
-pub(crate) const TICKET_EDITABLE_POST_BODY_LIMIT: usize = 1024 * 1024;
+const TICKET_EDITABLE_POST_BODY_LIMIT: usize = 1024 * 1024;
+
+pub(crate) fn check_ticket_post_body_size(body: &str, message: &'static str) -> Result<()> {
+    if body.len() > TICKET_EDITABLE_POST_BODY_LIMIT {
+        Err(Error::TicketPostTooLarge(message))
+    } else {
+        Ok(())
+    }
+}
 
 fn authenticated_ticket_post_author(
     context: &server_api::ServerRequestContext,
@@ -18186,12 +18194,10 @@ async fn scoped_get_ticket_post(
                 .enumerate()
                 .find(|(_, post)| post.event_ref == event_ref)
                 .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(event_ref)))?;
-            if post.body.as_str().len() > TICKET_EDITABLE_POST_BODY_LIMIT {
-                return Err(settings_bad_request(
-                    "ticket_post_too_large",
-                    "Ticket post exceeds the full-post read limit",
-                ));
-            }
+            check_ticket_post_body_size(
+                post.body.as_str(),
+                "Ticket post exceeds the full-post read limit",
+            )?;
             let mut detail = crate::authority::ticket_event_detail(sequence, post);
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
@@ -18227,12 +18233,7 @@ async fn scoped_edit_ticket_post(
 ) -> ApiResult<Json<TicketDetail>> {
     let headers =
         contract_request_headers(&context).map_err(|error| Error::Config(error.message))?;
-    if request.body.len() > TICKET_EDITABLE_POST_BODY_LIMIT {
-        return Err(settings_bad_request(
-            "ticket_post_too_large",
-            "Ticket post exceeds the edit limit",
-        ));
-    }
+    check_ticket_post_body_size(&request.body, "Ticket post exceeds the edit limit")?;
     api.host_executors
         .host()?
         .run(move || {
@@ -39395,6 +39396,9 @@ impl From<Error> for server_api::RuntimeManagementApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        if let Error::TicketPostTooLarge(message) = error {
+            return settings_bad_request("ticket_post_too_large", message);
+        }
         let diagnostics = match &error {
             Error::RepositoryLookup(cause) => vec![RuntimeDiagnostic {
                 command: None,

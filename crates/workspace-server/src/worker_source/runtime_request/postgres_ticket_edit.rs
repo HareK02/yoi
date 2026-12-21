@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Error, Result,
     server::{
-        TICKET_EDITABLE_POST_BODY_LIMIT,
+        check_ticket_post_body_size,
         ticket_post_edit::{self, Editor},
         ticket_user_author,
     },
@@ -126,7 +126,7 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
-                validate_body_size(&request.body, "Ticket post exceeds the edit limit")?;
+                check_ticket_post_body_size(&request.body, "Ticket post exceeds the edit limit")?;
                 let previous = lock_ticket(tx, workspace, reference).await?;
                 let current = edit_post(
                     tx,
@@ -156,7 +156,7 @@ impl PostgresCatalog {
                 require_workspace_access(tx, workspace, actor).await?;
                 let core = read::load_core(tx, workspace, reference).await?;
                 let post = find_post(&core, event_ref)?;
-                validate_body_size(
+                check_ticket_post_body_size(
                     post.body.as_str(),
                     "Ticket post exceeds the full-post read limit",
                 )?;
@@ -185,13 +185,6 @@ impl PostgresCatalog {
             })
             .await
     }
-}
-
-fn validate_body_size(body: &str, message: &str) -> Result<()> {
-    if body.len() > TICKET_EDITABLE_POST_BODY_LIMIT {
-        return Err(Error::InvalidInput(message.into()));
-    }
-    Ok(())
 }
 
 async fn edit_item(

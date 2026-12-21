@@ -555,3 +555,48 @@ async fn product_case_accepts_long_operation_key_and_preserves_exact_replay() {
     );
     f.finish();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_post_size_failures_keep_the_existing_http_diagnostic() {
+    let f = TicketFixture::start().await;
+    let observed = f.detail().await;
+    let post = &observed["initial_post"];
+    let route = format!("/posts/{}", text(&post["event_ref"]));
+    let large = "x".repeat(1024 * 1024 + 1);
+    let body_edit = json!({"expected_body_digest":post["body_digest"], "body":large});
+    let outbox = f.outbox().await;
+    let history = f.edit_history().await;
+    let rejected = workspace_json(
+        f.patch(&route, &f.owner, &body_edit),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(rejected["diagnostics"][0]["code"], "ticket_post_too_large");
+    assert_eq!(rejected["diagnostics"][0]["severity"], "error");
+    assert_eq!(
+        rejected["diagnostics"][0]["message"],
+        "Ticket post exceeds the edit limit"
+    );
+    assert_eq!(f.detail().await, observed);
+    assert_eq!(f.outbox().await, outbox);
+    assert_eq!(f.edit_history().await, history);
+
+    // The item endpoint has no full-post editor bound; an existing large post
+    // must fail with the read diagnostic rather than being silently truncated.
+    workspace_json(
+        f.patch("/item", &f.owner, &json!({"body":large})),
+        StatusCode::OK,
+    )
+    .await;
+    let get = |actor: &Value| f.http.get(f.ticket_url(&route)).bearer_auth(token(actor));
+    let rejected = workspace_json(get(&f.owner), StatusCode::BAD_REQUEST).await;
+    assert_eq!(rejected["diagnostics"][0]["code"], "ticket_post_too_large");
+    assert_eq!(rejected["diagnostics"][0]["severity"], "error");
+    assert_eq!(
+        rejected["diagnostics"][0]["message"],
+        "Ticket post exceeds the full-post read limit"
+    );
+    let denied = workspace_json(get(&f.member), StatusCode::FORBIDDEN).await;
+    assert!(!denied.to_string().contains("ticket_post_too_large"));
+    f.finish();
+}

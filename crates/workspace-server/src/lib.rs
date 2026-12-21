@@ -134,6 +134,8 @@ pub enum Error {
     Yaml(#[from] serde_yaml::Error),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("ticket_post_too_large: {0}")]
+    TicketPostTooLarge(&'static str),
     #[error(transparent)]
     FlowSource(#[from] flow_source_failure::FlowSourceFailure),
     #[error("invalid project record id `{0}`")]
