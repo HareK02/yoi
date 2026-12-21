@@ -402,6 +402,134 @@ fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
     }
 }
 
+// A create receipt may outlive the registration. No join to the current
+// Workdir, checkout or Runtime binding is allowed during conversion.
+const WORKDIR_CREATE_HISTORY: &str = "INSERT INTO workdir_create_operations
+    (workspace_id, operation_id, request_fingerprint, repository_id, resolved_runtime_id,
+     config_projection_digest, working_directory_id, state, created_at, updated_at)
+    VALUES ('workspace','create','fingerprint','repository','external','config','gone','succeeded','t0','t1');";
+
+// The product E2E refuses an untouched archive with unported Worker
+// observations. This separate source fixture starts with only supported facts;
+// it is not carved out of that archive. Compare the six populated tables on a
+// fresh connection and exercise the same persisted inventory after reopening.
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn workdir_six_tables_preserve_saved_authority_boundaries() {
+    let (_dir, path) = worker_archive(&format!(
+        r#"{WORKDIR_CREATE_HISTORY}
+        INSERT INTO repositories (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+        VALUES ('workspace','repository','repo','git','https://example.invalid/workdir','t0','t0','https','https://example.invalid/workdir','fp');
+        INSERT INTO workdir_registry (workspace_id,workdir_id,source_kind,runtime_id,repository_id,creation_selector,creation_ref,creation_tree,current_selector,current_ref,current_tree,materialization_status,cleanliness,created_at,updated_at,observed_at_epoch_seconds)
+        VALUES ('workspace','occupied','repository','external','repository','refs/heads/main','old-ref','old-tree',NULL,'current-ref','current-tree','present','clean','t0','t2',4294967297),
+               ('workspace','unlinked','repository','external','repository',NULL,NULL,NULL,NULL,NULL,NULL,'present','unknown','t0','t4',NULL),
+               ('workspace','reserved','repository','external','repository',NULL,NULL,NULL,NULL,NULL,NULL,'present','unknown','t0','t4',NULL),
+               ('workspace','removing','repository','external','repository',NULL,NULL,NULL,NULL,NULL,NULL,'present','unknown','t0','t4',NULL);
+        INSERT INTO workdir_create_operations
+            (workspace_id,operation_id,request_fingerprint,repository_id,resolved_runtime_id,config_projection_digest,working_directory_id,state,created_at,updated_at)
+        VALUES ('workspace','create-pending','create-fp','repository','external','config','creating','pending','t4','t4');
+        INSERT INTO worker_workdir_links (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
+        VALUES ('workspace','external','created','occupied','live','t0',NULL,'connection-present','read_only'),
+               ('workspace','external','created','unlinked','prior','t0','t3','connection-revoked','read_command');
+        INSERT INTO worker_workdir_attachment_reservations VALUES ('workspace','reserved','reservation','t4');
+        INSERT INTO workdir_removal_operations (workspace_id,operation_id,request_fingerprint,workdir_id,runtime_id,repository_id,materialization_fingerprint,source_actor,reason,state,attempt_id,retryable,disposition,failure_category,attempt_owner_pid,attempt_owner_start_marker,created_at,updated_at,completed_at)
+        VALUES ('workspace','remove-gone','fp-removed','gone','external','repository','materialization-fp','actor','reason','completed','old-attempt',0,'removed',NULL,NULL,NULL,'t1','t2','t2'),
+               ('workspace','remove-pending','fp-pending','removing','external','repository','materialization-fp','actor','reason','pending','pending-attempt',1,NULL,NULL,17,4294967298,'t4','t5',NULL);
+        INSERT INTO managed_worker_workdir_operations VALUES ('workspace','managed','account:fixture',
+                '{{"operation_id":"managed","target":{{"runtime_id":"external","worker_id":"unknown"}},"alias":"work","expected_connection":null,"desired":{{"working_directory_id":"unlinked","capabilities":"read_only"}}}}',
+                '{{"request_id":"child","expected_generation":"saved-generation","logical_workdir_attachments":[]}}',
+                '{{ "state": "unknown", "reason": "outcome not saved" }}');"#,
+    ));
+    let before = std::fs::read(&path).unwrap();
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    let source = open_archive(&path).unwrap();
+    let account: String = source
+        .query_row(
+            "SELECT owner_account_id FROM workspaces WHERE workspace_id='workspace'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        let entries = catalog
+            .list_repository_workdirs("workspace", &account, 200)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 4);
+        let occupied = entries
+            .iter()
+            .find(|e| e.record.workdir_id == "occupied")
+            .unwrap();
+        assert_eq!(occupied.occupied_by.as_ref().unwrap().worker_id, "created");
+        assert_eq!(occupied.record.creation_ref.as_deref(), Some("old-ref"));
+        assert_eq!(occupied.record.current_ref.as_deref(), Some("current-ref"));
+        let unlinked = entries
+            .iter()
+            .find(|e| e.record.workdir_id == "unlinked")
+            .unwrap();
+        assert!(unlinked.occupied_by.is_none());
+        assert!(
+            catalog
+                .list_startup_bindings("workspace")
+                .await
+                .unwrap()
+                .iter()
+                .all(|b| b.runtime_id != "external")
+        );
+    }
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let row = db.query_one("SELECT
+        (SELECT revoked FROM yoi_catalog.core_worker_execution_grants WHERE grant_id='done'),
+        (SELECT count(*) FROM yoi_catalog.core_worker_grant_revocations WHERE grant_id='done'),
+        (SELECT connection_id FROM yoi_catalog.worker_workdir_links WHERE workdir_id='unlinked' AND unlinked_at='t3'),
+        (SELECT attempt_owner_start_marker FROM yoi_catalog.workdir_removal_operations WHERE operation_id='remove-pending' AND state='pending'),
+        (SELECT state_json FROM yoi_catalog.managed_worker_workdir_operations WHERE operation_id='managed')", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 1);
+    assert_eq!(row.get::<_, i64>(1), 1);
+    assert_eq!(row.get::<_, &str>(2), "connection-revoked");
+    assert_eq!(row.get::<_, i64>(3), 4_294_967_298);
+    assert_eq!(
+        row.get::<_, &str>(4),
+        r#"{ "state": "unknown", "reason": "outcome not saved" }"#
+    );
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(db);
+    driver.await.unwrap().unwrap();
+    fixture.stop();
+}
+
+#[test]
+fn unsupported_workdir_credential_or_column_is_not_silently_discarded() {
+    for (sql, reason) in [
+        (
+            "INSERT INTO workdir_create_credential_candidates VALUES ('workspace','create',0,'primary','ssh','fingerprint');",
+            "unsupported nonempty SQLite table: workdir_create_credential_candidates",
+        ),
+        (
+            "UPDATE workdir_create_operations SET source_uri='unrepresentable' || char(0);",
+            "unrepresentable SQLite value in workdir_create_operations.source_uri",
+        ),
+    ] {
+        let (_dir, path) = archive(&format!("{WORKDIR_CREATE_HISTORY}{sql}"));
+        let error = Snapshot::read(&path).err().expect("must fail preflight");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+    }
+}
+
 #[test]
 fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
     for (sql, reason) in [
@@ -482,11 +610,12 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     // The highest surviving Worker key is not the allocator's high-water mark.
-    let (_dir, path) = archive(
-        "UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
+    let (_dir, path) = archive(&format!(
+        "{WORKDIR_CREATE_HISTORY}
+         UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
          INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0');
          INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);",
-    );
+    ));
     let archive_bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid source archive");
     assert_eq!(state.outbox_next, 11);
@@ -496,6 +625,10 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     let driver = tokio::spawn(connection);
 
     for (sql, mismatch) in [
+        (
+            "UPDATE yoi_catalog.workdir_create_operations SET working_directory_id='replacement' WHERE operation_id='create'",
+            Some("workdir_create_operations"),
+        ),
         (
             "DELETE FROM yoi_catalog.worker_mutation_source_proof_jtis WHERE jti='consumed-orphan'",
             Some("worker_mutation_source_proof_jtis"),

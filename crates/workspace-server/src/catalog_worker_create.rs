@@ -67,6 +67,38 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    pub(super) async fn list_workspace_workdirs(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: &str,
+    ) -> ApiResult<BrowserWorkingDirectoryListResponse> {
+        if self.native.is_some() {
+            return self
+                .workdirs(context, workspace, None)
+                .await?
+                .list(None)
+                .await;
+        }
+        let actor = context
+            .actor
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        // Like SQLite's Workspace inventory, return the saved projection when
+        // there is no Runtime to observe. Do not select an archived binding or
+        // use this path for a Runtime-scoped read, a session or a mutation.
+        let items = self
+            .store
+            .list_repository_workdirs(workspace, &actor.account_id, 200)
+            .await?
+            .iter()
+            .map(|entry| workdir_creation_backend::project_entry(entry).into())
+            .collect();
+        Ok(BrowserWorkingDirectoryListResponse {
+            workspace_id: workspace.to_owned(),
+            items,
+            diagnostics: Vec::new(),
+        })
+    }
+
     pub(super) async fn workdirs(
         &self,
         context: server_api::ServerRequestContext,

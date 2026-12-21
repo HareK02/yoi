@@ -16191,11 +16191,9 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
-            let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None).await?;
-                pg.list(None).await
-            }
-            .await;
+            let result = service
+                .list_workspace_workdirs(_context, &workspace_id)
+                .await;
             return result.map_err(|e| {
                 e.into_workdir_management_api_error(
                     workdir::management_failure::WorkdirManagementOperation::List,

@@ -1,4 +1,4 @@
-//! Offline conversion of the synthetic Workspace/Ticket rehearsal slice only.
+//! Offline conversion of the supported synthetic Workspace rehearsal slice.
 
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
@@ -28,8 +28,9 @@ impl PostgresCatalog {
     /// database. The caller must exclude **all** writers, retain the archive and
     /// arrange the separate Workspace signing-material store before admission.
     /// Worker rows are retained evidence, not authorization, startup or an
-    /// instruction to complete/replay a launch. The inventory gate still
-    /// refuses archives with unsupported lifecycle facts.
+    /// instruction to complete/replay a launch. Workdir operations and links
+    /// are copied without dispatch, granting authority, or reconciling attempts.
+    /// The inventory gate refuses archives with unsupported lifecycle facts.
     /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
     pub async fn import_synthetic_sqlite_workspace(
         archive: &Path,
@@ -139,6 +140,16 @@ const TABLES: &[Table] = &[
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
+    // Repository Workdir state only. Preserve the checkout identities and the
+    // original operations even when the registry row has since been deleted.
+    // Link timestamps, capabilities and reservation/attempt owners are saved
+    // facts, not permission to reattach, run, or finish an external operation.
+    table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
+    table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
+    table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text),
+    table!(worker_workdir_links: workspace_id Text, runtime_id Text, worker_id Text, workdir_id Text, alias Text, linked_at Text, unlinked_at Text, connection_id Text, capabilities Text),
+    table!(worker_workdir_attachment_reservations: workspace_id Text, workdir_id Text, reservation_id Text, reserved_at Text),
+    table!(managed_worker_workdir_operations: workspace_id Text, operation_id Text, source_namespace Text, request_json Text, runtime_request_json Text, state_json Text),
     table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
     table!(typed_ticket_targets: workspace_id Text, ticket_id Text, ordinal Int, repository_key Text, ref_selector Text, access Text),
     table!(typed_ticket_labels: workspace_id Text, ticket_id Text, ordinal Int, label Text),
@@ -551,6 +562,13 @@ impl Snapshot {
                      OR (diagnostics_disposition='purge' AND diagnostics_retention_seconds IS NOT NULL)
                      OR (diagnostics_disposition='retain' AND (diagnostics_retention_seconds IS NULL OR diagnostics_retention_seconds <= 0)))",
                 "unsupported SQLite Worker retention duration"
+            ),
+            (
+                // PG v9 supports the repository source only. Nonempty grant,
+                // candidate and key-retention tables are separately refused by
+                // the inventory gate; never detach their references here.
+                "SELECT EXISTS(SELECT 1 FROM main.workdir_registry WHERE source_kind <> 'repository')",
+                "unsupported SQLite non-repository Workdir source",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",

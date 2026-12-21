@@ -603,7 +603,7 @@ impl PgWorkdirs {
 }
 
 #[cfg(unix)]
-fn project_entry(entry: &crate::store::WorkdirCatalogEntry) -> WorkingDirectorySummary {
+pub(super) fn project_entry(entry: &crate::store::WorkdirCatalogEntry) -> WorkingDirectorySummary {
     let mut summary = workdir_summary_from_record(
         &entry.record,
         entry.repository_key.as_deref(),
