@@ -818,14 +818,39 @@ async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
     };
 
     f.stop_worker_for_cleanup(worker).await;
+    let attempt = cleanup_selection(&f.cleanup_plan().await, worker, false);
+    let storage = root.join("server/feature-storage");
     let lease = fs::File::open(
-        root.join("server/feature-storage/.lifecycle")
+        storage
+            .join(".lifecycle")
             .join(format!("{}.lock", f.workspace)),
     )
     .unwrap();
-    lease.lock_shared().unwrap();
-    let attempt = cleanup_selection(&f.cleanup_plan().await, worker, false);
-    let (status, body) = reply(f.execute_cleanup(&attempt)).await;
+    let local_db = rusqlite::Connection::open(
+        storage
+            .join(&f.workspace)
+            .join("features/workspace-drive.sqlite"),
+    )
+    .unwrap();
+    // Hold the native writer with an independent connection. Observe that the
+    // actual signed HTTP write is pending with the scope lease, rather than
+    // manufacturing a Drive caller's lease in the test.
+    local_db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let in_flight = tokio::spawn(mutate(live, create("while-trust-active")).send());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match lease.try_lock() {
+                Ok(()) => lease.unlock().unwrap(),
+                Err(fs::TryLockError::WouldBlock) if !in_flight.is_finished() => break,
+                Err(error) => panic!("Drive lifecycle lease: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("signed Drive mutation reached the lifecycle lease");
+    let ((status, body), revoked) =
+        tokio::join!(reply(f.execute_cleanup(&attempt)), reply(revoke()));
     if status.is_success() {
         assert_ne!(body["results"][0]["status"], "deleted", "{body}");
     }
@@ -836,13 +861,28 @@ async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
             .iter()
             .any(|w| w.worker_id.to_string() == worker)
     );
-    body_at(reply(revoke()).await, StatusCode::SERVICE_UNAVAILABLE);
-    body_at(
-        reply(mutate(live, create("while-trust-active"))).await,
-        StatusCode::OK,
+    body_at(revoked, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!in_flight.is_finished());
+    assert_eq!(
+        local_db
+            .query_row(
+                "SELECT count(*) FROM drive_receipts WHERE request_id='while-trust-active'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
     );
     assert_eq!(f.db.query_one("SELECT count(*) FROM yoi_catalog.worker_removal_operations WHERE workspace_id=$1 AND worker_id=$2", &[&f.workspace,&worker]).await.unwrap().get::<_, i64>(0), 0);
-    lease.unlock().unwrap();
+    local_db.execute_batch("ROLLBACK").unwrap();
+    let published = in_flight.await.unwrap().unwrap();
+    assert_eq!(
+        published.status(),
+        StatusCode::OK,
+        "{}",
+        published.text().await.unwrap()
+    );
+    drop(local_db);
     let plan = cleanup_selection(&f.cleanup_plan().await, worker, false);
     let removed = body_at(reply(f.execute_cleanup(&plan)).await, StatusCode::OK);
     assert_eq!(removed["results"][0]["status"], "deleted", "{removed}");
