@@ -433,7 +433,7 @@ impl PostgresCatalog {
             .await
     }
 
-    async fn require_worker_drive_authority(
+    pub(crate) async fn require_worker_drive_authority(
         &self,
         workspace: &str,
         source: &ServerRuntimeSource,
@@ -442,6 +442,9 @@ impl PostgresCatalog {
         let denied =
             || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
         let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        if self.drive.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
         self.pool()
             .transact(async |tx| {
                 let grant = super::worker_ticket::current_account_grant(

@@ -8,6 +8,9 @@ use axum::{
 };
 use server_api::{
     DriveGrantCreateRequest, DriveGrantListQuery, DriveHttpOperation, ServerRequestContext,
+    authorization::{
+        OperationAuthorizationRequest, OperationAuthorizationResponse, PermissionResource,
+    },
     server_api_operations as operations,
 };
 
@@ -41,12 +44,16 @@ impl WorkspaceCatalogRoutes {
             .merge(drive::streaming_router(drive::StreamingBackend::Postgres(
                 store.clone(),
             )))
+            .layer(middleware::from_fn(drive::normalize_rejections))
+            .route(
+                operations::OperationAuthorize::METADATA.path,
+                post(authorize_operation),
+            )
             .route_layer(middleware::from_fn_with_state(
                 (self.clone(), format!("http://{listen}")),
                 authenticate,
             ))
             .layer(DefaultBodyLimit::max(512 * 1024))
-            .layer(middleware::from_fn(drive::normalize_rejections))
             .with_state(store.clone())
     }
 }
@@ -58,7 +65,9 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    let rejected = || drive::error_response(drive::failure(403));
+    let path = request.uri().path().to_owned();
+    let rejected =
+        || repository_api_rejection(&path, StatusCode::FORBIDDEN, "verified Worker required");
     use worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER;
     if let Some(proof) = headers.get(RUNTIME_REQUEST_SOURCE_PROOF_HEADER) {
         let Ok(proof) = proof.to_str().map(str::to_owned) else {
@@ -153,6 +162,69 @@ async fn authenticate(
 }
 
 type Store = Arc<crate::worker_source::PostgresCatalog>;
+
+// The Worker client already uses this check before dispatching Drive requests.
+// Only Drive's existing operation/resource pairs are wired here; the returned
+// scope is a check result, and the content effect must authorize again.
+async fn authorize_operation(
+    State(store): State<Arc<crate::worker_source::PostgresCatalog>>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Extension(context): Extension<ServerRequestContext>,
+    Json(input): Json<OperationAuthorizationRequest>,
+) -> Response {
+    use workdir::authorization::HostAuthorizationVerification as Verification;
+    let source = context.runtime_source.as_ref();
+    let verification = if source.is_some() {
+        Verification::RequestVerified
+    } else {
+        Verification::Unverified
+    };
+    let denied =
+        || Error::WorkspacePermissionDenied("current Worker Drive authority required".into());
+    let result = async {
+        let source = source.ok_or_else(denied)?;
+        input.validate().map_err(|_| denied())?;
+        if input.resource.workspace_id() != Some(&workspace_id) || !drive_authorization_pair(&input)
+        {
+            return Err(denied());
+        }
+        store
+            .require_worker_drive_authority(&workspace_id, source, &[&input.operation])
+            .await?;
+        Ok(OperationAuthorizationResponse {
+            scope: Some(input.resource),
+        })
+    }
+    .await;
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => {
+            let public =
+                subject_authorization::http_authorization_error(error.into(), verification);
+            let status = StatusCode::from_u16(api_macros::HttpError::status_code(&public))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            api_macros::axum::http_error_response(status, public)
+        }
+    }
+}
+
+fn drive_authorization_pair(request: &OperationAuthorizationRequest) -> bool {
+    match &request.resource {
+        PermissionResource::Workspace { .. } => matches!(
+            request.operation.as_str(),
+            "drive.capabilities" | "drive.root" | "drive.search"
+        ),
+        PermissionResource::DriveEntry { .. } => {
+            DRIVE_WRITE_OPERATIONS.contains(&request.operation.as_str())
+                || matches!(
+                    request.operation.as_str(),
+                    "drive.metadata" | "drive.list" | "drive.read_text" | "drive.read_chunk"
+                )
+        }
+        PermissionResource::DriveRequest { .. } => request.operation == "drive.request_status",
+        _ => false,
+    }
+}
 
 async fn list(
     State(store): State<Store>,

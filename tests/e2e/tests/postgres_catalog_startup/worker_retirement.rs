@@ -729,10 +729,18 @@ async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
             .header("content-type", "application/json")
             .body(body)
     };
-    let worker_root = body_at(
-        reply(signed(worker, reqwest::Method::GET, "root", vec![])).await,
-        StatusCode::OK,
-    );
+    use worker::feature::builtin::drive::backend::{DriveBackend, DriveError};
+    use worker_runtime::worker_source::RuntimeOwnedWorkspaceClient;
+    let client = |id: &str| {
+        DriveBackend::new(std::sync::Arc::new(
+            RuntimeOwnedWorkspaceClient::new(&f.workspace, &f.backend, RUNTIME_ID, id)
+                .with_runtime_request_source(&f.runtime_key, &f.backend),
+        ))
+    };
+    // Use the actual Drive client, including its signed /authorization/check
+    // preflight; a direct HTTP mutation alone would miss that dependency.
+    let backend = client(worker);
+    let worker_root = backend.root().await.unwrap().entry;
     let mutate = |worker: &str, operation: Value| {
         signed(
             worker,
@@ -743,13 +751,19 @@ async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
     };
     let create = |id: &str| {
         json!({"request_id":id,"mutation":{
-            "operation":"create_text","parent":worker_root["entry"],"name":format!("{id}.txt"),"content_type":"text/plain","text":"issued authority"
+            "operation":"create_text","parent":worker_root,"name":format!("{id}.txt"),"content_type":"text/plain","text":"issued authority"
         }})
     };
-    let saved = body_at(
-        reply(mutate(worker, create("by-worker"))).await,
-        StatusCode::OK,
-    );
+    let saved = backend
+        .mutate(serde_json::from_value(create("by-worker")).unwrap())
+        .await
+        .unwrap();
+    let text = backend
+        .read(&saved.entry.as_ref().unwrap().entry, 64)
+        .await
+        .unwrap();
+    assert_eq!(text.text, "issued authority");
+    let saved = serde_json::to_value(saved).unwrap();
     let entry = &saved["entry"]["entry"];
     body_at(
         reply(mutate(
@@ -766,6 +780,10 @@ async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
         StatusCode::OK,
     );
     let without = second["worker_id"].as_str().unwrap();
+    assert!(matches!(
+        client(without).root().await,
+        Err(DriveError::Authorization { denied: true, .. })
+    ));
     body_at(
         reply(signed(without, reqwest::Method::GET, "root", vec![]).bearer_auth(f.owner_token()))
             .await,
