@@ -161,24 +161,28 @@ impl CatalogLaunch {
                 let listen = _listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;
-                match (sources.as_mut_slice(), isolated_runtime) {
-                    ([], None) => {}
+                let creation = match (sources.as_slice(), isolated_runtime) {
+                    ([], None) => None,
                     ([source], Some(endpoint)) if endpoint.ip().is_loopback() && endpoint.port() != 0
                         && source.base_url == format!("http://{endpoint}") => {
-                        verify_isolated_runtime(
+                        Some(verify_isolated_runtime(
                             &postgres, &signing_materials, listen, source.clone(),
-                        ).await?;
+                        ).await?)
                     }
                     _ => return Err(Error::Config(
                         "PostgreSQL Workspace Runtime startup is not available for this binding configuration".into(),
                     )),
-                }
+                };
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials,
                 };
+                let create_router = creation
+                    .map(|create| create.router(workspace_routes.clone()))
+                    .unwrap_or_default();
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
+                        .merge(create_router)
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
                         .merge(workspace_routes.postgres_runtime_trust_routes())
@@ -234,7 +238,7 @@ async fn verify_isolated_runtime(
     materials: &Arc<dyn WorkspaceSigningMaterialStore>,
     listen: std::net::SocketAddr,
     mut source: RemoteRuntimeConfig,
-) -> Result<()> {
+) -> Result<catalog_worker_create::PostgresWorkerCreate> {
     let workspace = source.workspace_id.clone().ok_or_else(|| {
         Error::Config("PostgreSQL Runtime source has no Workspace binding".into())
     })?;
@@ -251,10 +255,10 @@ async fn verify_isolated_runtime(
         store.clone(),
         materials.clone(),
         backend_url.clone(),
-        binding,
+        binding.clone(),
     ));
     let expected_runtime = source.runtime_id.clone();
-    let runtime = RemoteWorkerRuntime::new(source, workspace, backend_url)
+    let runtime = RemoteWorkerRuntime::new(source, workspace, backend_url.clone())
         .map_err(|error| error.into_error())?;
     let ping = runtime.ping_postgres().await.map_err(|diagnostic| {
         Error::Config(format!(
@@ -267,5 +271,10 @@ async fn verify_isolated_runtime(
             "PostgreSQL Runtime startup identity mismatch".into(),
         ));
     }
-    Ok(())
+    Ok(catalog_worker_create::PostgresWorkerCreate::new(
+        store.clone(),
+        binding,
+        runtime,
+        backend_url,
+    ))
 }

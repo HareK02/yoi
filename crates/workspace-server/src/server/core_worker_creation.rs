@@ -119,7 +119,7 @@ pub(super) fn account_creation_operation(
 
 /// Project a new launch from the catalog's current configuration. Replays
 /// must instead load the exact saved bundle and grant.
-fn project_new_creation_profile(
+pub(super) fn project_new_creation_profile(
     workspace_id: &str,
     created_at: &str,
     config_state: &crate::config_source::WorkspaceConfigState,

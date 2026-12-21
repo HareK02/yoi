@@ -283,7 +283,7 @@ async fn catalog_migrates_only_matching_v1_identity_and_rolls_back_failed_ddl() 
     let (first, second) = tokio::join!(open(), open());
     let first = first.unwrap();
     second.unwrap();
-    assert_eq!(version_and_new_table().await, (4, true));
+    assert_eq!(version_and_new_table().await, (5, true));
     let workspaces = first.list_visible_workspaces("owner", 10).await.unwrap();
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0].workspace_id, "v1-workspace");

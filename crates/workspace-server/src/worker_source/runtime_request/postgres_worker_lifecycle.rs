@@ -2,11 +2,15 @@
 //! supplies authenticated provenance and already resolved launch evidence;
 //! these methods are not request authentication or Runtime lifecycle commands.
 
-use server_api::authorization::{
-    CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+use server_api::{
+    BrowserCreateWorkerResponse,
+    authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding},
 };
 use tokio_postgres::Transaction;
-use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
+use worker_runtime::{
+    config_bundle::ConfigBundle,
+    identity::{RuntimeWorkerRef, WorkerId},
+};
 
 use super::{catalog::PostgresCatalog, membership::workspace_access_in_transaction, unavailable};
 use crate::{
@@ -110,16 +114,18 @@ impl PostgresCatalog {
         let runtime = grant.runtime_id.as_str();
         let worker = RuntimeWorkerRef::new(runtime, grant.worker_id.as_str());
         let allocation = grant.creation_operation_id.as_str();
-        let grant_json = serde_json::to_string(grant)
-            .map_err(|_| Error::Store("Core Worker grant could not be encoded".into()))?;
 
-        let singleton = self.pool().transact(async |tx| {
-            lock_worker_authority(tx, workspace, &worker.worker_id).await?;
-            if !workspace_access_in_transaction(tx, workspace, issuer_account_id).await? {
-                return Err(Error::WorkspacePermissionDenied("Workspace membership required".into()));
-            }
-            // Exact replay of a still-live binding, not a new grant issuance.
-            let saved = tx.query_opt(
+        let singleton = self
+            .pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                if !workspace_access_in_transaction(tx, workspace, issuer_account_id).await? {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "Workspace membership required".into(),
+                    ));
+                }
+                // Exact replay of a still-live binding, not a new grant issuance.
+                let saved = tx.query_opt(
                 "SELECT s.runtime_id,s.worker_id,s.request_fingerprint,s.create_fingerprint,
                         s.singleton_key,s.singleton_generation,g.grant_json
                  FROM worker_create_reservations s
@@ -130,64 +136,56 @@ impl PostgresCatalog {
                  WHERE s.workspace_id=$1 AND s.allocation_key=$2",
                 &[&workspace, &allocation, &grant.grant_id],
             ).await.map_err(unavailable)?;
-            if let Some(row) = saved {
-                let saved_runtime: String = row.try_get(0).map_err(unavailable)?;
-                let saved_worker: String = row.try_get(1).map_err(unavailable)?;
-                let saved_request: Option<String> = row.try_get(2).map_err(unavailable)?;
-                let saved_fingerprint: String = row.try_get(3).map_err(unavailable)?;
-                let key: Option<String> = row.try_get(4).map_err(unavailable)?;
-                let generation: Option<i64> = row.try_get(5).map_err(unavailable)?;
-                let saved_grant: Option<String> = row.try_get(6).map_err(unavailable)?;
-                let saved_grant = saved_grant.as_deref()
-                    .map(serde_json::from_str::<CoreWorkerExecutionGrant>).transpose()
-                    .map_err(|_| Error::Store("Invalid retained Core Worker grant".into()))?;
-                if saved_runtime != runtime || saved_worker != grant.worker_id
-                    || saved_request.as_deref() != Some(request_fingerprint)
-                    || saved_fingerprint != create_fingerprint || key.as_deref() != singleton_key
-                    || saved_grant.as_ref() != Some(grant)
-                {
-                    return Err(conflict("Worker allocation is already bound or revoked"));
+                if let Some(row) = saved {
+                    let saved_runtime: String = row.try_get(0).map_err(unavailable)?;
+                    let saved_worker: String = row.try_get(1).map_err(unavailable)?;
+                    let saved_request: Option<String> = row.try_get(2).map_err(unavailable)?;
+                    let saved_fingerprint: String = row.try_get(3).map_err(unavailable)?;
+                    let key: Option<String> = row.try_get(4).map_err(unavailable)?;
+                    let generation: Option<i64> = row.try_get(5).map_err(unavailable)?;
+                    let saved_grant: Option<String> = row.try_get(6).map_err(unavailable)?;
+                    let saved_grant = saved_grant
+                        .as_deref()
+                        .map(serde_json::from_str::<CoreWorkerExecutionGrant>)
+                        .transpose()
+                        .map_err(|_| Error::Store("Invalid retained Core Worker grant".into()))?;
+                    if saved_runtime != runtime
+                        || saved_worker != grant.worker_id
+                        || saved_request.as_deref() != Some(request_fingerprint)
+                        || saved_fingerprint != create_fingerprint
+                        || key.as_deref() != singleton_key
+                        || saved_grant.as_ref() != Some(grant)
+                    {
+                        return Err(conflict("Worker allocation is already bound or revoked"));
+                    }
+                    require_current_create(tx, workspace, &worker, create_fingerprint).await?;
+                    return match (key, generation) {
+                        (None, None) => Ok(None),
+                        (Some(key), Some(generation)) if generation > 0 => {
+                            Ok(Some(WorkerSingletonLease {
+                                key,
+                                generation: generation as u64,
+                                worker: worker.clone(),
+                            }))
+                        }
+                        _ => Err(Error::Store(
+                            "Invalid retained Worker singleton lease".into(),
+                        )),
+                    };
                 }
-                require_current_create(tx, workspace, &worker, create_fingerprint).await?;
-                return match (key, generation) {
-                    (None, None) => Ok(None),
-                    (Some(key), Some(generation)) if generation > 0 => Ok(Some(WorkerSingletonLease {
-                        key, generation: generation as u64, worker: worker.clone(),
-                    })),
-                    _ => Err(Error::Store("Invalid retained Worker singleton lease".into())),
-                };
-            }
 
-            let now = now_rfc3339();
-            let singleton_generation = match singleton_key {
-                Some(key) => Some(claim_singleton(tx, workspace, key, &worker, expected_owner, &now).await?),
-                None => None,
-            };
-            let inserted = tx.execute(
-                "INSERT INTO worker_create_reservations (
-                    workspace_id,allocation_key,runtime_id,worker_id,request_fingerprint,
-                    create_fingerprint,state,created_at,updated_at,singleton_key,singleton_generation,
-                    feature_initialization_json
-                 ) VALUES ($1,$2,$3,$4,$5,$6,'reserved',$7,$7,$8,$9,'[]') ON CONFLICT DO NOTHING",
-                &[&workspace, &allocation, &runtime, &grant.worker_id, &request_fingerprint,
-                  &create_fingerprint, &now, &singleton_key, &singleton_generation],
-            ).await.map_err(unavailable)?;
-            if inserted != 1 {
-                return Err(conflict("Worker allocation or identity already used"));
-            }
-            let inserted = tx.execute(
-                "INSERT INTO core_worker_execution_grants (
-                    workspace_id,grant_id,creation_operation_id,runtime_id,worker_id,grant_json
-                 ) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
-                &[&workspace, &grant.grant_id, &allocation, &runtime, &grant.worker_id, &grant_json],
-            ).await.map_err(unavailable)?;
-            if inserted != 1 {
-                return Err(conflict("Core Worker grant identity or operation already bound"));
-            }
-            Ok(singleton_key.zip(singleton_generation).map(|(key, generation)| WorkerSingletonLease {
-                key: key.to_owned(), generation: generation as u64, worker: worker.clone(),
-            }))
-        }).await?;
+                insert_account_reservation(
+                    tx,
+                    grant,
+                    &worker,
+                    request_fingerprint,
+                    create_fingerprint,
+                    singleton_key,
+                    expected_owner,
+                )
+                .await
+            })
+            .await?;
         Ok(WorkerCreateReservation {
             worker_id,
             create_fingerprint: create_fingerprint.to_owned(),
@@ -210,36 +208,7 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 lock_worker_authority(tx, workspace, &worker.worker_id).await?;
                 require_current_create(tx, workspace, worker, create_fingerprint).await?;
-                tx.execute(
-                    "INSERT INTO worker_registry (
-                    workspace_id,runtime_id,worker_id,display_name,profile,retention_state,
-                    transcript_ref,session_ref,summary_ref,diagnostics_ref,created_at,updated_at
-                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-                 ON CONFLICT(workspace_id,runtime_id,worker_id) DO UPDATE SET
-                    display_name=excluded.display_name,profile=excluded.profile,
-                    retention_state=CASE WHEN worker_registry.retention_state='pinned' THEN 'pinned'
-                                         ELSE excluded.retention_state END,
-                    transcript_ref=excluded.transcript_ref,session_ref=excluded.session_ref,
-                    summary_ref=excluded.summary_ref,diagnostics_ref=excluded.diagnostics_ref,
-                    updated_at=excluded.updated_at",
-                    &[
-                        &workspace,
-                        &worker.runtime_id,
-                        &worker.worker_id,
-                        &record.display_name,
-                        &record.profile,
-                        &record.retention_state,
-                        &record.transcript_ref,
-                        &record.session_ref,
-                        &record.summary_ref,
-                        &record.diagnostics_ref,
-                        &record.created_at,
-                        &record.updated_at,
-                    ],
-                )
-                .await
-                .map_err(unavailable)?;
-                Ok(())
+                upsert_registry(tx, record).await
             })
             .await
     }
@@ -251,23 +220,13 @@ impl PostgresCatalog {
         worker: &RuntimeWorkerRef,
         create_fingerprint: &str,
     ) -> Result<()> {
-        self.pool().transact(async |tx| {
-            lock_worker_authority(tx, workspace, &worker.worker_id).await?;
-            require_current_create(tx, workspace, worker, create_fingerprint).await?;
-            let changed = tx.execute(
-                "UPDATE worker_create_reservations s
-                 SET state='created',updated_at=CASE WHEN state='reserved' THEN $4 ELSE updated_at END
-                 WHERE s.workspace_id=$1 AND s.runtime_id=$2 AND s.worker_id=$3
-                   AND s.state IN ('reserved','created')
-                   AND EXISTS (SELECT 1 FROM worker_registry r WHERE r.workspace_id=s.workspace_id
-                               AND r.runtime_id=s.runtime_id AND r.worker_id=s.worker_id)",
-                &[&workspace, &worker.runtime_id, &worker.worker_id, &now_rfc3339()],
-            ).await.map_err(unavailable)?;
-            if changed != 1 {
-                return Err(conflict("Worker is not registered for create completion"));
-            }
-            Ok(())
-        }).await
+        self.pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                require_current_create(tx, workspace, worker, create_fingerprint).await?;
+                mark_create_completed(tx, workspace, worker).await
+            })
+            .await
     }
 
     /// Record confirmed terminal removal (including failed creation with no
@@ -465,4 +424,729 @@ async fn require_current_create(
 
 fn conflict(message: &str) -> Error {
     Error::RepositoryConflict(message.into())
+}
+
+// Install as a separate versioned migration. Existing v4 catalogs and their
+// reservations are deliberately not backfilled with invented launch evidence.
+pub(super) const ACCOUNT_WORKER_LAUNCH_SCHEMA: &str = "
+CREATE TABLE core_worker_launch_bindings (
+    workspace_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    caller_account_id TEXT NOT NULL REFERENCES accounts(account_id),
+    caller_fingerprint TEXT NOT NULL CHECK (length(caller_fingerprint) > 0),
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    runtime_binding_id TEXT NOT NULL CHECK (length(runtime_binding_id) > 0),
+    grant_id TEXT NOT NULL,
+    config_bundle_json TEXT NOT NULL,
+    completion_json TEXT,
+    PRIMARY KEY (workspace_id, operation_id),
+    UNIQUE (workspace_id, runtime_id, worker_id),
+    UNIQUE (workspace_id, grant_id),
+    FOREIGN KEY (workspace_id, operation_id)
+        REFERENCES worker_create_reservations(workspace_id, allocation_key),
+    FOREIGN KEY (workspace_id, grant_id)
+        REFERENCES core_worker_execution_grants(workspace_id, grant_id)
+);";
+
+#[derive(Debug, Clone)]
+pub(crate) struct AccountWorkerLaunch {
+    pub reservation: WorkerCreateReservation,
+    pub grant: CoreWorkerExecutionGrant,
+    pub bundle: ConfigBundle,
+    pub binding_id: String,
+    pub request_fingerprint: String,
+    pub completion: Option<BrowserCreateWorkerResponse>,
+}
+
+impl PostgresCatalog {
+    /// Call before evaluating mutable Profile/default settings. A saved completion
+    /// is historical output, not a new Runtime dispatch or registration.
+    pub(crate) async fn load_account_worker_launch(
+        &self,
+        workspace: &str,
+        issuer: &str,
+        operation_id: &str,
+        caller_fingerprint: &str,
+    ) -> Result<Option<AccountWorkerLaunch>> {
+        self.pool()
+            .transact(async |tx| {
+                require_launch_member(tx, workspace, issuer).await?;
+                load_account_launch(
+                    tx,
+                    workspace,
+                    operation_id,
+                    issuer,
+                    Some(caller_fingerprint),
+                    None,
+                )
+                .await
+            })
+            .await
+    }
+
+    /// The caller supplies the authenticated issuer and frozen request metadata.
+    /// Drafts from the existing resolver have an empty Worker ID. Allocation is
+    /// serialized by operation, so concurrent replays use the winning ID/bundle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reserve_account_worker_launch(
+        &self,
+        issuer: &str,
+        binding_id: &str,
+        caller_fingerprint: &str,
+        request_fingerprint: &str,
+        create_fingerprint: &str,
+        draft_grant: &CoreWorkerExecutionGrant,
+        bundle: &ConfigBundle,
+        singleton_key: Option<&str>,
+        expected_owner: Option<&WorkerSingletonLease>,
+    ) -> Result<AccountWorkerLaunch> {
+        let workspace = draft_grant.workspace_id.as_str();
+        let runtime = draft_grant.runtime_id.as_str();
+        let operation = draft_grant.creation_operation_id.as_str();
+        validate_identifier("creation_operation_id", operation)?;
+        validate_identifier("caller_fingerprint", caller_fingerprint)?;
+        self.pool()
+            .transact(async |tx| {
+                require_launch_member(tx, workspace, issuer).await?;
+                tx.query_one(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                    'yoi-account-worker-launch'::text,$1::text,$2::text)::text,0))",
+                    &[&workspace, &operation],
+                )
+                .await
+                .map_err(unavailable)?;
+                if let Some(saved) = load_account_launch(
+                    tx,
+                    workspace,
+                    operation,
+                    issuer,
+                    Some(caller_fingerprint),
+                    Some(binding_id),
+                )
+                .await?
+                {
+                    if saved.grant.runtime_id != runtime
+                        || saved
+                            .reservation
+                            .singleton
+                            .as_ref()
+                            .map(|lease| lease.key.as_str())
+                            != singleton_key
+                    {
+                        return Err(conflict(
+                            "Worker launch replay targets different Runtime or singleton",
+                        ));
+                    }
+                    return Ok(saved);
+                }
+
+                validate_identifier("request_fingerprint", request_fingerprint)?;
+                validate_identifier("create_fingerprint", create_fingerprint)?;
+                let mut grant = draft_grant.clone();
+                let worker_id = if grant.worker_id.is_empty() {
+                    WorkerId::now_v7()
+                } else {
+                    canonical_worker_id(&grant.worker_id)?
+                };
+                grant.worker_id = worker_id.to_string();
+                check_account_grant(&grant, issuer)?;
+                if !bundle_matches_grant(bundle, &grant) {
+                    return Err(Error::InvalidInput(
+                        "Worker Profile bundle does not match grant".into(),
+                    ));
+                }
+                if let Some(key) = singleton_key {
+                    validate_worker_singleton_key(key)?;
+                    if crate::hosts::is_reserved_internal_worker_singleton_key(key)
+                        || key.starts_with(crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX)
+                    {
+                        return Err(Error::InvalidInput(
+                            "Backend-managed Worker singleton key".into(),
+                        ));
+                    }
+                }
+                if let Some(old) = expected_owner
+                    && (singleton_key != Some(old.key.as_str())
+                        || old.worker.worker_id == grant.worker_id)
+                {
+                    return Err(Error::InvalidInput(
+                        "Worker singleton replacement requires a matching key and a new Worker ID"
+                            .into(),
+                    ));
+                }
+                let worker = RuntimeWorkerRef::new(runtime, &grant.worker_id);
+                lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                require_launch_binding(tx, workspace, runtime, binding_id).await?;
+                let singleton = insert_account_reservation(
+                    tx,
+                    &grant,
+                    &worker,
+                    request_fingerprint,
+                    create_fingerprint,
+                    singleton_key,
+                    expected_owner,
+                )
+                .await?;
+                let bundle_json = encode_launch(bundle)?;
+                tx.execute(
+                    "INSERT INTO core_worker_launch_bindings
+                   (workspace_id,operation_id,caller_account_id,caller_fingerprint,runtime_id,
+                    worker_id,runtime_binding_id,grant_id,config_bundle_json)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                    &[
+                        &workspace,
+                        &operation,
+                        &issuer,
+                        &caller_fingerprint,
+                        &runtime,
+                        &worker.worker_id,
+                        &binding_id,
+                        &grant.grant_id,
+                        &bundle_json,
+                    ],
+                )
+                .await
+                .map_err(unavailable)?;
+                Ok(AccountWorkerLaunch {
+                    reservation: WorkerCreateReservation {
+                        worker_id,
+                        create_fingerprint: create_fingerprint.to_owned(),
+                        subjektiv_memory_settings: None,
+                        feature_initialization: Default::default(),
+                        singleton,
+                    },
+                    grant,
+                    bundle: bundle.clone(),
+                    binding_id: binding_id.to_owned(),
+                    request_fingerprint: request_fingerprint.to_owned(),
+                    completion: None,
+                })
+            })
+            .await
+    }
+
+    /// Only call on a confirmed Runtime response for this allocation. Construct
+    /// the existing wire response with the locally allocated key; the closure
+    /// must be pure (no I/O or store calls). A replay returns the saved response.
+    pub(crate) async fn complete_account_worker_launch(
+        &self,
+        issuer: &str,
+        operation_id: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        record: &WorkerRegistryRecord,
+        make_response: impl FnOnce(&str) -> BrowserCreateWorkerResponse + Send,
+    ) -> Result<BrowserCreateWorkerResponse> {
+        let workspace = record.workspace_id.as_str();
+        self.pool()
+            .transact(async move |tx| {
+                require_launch_member(tx, workspace, issuer).await?;
+                let launch = load_account_launch(
+                    tx,
+                    workspace,
+                    operation_id,
+                    issuer,
+                    Some(caller_fingerprint),
+                    Some(binding_id),
+                )
+                .await?
+                .ok_or_else(launch_denied)?;
+                if launch.grant.runtime_id != record.worker.runtime_id
+                    || launch.grant.worker_id != record.worker.worker_id
+                {
+                    return Err(conflict(
+                        "Runtime creation response does not match saved Worker allocation",
+                    ));
+                }
+                if let Some(completed) = launch.completion {
+                    return Ok(completed);
+                }
+                let key = allocate_worker_key(tx, workspace, &record.worker).await?;
+                let response = make_response(&key);
+                if !matches_launch_response(&response, workspace, &record.worker) {
+                    return Err(Error::InvalidInput(
+                        "Worker create receipt does not match saved allocation".into(),
+                    ));
+                }
+                let receipt = encode_launch(&response)?;
+                upsert_registry(tx, record).await?;
+                mark_create_completed(tx, workspace, &record.worker).await?;
+                let changed = tx
+                    .execute(
+                        "UPDATE core_worker_launch_bindings SET completion_json=$3
+                 WHERE workspace_id=$1 AND operation_id=$2 AND completion_json IS NULL",
+                        &[&workspace, &operation_id, &receipt],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if changed != 1 {
+                    return Err(conflict("Worker create receipt changed before completion"));
+                }
+                Ok(response)
+            })
+            .await
+    }
+
+    /// The create-config caller verifies a signed target binding `worker`,
+    /// `profile`, and `expected` before calling this method. It can be signed
+    /// by the allocated Runtime before the Worker itself exists. A Worker claim,
+    /// if present, must match. Never substitute today's Profile/config.
+    pub(crate) async fn read_account_worker_create_config(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        worker: WorkerId,
+        profile: &str,
+        expected: &worker_runtime::catalog::ConfigBundleRef,
+    ) -> Result<ConfigBundle> {
+        let worker = worker.to_string();
+        if source
+            .worker_id
+            .as_deref()
+            .is_some_and(|claim| claim != worker)
+        {
+            return Err(launch_denied());
+        }
+        self.pool()
+            .transact(async |tx| {
+                // Resolve immutable addressing first. Only return the bundle after
+                // rechecking active membership and the exact persisted authority.
+                let row = tx
+                    .query_opt(
+                        "SELECT operation_id,caller_account_id FROM core_worker_launch_bindings
+                 WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+                        &[&workspace, &source.runtime_id, &worker],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(launch_denied)?;
+                let operation: &str = row.try_get(0).map_err(unavailable)?;
+                let issuer: &str = row.try_get(1).map_err(unavailable)?;
+                require_launch_member(tx, workspace, issuer).await?;
+                let launch = load_account_launch(
+                    tx,
+                    workspace,
+                    operation,
+                    issuer,
+                    None,
+                    Some(&source.authentication_binding_id),
+                )
+                .await?
+                .ok_or_else(launch_denied)?;
+                if launch.grant.runtime_id != source.runtime_id
+                    || launch.grant.worker_id != worker
+                    || launch.grant.profile != profile
+                    || launch.bundle.metadata.id != expected.id
+                    || launch.bundle.metadata.digest != expected.digest
+                {
+                    return Err(launch_denied());
+                }
+                Ok(launch.bundle)
+            })
+            .await
+    }
+}
+
+async fn require_launch_member(tx: &Transaction<'_>, workspace: &str, issuer: &str) -> Result<()> {
+    if !workspace_access_in_transaction(tx, workspace, issuer).await? {
+        return Err(launch_denied());
+    }
+    Ok(())
+}
+
+async fn require_launch_binding(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    runtime: &str,
+    binding_id: &str,
+) -> Result<()> {
+    tx.query_opt(
+        "SELECT 1 FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2
+           AND binding_id=$3 AND revoked_at IS NULL AND authentication_mode='workspace_identity'
+         FOR SHARE",
+        &[&workspace, &runtime, &binding_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(launch_denied)?;
+    Ok(())
+}
+
+// Caller holds Workspace membership/identity locks. The first observation is
+// only addressing; the second statement reads mutable state after the Worker
+// fence, and locks the current grant until commit (including owner revocation).
+async fn load_account_launch(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation: &str,
+    issuer: &str,
+    caller_fingerprint: Option<&str>,
+    expected_binding: Option<&str>,
+) -> Result<Option<AccountWorkerLaunch>> {
+    let Some(address) = tx
+        .query_opt(
+            "SELECT caller_account_id,caller_fingerprint,runtime_id,worker_id,runtime_binding_id
+         FROM core_worker_launch_bindings WHERE workspace_id=$1 AND operation_id=$2",
+            &[&workspace, &operation],
+        )
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    let owner: &str = address.try_get(0).map_err(unavailable)?;
+    let fingerprint: &str = address.try_get(1).map_err(unavailable)?;
+    let runtime: &str = address.try_get(2).map_err(unavailable)?;
+    let worker_id: &str = address.try_get(3).map_err(unavailable)?;
+    let binding: &str = address.try_get(4).map_err(unavailable)?;
+    if owner != issuer {
+        return Err(launch_denied());
+    }
+    if caller_fingerprint.is_some_and(|expected| expected != fingerprint) {
+        return Err(conflict(
+            "Worker creation operation already bound to different input",
+        ));
+    }
+    if expected_binding.is_some_and(|expected| expected != binding) {
+        return Err(launch_denied());
+    }
+    lock_worker_authority(tx, workspace, worker_id).await?;
+    require_launch_binding(tx, workspace, runtime, binding).await?;
+    let row = tx.query_opt(
+        "SELECT b.config_bundle_json,b.completion_json,b.grant_id,g.grant_json,
+                s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state
+         FROM core_worker_launch_bindings b
+         JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id
+           AND s.allocation_key=b.operation_id AND s.runtime_id=b.runtime_id AND s.worker_id=b.worker_id
+         JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
+           AND g.creation_operation_id=b.operation_id AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
+         WHERE b.workspace_id=$1 AND b.operation_id=$2 AND b.runtime_id=$3 AND b.worker_id=$4
+           AND b.runtime_binding_id=$5 AND b.caller_account_id=$6 AND b.caller_fingerprint=$7
+           AND s.state IN ('reserved','created') AND g.revoked=0
+           AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
+         FOR SHARE OF g",
+        &[&workspace, &operation, &runtime, &worker_id, &binding, &issuer, &fingerprint],
+    ).await.map_err(unavailable)?.ok_or_else(launch_denied)?;
+    let bundle: ConfigBundle = decode_launch(row.try_get(0).map_err(unavailable)?)?;
+    let completion = row
+        .try_get::<_, Option<&str>>(1)
+        .map_err(unavailable)?
+        .map(decode_launch::<BrowserCreateWorkerResponse>)
+        .transpose()?;
+    let grant_id: &str = row.try_get(2).map_err(unavailable)?;
+    let grant: CoreWorkerExecutionGrant = decode_launch(row.try_get(3).map_err(unavailable)?)?;
+    if check_account_grant(&grant, issuer).is_err()
+        || grant.workspace_id != workspace
+        || grant.creation_operation_id != operation
+        || grant.runtime_id != runtime
+        || grant.worker_id != worker_id
+        || grant.grant_id != grant_id
+        || !bundle_matches_grant(&bundle, &grant)
+    {
+        return Err(launch_denied());
+    }
+    let request_fingerprint: String = row
+        .try_get::<_, Option<String>>(4)
+        .map_err(unavailable)?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(launch_denied)?;
+    let create_fingerprint: String = row.try_get(5).map_err(unavailable)?;
+    let worker = RuntimeWorkerRef::new(runtime, worker_id);
+    require_current_create(tx, workspace, &worker, &create_fingerprint).await?;
+    let state: &str = row.try_get(8).map_err(unavailable)?;
+    let receipt_consistent = match &completion {
+        None => state == "reserved",
+        Some(receipt) => {
+            state == "created"
+                && matches_launch_response(receipt, workspace, &worker)
+                && completed_worker_exists(tx, workspace, &worker).await?
+        }
+    };
+    if !receipt_consistent {
+        return Err(Error::Store("Inconsistent Worker creation receipt".into()));
+    }
+    let singleton = match (
+        row.try_get::<_, Option<String>>(6).map_err(unavailable)?,
+        row.try_get::<_, Option<i64>>(7).map_err(unavailable)?,
+    ) {
+        (None, None) => None,
+        (Some(key), Some(generation)) if generation > 0 => Some(WorkerSingletonLease {
+            key,
+            generation: generation as u64,
+            worker,
+        }),
+        _ => return Err(launch_denied()),
+    };
+    Ok(Some(AccountWorkerLaunch {
+        reservation: WorkerCreateReservation {
+            worker_id: canonical_worker_id(worker_id)?,
+            create_fingerprint,
+            subjektiv_memory_settings: None,
+            feature_initialization: Default::default(),
+            singleton,
+        },
+        grant,
+        bundle,
+        binding_id: binding.to_owned(),
+        request_fingerprint,
+        completion,
+    }))
+}
+
+fn canonical_worker_id(value: &str) -> Result<WorkerId> {
+    let id = value.parse::<WorkerId>().map_err(|_| {
+        Error::InvalidInput("Worker create binding requires a UUIDv7 Worker ID".into())
+    })?;
+    if id.to_string() != value {
+        return Err(Error::InvalidInput(
+            "Worker ID must use canonical UUID spelling".into(),
+        ));
+    }
+    Ok(id)
+}
+
+fn check_account_grant(grant: &CoreWorkerExecutionGrant, issuer: &str) -> Result<()> {
+    if !matches!(&grant.source, CoreWorkerGrantSource::Account { account_id } if account_id == issuer)
+        || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
+    {
+        return Err(launch_denied());
+    }
+    grant.validate().map_err(Error::InvalidInput)
+}
+
+fn bundle_matches_grant(bundle: &ConfigBundle, grant: &CoreWorkerExecutionGrant) -> bool {
+    use worker_runtime::catalog::ProfileSelector;
+    let selector = if grant.profile.starts_with("builtin:") {
+        ProfileSelector::Builtin(grant.profile.clone())
+    } else if grant.profile.starts_with("project:") {
+        ProfileSelector::Named(grant.profile.clone())
+    } else {
+        return false;
+    };
+    bundle.metadata.workspace_id == grant.workspace_id
+        && bundle.metadata.digest == grant.profile_digest
+        && bundle.computed_digest() == grant.profile_digest
+        && bundle.contains_profile(&selector)
+}
+
+fn matches_launch_response(
+    response: &BrowserCreateWorkerResponse,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> bool {
+    response.workspace_id == workspace
+        && response.runtime_id == worker.runtime_id
+        && response.worker_id == worker.worker_id
+        && response.worker.runtime_id == worker.runtime_id
+        && response.worker.worker_id == worker.worker_id
+}
+
+async fn completed_worker_exists(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<bool> {
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM worker_registry r JOIN workspace_resource_keys k USING (workspace_id)
+         WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND r.worker_id=$3
+           AND k.resource_kind='worker' AND k.resource_id=$4",
+            &[
+                &workspace,
+                &worker.runtime_id,
+                &worker.worker_id,
+                &crate::store::worker_resource_id(worker),
+            ],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_some())
+}
+
+async fn allocate_worker_key(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<String> {
+    let id = crate::store::worker_resource_id(worker);
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT resource_key FROM workspace_resource_keys
+         WHERE workspace_id=$1 AND resource_kind='worker' AND resource_id=$2",
+            &[&workspace, &id],
+        )
+        .await
+        .map_err(unavailable)?
+    {
+        return row.try_get(0).map_err(unavailable);
+    }
+    let row = tx
+        .query_one(
+            "INSERT INTO workspace_resource_key_counters (workspace_id,resource_kind,next_sequence)
+         VALUES ($1,'worker',2)
+         ON CONFLICT (workspace_id,resource_kind) DO UPDATE
+         SET next_sequence=workspace_resource_key_counters.next_sequence+1
+         RETURNING next_sequence-1",
+            &[&workspace],
+        )
+        .await
+        .map_err(unavailable)?;
+    let sequence: i64 = row.try_get(0).map_err(unavailable)?;
+    let key = format!("W-{sequence}");
+    tx.execute(
+        "INSERT INTO workspace_resource_keys (workspace_id,resource_kind,resource_id,sequence,resource_key,allocated_at)
+         VALUES ($1,'worker',$2,$3,$4,$5)",
+        &[&workspace, &id, &sequence, &key, &now_rfc3339()],
+    ).await.map_err(unavailable)?;
+    Ok(key)
+}
+
+fn encode_launch(value: &impl serde::Serialize) -> Result<String> {
+    serde_json::to_string(value)
+        .map_err(|_| Error::Store("Worker launch evidence could not be encoded".into()))
+}
+
+fn decode_launch<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    serde_json::from_str(raw)
+        .map_err(|_| Error::Store("Invalid saved Worker launch evidence".into()))
+}
+
+fn launch_denied() -> Error {
+    Error::WorkspacePermissionDenied("Current account-root Worker launch authority required".into())
+}
+
+async fn insert_account_reservation(
+    tx: &Transaction<'_>,
+    grant: &CoreWorkerExecutionGrant,
+    worker: &RuntimeWorkerRef,
+    request_fingerprint: &str,
+    create_fingerprint: &str,
+    singleton_key: Option<&str>,
+    expected_owner: Option<&WorkerSingletonLease>,
+) -> Result<Option<WorkerSingletonLease>> {
+    let workspace = grant.workspace_id.as_str();
+    let runtime = grant.runtime_id.as_str();
+    let allocation = grant.creation_operation_id.as_str();
+    let grant_json = encode_launch(grant)?;
+    let now = now_rfc3339();
+    let singleton_generation = match singleton_key {
+        Some(key) => Some(claim_singleton(tx, workspace, key, worker, expected_owner, &now).await?),
+        None => None,
+    };
+    let inserted = tx
+        .execute(
+            "INSERT INTO worker_create_reservations (
+            workspace_id,allocation_key,runtime_id,worker_id,request_fingerprint,
+            create_fingerprint,state,created_at,updated_at,singleton_key,singleton_generation,
+            feature_initialization_json
+         ) VALUES ($1,$2,$3,$4,$5,$6,'reserved',$7,$7,$8,$9,'[]') ON CONFLICT DO NOTHING",
+            &[
+                &workspace,
+                &allocation,
+                &runtime,
+                &grant.worker_id,
+                &request_fingerprint,
+                &create_fingerprint,
+                &now,
+                &singleton_key,
+                &singleton_generation,
+            ],
+        )
+        .await
+        .map_err(unavailable)?;
+    if inserted != 1 {
+        return Err(conflict("Worker allocation or identity already used"));
+    }
+    let inserted = tx
+        .execute(
+            "INSERT INTO core_worker_execution_grants (
+            workspace_id,grant_id,creation_operation_id,runtime_id,worker_id,grant_json
+         ) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            &[
+                &workspace,
+                &grant.grant_id,
+                &allocation,
+                &runtime,
+                &grant.worker_id,
+                &grant_json,
+            ],
+        )
+        .await
+        .map_err(unavailable)?;
+    if inserted != 1 {
+        return Err(conflict(
+            "Core Worker grant identity or operation already bound",
+        ));
+    }
+    Ok(singleton_key
+        .zip(singleton_generation)
+        .map(|(key, generation)| WorkerSingletonLease {
+            key: key.to_owned(),
+            generation: generation as u64,
+            worker: worker.clone(),
+        }))
+}
+
+async fn upsert_registry(tx: &Transaction<'_>, record: &WorkerRegistryRecord) -> Result<()> {
+    let workspace = record.workspace_id.as_str();
+    let worker = &record.worker;
+    tx.execute(
+        "INSERT INTO worker_registry (
+        workspace_id,runtime_id,worker_id,display_name,profile,retention_state,
+        transcript_ref,session_ref,summary_ref,diagnostics_ref,created_at,updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+     ON CONFLICT(workspace_id,runtime_id,worker_id) DO UPDATE SET
+        display_name=excluded.display_name,profile=excluded.profile,
+        retention_state=CASE WHEN worker_registry.retention_state='pinned' THEN 'pinned'
+                             ELSE excluded.retention_state END,
+        transcript_ref=excluded.transcript_ref,session_ref=excluded.session_ref,
+        summary_ref=excluded.summary_ref,diagnostics_ref=excluded.diagnostics_ref,
+        updated_at=excluded.updated_at",
+        &[
+            &workspace,
+            &worker.runtime_id,
+            &worker.worker_id,
+            &record.display_name,
+            &record.profile,
+            &record.retention_state,
+            &record.transcript_ref,
+            &record.session_ref,
+            &record.summary_ref,
+            &record.diagnostics_ref,
+            &record.created_at,
+            &record.updated_at,
+        ],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+async fn mark_create_completed(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    let changed = tx
+        .execute(
+            "UPDATE worker_create_reservations s
+         SET state='created',updated_at=CASE WHEN state='reserved' THEN $4 ELSE updated_at END
+         WHERE s.workspace_id=$1 AND s.runtime_id=$2 AND s.worker_id=$3
+           AND s.state IN ('reserved','created')
+           AND EXISTS (SELECT 1 FROM worker_registry r WHERE r.workspace_id=s.workspace_id
+                       AND r.runtime_id=s.runtime_id AND r.worker_id=s.worker_id)",
+            &[
+                &workspace,
+                &worker.runtime_id,
+                &worker.worker_id,
+                &now_rfc3339(),
+            ],
+        )
+        .await
+        .map_err(unavailable)?;
+    if changed != 1 {
+        return Err(conflict("Worker is not registered for create completion"));
+    }
+    Ok(())
 }

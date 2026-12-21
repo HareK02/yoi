@@ -7080,6 +7080,138 @@ impl RemoteWorkerRuntime {
     }
 }
 
+impl RemoteWorkerRuntime {
+    pub(crate) async fn spawn_remote_worker(
+        &self,
+        binding: WorkerCreateBinding,
+        request: WorkerSpawnRequest,
+    ) -> WorkerSpawnResult {
+        if matches!(
+            request.acceptance,
+            WorkerSpawnAcceptanceRequirement::SocketReady
+        ) {
+            return WorkerSpawnResult {
+                failure: None,
+                state: InternalWorkerOperationState::Rejected,
+                worker: None,
+                acceptance_evidence: Vec::new(),
+                diagnostics: vec![diagnostic(
+                    "remote_runtime_no_socket_ready_acceptance",
+                    HostDiagnosticSeverity::Warning,
+                    "Remote Runtime v0 exposes backend-proxied REST/WS control, not direct socket readiness".to_string(),
+                )],
+            };
+        }
+        let profile = request.profile.clone();
+        let profile_source_archive = match profile_source_archive_for_request(&request, &profile) {
+            Ok(archive) => archive,
+            Err(error) => {
+                return WorkerSpawnResult {
+                    failure: None,
+                    state: InternalWorkerOperationState::Rejected,
+                    worker: None,
+                    acceptance_evidence: Vec::new(),
+                    diagnostics: vec![diagnostic(
+                        "remote_workspace_config_invalid",
+                        HostDiagnosticSeverity::Error,
+                        error,
+                    )],
+                };
+            }
+        };
+        let profile_source = ProfileSourceArchiveSource::WorkspaceConfig {
+            archive: profile_source_archive.reference,
+        };
+        let workspace_api = match required_worker_workspace_api(&request) {
+            Ok(workspace_api) => workspace_api,
+            Err(diagnostic) => {
+                return WorkerSpawnResult {
+                    failure: None,
+                    state: InternalWorkerOperationState::Rejected,
+                    worker: None,
+                    acceptance_evidence: Vec::new(),
+                    diagnostics: vec![diagnostic],
+                };
+            }
+        };
+        let config_bundle = spawn_config_bundle_ref(&request);
+        let create = runtime_create_worker_request(
+            binding,
+            &request,
+            profile_source,
+            workspace_api,
+            config_bundle,
+        );
+        let create = match runtime_contract_convert(create) {
+            Ok(create) => create,
+            Err(diagnostic) => {
+                return WorkerSpawnResult {
+                    failure: None,
+                    state: InternalWorkerOperationState::Rejected,
+                    worker: None,
+                    acceptance_evidence: Vec::new(),
+                    diagnostics: vec![diagnostic],
+                };
+            }
+        };
+        let client = match self.runtime_api_client(
+            REMOTE_WORKER_CREATE_TIMEOUT,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+        ) {
+            Ok(client) => client,
+            Err(diagnostic) => {
+                return WorkerSpawnResult {
+                    failure: None,
+                    state: InternalWorkerOperationState::Rejected,
+                    worker: None,
+                    acceptance_evidence: Vec::new(),
+                    diagnostics: vec![diagnostic],
+                };
+            }
+        };
+        let received = client.create_worker(create).await;
+        match received {
+            Ok(response) => {
+                match runtime_contract_convert::<_, worker_runtime::catalog::WorkerDetail>(
+                    response.worker,
+                ) {
+                    Ok(worker) => WorkerSpawnResult {
+                        failure: None,
+                        state: InternalWorkerOperationState::Accepted,
+                        worker: Some(self.map_worker_detail(worker)),
+                        acceptance_evidence: vec![WorkerSpawnAcceptanceEvidence {
+                            kind: "remote_runtime_worker_created".into(),
+                            detail: "Runtime create returned a Worker summary".into(),
+                        }],
+                        diagnostics: Vec::new(),
+                    },
+                    Err(diagnostic) => WorkerSpawnResult {
+                        failure: Some(startup_observation_failure(
+                            runtime_api::startup::StartupBoundaryReason::Decode,
+                        )),
+                        state: InternalWorkerOperationState::Unknown,
+                        worker: None,
+                        acceptance_evidence: Vec::new(),
+                        diagnostics: vec![diagnostic],
+                    },
+                }
+            }
+            Err(error) => {
+                let failure = runtime_create_client_failure(&error);
+                let state = startup_failure_operation_state(&failure);
+                let diagnostic = runtime_api_diagnostic(&self.runtime_id, error);
+                WorkerSpawnResult {
+                    failure: Some(failure),
+                    state,
+                    worker: None,
+                    acceptance_evidence: Vec::new(),
+                    diagnostics: vec![diagnostic],
+                }
+            }
+        }
+    }
+}
+
 impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn workdir_session_recovery(&self) -> Option<workdir::http::RemoteWorkdirSessionRegistry> {
         Some(self.workdir_sessions.clone())
@@ -8008,139 +8140,28 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         binding: WorkerCreateBinding,
         request: WorkerSpawnRequest,
     ) -> WorkerSpawnResult {
-        if matches!(
-            request.acceptance,
-            WorkerSpawnAcceptanceRequirement::SocketReady
-        ) {
-            return WorkerSpawnResult {
-                failure: None,
-                state: InternalWorkerOperationState::Rejected,
-                worker: None,
-                acceptance_evidence: Vec::new(),
-                diagnostics: vec![diagnostic(
-                    "remote_runtime_no_socket_ready_acceptance",
-                    HostDiagnosticSeverity::Warning,
-                    "Remote Runtime v0 exposes backend-proxied REST/WS control, not direct socket readiness".to_string(),
-                )],
-            };
-        }
-        let profile = request.profile.clone();
-        let profile_source_archive = match profile_source_archive_for_request(&request, &profile) {
-            Ok(archive) => archive,
-            Err(error) => {
-                return WorkerSpawnResult {
-                    failure: None,
-                    state: InternalWorkerOperationState::Rejected,
+        let remote = self.clone();
+        run_blocking_http(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(remote.spawn_remote_worker(binding, request)),
+                Err(_) => WorkerSpawnResult {
+                    failure: Some(startup_observation_failure(
+                        runtime_api::startup::StartupBoundaryReason::Transport,
+                    )),
+                    state: InternalWorkerOperationState::Unknown,
                     worker: None,
                     acceptance_evidence: Vec::new(),
                     diagnostics: vec![diagnostic(
-                        "remote_workspace_config_invalid",
+                        "remote_runtime_client_build_failed",
                         HostDiagnosticSeverity::Error,
-                        error,
+                        "Runtime request executor is unavailable",
                     )],
-                };
+                },
             }
-        };
-        let profile_source = ProfileSourceArchiveSource::WorkspaceConfig {
-            archive: profile_source_archive.reference,
-        };
-        let workspace_api = match required_worker_workspace_api(&request) {
-            Ok(workspace_api) => workspace_api,
-            Err(diagnostic) => {
-                return WorkerSpawnResult {
-                    failure: None,
-                    state: InternalWorkerOperationState::Rejected,
-                    worker: None,
-                    acceptance_evidence: Vec::new(),
-                    diagnostics: vec![diagnostic],
-                };
-            }
-        };
-        let config_bundle = spawn_config_bundle_ref(&request);
-        let create = runtime_create_worker_request(
-            binding,
-            &request,
-            profile_source,
-            workspace_api,
-            config_bundle,
-        );
-        let create = match runtime_contract_convert(create) {
-            Ok(create) => create,
-            Err(diagnostic) => {
-                return WorkerSpawnResult {
-                    failure: None,
-                    state: InternalWorkerOperationState::Rejected,
-                    worker: None,
-                    acceptance_evidence: Vec::new(),
-                    diagnostics: vec![diagnostic],
-                };
-            }
-        };
-        let client = match self.runtime_api_client(
-            REMOTE_WORKER_CREATE_TIMEOUT,
-            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
-        ) {
-            Ok(client) => client,
-            Err(diagnostic) => {
-                return WorkerSpawnResult {
-                    failure: None,
-                    state: InternalWorkerOperationState::Rejected,
-                    worker: None,
-                    acceptance_evidence: Vec::new(),
-                    diagnostics: vec![diagnostic],
-                };
-            }
-        };
-        let received = run_blocking_http(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| {
-                    runtime_api::client_support::ClientError::failure(
-                        runtime_api::client_support::ClientFailure::Transport,
-                    )
-                })?
-                .block_on(client.create_worker(create))
-        });
-        match received {
-            Ok(response) => {
-                match runtime_contract_convert::<_, worker_runtime::catalog::WorkerDetail>(
-                    response.worker,
-                ) {
-                    Ok(worker) => WorkerSpawnResult {
-                        failure: None,
-                        state: InternalWorkerOperationState::Accepted,
-                        worker: Some(self.map_worker_detail(worker)),
-                        acceptance_evidence: vec![WorkerSpawnAcceptanceEvidence {
-                            kind: "remote_runtime_worker_created".into(),
-                            detail: "Runtime create returned a Worker summary".into(),
-                        }],
-                        diagnostics: Vec::new(),
-                    },
-                    Err(diagnostic) => WorkerSpawnResult {
-                        failure: Some(startup_observation_failure(
-                            runtime_api::startup::StartupBoundaryReason::Decode,
-                        )),
-                        state: InternalWorkerOperationState::Unknown,
-                        worker: None,
-                        acceptance_evidence: Vec::new(),
-                        diagnostics: vec![diagnostic],
-                    },
-                }
-            }
-            Err(error) => {
-                let failure = runtime_create_client_failure(&error);
-                let state = startup_failure_operation_state(&failure);
-                let diagnostic = runtime_api_diagnostic(&self.runtime_id, error);
-                WorkerSpawnResult {
-                    failure: Some(failure),
-                    state,
-                    worker: None,
-                    acceptance_evidence: Vec::new(),
-                    diagnostics: vec![diagnostic],
-                }
-            }
-        }
+        })
     }
 
     fn observe_workspace_prompt_projection(

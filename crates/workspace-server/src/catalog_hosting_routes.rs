@@ -128,7 +128,7 @@ impl WorkspaceCatalogRoutes {
         }
     }
 
-    async fn actor(&self, headers: &HeaderMap) -> Result<Option<RequestActor>> {
+    pub(super) async fn actor(&self, headers: &HeaderMap) -> Result<Option<RequestActor>> {
         match self {
             Self::Current(api) => resolve_server_actor(api, headers).await,
             #[cfg(unix)]
@@ -347,7 +347,7 @@ fn contract_error(error: Error) -> server_api::RepositoryApiError {
     ApiError::from(error).into_repository_api_error()
 }
 
-fn catalog_error_response(error: server_api::RepositoryApiError) -> Response {
+pub(super) fn catalog_error_response(error: server_api::RepositoryApiError) -> Response {
     let status = api_macros::HttpError::status_code(&error);
     api_macros::axum::http_error_response(api_macros::axum::status(status), error)
 }

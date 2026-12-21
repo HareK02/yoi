@@ -28,8 +28,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 4;
-const UNKNOWN_CATALOG_VERSION: i32 = 5;
+const CURRENT_CATALOG_VERSION: i32 = 5;
+const UNKNOWN_CATALOG_VERSION: i32 = 6;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 

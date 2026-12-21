@@ -22,7 +22,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -245,7 +245,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
             .await
             .map_err(unavailable)?,
-        2 | 3 => (),
+        2..=4 => (),
         _ => return Err(unsupported_version()),
     }
     if version < 3 {
@@ -253,7 +253,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(WORKER_AUTHORITY_SCHEMA)
+    if version < 4 {
+        tx.batch_execute(WORKER_AUTHORITY_SCHEMA)
+            .await
+            .map_err(unavailable)?;
+    }
+    tx.batch_execute(super::worker_lifecycle::ACCOUNT_WORKER_LAUNCH_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -340,6 +345,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(WORKER_AUTHORITY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(super::worker_lifecycle::ACCOUNT_WORKER_LAUNCH_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
