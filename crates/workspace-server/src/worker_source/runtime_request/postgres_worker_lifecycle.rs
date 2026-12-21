@@ -460,7 +460,7 @@ pub(crate) struct AccountWorkerLaunch {
     pub reservation: WorkerCreateReservation,
     pub grant: CoreWorkerExecutionGrant,
     pub bundle: ConfigBundle,
-    pub binding_id: String,
+    saved_binding_id: Option<String>,
     pub request_fingerprint: String,
     failure_preimage: Option<String>,
     pub completed: Option<CompletedAccountWorkerLaunch>,
@@ -474,14 +474,50 @@ pub(crate) struct CompletedAccountWorkerLaunch {
 
 impl AccountWorkerLaunch {
     pub(crate) fn observed_failure(&self) -> Option<runtime_api::startup::WorkerCreateFailure> {
-        use runtime_api::startup::{
-            DecodeStoredWorkerCreateFailure, decode_stored_worker_create_failure,
-        };
-        match decode_stored_worker_create_failure(self.failure_preimage.as_deref()?) {
-            DecodeStoredWorkerCreateFailure::Known(failure) => Some(failure),
-            _ => None,
-        }
+        decode_account_create_failure(self.failure_preimage.as_deref()?)
     }
+
+    pub(crate) fn can_reconcile(&self, binding_id: &str) -> bool {
+        self.saved_binding_id.as_deref() == Some(binding_id)
+            && self
+                .observed_failure()
+                .as_ref()
+                .is_some_and(observed_reservation_finalize_failure)
+    }
+}
+
+fn decode_account_create_failure(
+    encoded: &str,
+) -> Option<runtime_api::startup::WorkerCreateFailure> {
+    use runtime_api::startup::{
+        DecodeStoredWorkerCreateFailure, decode_stored_worker_create_failure,
+    };
+    match decode_stored_worker_create_failure(encoded) {
+        DecodeStoredWorkerCreateFailure::Known(failure) => Some(failure),
+        _ => None,
+    }
+}
+
+// Only pre-upgrade PG rows can carry a generation. A new failure record
+// is diagnostic evidence and cannot supply one.
+fn observed_reservation_finalize_failure(
+    failure: &runtime_api::startup::WorkerCreateFailure,
+) -> bool {
+    use runtime_api::startup::{CompensationOutcome, CreationAcceptance, FinalizeStage};
+    let facts = failure.operation();
+    facts.acceptance == CreationAcceptance::Accepted
+        && facts.backend_compensation == Some(CompensationOutcome::Unknown)
+        && facts.finalize.as_ref().is_some_and(|f| {
+            matches!(
+                f.stage,
+                FinalizeStage::CreateReservation | FinalizeStage::WorkerRegistry
+            )
+        })
+}
+
+pub(crate) enum AccountWorkerFinalization<'a> {
+    DispatchAccepted(&'a AccountWorkerLaunch),
+    Reconcile(&'a AccountWorkerLaunch),
 }
 
 impl PostgresCatalog {
@@ -613,8 +649,8 @@ impl PostgresCatalog {
                 tx.execute(
                     "INSERT INTO core_worker_launch_bindings
                    (workspace_id,operation_id,caller_account_id,caller_fingerprint,runtime_id,
-                    worker_id,runtime_binding_id,grant_id,config_bundle_json)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                    worker_id,grant_id,config_bundle_json)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
                     &[
                         &workspace,
                         &operation,
@@ -622,7 +658,6 @@ impl PostgresCatalog {
                         &caller_fingerprint,
                         &runtime,
                         &worker.worker_id,
-                        &binding_id,
                         &grant.grant_id,
                         &bundle_json,
                     ],
@@ -640,7 +675,7 @@ impl PostgresCatalog {
                         },
                         grant,
                         bundle: bundle.clone(),
-                        binding_id: binding_id.to_owned(),
+                        saved_binding_id: None,
                         request_fingerprint: request_fingerprint.to_owned(),
                         failure_preimage: None,
                         completed: None,
@@ -657,11 +692,19 @@ impl PostgresCatalog {
     pub(crate) async fn save_account_worker_launch_failure(
         &self,
         launch: &AccountWorkerLaunch,
+        attempt_binding_id: &str,
         encoded: &str,
     ) -> Result<bool> {
         let grant = &launch.grant;
         let previous = launch.failure_preimage.as_deref();
         crate::worker_create_failure_store::validate_create_failure_write(previous, encoded)?;
+        if launch
+            .saved_binding_id
+            .as_deref()
+            .is_some_and(|saved| saved != attempt_binding_id)
+        {
+            return Ok(false);
+        }
         self.pool()
             .transact(async |tx| {
                 lock_worker_authority(tx, &grant.workspace_id, &grant.worker_id).await?;
@@ -674,7 +717,7 @@ impl PostgresCatalog {
                        AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state='reserved'
                        AND b.workspace_id=s.workspace_id AND b.operation_id=s.allocation_key
                        AND b.runtime_id=s.runtime_id AND b.worker_id=s.worker_id
-                       AND b.runtime_binding_id=$7 AND b.grant_id=$9",
+                       AND b.runtime_binding_id IS NOT DISTINCT FROM $7 AND b.grant_id=$9",
                         &[
                             &grant.workspace_id,
                             &grant.creation_operation_id,
@@ -682,7 +725,7 @@ impl PostgresCatalog {
                             &grant.worker_id,
                             &launch.reservation.create_fingerprint,
                             &previous,
-                            &launch.binding_id,
+                            &launch.saved_binding_id,
                             &encoded,
                             &grant.grant_id,
                         ],
@@ -703,10 +746,14 @@ impl PostgresCatalog {
         caller_fingerprint: &str,
         binding_id: &str,
         record: &WorkerRegistryRecord,
-    ) -> Result<Option<String>> {
+        finalization: AccountWorkerFinalization<'_>,
+    ) -> std::result::Result<Option<String>, (Error, runtime_api::startup::FinalizeStage)> {
         let workspace = record.workspace_id.as_str();
-        self.pool()
-            .transact(async move |tx| {
+        use runtime_api::startup::FinalizeStage;
+        let mut stage = FinalizeStage::CreateReservation;
+        let result = self
+            .pool()
+            .transact(async |tx| {
                 require_launch_member(tx, workspace, issuer).await?;
                 let launch = load_account_launch(
                     tx,
@@ -718,7 +765,13 @@ impl PostgresCatalog {
                 )
                 .await?
                 .ok_or_else(launch_denied)?;
-                if launch.binding_id != binding_id
+                let preimage = match finalization {
+                    AccountWorkerFinalization::DispatchAccepted(preimage)
+                    | AccountWorkerFinalization::Reconcile(preimage) => preimage,
+                };
+                if launch.grant.grant_id != preimage.grant.grant_id
+                    || launch.reservation.create_fingerprint
+                        != preimage.reservation.create_fingerprint
                     || launch.grant.runtime_id != record.worker.runtime_id
                     || launch.grant.worker_id != record.worker.worker_id
                 {
@@ -729,12 +782,21 @@ impl PostgresCatalog {
                 if launch.completed.is_some() {
                     return Ok(None);
                 }
+                if matches!(finalization, AccountWorkerFinalization::Reconcile(_))
+                    && (!launch.can_reconcile(binding_id)
+                        || launch.failure_preimage != preimage.failure_preimage)
+                {
+                    return Err(conflict("Worker create recovery evidence changed"));
+                }
+                stage = FinalizeStage::WorkerRegistry;
                 let key = allocate_worker_key(tx, workspace, &record.worker).await?;
                 upsert_registry(tx, record).await?;
+                stage = FinalizeStage::CreateReservation;
                 mark_create_completed(tx, workspace, &record.worker).await?;
                 Ok(Some(key))
             })
-            .await
+            .await;
+        result.map_err(|error| (error, stage))
     }
 
     /// The create-config caller verifies a signed target binding `worker`,
@@ -783,7 +845,10 @@ impl PostgresCatalog {
                 )
                 .await?
                 .ok_or_else(launch_denied)?;
-                if launch.grant.runtime_id != source.runtime_id
+                if (launch.completed.is_none()
+                    && launch.saved_binding_id.as_deref()
+                        != Some(source.authentication_binding_id.as_str()))
+                    || launch.grant.runtime_id != source.runtime_id
                     || launch.grant.worker_id != worker
                     || launch.grant.profile != profile
                     || launch.bundle.metadata.id != expected.id
@@ -835,7 +900,7 @@ async fn load_account_launch(
 ) -> Result<Option<AccountWorkerLaunch>> {
     let Some(address) = tx
         .query_opt(
-            "SELECT caller_account_id,caller_fingerprint,runtime_id,worker_id,runtime_binding_id
+            "SELECT caller_account_id,caller_fingerprint,runtime_id,worker_id
          FROM core_worker_launch_bindings WHERE workspace_id=$1 AND operation_id=$2",
             &[&workspace, &operation],
         )
@@ -848,7 +913,6 @@ async fn load_account_launch(
     let fingerprint: &str = address.try_get(1).map_err(unavailable)?;
     let runtime: &str = address.try_get(2).map_err(unavailable)?;
     let worker_id: &str = address.try_get(3).map_err(unavailable)?;
-    let binding: &str = address.try_get(4).map_err(unavailable)?;
     if owner != issuer {
         return Err(launch_denied());
     }
@@ -862,18 +926,18 @@ async fn load_account_launch(
     let row = tx.query_opt(
         "SELECT b.config_bundle_json,b.grant_id,g.grant_json,
                 s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state,
-                s.startup_failure_json
+                s.startup_failure_json,b.runtime_binding_id
          FROM core_worker_launch_bindings b
          JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id
            AND s.allocation_key=b.operation_id AND s.runtime_id=b.runtime_id AND s.worker_id=b.worker_id
          JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
            AND g.creation_operation_id=b.operation_id AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
          WHERE b.workspace_id=$1 AND b.operation_id=$2 AND b.runtime_id=$3 AND b.worker_id=$4
-           AND b.runtime_binding_id=$5 AND b.caller_account_id=$6 AND b.caller_fingerprint=$7
+           AND b.caller_account_id=$5 AND b.caller_fingerprint=$6
            AND s.state IN ('reserved','created') AND g.revoked=0
            AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
          FOR SHARE OF g",
-        &[&workspace, &operation, &runtime, &worker_id, &binding, &issuer, &fingerprint],
+        &[&workspace, &operation, &runtime, &worker_id, &issuer, &fingerprint],
     ).await.map_err(unavailable)?.ok_or_else(launch_denied)?;
     let bundle: ConfigBundle = decode_launch(row.try_get(0).map_err(unavailable)?)?;
     let grant_id: &str = row.try_get(1).map_err(unavailable)?;
@@ -896,10 +960,17 @@ async fn load_account_launch(
     let create_fingerprint: String = row.try_get(4).map_err(unavailable)?;
     let worker = RuntimeWorkerRef::new(runtime, worker_id);
     require_current_create(tx, workspace, &worker, &create_fingerprint).await?;
-    // Only an unresolved allocation is fenced to the binding that admitted
-    // its dispatch. A completed read is authorized by today's Runtime binding.
+    // Pre-upgrade reservations keep their generation fence. Unbound ones
+    // can expose diagnostics, not reconcile without explicit evidence.
+    let saved_binding_id: Option<String> = row.try_get(9).map_err(unavailable)?;
     let completed = match row.try_get::<_, &str>(7).map_err(unavailable)? {
-        "reserved" if binding == current_binding => None,
+        "reserved"
+            if saved_binding_id
+                .as_deref()
+                .is_none_or(|id| id == current_binding) =>
+        {
+            None
+        }
         "created" => Some(read_completed_worker(tx, workspace, &worker).await?),
         _ => return Err(launch_denied()),
     };
@@ -925,7 +996,7 @@ async fn load_account_launch(
         },
         grant,
         bundle,
-        binding_id: binding.to_owned(),
+        saved_binding_id,
         request_fingerprint,
         failure_preimage: row.try_get(8).map_err(unavailable)?,
         completed,

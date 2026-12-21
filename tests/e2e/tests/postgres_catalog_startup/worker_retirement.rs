@@ -275,7 +275,7 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
              FROM yoi_catalog.workspace_runtime_bindings AS b
              WHERE l.workspace_id=$1 AND l.runtime_id=$2 AND l.worker_id=$3
                AND b.workspace_id=l.workspace_id AND b.runtime_id=l.runtime_id
-               AND b.revoked_at IS NULL AND b.binding_id<>$4 AND l.runtime_binding_id<>$4",
+               AND b.revoked_at IS NULL AND b.binding_id<>$4 AND l.runtime_binding_id IS NULL",
             &[&f.workspace, &RUNTIME_ID, &old_id, &historical_binding],
         )
         .await

@@ -706,7 +706,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
         let row = db.query_one(
             "SELECT jsonb_build_object('worker_id',l.worker_id,'state',s.state,
                  'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
-                 'receipt',l.completion_json::jsonb)::text
+                 'receipt',l.completion_json::jsonb,'binding',l.runtime_binding_id)::text
              FROM yoi_catalog.core_worker_launch_bindings l
              JOIN yoi_catalog.worker_create_reservations s
                ON s.workspace_id=l.workspace_id AND s.allocation_key=l.operation_id
@@ -764,7 +764,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         observe("signed-create").await,
         json!({
-            "worker_id":worker,"state":"created","registered":true,"revoked":0,"receipt":null,
+            "worker_id":worker,"state":"created","registered":true,"revoked":0,"receipt":null,"binding":null,
         })
     );
     let workers = runtime.list_workers().unwrap();
@@ -831,7 +831,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         pending,
         json!({
-            "worker_id":retained,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+            "worker_id":retained,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
         })
     );
     let encoded = saved_failure("finalize-fault").await.unwrap();
@@ -886,7 +886,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         sink_pending,
         json!({
-            "worker_id":sink_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+            "worker_id":sink_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
         })
     );
     assert!(saved_failure("diagnostic-fault").await.is_none());
@@ -926,13 +926,31 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(observe("diagnostic-fault").await, sink_pending);
     assert!(saved_failure("diagnostic-fault").await.is_none());
 
-    // Reconcile only the known rollback contrast with the exact reservation.
+    // The new row retained acceptance, not permission to finish later.
+    let retained_failure = workspace_json(create(&second), StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(&retained_failure["yoi_startup"]["operation"], facts);
+    assert_eq!(observe("finalize-fault").await, pending);
+    assert_eq!(runtime.list_workers().unwrap().len(), 3);
+    assert_eq!(worker_keys().await, 1);
+    assert_eq!(
+        saved_failure("finalize-fault").await.as_deref(),
+        Some(encoded.as_str())
+    );
+
+    // Model the pre-upgrade case using a synthetic row with a saved generation.
+    // Neither the new reservation path nor the diagnostic sink writes it.
+    let saved = db.execute(
+        "UPDATE yoi_catalog.core_worker_launch_bindings SET runtime_binding_id='create-generation-1'
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND runtime_binding_id IS NULL",
+        &[&workspace, &runtime_id, &retained],
+    ).await.unwrap();
+    assert_eq!(saved, 1);
     let recovered = workspace_json(create(&second), StatusCode::OK).await;
     assert_eq!(recovered["worker_id"], retained);
     assert_eq!(
         observe("finalize-fault").await,
         json!({
-            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":null,
+            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":null,"binding":"create-generation-1",
         })
     );
     assert_eq!(runtime.list_workers().unwrap().len(), 3);
@@ -941,6 +959,56 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
         saved_failure("finalize-fault").await.as_deref(),
         Some(encoded.as_str())
     );
+
+    // Registry failure is not a reservation-write failure. The Runtime is
+    // still accepted, but neither the registry nor the key may commit alone.
+    db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_fail_worker_registry() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'registry fixture'; END; $$;
+         CREATE TRIGGER fixture_fail_worker_registry BEFORE INSERT ON yoi_catalog.worker_registry
+         FOR EACH ROW EXECUTE FUNCTION yoi_catalog.fixture_fail_worker_registry();",
+    )
+    .await
+    .unwrap();
+    let registry_request = payload("registry-fault");
+    let registry_failure =
+        workspace_json(create(&registry_request), StatusCode::INTERNAL_SERVER_ERROR).await;
+    let registry_pending = observe("registry-fault").await;
+    let registry_worker = registry_pending["worker_id"].as_str().unwrap();
+    assert_eq!(
+        registry_failure["yoi_startup"]["operation"]["acceptance"],
+        "accepted"
+    );
+    assert_eq!(
+        registry_failure["yoi_startup"]["operation"]["finalize"]["stage"],
+        "worker_registry"
+    );
+    assert_eq!(
+        registry_pending,
+        json!({
+            "worker_id":registry_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
+        })
+    );
+    verify_failure(
+        &saved_failure("registry-fault").await.unwrap(),
+        &registry_failure,
+        registry_worker,
+    );
+    assert_eq!(worker_keys().await, 2);
+    assert_eq!(runtime.list_workers().unwrap().len(), 4);
+    db.batch_execute(
+        "DROP TRIGGER fixture_fail_worker_registry ON yoi_catalog.worker_registry;
+         DROP FUNCTION yoi_catalog.fixture_fail_worker_registry();",
+    )
+    .await
+    .unwrap();
+    let replay_registry =
+        workspace_json(create(&registry_request), StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(
+        replay_registry["yoi_startup"]["operation"],
+        registry_failure["yoi_startup"]["operation"]
+    );
+    assert_eq!(observe("registry-fault").await, registry_pending);
 
     // Lose the private Runtime listener after product startup; there is no
     // acknowledgement. Keep the reservation, never manufacture rejection.
@@ -967,11 +1035,11 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         unknown_pending,
         json!({
-            "worker_id":unknown_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+            "worker_id":unknown_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
         })
     );
     assert_eq!(worker_keys().await, 2);
-    assert_eq!(runtime.list_workers().unwrap().len(), 3);
+    assert_eq!(runtime.list_workers().unwrap().len(), 4);
     // No replay of this unknown operation or of the observation-sink failure.
     server.shutdown().unwrap();
     tokio::task::spawn_blocking(move || runtime.stop_runtime())

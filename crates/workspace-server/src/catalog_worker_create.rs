@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     hosts::{WorkerLookupOutcome, WorkspaceWorkerRuntime},
     retention::WorkerRemovalPlanRequest,
-    worker_source::PostgresCatalog,
+    worker_source::{AccountWorkerFinalization, PostgresCatalog},
 };
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
 use server_api::authorization::{
@@ -195,7 +195,7 @@ impl PostgresWorkerCreate {
         });
         let save_failure = async |encoded: &str| {
             self.store
-                .save_account_worker_launch_failure(&launch, encoded)
+                .save_account_worker_launch_failure(&launch, &self.binding.binding_id, encoded)
                 .await
         };
         let matches_launch = |worker: &InternalWorkerSummary| {
@@ -244,10 +244,7 @@ impl PostgresWorkerCreate {
             };
             // A saved Backend finalization failure establishes prior acceptance.
             // The lookup response alone lacks create identity and cannot establish it.
-            if !failure
-                .as_ref()
-                .is_some_and(observed_reservation_finalize_failure)
-            {
+            if !launch.can_reconcile(&self.binding.binding_id) {
                 return Err(pending_error());
             }
             let runtime = self.runtime.clone();
@@ -289,6 +286,11 @@ impl PostgresWorkerCreate {
                 fingerprint,
                 &self.binding.binding_id,
                 &record,
+                if dispatch {
+                    AccountWorkerFinalization::DispatchAccepted(&launch)
+                } else {
+                    AccountWorkerFinalization::Reconcile(&launch)
+                },
             )
             .await
         {
@@ -302,12 +304,19 @@ impl PostgresWorkerCreate {
                 self.replay_completed(&workspace, &account, &operation, &expected)
                     .await
             }
-            Err(error) => {
-                // Neither a database failure nor an ambiguous acknowledgement
-                // undoes Runtime acceptance. Save observations, not compensation.
+            Err((error, stage)) => {
+                // A lost COMMIT acknowledgement is not a rollback. The separate
+                // observation transaction guards on the reservation still being
+                // reserved, after this attempt's Worker lock has been released.
+                let stage = match stage {
+                    runtime_api::startup::FinalizeStage::WorkerRegistry => {
+                        WorkerSpawnFinalizeStage::WorkerRegistry
+                    }
+                    _ => WorkerSpawnFinalizeStage::CreateReservation,
+                };
                 let mut error = worker_startup::finalize_error(
                     error.into(),
-                    WorkerSpawnFinalizeStage::CreateReservation,
+                    stage,
                     runtime_api::startup::CompensationOutcome::Unknown,
                 );
                 if let Error::WorkerCreateFailed { failure, source } = error.error {
@@ -379,19 +388,6 @@ impl PostgresWorkerCreate {
             Vec::new(),
         ))
     }
-}
-
-fn observed_reservation_finalize_failure(
-    failure: &runtime_api::startup::WorkerCreateFailure,
-) -> bool {
-    use runtime_api::startup::{CompensationOutcome, CreationAcceptance, FinalizeStage};
-    let facts = failure.operation();
-    facts.acceptance == CreationAcceptance::Accepted
-        && facts.backend_compensation == Some(CompensationOutcome::Unknown)
-        && facts
-            .finalize
-            .as_ref()
-            .is_some_and(|f| f.stage == FinalizeStage::CreateReservation)
 }
 
 // This catalog exposes the existing account cleanup routes only for completed
