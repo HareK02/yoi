@@ -129,7 +129,7 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
         }
         // Only the completed launch needs readable initialization. Keep the
         // unresolved launch's missing evidence as-is (never reconstruct it).
-        db.execute_batch("UPDATE worker_create_reservations SET request_fingerprint='request' WHERE allocation_key='done';").unwrap();
+        db.execute_batch("UPDATE worker_create_reservations SET request_fingerprint='caller' WHERE allocation_key='done';").unwrap();
         crate::store::refresh_worker_create_evidence(
             db,
             "workspace",
@@ -222,8 +222,15 @@ fn legacy_worker_snapshot_rejects_inconsistent_history_before_admission() {
             "completed Worker has missing or invalid Feature initialization evidence",
         ),
         (
-            "UPDATE worker_create_reservations SET request_fingerprint='different request' WHERE allocation_key='done'",
+            // Keep the two fingerprints equal but invalidate the saved initialization binding.
+            "UPDATE worker_create_reservations SET request_fingerprint='different request' WHERE allocation_key='done';
+             UPDATE core_worker_launch_bindings SET caller_fingerprint='different request' WHERE operation_id='done'",
             "completed Worker has missing or invalid Feature initialization evidence",
+        ),
+        (
+            // Leave the reservation and its initialization binding intact.
+            "UPDATE core_worker_launch_bindings SET caller_fingerprint='different caller' WHERE operation_id='done'",
+            "completed Worker caller fingerprint differs from its reservation",
         ),
     ] {
         let (_dir, path) = worker_archive(sql);
@@ -237,7 +244,13 @@ fn legacy_worker_snapshot_rejects_inconsistent_history_before_admission() {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_launch() {
-    let (_dir, path) = worker_archive("");
+    // Make the completed operation readable and give it a valid singleton owner.
+    let (_dir, path) = worker_archive(
+        "UPDATE core_worker_grant_revocations SET grant_id='failed' WHERE grant_id='done';
+         UPDATE core_worker_execution_grants SET revoked=0 WHERE grant_id='done';
+         UPDATE worker_create_reservations SET singleton_key='created-only',singleton_generation=1 WHERE allocation_key='done';
+         INSERT INTO worker_singleton_owners VALUES ('workspace','created-only','external','created',1,'t0','t4');",
+    );
     let before = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid legacy Worker archive");
     let mut fixture = pg_fixture::PgFixture::start().await;
@@ -314,9 +327,48 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
         .await
         .unwrap()
         .get(0);
-    // A read through the store, not a resend of the unfinished create through HTTP.
+    // Read only; do not dispatch or resend a create, even for the reserved row.
+    let (worker, key, singleton) = catalog
+        .read_legacy_worker_creation(
+            "workspace",
+            &issuer,
+            "done",
+            "caller",
+            "external",
+            Some("created-only"),
+        )
+        .await
+        .unwrap()
+        .expect("matching singleton can read the completed legacy operation");
+    assert_eq!(worker.worker, RuntimeWorkerRef::new("external", "created"));
+    assert_eq!(key, "W-1");
+    assert_eq!(singleton.as_deref(), Some("created-only"));
+    for requested_singleton in [None, Some("different")] {
+        let error = catalog
+            .read_legacy_worker_creation(
+                "workspace",
+                &issuer,
+                "done",
+                "caller",
+                "external",
+                requested_singleton,
+            )
+            .await
+            .expect_err("a singleton mismatch must be an error, not a replay or a new dispatch");
+        assert!(
+            matches!(error, Error::RepositoryConflict(ref reason) if reason.contains("already bound to different input")),
+            "{requested_singleton:?}: {error}"
+        );
+    }
     let error = catalog
-        .read_legacy_worker_creation("workspace", &issuer, "lost", "caller", "external")
+        .read_legacy_worker_creation(
+            "workspace",
+            &issuer,
+            "lost",
+            "caller",
+            "external",
+            Some("only"),
+        )
         .await
         .unwrap_err();
     assert!(

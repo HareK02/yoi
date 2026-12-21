@@ -405,7 +405,7 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
 
     let mut launches = conn.prepare(
         "SELECT g.workspace_id,g.grant_id,g.creation_operation_id,g.runtime_id,g.worker_id,
-                g.grant_json,l.config_bundle_json,r.state
+                g.grant_json,l.config_bundle_json,r.state,l.caller_fingerprint,r.request_fingerprint
            FROM main.core_worker_execution_grants g JOIN main.core_worker_launch_bindings l
              ON (l.workspace_id,l.operation_id) = (g.workspace_id,g.creation_operation_id)
            JOIN main.worker_create_reservations r
@@ -474,6 +474,15 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             }
             validate_imported_worker_initialization(conn, &grant.workspace_id, &grant.creation_operation_id)
                 .map_err(|_| reject("SQLite completed Worker has missing or invalid Feature initialization evidence"))?;
+            // Ordinary account creation supplied the same input fingerprint to
+            // both owners; either row alone is insufficient replay evidence.
+            if row.get::<_, Option<String>>(9)?.as_deref()
+                != Some(row.get::<_, String>(8)?.as_str())
+            {
+                return Err(reject(
+                    "SQLite completed Worker caller fingerprint differs from its reservation",
+                ));
+            }
         }
     }
 

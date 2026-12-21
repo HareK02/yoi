@@ -60,6 +60,7 @@ impl PostgresCatalog {
         operation: &str,
         fingerprint: &str,
         runtime: &str,
+        requested_singleton: Option<&str>,
     ) -> Result<Option<(WorkerRegistryRecord, String, Option<String>)>> {
         self.pool().transact(async |tx| {
             let row = tx.query_opt(
@@ -76,7 +77,8 @@ impl PostgresCatalog {
             let evidence = tx.query_opt(
                 "SELECT g.grant_id,g.grant_json,g.revoked,s.state,s.singleton_key,
                         r.display_name,r.profile,r.retention_state,r.transcript_ref,r.session_ref,
-                        r.summary_ref,r.diagnostics_ref,r.created_at,r.updated_at,k.resource_key
+                        r.summary_ref,r.diagnostics_ref,r.created_at,r.updated_at,k.resource_key,
+                        s.request_fingerprint
                    FROM worker_create_reservations s
                    JOIN core_worker_execution_grants g ON g.workspace_id=s.workspace_id
                         AND g.creation_operation_id=s.allocation_key
@@ -114,6 +116,12 @@ impl PostgresCatalog {
             if evidence.try_get::<_, &str>(3).map_err(unavailable)? != "created" {
                 return Err(conflict("Legacy Worker operation is not confirmed created; history cannot be resumed"));
             }
+            let singleton: Option<String> = evidence.try_get(4).map_err(unavailable)?;
+            if evidence.try_get::<_, Option<&str>>(15).map_err(unavailable)? != Some(fingerprint)
+                || singleton.as_deref() != requested_singleton
+            {
+                return Err(conflict("Worker creation operation already bound to different input"));
+            }
             let key: String = evidence.try_get::<_, Option<String>>(14).map_err(unavailable)?
                 .ok_or_else(|| conflict("Legacy Worker operation has no retained resource key"))?;
             let record = WorkerRegistryRecord {
@@ -130,7 +138,7 @@ impl PostgresCatalog {
                 created_at: evidence.try_get(12).map_err(unavailable)?,
                 updated_at: evidence.try_get(13).map_err(unavailable)?,
             };
-            Ok(Some((record, key, evidence.try_get(4).map_err(unavailable)?)))
+            Ok(Some((record, key, singleton)))
         }).await
     }
 }

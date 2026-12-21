@@ -67,9 +67,19 @@ impl PostgresWorkerCreate {
                 &operation.operation_id,
                 fingerprint,
                 &request.runtime_id,
+                request.singleton_key.as_deref(),
             )
             .await?
         {
+            // Only ordinary account launches are imported. Feature-owned requests
+            // may resolve their own singleton and are not ordinary create evidence.
+            if !request.feature_connections.is_empty() {
+                return Err(Error::InvalidInput(
+                    "Feature-backed Worker creation is not connected to this catalog".into(),
+                )
+                .into());
+            }
+            validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
             // This compatibility read proves saved registration, not a Runtime lookup.
             let mut worker = worker_summary_from_registry(&record);
             worker.singleton_key = singleton_key;
