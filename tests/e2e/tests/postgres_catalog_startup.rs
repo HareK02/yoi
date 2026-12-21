@@ -10,13 +10,17 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/drive_audit.rs"]
 mod drive_audit;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/subject_body_start.rs"]
 mod subject_body_start;
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/subject_policy_view.rs"]
 mod subject_policy_view;
 
