@@ -84,7 +84,9 @@ async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recove
     let start = Instant::now();
     let owner = bootstrap_owner(&historical, &legacy, &home);
     let bearer = owner["access_token"].as_str().unwrap();
-    let old = legacy.serve(&historical, &home, &http).await;
+    let old = legacy
+        .serve_with_marker(&historical, &home, &http, "on http://")
+        .await;
     let workspace = workspace_json(
         http.post(format!("{}{WORKSPACES}", old.url))
             .bearer_auth(bearer)
