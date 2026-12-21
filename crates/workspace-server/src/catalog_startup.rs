@@ -170,6 +170,7 @@ impl CatalogLaunch {
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
+                        .merge(workspace_routes.postgres_runtime_trust_routes())
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(
                             super::catalog_hosting_routes::postgres_worker_ticket_router(

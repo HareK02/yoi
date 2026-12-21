@@ -7,6 +7,9 @@ use server_api::server_api_operations::{Health, HostingAccess};
 #[cfg(unix)]
 #[path = "catalog_membership_routes.rs"]
 mod membership;
+#[cfg(unix)]
+#[path = "catalog_runtime_trust_route.rs"]
+mod runtime_trust;
 
 #[cfg(unix)]
 #[path = "catalog_runtime_config_route.rs"]

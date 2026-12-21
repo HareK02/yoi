@@ -282,6 +282,74 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
     )
     .await;
 
+    // Restore the test-only grant fixture so the following denial depends
+    // solely on the existing product trust-revocation operation.
+    db.execute(
+        "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=0 WHERE workspace_id=$1 AND grant_id=$2",
+        &[&workspace_id, &grant.grant_id],
+    ).await.unwrap();
+    let other = product.hosting_admin(&config, "worker-proof-member");
+    let other_token = other["access_token"].as_str().unwrap();
+    workspace_json(http.post(format!("{audience}/api/w/{workspace_id}/members"))
+        .bearer_auth(token).json(&json!({"operation_key":"add-worker-proof-member", "expected_membership_change_key": null,"account_handle":"worker-proof-member"})), StatusCode::OK).await;
+    let trust = format!(
+        "{audience}/api/w/{workspace_id}/runtimes/{}/trust-key",
+        runtime.identity_id
+    );
+    let revoke = |token: &str, binding: &str| {
+        http.delete(&trust)
+            .bearer_auth(token)
+            .json(&json!({"expected_binding_id": binding}))
+    };
+    assert_status(
+        revoke(other_token, "generation-1"),
+        StatusCode::FORBIDDEN,
+        "Workspace member cannot revoke trust",
+    )
+    .await;
+    assert_status(
+        revoke(token, "generation-1").header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, worker_proof()),
+        StatusCode::FORBIDDEN,
+        "proof must not select the owner credential path",
+    )
+    .await;
+    let conflict = workspace_json(revoke(token, "stale"), StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"], "stale_binding");
+    assert_eq!(conflict["current_binding_id"], "generation-1");
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::OK,
+        "refused trust changes do not revoke the current binding",
+    )
+    .await;
+    let jtis = async || {
+        db.query_one("SELECT count(*) FROM yoi_catalog.worker_mutation_source_proof_jtis WHERE workspace_id=$1 AND runtime_id=$2", &[&workspace_id, &runtime.identity_id]).await.unwrap().get::<_, i64>(0)
+    };
+    let before = jtis().await;
+    let revoked = workspace_json(revoke(token, "generation-1"), StatusCode::OK).await;
+    let new_binding = revoked["trust_key"]["binding_id"].as_str().unwrap();
+    assert_ne!(new_binding, "generation-1");
+    assert_eq!(revoked["trust_key"]["status"], "revoked");
+    assert_eq!(revoked["recent_audit"][0]["binding_id"], new_binding);
+    assert_eq!(revoked["recent_audit"][0]["action"], "revoked");
+    assert_eq!(revoked["recent_audit"][0]["actor_account_id"], account_id);
+    assert_eq!(revoked["runtime"]["worker_creation_available"], false);
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::UNAUTHORIZED,
+        "fresh Worker proof after owner revocation",
+    )
+    .await;
+    assert_eq!(
+        jtis().await,
+        before,
+        "revocation cannot consume or erase replay keys"
+    );
+    assert_eq!(
+        workspace_json(revoke(token, new_binding), StatusCode::OK).await["recent_audit"],
+        revoked["recent_audit"]
+    );
+
     server.shutdown().unwrap();
     drop(db);
     driver.abort();

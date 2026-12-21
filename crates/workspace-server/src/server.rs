@@ -12950,19 +12950,7 @@ impl server_api::ServerApi for ServerApiContractService {
         require_workspace_owner(&api, &workspace_id, &actor, "Runtime trust changes")
             .await
             .map_err(map_error)?;
-        if runtime_id == EMBEDDED_WORKER_RUNTIME_ID {
-            return Err(map_error(settings_bad_request(
-                "embedded_runtime_trust_managed_internally",
-                "the embedded Runtime trust key is managed by the embedded Runtime authority",
-            )));
-        }
-        if request.expected_binding_id.trim().is_empty() || request.expected_binding_id.len() > 256
-        {
-            return Err(map_error(settings_bad_request(
-                "invalid_runtime_binding_id",
-                "expected_binding_id must contain between 1 and 256 bytes",
-            )));
-        }
+        validate_runtime_trust_revocation(&runtime_id, &request).map_err(map_error)?;
         // Own the whole revoke outcome through local publication and response.
         // The accepted DB mutation outlives a cancelled HTTP waiter; its Host
         // parent must also remove expectations and terminate subscriptions.
@@ -36925,6 +36913,41 @@ fn runtime_binding_summary(binding: &WorkspaceRuntimeBinding) -> WorkspaceRuntim
     }
 }
 
+fn unconnected_runtime_binding_resource(
+    binding: &WorkspaceRuntimeBinding,
+) -> WorkspaceRuntimeResource {
+    WorkspaceRuntimeResource {
+        runtime: server_api::RuntimeSummary {
+            runtime_id: binding.runtime_id.clone(),
+            label: binding.display_name.clone(),
+            kind: "remote_http".to_string(),
+            status: "unavailable".to_string(),
+            source: server_api::RuntimeSourceSummary {
+                kind: server_api::RuntimeSourceKind::RemoteHttp,
+                status: server_api::RuntimeSourceStatus::Reserved,
+                identity_authority:
+                    server_api::RuntimeIdentityAuthority::ServerRuntimeConfiguration,
+                note: "The Runtime trust binding is not active in the Runtime registry."
+                    .to_string(),
+            },
+            host_ids: Vec::new(),
+            worker_creation_available: false,
+            os: String::new(),
+            arch: String::new(),
+            diagnostics: Vec::new(),
+        },
+        management: RuntimeManagementSummary {
+            built_in: false,
+            config_managed: true,
+            removable: false,
+            endpoint_configured: !binding.base_url.trim().is_empty(),
+            token_ref_configured: false,
+            binding: Some(runtime_binding_summary(binding)),
+        },
+        http_status: StatusCode::OK.as_u16(),
+    }
+}
+
 async fn workspace_runtime_detail(
     api: &WorkspaceApi,
     workspace_id: &str,
@@ -36954,36 +36977,7 @@ async fn workspace_runtime_detail_on_host(
         .into_iter()
         .find(|resource| resource.runtime.runtime_id == runtime_id);
     if resource.is_none() {
-        resource = binding.as_ref().map(|binding| WorkspaceRuntimeResource {
-            runtime: server_api::RuntimeSummary {
-                runtime_id: binding.runtime_id.clone(),
-                label: binding.display_name.clone(),
-                kind: "remote_http".to_string(),
-                status: "unavailable".to_string(),
-                source: server_api::RuntimeSourceSummary {
-                    kind: server_api::RuntimeSourceKind::RemoteHttp,
-                    status: server_api::RuntimeSourceStatus::Reserved,
-                    identity_authority:
-                        server_api::RuntimeIdentityAuthority::ServerRuntimeConfiguration,
-                    note: "The Runtime trust binding is not active in the Runtime registry."
-                        .to_string(),
-                },
-                host_ids: Vec::new(),
-                worker_creation_available: false,
-                os: String::new(),
-                arch: String::new(),
-                diagnostics: Vec::new(),
-            },
-            management: RuntimeManagementSummary {
-                built_in: false,
-                config_managed: true,
-                removable: false,
-                endpoint_configured: !binding.base_url.trim().is_empty(),
-                token_ref_configured: false,
-                binding: Some(runtime_binding_summary(binding)),
-            },
-            http_status: StatusCode::OK.as_u16(),
-        });
+        resource = binding.as_ref().map(unconnected_runtime_binding_resource);
     }
     let mut resource = resource.ok_or_else(|| Error::UnknownRuntime(runtime_id.to_string()))?;
     if let Some(binding) = &binding {
@@ -37012,18 +37006,7 @@ async fn workspace_runtime_detail_on_host(
             updated_at: None,
             revoked_at: None,
         },
-        |binding| RuntimeTrustKeyState {
-            status: if binding.revoked_at.is_some() {
-                RuntimeTrustKeyStatus::Revoked
-            } else {
-                RuntimeTrustKeyStatus::Active
-            },
-            fingerprint: Some(binding.public_key_fingerprint.clone()),
-            binding_id: Some(binding.binding_id.clone()),
-            created_at: Some(binding.created_at.clone()),
-            updated_at: Some(binding.updated_at.clone()),
-            revoked_at: binding.revoked_at.clone(),
-        },
+        project_runtime_trust_key,
     );
     let recent_audit = api
         .store
@@ -37041,7 +37024,44 @@ async fn workspace_runtime_detail_on_host(
     })
 }
 
-fn project_runtime_trust_audit(
+fn validate_runtime_trust_revocation(
+    runtime_id: &str,
+    request: &server_api::RevokeRuntimeTrustKeyRequest,
+) -> ApiResult<()> {
+    if runtime_id == EMBEDDED_WORKER_RUNTIME_ID {
+        return Err(settings_bad_request(
+            "embedded_runtime_trust_managed_internally",
+            "the embedded Runtime trust key is managed by the embedded Runtime authority",
+        ));
+    }
+    if request.expected_binding_id.trim().is_empty()
+        || request.expected_binding_id.len() > 256
+        || request.expected_binding_id.contains('\0')
+    {
+        return Err(settings_bad_request(
+            "invalid_runtime_binding_id",
+            "expected_binding_id must contain between 1 and 256 bytes and no NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn project_runtime_trust_key(binding: &WorkspaceRuntimeBinding) -> RuntimeTrustKeyState {
+    RuntimeTrustKeyState {
+        status: if binding.revoked_at.is_some() {
+            RuntimeTrustKeyStatus::Revoked
+        } else {
+            RuntimeTrustKeyStatus::Active
+        },
+        fingerprint: Some(binding.public_key_fingerprint.clone()),
+        binding_id: Some(binding.binding_id.clone()),
+        created_at: Some(binding.created_at.clone()),
+        updated_at: Some(binding.updated_at.clone()),
+        revoked_at: binding.revoked_at.clone(),
+    }
+}
+
+pub(crate) fn project_runtime_trust_audit(
     record: WorkspaceRuntimeBindingAuditRecord,
 ) -> Result<RuntimeTrustAuditEntry> {
     let action = match record.action.as_str() {
