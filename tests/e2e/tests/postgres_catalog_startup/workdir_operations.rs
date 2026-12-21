@@ -1,6 +1,8 @@
 //! Opt-in via the `postgres_catalog_startup` target's `e2e` and
 //! `postgres-catalog-validation` features. Requires the existing validation
-//! binary, the private PostgreSQL fixture, and Git on PATH.
+//! binary, the private PostgreSQL fixture, and Git on PATH. When selecting
+//! the startup-occupancy case, run the test process with a private
+//! `YOI_RUNTIME_DIR` for the local Worker allocation table.
 
 use super::*;
 use server_api::{
@@ -382,4 +384,151 @@ async fn product_postgres_workdir_materializes_and_rechecks_authority_across_res
 
     restarted.shutdown().unwrap();
     fixture.finish().await; // Verifies the shared SQLite barrier and absence of server.db.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_postgres_workdir_has_one_startup_occupant() {
+    let mut fixture = WorkerProduct::start(false).await;
+    let root = fixture.product.fixture.root().to_owned();
+    seed_repository(&fixture, &root.join("private-repository")).await;
+    configure_git_runtime(&mut fixture, &root.join("workdir-runtime")).await;
+    let owner = fixture.owner["access_token"].as_str().unwrap();
+    let server = fixture.serve();
+    let http = &fixture.http;
+    assert_eq!(ready(&server, http).await, fixture.backend);
+    let base = format!("{}/api/w/{}", fixture.backend, fixture.workspace);
+    let list = format!("{base}/working-directories");
+    let created: WorkingDirectoryCreateResponse = serde_json::from_value(
+        response_json(
+            http.post(&list)
+                .bearer_auth(owner)
+                .json(&WorkingDirectoryCreateRequest {
+                    runtime_id: Some(RUNTIME_ID.into()),
+                    display_name: Some(LABEL.into()),
+                    repository_key: REPOSITORY.into(),
+                    selector: Some(SELECTOR.into()),
+                    operation_id: Some(CREATE_OP.into()),
+                }),
+            StatusCode::CREATED,
+            "create checkout for competing Workers",
+        )
+        .await,
+    )
+    .unwrap();
+    let id = &created.item.working_directory_id;
+    let claim = |op| {
+        let mut payload = account_create_payload(op);
+        payload["workdir_attachments"] = json!([{"alias":"main", "working_directory_id":id}]);
+        payload["authorization"]["assignment"]["grants"] = json!([{"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}}]);
+        http.post(format!("{base}/workers"))
+            .bearer_auth(owner)
+            .json(&payload)
+    };
+    // Two distinct allocations race; neither operation is resubmitted.
+    let (first, second) = tokio::join!(
+        claim("workdir-claim-first").send(),
+        claim("workdir-claim-second").send()
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let statuses = [first.status(), second.status()];
+    let bodies = [first.text().await.unwrap(), second.text().await.unwrap()];
+    let winner = statuses
+        .iter()
+        .position(|status| *status == StatusCode::OK)
+        .unwrap_or_else(|| panic!("no Worker launched: {statuses:?} {bodies:?}"));
+    assert_eq!(statuses[1 - winner], StatusCode::CONFLICT, "{bodies:?}");
+    let created: Value = serde_json::from_str(&bodies[winner]).unwrap();
+    let worker = created["worker_id"].as_str().unwrap();
+    let observed = fixture.runtime.list_workers().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].worker_id.to_string(), worker);
+    assert_eq!(observed[0].workdir_attachments.len(), 1);
+    let inventory: WorkingDirectoryListResponse = serde_json::from_value(
+        response_json(
+            http.get(&list).bearer_auth(owner),
+            StatusCode::OK,
+            "list occupied Workdir",
+        )
+        .await,
+    )
+    .unwrap();
+    let [item] = inventory.items.as_slice() else {
+        panic!("expected one Workdir");
+    };
+    assert_eq!(item.occupied_by.as_ref().unwrap().worker_id, worker);
+    server.shutdown().unwrap();
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, http).await, fixture.backend);
+    use server_api::authorization::{OperationAuthorizationRequest, PermissionResource};
+    let path = format!("/api/w/{}/authorization/check", fixture.workspace);
+    let resource = PermissionResource::Workdir {
+        working_directory_id: id.clone(),
+        path: MARKER.into(),
+        recursive: false,
+    };
+    let signed_check = |operation: &str| {
+        let request = OperationAuthorizationRequest {
+            operation: operation.into(),
+            resource: resource.clone(),
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let proof = RuntimeRequestSourceSigner::from_identity(&fixture.runtime_key)
+            .issue(
+                &fixture.backend,
+                &fixture.workspace,
+                Some(worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                "POST",
+                &path,
+                &body,
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap();
+        http.post(format!("{}{path}", fixture.backend))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+            .header("content-type", "application/json")
+            .body(body)
+    };
+    let allowed = response_json(
+        signed_check("filesystem.read"),
+        StatusCode::OK,
+        "attached Worker read scope after restart",
+    )
+    .await;
+    assert_eq!(allowed["scope"], serde_json::to_value(&resource).unwrap());
+    assert_status(
+        signed_check("filesystem.write"),
+        StatusCode::FORBIDDEN,
+        "attachment does not grant Worker write access",
+    )
+    .await;
+
+    let detail = format!("{list}/{id}");
+    let blocked: WorkingDirectoryRemovalResponse = serde_json::from_value(
+        response_json(
+            http.delete(&detail)
+                .bearer_auth(owner)
+                .json(&WorkingDirectoryRemovalRequest {
+                    operation_id: "remove-occupied-workdir".into(),
+                    reason: "Verify that a live attachment protects this test checkout".into(),
+                }),
+            StatusCode::OK,
+            "do not delete occupied Workdir",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        blocked.disposition,
+        WorkingDirectoryRemovalDisposition::Retained
+    );
+    assert_eq!(
+        blocked.failure_category.as_deref(),
+        Some("blocked_by_live_authority")
+    );
+
+    restarted.shutdown().unwrap();
+    fixture.finish().await;
 }
