@@ -1539,6 +1539,10 @@ mod recovery;
 #[path = "postgres_catalog_startup/workspace_import.rs"]
 mod workspace_import;
 
+#[cfg(feature = "fixture-support")]
+#[path = "postgres_catalog_startup/database_recovery.rs"]
+mod database_recovery;
+
 // The same public routes used by the scoped clients, on fresh product processes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite() {

@@ -91,22 +91,31 @@ impl PgFixture {
     }
 
     pub(crate) fn stop(&mut self) {
-        if let Err(err) = self.shutdown() {
+        if let Err(err) = self.shutdown("fast") {
             self.fail(&format!("graceful shutdown failed: {err}"));
         }
     }
 
-    fn shutdown(&mut self) -> Result<(), String> {
+    // Used only by the opt-in PG recovery E2E. Immediate shutdown aborts
+    // sessions without a clean shutdown checkpoint, but reaps PG's children.
+    #[allow(dead_code)]
+    pub(crate) fn stop_immediately(&mut self) {
+        assert!(self.server.is_some(), "no owned postmaster to stop");
+        if let Err(err) = self.shutdown("immediate") {
+            self.fail(&format!("immediate shutdown failed: {err}"));
+        }
+    }
+
+    fn shutdown(&mut self, mode: &str) -> Result<(), String> {
         let Some(mut server) = self.server.take() else {
             return Ok(());
         };
-        if server
-            .0
-            .try_wait()
-            .map_err(|err| err.to_string())?
-            .is_some()
-        {
-            return Ok(());
+        if let Some(status) = server.0.try_wait().map_err(|err| err.to_string())? {
+            return if mode == "immediate" {
+                Err(format!("postgres exited before fault injection: {status}"))
+            } else {
+                Ok(())
+            };
         }
         let dir = self.dir.path();
         let data = dir.join("data");
@@ -121,9 +130,8 @@ impl PgFixture {
             return Err("postmaster.pid does not name the owned child".into());
         }
         let mut ctl = command(&self.pg_ctl, dir);
-        // Fast shutdown disconnects clients and rolls back transactions cleanly.
         // Wait on our own Child, not on pg_ctl's view of the pidfile.
-        ctl.arg("-D").arg(data).args(["-m", "fast", "-W", "stop"]);
+        ctl.arg("-D").arg(data).args(["-m", mode, "-W", "stop"]);
         run(ctl, &dir.join("stop.log"), CONTROL)?;
         let status = server.wait_for(CONTROL).map_err(|err| err.to_string())?;
         if !status.success() {
@@ -251,11 +259,69 @@ impl PgFixture {
     }
 }
 
+// The archive and both endpoints come only from owned fixtures. These helpers
+// never read environment-based PG connection settings or invoke a shell.
+#[allow(dead_code)]
+impl PgFixture {
+    pub(crate) fn backup(&self) -> PgBackup {
+        let dir = tempfile::Builder::new()
+            .prefix(".pg-backup-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(self.dir.path().parent().unwrap())
+            .unwrap();
+        let archive = dir.path().join("fixture.dump");
+        let mut dump = self.database_command("pg_dump");
+        dump.args(["--format=custom", "--no-password", "--file"])
+            .arg(&archive);
+        run(dump, &archive.with_extension("log"), READY)
+            .unwrap_or_else(|err| self.fail(&format!("pg_dump: {err}")));
+        PgBackup {
+            dir,
+            source: self.dir.path().to_owned(),
+        }
+    }
+
+    pub(crate) fn restore(&self, backup: &PgBackup) {
+        assert_ne!(
+            self.dir.path(),
+            backup.source,
+            "restore requires a separate fixture"
+        );
+        let mut restore = self.database_command("pg_restore");
+        // Never use --clean; restore transactionally into a newly provisioned DB.
+        restore
+            .args(["--no-password", "--single-transaction", "--exit-on-error"])
+            .arg(backup.dir.path().join("fixture.dump"));
+        run(restore, &self.dir.path().join("restore.log"), READY)
+            .unwrap_or_else(|err| self.fail(&format!("pg_restore: {err}")));
+    }
+
+    fn database_command(&self, name: &str) -> Command {
+        let binary = self.pg_ctl.with_file_name(name);
+        assert_eq!(
+            binary.canonicalize().ok().as_deref(),
+            Some(binary.as_path())
+        );
+        let mut cmd = command(&binary, self.dir.path());
+        cmd.arg("--host")
+            .arg(self.dir.path())
+            .arg("--port")
+            .arg(PORT.to_string())
+            .args(["--username", OWNER, "--dbname", DATABASE]);
+        cmd
+    }
+}
+
+pub(crate) struct PgBackup {
+    dir: TempDir,
+    source: PathBuf,
+}
+
 impl Drop for PgFixture {
     fn drop(&mut self) {
         // On panic or the async watchdog, attempt the same owned shutdown.
         // OwnedChild still kills and reaps on shutdown errors. Do not panic twice.
-        if let Err(err) = self.shutdown() {
+        if let Err(err) = self.shutdown("fast") {
             eprintln!("PostgreSQL fixture shutdown during cleanup: {err}");
         }
     }
