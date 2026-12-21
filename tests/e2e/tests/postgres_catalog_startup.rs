@@ -1535,6 +1535,9 @@ async fn product_workspace_membership_over_http_without_shared_sqlite() {
 #[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/recovery.rs"]
 mod recovery;
+#[cfg(feature = "fixture-support")]
+#[path = "postgres_catalog_startup/workspace_import.rs"]
+mod workspace_import;
 
 // The same public routes used by the scoped clients, on fresh product processes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

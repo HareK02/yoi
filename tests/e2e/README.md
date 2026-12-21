@@ -157,3 +157,25 @@ YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
 - **止める条件:** 受付または更新がなかったことを積極的に立証できなければ旧側に戻さない。認可だけの更新も含む。health 成功、値のサンプルや全行の一致、業務応答がないことは、受付なしの証拠ではない。不明対照は、PG を一度起動し、停止後に値が一致しても受付証拠を与えない条件で、両方を閉じたままとする。停止/回収不能、残る書き手や進行中要求、退避/版/照合の不一致、応答・コミット成否の不明、再起動後の照合失敗、時間超過も再開しない。同じ要求を送って成否を調べない。試験では失敗時に所有プロセスを回収する。
 
 `--nocapture` はフェンス・退避・import と独立照合・復元または再起動の工程別時間と、停止から最初の認可応答までの時間を記録する。不明対照は停止判断への到達時間のみで、停止は解除していない。合成データの計測を実運用の停止許容時間とみなさない。既存 Workspace の変換、消失した JTI／発行・信頼・時計の条件、全共有データ、他の永続化所有者、進行中・応答喪失時の成否確定、複数の受付元、旧データディレクトリの喪失からの復元、PG 障害・媒体損失・PITR、本番の遮断・切替は対象外。実際にこれらを扱うには [旧側の退避・再開条件](../../crates/workspace-server/examples/sqlite_source_rehearsal/README.md) も別途満たす必要がある。
+
+## 既存 Workspace を含む SQLite 退避の PG カタログ v3 変換 (T-1094 #13–14)
+
+合成データ限定のオフライン予行。SQLite Server **157** と PG カタログ **v3** の組だけを固定しており、製品 CLI/HTTP や本番切替の入口ではない。専用 `main` の出力と PG 17 の準備は前節と同じ。全書込み元を止め、進行中処理を回収し、旧 listener が閉じたのを確認してから、現行 SQLite preflight → Backup API による standalone 退避 → 所有者専用の空 PG へ進む。旧側は再開せず、PG 製品を開始する前に別の read-only 接続で退避と全対象行、カタログ ID/版、採番を照合する。署名素材の実運用移送・他ストアの復元はこの変換の対象外。
+
+```sh
+# 上記の環境変数・専用出力と、別にビルドした製品バイナリを使用
+YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
+  timeout -k 15s 7m cargo test --offline --locked -p yoi-e2e \
+  --features e2e,postgres-catalog-validation,fixture-support \
+  --test postgres_catalog_startup -- --test-threads=1 --nocapture
+
+CARGO_BUILD_JOBS=1 timeout -k 20s 30m cargo test --offline --locked \
+  -p yoi-workspace-server --features postgres-catalog-validation,test-support \
+  --lib sqlite_workspace_import:: -- --include-ignored --test-threads=1 --nocapture
+```
+
+- **対応データ:** Workspace、ユーザー/トークン、メンバー/CAS と操作受領票、Workspace 作成・署名メタデータと監査、リポジトリ・初期設定、通常 Ticket の内容・履歴・ケース情報、リソースキーと通知元 outbox。SQLite の `sqlite_sequence` 高水位から PG の次値をトランザクション内で設定する。埋込み Runtime 登録の方式・世代・失効・監査を不変のまま転記し、現存する消費済み JTI は期限切れや binding 不在を含め全件保持する。登録の書込みを認可・実行の有効化とみなさない。既存起動は埋込み登録をリモートの起動候補にせず、署名付き Runtime Config は `workspace_identity` 経路のまま。外部 Runtime 登録・旧検証アーカイブ、未対応の非空テーブルや採番、保留中の Workspace 署名素材、未知スキーマでは停止する。
+- **対照を区別:** 通常 SQLite 製品で作成した Workspace の退避は、SQLite の作成トリガーが付ける Worker 保持ポリシーとスナップショットに PG v3 の保存先がないため、変換前に停止する。独立接続で PG にカタログがないことを確認する。この退避を加工して成功させることはしない。別に、対応可能な行だけを初めから合成した対照で、独立照合、共有 SQLite を開けない製品 Server の起動・再起動、所有者/メンバーの単件・検索、非メンバー/未認証の拒否、T-5 と通知元 11 の次回割当を検証する。実 SQLite 製品が作った全データの移行・起動証拠ではない。
+- **失敗時:** DDL、データ、outbox の次値と照合を同じトランザクションに置く。途中 SQL 失敗と照合不一致ではカタログごと巻き戻り、既設先は上書きしないことを実 PG で検証する。COMMIT 応答喪失は成否不明として別接続で調査し、盲目的に再試行しない。未対応領域、受付再開条件、失われた JTI、実停止時間は未証明。T-1093 の Worker 領域・後続 PG 版が統合されたら、版の固定、列・在庫対応、異常系と起動経路を再確認する。未統合の PG v4 は対象にしていない。
+
+計測例（Rust 1.99.1、PG 17.12、2 job・テスト直列）: 対照の変換 182 ms、独立照合 139 ms、起動から権限別読取まで 62 ms、停止・再起動から再読取まで 82 ms。通常 SQLite 製品ケースは旧停止 40 ms、退避 153 ms、非対応停止と独立 PG 確認 133 ms（新側受付なし）。全 `postgres_catalog_startup` 14 件 80.45 秒、専用出力の増分ビルド込み 90.23 秒。変換対照の Server lib テストは 1 job でビルド 24 分 14 秒、2 件 6.52 秒。合成ケースの計測であり、実運用の停止時間を推定しない。
