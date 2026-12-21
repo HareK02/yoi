@@ -1285,6 +1285,250 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     product.finish();
 }
 
+// Membership writes go through the public endpoints; Ticket and Workspace catalog
+// reads observe the resulting permissions without an intervening process restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_workspace_membership_over_http_without_shared_sqlite() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let first = product.serve(&config, true);
+    let url = ready(&first, &http).await;
+    let owner = product.hosting_admin(&config, "members-owner");
+    // A hosting administrator is still neither a member nor a Workspace owner.
+    let member = product.hosting_admin(&config, "members-target");
+    let bearer = owner["access_token"].as_str().unwrap();
+    let viewer = member["access_token"].as_str().unwrap();
+    let owner_id = owner["user"]["account_id"].as_str().unwrap();
+    let member_id = member["user"]["account_id"].as_str().unwrap();
+    let workspace = |name: &'static str| {
+        http.post(format!("{url}{WORKSPACES}"))
+            .bearer_auth(bearer)
+            .json(&json!({"operation_key":name,"display_name":name}))
+    };
+    let a = workspace_json(workspace("Members A"), StatusCode::CREATED).await;
+    let b = workspace_json(workspace("Members B"), StatusCode::CREATED).await;
+    let a = &a["workspace"];
+    let a_id = a["workspace_id"].as_str().unwrap();
+    let b_id = b["workspace"]["workspace_id"].as_str().unwrap();
+    let members_path = format!("/api/w/{a_id}/members");
+    let members = format!("{url}{members_path}");
+    let member_path = format!("{members_path}/{member_id}");
+    let individual = format!("{url}{member_path}");
+    let ticket = workspace_json(
+        http.post(format!("{url}/api/w/{a_id}/tickets"))
+            .bearer_auth(bearer)
+            .json(&json!({"title":"Private Ticket","body":"Retained text","kind":"task","priority":"P2","labels":[],"risk_flags":[]})),
+        StatusCode::OK,
+    )
+    .await;
+    let ticket_id = ticket["resource_key"].as_str().unwrap();
+    let ticket_path = format!("/api/w/{a_id}/tickets/{ticket_id}");
+    let ticket_get = |root: &str| http.get(format!("{root}{ticket_path}")).bearer_auth(viewer);
+    let page = |endpoint: &str| http.get(endpoint).bearer_auth(bearer);
+    let add = |body: &Value| http.post(&members).bearer_auth(bearer).json(body);
+    let add_one = json!({"operation_key":"add-one","expected_membership_change_key": null,"account_handle":"members-target"});
+    let remove_one = json!({"operation_key":"remove-one","expected_membership_key":"add-one"});
+    let remove = |body: &Value| http.delete(&individual).bearer_auth(bearer).json(body);
+
+    workspace_json(http.get(&members), StatusCode::UNAUTHORIZED).await;
+    workspace_json(
+        http.get(&members).bearer_auth(viewer),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(
+        page(&members).header("x-yoi-runtime-request-proof", "unverified"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(ticket_get(&url), StatusCode::FORBIDDEN).await;
+    assert_workspace_catalog(&http, &url, viewer, &[]).await;
+    let initial = workspace_json(page(&members), StatusCode::OK).await;
+    assert_eq!(initial["workspace_id"], a_id);
+    assert!(initial["membership_change_key"].is_null());
+    assert_eq!(initial["members"][0]["account_id"], owner_id);
+    assert_eq!(initial["members"][0]["is_owner"], true);
+    assert!(initial["members"][0]["membership_key"].is_null());
+    assert_eq!(initial["members"].as_array().unwrap().len(), 1);
+    workspace_json(
+        page(&format!("{members}?limit=1001")),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        add(&json!({"operation_key":"missing-cas","account_handle":"members-target"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    workspace_json(
+        add(&json!({"operation_key":"unknown","expected_membership_change_key":null,"account_handle":"absent-account"})),
+        StatusCode::NOT_FOUND,
+    ).await;
+
+    let receipt = workspace_json(add(&add_one), StatusCode::OK).await;
+    assert_eq!(
+        receipt,
+        json!({"workspace_id":a_id,"account_id":member_id,"membership_key":"add-one","membership_change_key":"add-one","present":true,"replayed":false})
+    );
+    assert_workspace_catalog(&http, &url, viewer, &[a]).await;
+    workspace_json(ticket_get(&url), StatusCode::OK).await;
+    workspace_json(
+        http.get(format!("{url}/api/w/{b_id}/tickets/{ticket_id}"))
+            .bearer_auth(viewer),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(
+        http.get(&members).bearer_auth(viewer),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    // Authorization precedes even an invalid mutation body.
+    workspace_json(
+        http.delete(&individual).bearer_auth(viewer),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(
+        http.delete(format!("{members}/{owner_id}"))
+            .bearer_auth(bearer)
+            .json(&remove_one),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let first_page = workspace_json(page(&format!("{members}?limit=1")), StatusCode::OK).await;
+    let after = first_page["next_after_account_id"].as_str().unwrap();
+    let mut ids = [owner_id, member_id];
+    ids.sort_unstable();
+    assert_eq!(after, ids[0]);
+    assert_eq!(first_page["members"][0]["account_id"], ids[0]);
+    assert_eq!(first_page["members"].as_array().unwrap().len(), 1);
+    let second_page = workspace_json(
+        page(&format!("{members}?limit=1&after_account_id={after}")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(second_page["members"][0]["account_id"], ids[1]);
+    assert!(second_page["next_after_account_id"].is_null());
+    assert_eq!(
+        second_page["membership_change_key"],
+        first_page["membership_change_key"]
+    );
+
+    // Session provisioning is not mounted on the selected PG slice, so provision
+    // only the credential fixture; both membership mutation routes must deny it.
+    let cookie = "yoi_workspace_session=membership-browser";
+    db.execute(
+        "INSERT INTO yoi_catalog.browser_sessions VALUES ('membership', $1, $2, 'fixture', '2999-01-01T00:00:00Z', NULL)",
+        &[&token_hash("membership-browser"), &owner["user"]["user_id"].as_str().unwrap()],
+    ).await.unwrap();
+    workspace_json(
+        http.get(&members).header(reqwest::header::COOKIE, cookie),
+        StatusCode::OK,
+    )
+    .await;
+    workspace_json(
+        http.post(&members)
+            .header(reqwest::header::COOKIE, cookie)
+            .json(&add_one),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(
+        http.delete(&individual)
+            .header(reqwest::header::COOKIE, cookie)
+            .json(&remove_one),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(ticket_get(&url), StatusCode::OK).await;
+
+    db.batch_execute("ALTER TABLE yoi_catalog.workspace_members RENAME TO unavailable_members")
+        .await
+        .unwrap();
+    workspace_json(page(&members), StatusCode::SERVICE_UNAVAILABLE).await;
+    db.batch_execute("ALTER TABLE yoi_catalog.unavailable_members RENAME TO workspace_members")
+        .await
+        .unwrap();
+    let removed = workspace_json(remove(&remove_one), StatusCode::OK).await;
+    assert_eq!(
+        removed,
+        json!({"workspace_id":a_id,"account_id":member_id,"membership_key":null,"membership_change_key":"remove-one","present":false,"replayed":false})
+    );
+    workspace_json(ticket_get(&url), StatusCode::FORBIDDEN).await;
+    let replayed = workspace_json(add(&add_one), StatusCode::OK).await;
+    let mut expected = receipt;
+    expected["replayed"] = json!(true);
+    assert_eq!(replayed, expected);
+    workspace_json(ticket_get(&url), StatusCode::FORBIDDEN).await;
+    workspace_json(add(&json!({"operation_key":"stale-add","expected_membership_change_key":null,"account_handle":"members-target"})), StatusCode::CONFLICT).await;
+
+    first.shutdown().unwrap();
+    let second = product.serve(&config, false);
+    let url = ready(&second, &http).await;
+    workspace_json(ticket_get(&url), StatusCode::FORBIDDEN).await;
+    assert_workspace_catalog(&http, &url, viewer, &[]).await;
+    let members = format!("{url}{members_path}");
+    let individual = format!("{url}{member_path}");
+    let prior = workspace_json(page(&members), StatusCode::OK).await;
+    assert_eq!(prior["membership_change_key"], "remove-one");
+    assert_eq!(prior["members"].as_array().unwrap().len(), 1);
+    let added_again = json!({"operation_key":"add-two","expected_membership_change_key":"remove-one","account_handle":"members-target"});
+    workspace_json(
+        http.post(&members).bearer_auth(bearer).json(&added_again),
+        StatusCode::OK,
+    )
+    .await;
+    workspace_json(
+        http.delete(&individual)
+            .bearer_auth(bearer)
+            .json(&json!({"operation_key":"stale-remove","expected_membership_key":"add-one"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let replayed = workspace_json(
+        http.delete(&individual)
+            .bearer_auth(bearer)
+            .json(&remove_one),
+        StatusCode::OK,
+    )
+    .await;
+    let mut expected = removed;
+    expected["replayed"] = json!(true);
+    assert_eq!(replayed, expected);
+    workspace_json(ticket_get(&url), StatusCode::OK).await;
+
+    second.shutdown().unwrap();
+    let third = product.serve(&config, false);
+    let url = ready(&third, &http).await;
+    assert_workspace_catalog(&http, &url, viewer, &[a]).await;
+    let current = workspace_json(page(&format!("{url}{members_path}")), StatusCode::OK).await;
+    assert_eq!(current["membership_change_key"], "add-two");
+    assert!(
+        current["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["account_id"] == member_id && row["membership_key"] == "add-two")
+    );
+    let detail = workspace_json(ticket_get(&url), StatusCode::OK).await;
+    assert_eq!(detail["initial_post"]["body"], "Retained text");
+
+    third.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
 // Exercise the composed boundary from SQLite product setup through offline
 // import to a Workspace created and reloaded on PostgreSQL.
 #[cfg(feature = "fixture-support")]

@@ -4,6 +4,10 @@ use super::*;
 use api_macros::Operation;
 use server_api::server_api_operations::{Health, HostingAccess};
 
+#[cfg(unix)]
+#[path = "catalog_membership_routes.rs"]
+mod membership;
+
 #[derive(Clone)]
 pub(super) enum CatalogStore {
     Current(Arc<dyn ControlPlaneStore>),
