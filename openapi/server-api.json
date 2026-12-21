@@ -24502,6 +24502,10 @@
       "WorkingDirectoryRemovalRequest": {
         "additionalProperties": false,
         "properties": {
+          "discard_partial": {
+            "description": "Explicit consent to discard a managed partial checkout when Runtime cannot verify cleanliness.",
+            "type": "boolean"
+          },
           "operation_id": {
             "description": "Stable for an exact resend; a new explicit request uses a new identity.",
             "type": "string"
@@ -26644,7 +26648,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:7d1a53436e372c318d8e06ce9411b48350df738fc3a78c38a25e815c402b848f"
+    "x-yoi-source-digest": "sha256:4b077e66219ecbeda9712a49a9e7183388626f7532045ed60ead6f2068daf8bf"
   },
   "openapi": "3.1.0",
   "paths": {

@@ -1262,16 +1262,25 @@ fn required_workdir_owner(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeWorkdirCleanupQuery {
+    #[serde(default)]
+    discard_partial: bool,
+}
+
 async fn cleanup_working_directory(
     State(state): State<RuntimeHttpState>,
     Path(working_directory_id): Path<String>,
+    query: Result<Query<RuntimeWorkdirCleanupQuery>, QueryRejection>,
 ) -> RestResult<RuntimeHttpWorkingDirectoryResponse> {
+    let Query(query) = query.map_err(RuntimeHttpRestError::query_rejection)?;
     // Keep Runtime's occupancy check and deletion together, but do not run
     // synchronous filesystem/Git work on the HTTP executor.
     let working_directory = tokio::task::spawn_blocking(move || {
         state
             .runtime
-            .cleanup_working_directory(&working_directory_id)
+            .cleanup_working_directory_with_mode(&working_directory_id, query.discard_partial)
     })
     .await
     .map_err(RuntimeHttpRestError::working_directory_join)?
