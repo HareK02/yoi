@@ -130,3 +130,30 @@ cargo test -p yoi-e2e --lib --no-default-features
 cargo test -p yoi-e2e --features e2e --test worker_environment
 cargo test -p yoi-e2e --features e2e --test panel --test rewind
 ```
+
+## SQLite から PG カタログ v3 への切替・復旧予行 (T-1094 #10–11)
+
+これは Workspace 作成前の**合成管理者**を対象とする停止手順の検証であり、運用用の移行・自動切替ではない。製品 Server を opt-in の既存 PG カタログ構成で起動する。専用 checkout で CPU・利用可能メモリ・ディスク空き・並行ビルドを確認し、余力がなければ開始しない。パッケージ取得や既設 DB は使わず、固定の PostgreSQL 17 (`nix shell .#postgresql-test`) を PATH に用意する。出力はこの予行専用（`target/t1094-recovery`）、Cargo は 2 job、テストは直列に制限する。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/t1094-recovery"
+export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_INCREMENTAL=0
+# fixture-support で link されたテストと、製品側の build を分ける。
+timeout -k 15s 20m cargo build --offline --locked -p yoi-workspace-server \
+  --bin yoi-server --features postgres-catalog-validation
+timeout -k 15s 20m cargo test --offline --locked -p yoi-e2e \
+  --features e2e,postgres-catalog-validation,fixture-support \
+  --test postgres_catalog_startup --no-run
+YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
+  timeout -k 15s 7m cargo test --offline --locked -p yoi-e2e \
+  --features e2e,postgres-catalog-validation,fixture-support \
+  --test postgres_catalog_startup recovery:: -- --test-threads=1 --nocapture
+```
+
+- **停止と退避:** テストだけが資格情報と loopback の接続先を使い、要求の完了を待ってから旧 Server を正常終了・回収する。旧 listener が接続拒否になったことを確認し、現行 SQLite の read-only transaction を preflight して Backup API で standalone 退避を作る。退避を再読取りし、停止済みの旧データディレクトリ（DB・sidecar・Feature Storage の所有記録を含む）を同じファイルシステム内の退避位置へ移す。空の私有 Unix ソケット DB に既存の合成管理者限定 importer を適用する。別接続で版・ID・付与時刻・期限・認可最終使用値と Workspace/Ticket 未作成を確認する。PG Server に SQLite のデータ位置は与えず、共有 SQLite を開けない設定にする。
+- **旧側へ戻せる対照:** PG Server を一度も起動せず、私有 DB への書き手が完了した import だけだったことに加え、別接続で値が不変であることを確認する。PG クラスタを停止し、退避した旧データディレクトリを配置し直して照合する。所有者・inode・元の設定パスを維持し、ファイルは上書きしない。standalone のコピーだけを置いた試行では Feature Storage の identity 不一致で起動が拒否された。旧側の起動後も、別接続で最終使用値を照合してから元の管理者 bearer で受付を再開する。
+- **PG で再開する対照:** `GET /api/hosting/access` による認可**だけ**でも、`last_used_at` が NULL から確定値になる。別ケースではさらに新規 Workspace と Ticket を作成して、ID・所有者・作成操作・初回投稿・採番・通知元を独立に読む。受付を止め、所有する PG 版 Server 子プロセスのみを異常終了・回収する。PG DB は保持し、既知の確定値を別接続で照合するまで復旧処理を進めない。同じ PG 構成で再起動した後も認証なしの health check だけで待ち、さらに別接続で確定値と一致してから、管理者認可と該当する Workspace/Ticket の HTTP 取得を確認する。旧側は起動しない。
+- **止める条件:** 受付または更新がなかったことを積極的に立証できなければ旧側に戻さない。認可だけの更新も含む。health 成功、値のサンプルや全行の一致、業務応答がないことは、受付なしの証拠ではない。不明対照は、PG を一度起動し、停止後に値が一致しても受付証拠を与えない条件で、両方を閉じたままとする。停止/回収不能、残る書き手や進行中要求、退避/版/照合の不一致、応答・コミット成否の不明、再起動後の照合失敗、時間超過も再開しない。同じ要求を送って成否を調べない。試験では失敗時に所有プロセスを回収する。
+
+`--nocapture` はフェンス・退避・import と独立照合・復元または再起動の工程別時間と、停止から最初の認可応答までの時間を記録する。不明対照は停止判断への到達時間のみで、停止は解除していない。合成データの計測を実運用の停止許容時間とみなさない。既存 Workspace の変換、消失した JTI／発行・信頼・時計の条件、全共有データ、他の永続化所有者、進行中・応答喪失時の成否確定、複数の受付元、旧データディレクトリの喪失からの復元、PG 障害・媒体損失・PITR、本番の遮断・切替は対象外。実際にこれらを扱うには [旧側の退避・再開条件](../../crates/workspace-server/examples/sqlite_source_rehearsal/README.md) も別途満たす必要がある。
