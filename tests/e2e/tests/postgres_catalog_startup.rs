@@ -31,7 +31,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 10;
+const CURRENT_CATALOG_VERSION: i32 = 11;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
@@ -712,18 +712,18 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v7_without_modification() {
-    product_preserves_prior_catalog(7).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v8_launch_and_worker_removal_admission() {
+async fn product_refuses_retired_v8_without_modification() {
     product_preserves_prior_catalog(8).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_preserves_v9_workdir_and_worker_removal_admission() {
     product_preserves_prior_catalog(9).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_v10_workdir_and_worker_removal_admission() {
+    product_preserves_prior_catalog(10).await;
 }
 
 async fn product_preserves_prior_catalog(version: i32) {
@@ -832,7 +832,7 @@ async fn product_preserves_prior_catalog(version: i32) {
            FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';")
             .await.unwrap();
     }
-    if version == 9 {
+    if version >= 9 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_workdir_schema.sql"))
             .await.unwrap();
         db.batch_execute("INSERT INTO repositories
@@ -841,6 +841,10 @@ async fn product_preserves_prior_catalog(version: i32) {
             INSERT INTO workdir_registry
             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
             VALUES ('old-w','retained-workdir','repository','retained-runtime','retained-repo','present','unknown','1','2');").await.unwrap();
+    }
+    if version >= 10 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql"))
+            .await.unwrap();
     }
     let snapshot_workdir = async || {
         db.query_one(
@@ -851,7 +855,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_workdir = if version == 9 {
+    let retained_workdir = if version >= 9 {
         Some(snapshot_workdir().await)
     } else {
         None
@@ -933,7 +937,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         version >= 6
     );
     assert_eq!(snapshot_admin().await, before);
-    if version < 8 {
+    if version < 9 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -967,6 +971,16 @@ async fn product_preserves_prior_catalog(version: i32) {
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert!(
+        db.query_one(
+            "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
+        AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
     if let Some(expected) = retained_workdir {
@@ -2184,5 +2198,6 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
 #[path = "postgres_catalog_startup/worker_retention.rs"]
 mod worker_retention;
 
+#[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/legacy_retirement_import.rs"]
 mod legacy_retirement_import;

@@ -211,10 +211,14 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
         "Runtime-only proof",
     )
     .await;
+    assert_eq!(
+        workspace_json(http.get(&endpoint).bearer_auth(token), StatusCode::OK).await["ticket_id"],
+        "fixture-child",
+    );
     assert_status(
-        http.get(&endpoint).bearer_auth(token),
-        StatusCode::FORBIDDEN,
-        "human bearer access is outside the signed Worker route",
+        http.get(&endpoint),
+        StatusCode::UNAUTHORIZED,
+        "no credentials",
     )
     .await;
 
@@ -288,12 +292,43 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
     )
     .await;
 
+    // A current registration and live authorization, not a launch receipt,
+    // identify an account-root Worker for this read. The imported legacy
+    // evidence fence and the stale-reservation denial above are independent.
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_registry
+         (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ($1,$2,$3,'Registered Worker','normal','1','1')",
+        &[&workspace_id, &runtime.identity_id, &worker_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "DELETE FROM yoi_catalog.worker_create_reservations
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+        &[&workspace_id, &runtime.identity_id, &worker_id],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "registration is not a grant",
+    )
+    .await;
+
     // Restore the test-only grant fixture so the following denial depends
     // solely on the existing product trust-revocation operation.
     db.execute(
         "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=0 WHERE workspace_id=$1 AND grant_id=$2",
         &[&workspace_id, &grant.grant_id],
     ).await.unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::OK,
+        "current registered grant requires no create reservation",
+    )
+    .await;
     let other = product.hosting_admin(&config, "worker-proof-member");
     let other_token = other["access_token"].as_str().unwrap();
     workspace_json(http.post(format!("{audience}/api/w/{workspace_id}/members"))

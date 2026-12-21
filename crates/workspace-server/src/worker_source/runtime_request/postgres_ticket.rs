@@ -409,3 +409,10 @@ async fn record_changed(
 #[cfg(test)]
 #[path = "postgres_ticket_tests.rs"]
 mod tests;
+
+#[path = "postgres_ticket_classification.rs"]
+mod classification;
+#[path = "postgres_ticket_links.rs"]
+mod links;
+#[path = "postgres_ticket_tags.rs"]
+mod tags;

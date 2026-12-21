@@ -994,3 +994,199 @@ async fn product_record_post_distinguishes_unavailable_preimage_from_write_failu
     assert_eq!(f.outbox().await, outbox);
     f.finish();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_classification_hierarchy_and_relations_without_shared_sqlite() {
+    let mut f = TicketFixture::start().await;
+    f.add_member().await;
+    let parent = f.create_ticket("parent", "Parent", "Parent fixture").await;
+    let parent_key = text(&parent["resource_key"]);
+    let parent_id = text(&parent["id"]);
+    let tags_url = format!("{}/api/w/{}/ticket-tags", f.url, f.workspace);
+    let create =
+        json!({"operation_key":"tag-create","action":{"kind":"create","name":"  Example  "}});
+    let tag = workspace_json(
+        f.http
+            .post(&tags_url)
+            .bearer_auth(token(&f.member))
+            .json(&create),
+        StatusCode::OK,
+    )
+    .await;
+    let tag_id = text(&tag["id"]);
+    assert_eq!(tag["name"], "Example");
+    assert_eq!(
+        workspace_json(
+            f.http.get(&tags_url).bearer_auth(token(&f.owner)),
+            StatusCode::OK
+        )
+        .await,
+        json!([tag])
+    );
+    assert_eq!(
+        f.http
+            .post(&tags_url)
+            .bearer_auth(token(&f.owner))
+            .json(&create)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let set_tags =
+        |key: &str| json!({"expected_tag_ids":[],"tag_ids":[tag_id],"operation_key":key});
+    let set = |value: Value| {
+        f.http
+            .put(f.ticket_url("/tags"))
+            .bearer_auth(token(&f.owner))
+            .json(&value)
+            .send()
+    };
+    let (a, b) = tokio::join!(set(set_tags("set-a")), set(set_tags("set-b")));
+    let statuses = [a.unwrap().status(), b.unwrap().status()];
+    assert!(statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::CONFLICT));
+    let winning_key = if statuses[0] == StatusCode::OK {
+        "set-a"
+    } else {
+        "set-b"
+    };
+    let renamed = workspace_json(f.http.post(&tags_url).bearer_auth(token(&f.member)).json(&json!({"operation_key":"tag-rename","action":{"kind":"rename","name":"Renamed","tag_id":tag_id,"expected_last_operation_key":"tag-create"}})), StatusCode::OK).await;
+    assert_eq!(renamed["id"], tag_id);
+    assert_eq!(
+        workspace_json(
+            f.http
+                .put(f.ticket_url("/tags"))
+                .bearer_auth(token(&f.owner))
+                .json(&set_tags(winning_key)),
+            StatusCode::OK
+        )
+        .await,
+        json!([tag])
+    );
+
+    let initial = workspace_json(
+        f.http
+            .get(f.ticket_url("/parent"))
+            .bearer_auth(token(&f.owner)),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        initial["observation"],
+        json!({"parent_ticket_id":null,"last_operation_key":null})
+    );
+    let set_parent =
+        json!({"operation_key":"parent-set","expected":initial["observation"],"parent":parent_key});
+    let link = workspace_json(
+        f.http
+            .put(f.ticket_url("/parent"))
+            .bearer_auth(token(&f.owner))
+            .json(&set_parent),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(link["parent"]["id"], parent_id);
+    let parent_url = format!("{}/{parent_key}", f.tickets_url());
+    let children = workspace_json(
+        f.http
+            .get(format!("{parent_url}/children?limit=1"))
+            .bearer_auth(token(&f.owner)),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(children["items"][0]["id"], f.id);
+    let cycle =
+        json!({"operation_key":"cycle","expected":initial["observation"],"parent":f.ticket});
+    assert!(
+        !f.http
+            .put(format!("{parent_url}/parent"))
+            .bearer_auth(token(&f.owner))
+            .json(&cycle)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let relation = workspace_json(f.http.post(f.ticket_url("/relations")).bearer_auth(token(&f.owner)).json(&json!({"kind":"depends_on","target":parent_key,"note":"Fixture note","author":null})), StatusCode::OK).await;
+    assert_eq!(relation["target"], parent_id);
+    let related = workspace_json(
+        f.http
+            .post(format!("{}/relations/search", f.tickets_url()))
+            .bearer_auth(token(&f.owner))
+            .json(&json!({"ticket":null,"kind":"depends_on"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(related, json!([relation]));
+    let query = workspace_json(f.http.post(format!("{}/query", f.tickets_url())).bearer_auth(token(&f.owner)).json(&json!({"tag_ids":[tag_id],"parent":{"kind":"parent","ticket":parent_key},"related_ticket_id":parent_id,"relation_kind":"depends_on"})), StatusCode::OK).await;
+    assert_eq!(query["items"].as_array().unwrap().len(), 1);
+    assert_eq!(query["items"][0]["id"], f.id);
+
+    f.revoke_member().await;
+    assert_eq!(
+        f.http
+            .post(&tags_url)
+            .bearer_auth(token(&f.member))
+            .json(&create)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    f.restart().await;
+    assert_eq!(
+        workspace_json(
+            f.http
+                .get(f.ticket_url("/parent"))
+                .bearer_auth(token(&f.owner)),
+            StatusCode::OK
+        )
+        .await,
+        link
+    );
+    let unlinked = workspace_json(f.http.put(f.ticket_url("/parent")).bearer_auth(token(&f.owner)).json(&json!({"operation_key":"parent-clear","parent":null,"expected":link["observation"]})), StatusCode::OK).await;
+    assert_eq!(
+        unlinked["observation"],
+        json!({"parent_ticket_id":null,"last_operation_key":"parent-clear"})
+    );
+    assert_eq!(
+        workspace_json(
+            f.http
+                .put(f.ticket_url("/parent"))
+                .bearer_auth(token(&f.owner))
+                .json(&set_parent),
+            StatusCode::OK
+        )
+        .await,
+        link
+    );
+    assert_eq!(
+        workspace_json(
+            f.http
+                .delete(f.ticket_url("/relations"))
+                .bearer_auth(token(&f.owner))
+                .json(&json!({"kind":"depends_on","target":parent_id})),
+            StatusCode::OK
+        )
+        .await,
+        relation
+    );
+    let tags_url = format!("{}/api/w/{}/ticket-tags", f.url, f.workspace);
+    let tombstone = workspace_json(f.http.post(&tags_url).bearer_auth(token(&f.owner)).json(&json!({"operation_key":"tag-delete","action":{"kind":"delete","tag_id":tag_id,"expected_last_operation_key":"tag-rename"}})), StatusCode::OK).await;
+    assert_eq!(tombstone["deleted"], true);
+    assert_eq!(f.detail().await["tags"], json!([]));
+    assert_eq!(
+        workspace_json(
+            f.http
+                .get(f.ticket_url("/parent"))
+                .bearer_auth(token(&f.owner)),
+            StatusCode::OK
+        )
+        .await,
+        unlinked
+    );
+    f.finish();
+}

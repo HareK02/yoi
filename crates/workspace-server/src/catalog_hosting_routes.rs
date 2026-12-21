@@ -17,6 +17,10 @@ mod runtime_config;
 #[cfg(unix)]
 pub(super) use runtime_config::postgres_runtime_config_router;
 #[cfg(unix)]
+#[path = "catalog_ticket_classification_routes.rs"]
+mod ticket_classification;
+
+#[cfg(unix)]
 #[path = "catalog_worker_ticket_route.rs"]
 mod worker_ticket;
 #[cfg(unix)]
@@ -304,6 +308,7 @@ impl WorkspaceCatalogRoutes {
                 axum::routing::post(update_case),
             )
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
+            .merge(ticket_classification::routes())
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 authenticate_ticket_request,

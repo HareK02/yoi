@@ -208,6 +208,7 @@ impl CatalogLaunch {
                             super::catalog_hosting_routes::postgres_worker_ticket_router(
                                 postgres.clone(),
                                 listen,
+                                workspace_routes.clone(),
                             ),
                         )
                         .merge(

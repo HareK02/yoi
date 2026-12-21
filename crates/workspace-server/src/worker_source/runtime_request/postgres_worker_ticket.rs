@@ -30,8 +30,17 @@ impl PostgresCatalog {
         }
         self.pool()
             .transact(async |tx| {
-                let grant =
-                    current_account_grant(tx, workspace, source, "ticket.relation.read").await?;
+                // Current registration plus a live account grant is enough for
+                // this read. A saved creation receipt is not a read credential.
+                let allocation = current_catalog_worker_allocation(tx, workspace, source).await?;
+                let grant = load_account_grant(
+                    tx,
+                    workspace,
+                    source,
+                    "ticket.relation.read",
+                    allocation.as_deref(),
+                )
+                .await?;
                 let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
                 if !crate::server::account_grant_allows_ticket_relation(workspace, state, &grant)? {
                     return Err(denied());
@@ -128,9 +137,8 @@ pub(super) async fn current_catalog_worker_allocation(
     .map_err(unavailable)?
     .ok_or_else(denied)?;
 
-    // Row locks fence updates and removals; the grant's immutable identity is
-    // created along with the reservation by its writer. A live grant requires
-    // that positive provenance even when a registry row exists.
+    // Row locks fence updates and removals. Registration can stand on its
+    // own; when a reservation exists its removal and generation still matter.
     let reservation = tx
         .query_opt(
             "SELECT state, singleton_key, singleton_generation, allocation_key FROM worker_create_reservations
@@ -177,11 +185,21 @@ async fn current_account_grant(
     source: &VerifiedRuntimeRequestSource,
     operation: &str,
 ) -> Result<CoreWorkerExecutionGrant> {
-    let runtime = &source.runtime_id;
-    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
     let allocation = current_catalog_worker_allocation(tx, workspace, source)
         .await?
         .ok_or_else(denied)?;
+    load_account_grant(tx, workspace, source, operation, Some(&allocation)).await
+}
+
+async fn load_account_grant(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    operation: &str,
+    expected_allocation: Option<&str>,
+) -> Result<CoreWorkerExecutionGrant> {
+    let runtime = &source.runtime_id;
+    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
     let row = tx
         .query_opt(
             "SELECT grant_id, creation_operation_id, grant_json FROM core_worker_execution_grants
@@ -203,7 +221,7 @@ async fn current_account_grant(
         || grant.worker_id != worker
         || grant.grant_id != id
         || grant.creation_operation_id != creation
-        || allocation != creation
+        || expected_allocation.is_some_and(|allocation| allocation != creation)
         || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
         || !matches!(grant.source, CoreWorkerGrantSource::Account { .. })
         || !grant.bounds_operation(&PermissionKey::parse(operation).map_err(Error::InvalidInput)?)
