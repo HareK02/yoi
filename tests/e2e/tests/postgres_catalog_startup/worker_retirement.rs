@@ -257,7 +257,9 @@ impl IsolatedWorkerRuntime {
             reply(
                 http.post(format!("{backend}/api/w/{workspace}/workers"))
                     .bearer_auth(token)
-                    .json(&account_create_payload("account-retirement-with-delegated-child")),
+                    .json(&account_create_payload(
+                        "account-retirement-with-delegated-child",
+                    )),
             )
             .await,
             StatusCode::OK,
@@ -289,7 +291,10 @@ impl IsolatedWorkerRuntime {
         .unwrap();
 
         let runtime_url = format!("{backend}/api/w/{workspace}/runtimes/{RUNTIME_ID}");
-        let get_plan = || http.get(format!("{runtime_url}/cleanup-plan")).bearer_auth(token);
+        let get_plan = || {
+            http.get(format!("{runtime_url}/cleanup-plan"))
+                .bearer_auth(token)
+        };
         let plan: RuntimeCleanupPlanResponse =
             serde_json::from_value(body_at(reply(get_plan()).await, StatusCode::OK)).unwrap();
         assert_eq!(plan.workers.len(), 1, "{plan:?}");
