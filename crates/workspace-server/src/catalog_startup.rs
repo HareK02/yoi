@@ -177,16 +177,19 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
-                let create_router = creation
-                    .map(|create| {
-                        create.router(workspace_routes.clone()).merge(
-                            super::catalog_hosting_routes::postgres_workdir_authorization_router(
-                                postgres.clone(),
-                                listen,
-                            ),
-                        )
-                    })
-                    .unwrap_or_default();
+                let has_native = creation.is_some();
+                let create =
+                    catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation);
+                create.recover_workdir_removals().await?;
+                let mut create_router = create.router(workspace_routes.clone());
+                if has_native {
+                    create_router = create_router.merge(
+                        super::catalog_hosting_routes::postgres_workdir_authorization_router(
+                            postgres.clone(),
+                            listen,
+                        ),
+                    );
+                }
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(create_router)
@@ -245,7 +248,7 @@ async fn verify_isolated_runtime(
     materials: &Arc<dyn WorkspaceSigningMaterialStore>,
     listen: std::net::SocketAddr,
     mut source: RemoteRuntimeConfig,
-) -> Result<catalog_worker_create::PostgresWorkerCreate> {
+) -> Result<catalog_worker_create::VerifiedWorkerRuntime> {
     let workspace = source.workspace_id.clone().ok_or_else(|| {
         Error::Config("PostgreSQL Runtime source has no Workspace binding".into())
     })?;
@@ -278,12 +281,9 @@ async fn verify_isolated_runtime(
             "PostgreSQL Runtime startup identity mismatch".into(),
         ));
     }
-    let service = catalog_worker_create::PostgresWorkerCreate::new(
-        store.clone(),
+    Ok(catalog_worker_create::VerifiedWorkerRuntime {
         binding,
         runtime,
-        backend_url,
-    );
-    service.recover_workdir_removals().await?;
-    Ok(service)
+        base_url: backend_url,
+    })
 }

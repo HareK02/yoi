@@ -292,13 +292,20 @@ impl RuntimeProofStorage for PostgresProofStore {
         validate_identifier("workspace_id", workspace)?;
         validate_identifier("runtime_id", runtime)?;
         let lease = self.0.lease().await?;
+        // Standalone proof-store fixtures predate the catalog. A verified
+        // catalog, however, must consult the historical-only binding fence.
+        let sql = if self.0.catalog_identity.is_some() {
+            "SELECT public_key, binding_id FROM workspace_runtime_bindings b
+             WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                   WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)"
+        } else {
+            "SELECT public_key, binding_id FROM workspace_runtime_bindings
+             WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL"
+        };
         let row = timeout_at(
             lease.deadline,
-            lease.session.client.query_opt(
-                "SELECT public_key, binding_id FROM workspace_runtime_bindings
-             WHERE workspace_id = $1 AND runtime_id = $2 AND revoked_at IS NULL",
-                &[&workspace, &runtime],
-            ),
+            lease.session.client.query_opt(sql, &[&workspace, &runtime]),
         )
         .await
         .map_err(|_| Error::DbExecutorUnavailable)?

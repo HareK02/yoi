@@ -345,7 +345,9 @@ impl PostgresCatalog {
                    FROM workspace_runtime_bindings b
                    JOIN workspaces w ON w.workspace_id=b.workspace_id AND w.state='active'
                    JOIN workspace_signing_identities i ON i.workspace_id=b.workspace_id AND i.state='active'
-                  WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL",
+                  WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                      WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)",
                 &[&expected.workspace_id, &expected.runtime_id],
             ).await.map_err(unavailable)?;
             let Some(row) = row else { return Ok(None) };
