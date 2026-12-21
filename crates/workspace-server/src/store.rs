@@ -11384,31 +11384,10 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         offset: u32,
         connection_id: Option<&str>,
     ) -> Result<(Vec<WorkerWorkdirLinkRecord>, String)> {
-        if limit == 0 || limit > 101 {
-            return Err(Error::InvalidInput(
-                "attachment page limit must be 1..=101".to_string(),
-            ));
-        }
-        if connection_id.is_some_and(|id| {
-            id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
-        }) {
-            return Err(Error::InvalidInput(
-                "attachment connection_id must contain 1..=128 bytes without control characters"
-                    .to_string(),
-            ));
-        }
+        validate_workdir_connection_page(limit, connection_id)?;
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let mut hasher = Sha256::new();
-            update_public_collection_digest(
-                &mut hasher,
-                &(
-                    "workdir-connections:v1",
-                    workspace_id,
-                    &worker.runtime_id,
-                    &worker.worker_id,
-                ),
-            )?;
+            let mut digest = WorkdirConnectionDigest::new(workspace_id, worker)?;
             {
                 let mut stmt = tx.prepare(
                     "SELECT alias, connection_id, workdir_id, capabilities FROM worker_workdir_links
@@ -11425,10 +11404,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                         decode_workdir_link_capabilities(&row.get::<_, String>(3)?, 3).map_err(
                             |_| Error::Store("invalid public connection capabilities".to_string()),
                         )?;
-                    update_public_collection_digest(
-                        &mut hasher,
-                        &(alias, id, workdir, capabilities),
-                    )?;
+                    digest.add(&alias, &id, &workdir, capabilities)?;
                 }
             }
             let mut stmt = tx.prepare(
@@ -11452,14 +11428,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 read_worker_workdir_link_record,
             )?;
             let links = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok((
-                links,
-                hasher
-                    .finalize()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>(),
-            ))
+            Ok((links, digest.finish()))
         })
     }
 
@@ -12868,6 +12837,64 @@ fn read_worker_control_grant_by_operation(
     )
     .optional()
     .map_err(Error::from)
+}
+
+pub(crate) fn validate_workdir_connection_page(
+    limit: u32,
+    connection_id: Option<&str>,
+) -> Result<()> {
+    if limit == 0 || limit > 101 {
+        return Err(Error::InvalidInput(
+            "attachment page limit must be 1..=101".to_string(),
+        ));
+    }
+    if connection_id.is_some_and(|id| {
+        id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+    }) {
+        return Err(Error::InvalidInput(
+            "attachment connection_id must contain 1..=128 bytes without control characters"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Public inventory digest: a namespace tuple followed by active links in
+/// binary alias order, regardless of the selected page or connection filter.
+pub(crate) struct WorkdirConnectionDigest(Sha256);
+
+impl WorkdirConnectionDigest {
+    pub(crate) fn new(workspace: &str, worker: &RuntimeWorkerRef) -> Result<Self> {
+        let mut hasher = Sha256::new();
+        update_public_collection_digest(
+            &mut hasher,
+            &(
+                "workdir-connections:v1",
+                workspace,
+                &worker.runtime_id,
+                &worker.worker_id,
+            ),
+        )?;
+        Ok(Self(hasher))
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        alias: &str,
+        id: &str,
+        workdir: &str,
+        capabilities: ::workdir::WorkdirSessionCapabilities,
+    ) -> Result<()> {
+        update_public_collection_digest(&mut self.0, &(alias, id, workdir, capabilities))
+    }
+
+    pub(crate) fn finish(self) -> String {
+        self.0
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 // Length-framed canonical JSON prevents ambiguous concatenations and never hashes raw ledgers.

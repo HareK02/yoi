@@ -90,6 +90,21 @@ pub struct WorkdirRemovalOperation {
     pub completed_at: Option<String>,
 }
 
+/// A committed insert is distinct from observing a matching request. Only
+/// the inserter may resolve a definite refusal against its unclaimed preimage.
+pub(crate) enum WorkdirRemovalReservation {
+    Inserted(WorkdirRemovalOperation),
+    Observed(WorkdirRemovalOperation),
+}
+
+impl WorkdirRemovalReservation {
+    pub(crate) fn into_operation(self) -> WorkdirRemovalOperation {
+        match self {
+            Self::Inserted(operation) | Self::Observed(operation) => operation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkdirRemovalGuard {
     pub category: &'static str,
@@ -706,7 +721,7 @@ fn require_no_removal_blockers(
     Ok(())
 }
 
-fn validate_intent(intent: &WorkdirRemovalIntent) -> Result<()> {
+pub(crate) fn validate_intent(intent: &WorkdirRemovalIntent) -> Result<()> {
     for (label, value) in [
         ("operation id", intent.operation_id.as_str()),
         ("request fingerprint", intent.request_fingerprint.as_str()),
@@ -734,7 +749,7 @@ fn validate_bounded(label: &str, value: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_failure_category(category: &str) -> Result<()> {
+pub(crate) fn validate_failure_category(category: &str) -> Result<()> {
     if category.is_empty()
         || category.len() > MAX_FAILURE_CATEGORY_BYTES
         || !category
@@ -748,7 +763,7 @@ fn validate_failure_category(category: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_matching_materialization(
+pub(crate) fn require_matching_materialization(
     intent: &WorkdirRemovalIntent,
     record: &WorkdirRegistryRecord,
 ) -> Result<()> {
@@ -764,7 +779,7 @@ fn require_matching_materialization(
     Ok(())
 }
 
-fn require_operation_materialization(
+pub(crate) fn require_operation_materialization(
     operation: &WorkdirRemovalOperation,
     record: &WorkdirRegistryRecord,
 ) -> Result<()> {

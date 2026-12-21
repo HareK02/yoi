@@ -2,6 +2,9 @@
 //! supplies authenticated provenance and already resolved launch evidence;
 //! these methods are not request authentication or Runtime lifecycle commands.
 
+use crate::server::catalog_workdir_worker::{
+    ObservedWorkerWorkdir, PreparedWorkerWorkdir, verify_worker_workdir_startup_links,
+};
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
@@ -15,10 +18,12 @@ use super::{catalog::PostgresCatalog, membership::workspace_access_in_transactio
 use crate::{
     Error, Result,
     auth::now_rfc3339,
+    config_source::WorkspaceConfigState,
     store::{
         WorkerCreateReservation, WorkerRegistryRecord, WorkerSingletonLease, validate_identifier,
         validate_worker_singleton_key,
     },
+    worker_source::VerifiedRuntimeRequestSource,
 };
 
 // Serialize changes for the same Worker identity (including an absent row),
@@ -50,6 +55,79 @@ pub(super) async fn lock_worker_authority(
 }
 
 impl PostgresCatalog {
+    /// Read the saved launch ceiling and the current Profile inputs for a
+    /// verified account Worker. This is not an attachment authorization.
+    pub(crate) async fn read_current_workdir_profile_inputs(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<(
+        CoreWorkerExecutionGrant,
+        ConfigBundle,
+        WorkspaceConfigState,
+        String,
+    )> {
+        let worker = source.worker_id.as_deref().ok_or_else(launch_denied)?;
+        let runtime = &source.runtime_id;
+        self.pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, workspace, worker).await?;
+                let allocation =
+                    super::worker_ticket::current_catalog_worker_allocation(tx, workspace, source)
+                        .await?
+                        .ok_or_else(launch_denied)?;
+                // Allocation authority alone can admit a reserved Worker. Require
+                // its exact registration here, and bind the launch to the current
+                // grant, not to a create response or a Runtime observation.
+                let row = tx
+                    .query_opt(
+                        "SELECT b.caller_account_id, b.grant_id, g.grant_json,
+                                b.config_bundle_json, w.created_at
+                         FROM core_worker_launch_bindings b
+                         JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id
+                           AND g.grant_id=b.grant_id AND g.creation_operation_id=b.operation_id
+                           AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
+                         JOIN worker_registry r ON r.workspace_id=b.workspace_id
+                           AND r.runtime_id=b.runtime_id AND r.worker_id=b.worker_id
+                         JOIN workspaces w ON w.workspace_id=b.workspace_id
+                         WHERE b.workspace_id=$1 AND b.operation_id=$2
+                           AND b.runtime_id=$3 AND b.worker_id=$4 AND g.revoked=0
+                           AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
+                         FOR SHARE OF b, g, r",
+                        &[&workspace, &allocation, runtime, &worker],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(launch_denied)?;
+                let issuer: &str = row.try_get(0).map_err(unavailable)?;
+                let grant_id: &str = row.try_get(1).map_err(unavailable)?;
+                let grant: CoreWorkerExecutionGrant =
+                    decode_launch(row.try_get(2).map_err(unavailable)?)?;
+                if check_account_grant(&grant, issuer).is_err()
+                    || grant.workspace_id != workspace
+                    || grant.creation_operation_id != allocation
+                    || grant.runtime_id != *runtime
+                    || grant.worker_id != worker
+                    || grant.grant_id != grant_id
+                {
+                    return Err(launch_denied());
+                }
+                let bundle: ConfigBundle = decode_launch(row.try_get(3).map_err(unavailable)?)?;
+                if !bundle_matches_grant(&bundle, &grant) {
+                    return Err(launch_denied());
+                }
+                let created_at = row.try_get(4).map_err(unavailable)?;
+                let state = super::workspace_bootstrap::read_config(tx, workspace)
+                    .await
+                    .map_err(|error| match error {
+                        Error::DbExecutorUnavailable => Error::DbExecutorUnavailable,
+                        _ => Error::Store("Invalid or missing current Workspace config".into()),
+                    })?;
+                Ok((grant, bundle, state, created_at))
+            })
+            .await
+    }
+
     /// Read completed legacy evidence only. ``None`` means the operation is not
     /// a legacy one, never that its previous execution is unknown or resumable.
     pub(crate) async fn read_legacy_worker_creation(
@@ -680,6 +758,8 @@ impl PostgresCatalog {
         draft_grant: &CoreWorkerExecutionGrant,
         bundle: &ConfigBundle,
         singleton_key: Option<&str>,
+        display_name: &str,
+        workdirs: &[PreparedWorkerWorkdir],
     ) -> Result<(AccountWorkerLaunch, bool)> {
         let workspace = draft_grant.workspace_id.as_str();
         let runtime = draft_grant.runtime_id.as_str();
@@ -763,6 +843,9 @@ impl PostgresCatalog {
                     expected_owner.as_ref(),
                 )
                 .await?;
+                if !workdirs.is_empty() {
+                    reserve_startup_workdirs(tx, &grant, &worker, display_name, workdirs).await?;
+                }
                 let bundle_json = encode_launch(bundle)?;
                 tx.execute(
                     "INSERT INTO core_worker_launch_bindings
@@ -859,8 +942,8 @@ impl PostgresCatalog {
     }
 
     /// Only after the shared compensation path confirmed Runtime absence. The
-    /// failed completion was atomic, so a surviving registry/key is a conflict,
-    /// not authorization to remove a different result. Keep the reserved ID and
+    /// failed completion was atomic. Clear only the provisional startup
+    /// registration, never a registration with a committed key. Keep the reserved ID and
     /// singleton generation as the terminal predecessor fence.
     pub(crate) async fn terminalize_compensated_account_worker_launch(
         &self,
@@ -888,6 +971,20 @@ impl PostgresCatalog {
                 if !current.same_pending_attempt(attempt) {
                     return Err(conflict("Worker allocation changed during compensation"));
                 }
+                // Startup links need a registry row before the Runtime is called.
+                // After confirmed absence, clearing it releases those links, not
+                // the repository Workdirs. A published key is never provisional.
+                tx.execute(
+                    "DELETE FROM worker_registry r
+                     WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND r.worker_id=$3
+                       AND r.retention_state='normal'
+                       AND EXISTS (SELECT 1 FROM worker_workdir_links l
+                           WHERE l.workspace_id=r.workspace_id AND l.runtime_id=r.runtime_id
+                             AND l.worker_id=r.worker_id)
+                       AND NOT EXISTS (SELECT 1 FROM workspace_resource_keys k
+                           WHERE k.workspace_id=$1 AND k.resource_kind='worker' AND k.resource_id=$4)",
+                    &[&workspace, &grant.runtime_id, &grant.worker_id, &crate::store::worker_resource_id(&worker)],
+                ).await.map_err(unavailable)?;
                 let changed = tx
                     .execute(
                         "UPDATE worker_create_reservations s SET state='removed',updated_at=$4
@@ -933,6 +1030,7 @@ impl PostgresCatalog {
         binding_id: &str,
         record: &WorkerRegistryRecord,
         finalization: AccountWorkerFinalization<'_>,
+        workdirs: Result<Vec<ObservedWorkerWorkdir>>,
     ) -> std::result::Result<Option<String>, AccountWorkerFinalizeFailure> {
         let workspace = record.workspace_id.as_str();
         use runtime_api::startup::FinalizeStage;
@@ -977,6 +1075,7 @@ impl PostgresCatalog {
                 }
                 stage = FinalizeStage::WorkerRegistry;
                 let result = async {
+                    refresh_startup_workdirs(tx, record, &workdirs?).await?;
                     let key = allocate_worker_key(tx, workspace, &record.worker).await?;
                     upsert_registry(tx, record).await?;
                     stage = FinalizeStage::CreateReservation;
@@ -1468,6 +1567,99 @@ pub(super) async fn mark_create_completed(
         .map_err(unavailable)?;
     if changed != 1 {
         return Err(conflict("Worker is not registered for create completion"));
+    }
+    Ok(())
+}
+
+// The startup Worker row and its links become visible atomically with allocation.
+// A rejected reservation leaves neither registration nor occupancy behind.
+async fn reserve_startup_workdirs(
+    tx: &Transaction<'_>,
+    grant: &CoreWorkerExecutionGrant,
+    worker: &RuntimeWorkerRef,
+    display_name: &str,
+    workdirs: &[PreparedWorkerWorkdir],
+) -> Result<()> {
+    let workspace = grant.workspace_id.as_str();
+    let ids: Vec<_> = workdirs
+        .iter()
+        .map(PreparedWorkerWorkdir::workdir_id)
+        .collect();
+    super::managed_workdirs::require_managed_workdir_admission_for_worker(
+        tx, workspace, worker, &ids,
+    )
+    .await?;
+    let at = now_rfc3339();
+    let record = WorkerRegistryRecord {
+        workspace_id: workspace.into(),
+        worker: worker.clone(),
+        display_name: display_name.into(),
+        profile: Some(grant.profile.clone()),
+        retention_state: "normal".into(),
+        transcript_ref: None,
+        session_ref: None,
+        summary_ref: None,
+        diagnostics_ref: None,
+        created_at: at.clone(),
+        updated_at: at,
+    };
+    upsert_registry(tx, &record).await?;
+    for item in workdirs {
+        let id = item.workdir_id();
+        let current = super::workdir::load_registry(tx, workspace, id)
+            .await?
+            .ok_or_else(|| {
+                Error::WorkdirAttachmentConflict("Workdir was removed before Worker startup".into())
+            })?;
+        let repository =
+            super::workspace_bootstrap::read_repository(tx, workspace, item.repository_key())
+                .await?
+                .ok_or_else(|| Error::UnknownRepository(item.repository_key().into()))?;
+        item.revalidate(&record, &current, &repository)?;
+        let reservation_id = uuid::Uuid::now_v7().to_string();
+        super::workdir_links::reserve_worker_workdir_attachment_on(
+            tx,
+            workspace,
+            id,
+            &reservation_id,
+            &record.created_at,
+        )
+        .await?;
+        super::workdir_links::finalize_reserved_worker_workdir_attachment_on(
+            tx,
+            &item.startup_link(&record),
+            &reservation_id,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn refresh_startup_workdirs(
+    tx: &Transaction<'_>,
+    worker: &WorkerRegistryRecord,
+    workdirs: &[ObservedWorkerWorkdir],
+) -> Result<()> {
+    let workspace = worker.workspace_id.as_str();
+    let ids: Vec<_> = workdirs
+        .iter()
+        .map(ObservedWorkerWorkdir::workdir_id)
+        .collect();
+    let links = super::managed_workdirs::require_managed_workdir_admission_for_worker(
+        tx,
+        workspace,
+        &worker.worker,
+        &ids,
+    )
+    .await?;
+    verify_worker_workdir_startup_links(worker, workdirs, &links)?;
+    for item in workdirs {
+        let current = super::workdir::load_registry(tx, workspace, item.workdir_id())
+            .await?
+            .ok_or_else(|| {
+                Error::WorkdirAttachmentConflict("Workdir was removed during Worker startup".into())
+            })?;
+        super::workdir::upsert_registry_on(tx, &item.registry_update(&current)?).await?;
     }
     Ok(())
 }

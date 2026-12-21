@@ -15,6 +15,7 @@
 
 use subjektiv::api::*;
 mod attachment_failure;
+pub(crate) mod attachment_workflow;
 mod backend_job_application;
 mod backend_job_profile;
 mod backend_job_receipt;
@@ -24,8 +25,17 @@ mod backend_recording_job;
 #[path = "catalog_subject_body.rs"]
 mod catalog_subject_body;
 #[cfg(unix)]
+#[path = "catalog_workdir_worker.rs"]
+pub(crate) mod catalog_workdir_worker;
+#[cfg(unix)]
 #[path = "catalog_worker_create.rs"]
 mod catalog_worker_create;
+#[path = "workdir_creation_backend.rs"]
+mod workdir_creation_backend;
+#[path = "workdir_removal_backend.rs"]
+mod workdir_removal_backend;
+use workdir_creation_backend::WorkdirCreation;
+use workdir_removal_backend::WorkdirRemovalStorage;
 mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
@@ -40,6 +50,10 @@ mod managed_workdirs;
 mod mr_open;
 mod mr_publication;
 mod mr_source;
+#[cfg(unix)]
+mod postgres_attachment;
+#[cfg(unix)]
+mod postgres_attachment_policy;
 mod provider_source_environment;
 mod provider_source_policy;
 mod review_status;
@@ -291,7 +305,7 @@ use crate::store::{
 use crate::ticket_item_checker::{self, TicketItemCheckBodyReplacement, TicketItemCheckEdit};
 use crate::workdir_removal::{
     WorkdirRemovalAttemptOwner, WorkdirRemovalDisposition, WorkdirRemovalOperation,
-    WorkdirRemovalOperationState, workdir_removal_intent,
+    WorkdirRemovalOperationState, WorkdirRemovalReservation, workdir_removal_intent,
 };
 use crate::workspace_catalog::{WorkspaceCatalogService, WorkspaceCreateRequest};
 use crate::workspace_deletion::WorkspaceDeletionStore;
@@ -2343,7 +2357,7 @@ pub struct WorkspaceApi {
     external_workdir_expiry_tasks: Arc<Mutex<HashMap<String, ExternalWorkdirExpiryTask>>>,
     workdir_session_locks: Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>,
     worker_remove_locks: Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>,
-    workdir_remove_locks: Arc<Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>,
+    workdir_remove_locks: WorkdirRemovalLocks,
     workdir_remove_attempt_owner: WorkdirRemovalAttemptOwner,
     worker_control_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     attachment_upload_grants: Arc<Mutex<HashMap<String, AttachmentUploadGrant>>>,
@@ -15288,12 +15302,28 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn runtime_workdir_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         runtime_id: String,
     ) -> std::result::Result<
         server_api::WorkingDirectoryListResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
+                pg.list(Some(&runtime_id)).await
+            }
+            .await;
+            return result.map_err(|error| {
+                error.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::List,
+                )
+            });
+        }
         let Json(response) = scoped_list_runtime_working_directories(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimePath {
@@ -15312,6 +15342,7 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn runtime_workdir_create(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         runtime_id: String,
         request: server_api::WorkingDirectoryCreateRequest,
@@ -15319,6 +15350,28 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::WorkingDirectoryCreateResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
+                create_repository_workdir(
+                    WorkdirCreation::Postgres(&pg),
+                    &workspace_id,
+                    Some(&runtime_id),
+                    request,
+                )
+                .await
+                .map(|(_, Json(response))| response)
+            }
+            .await;
+            return result.map_err(|error| {
+                error.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Create,
+                )
+            });
+        }
         let (_, Json(response)) = scoped_create_runtime_working_directory(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimePath {
@@ -15338,6 +15391,7 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn runtime_workdir_detail(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         runtime_id: String,
         working_directory_id: String,
@@ -15345,6 +15399,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::WorkingDirectoryDetailResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
+                pg.detail(&working_directory_id, Some(&runtime_id)).await
+            }
+            .await;
+            return result.map_err(|error| {
+                error.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Detail,
+                )
+            });
+        }
         let Json(response) = scoped_runtime_working_directory_detail(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimeWorkingDirectoryPath {
@@ -15373,6 +15442,28 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::WorkingDirectoryRemovalResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let source_actor = contract_workdir_removal_source_actor(&context)?;
+                let pg = service
+                    .workdirs(context, &workspace_id, Some(&runtime_id))
+                    .await?;
+                pg.cleanup(
+                    working_directory_id,
+                    Some(runtime_id),
+                    source_actor,
+                    request,
+                )
+                .await
+            }
+            .await;
+            return result.map_err(|error| {
+                error.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Cleanup,
+                )
+            });
+        }
         cleanup_runtime_working_directory_contract(
             self.workspace_api()?.clone(),
             workspace_id,
@@ -16139,11 +16230,25 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn workspace_workdir_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
     ) -> std::result::Result<
         server_api::WorkingDirectoryListResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
+                pg.list(None).await
+            }
+            .await;
+            return result.map_err(|e| {
+                e.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::List,
+                )
+            });
+        }
         let Json(response) = scoped_list_working_directories(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -16159,12 +16264,33 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn workspace_workdir_create(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         request: server_api::WorkingDirectoryCreateRequest,
     ) -> std::result::Result<
         server_api::WorkingDirectoryCreateResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
+                create_repository_workdir(
+                    WorkdirCreation::Postgres(&pg),
+                    &workspace_id,
+                    None,
+                    request,
+                )
+                .await
+                .map(|(_, Json(response))| response)
+            }
+            .await;
+            return result.map_err(|e| {
+                e.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Create,
+                )
+            });
+        }
         let (_, Json(response)) = scoped_create_working_directory(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -16181,12 +16307,26 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn workspace_workdir_detail(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         working_directory_id: String,
     ) -> std::result::Result<
         server_api::WorkingDirectoryDetailResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
+                pg.detail(&working_directory_id, None).await
+            }
+            .await;
+            return result.map_err(|e| {
+                e.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Detail,
+                )
+            });
+        }
         let Json(response) = scoped_working_directory_detail(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkingDirectoryPath {
@@ -16228,6 +16368,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::WorkingDirectoryRemovalResponse,
         server_api::WorkdirManagementApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(service) = self {
+            let result = async {
+                let source_actor = contract_workdir_removal_source_actor(&context)?;
+                let pg = service.workdirs(context, &workspace_id, None).await?;
+                pg.cleanup(working_directory_id, None, source_actor, request)
+                    .await
+            }
+            .await;
+            return result.map_err(|error| {
+                error.into_workdir_management_api_error(
+                    workdir::management_failure::WorkdirManagementOperation::Cleanup,
+                )
+            });
+        }
         cleanup_working_directory_contract(
             self.workspace_api()?.clone(),
             workspace_id,
@@ -21261,7 +21416,16 @@ fn authenticate_worker_mutation_source(
             Error::WorkerSourceIdentity("missing Runtime-bound Worker id".to_string())
         })?;
     let worker = RuntimeWorkerRef::new(runtime_id, worker_id);
-    let summary = api.runtime.worker(&worker).map_err(|error| match error {
+    observe_bound_workdir_worker(&api.runtime, workspace_id, &worker)?;
+    Ok(worker)
+}
+
+fn observe_bound_workdir_worker(
+    runtime: &RuntimeRegistry,
+    workspace_id: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<InternalWorkerSummary> {
+    let summary = runtime.worker(worker).map_err(|error| match error {
         RuntimeRegistryError::UnknownWorker { .. } | RuntimeRegistryError::UnknownRuntime(_) => {
             Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
         }
@@ -21272,7 +21436,7 @@ fn authenticate_worker_mutation_source(
             "Runtime-bound Worker is not scoped to Workspace {workspace_id}"
         )));
     }
-    Ok(worker)
+    Ok(summary)
 }
 
 async fn authenticate_worker_mutation_source_owned(
@@ -21644,8 +21808,31 @@ async fn open_current_worker_workdir_session_locked(
         // attachment so multiple aliases can never share one provider namespace.
         close_current_worker_attachment_session_locked(api, worker).await?;
     }
+    open_and_register_repository_session(
+        &api.runtime,
+        &api.workdir_sessions,
+        worker,
+        link,
+        runtime_id,
+        &workdir,
+        effective_capabilities,
+        source_policy,
+    )
+    .await
+}
+
+async fn open_and_register_repository_session(
+    runtime: &RuntimeRegistry,
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    link: &WorkerWorkdirLinkRecord,
+    runtime_id: &str,
+    workdir: &WorkdirRegistryRecord,
+    effective_capabilities: workdir::WorkdirSessionCapabilities,
+    source_policy: workdir::http::ProviderWorkdirSourcePolicy,
+) -> Result<WorkdirSessionHandle> {
     let source = tracing::Instrument::instrument(
-        api.runtime.open_profile_workdir_session(
+        runtime.open_profile_workdir_session(
             runtime_id,
             &workdir.workdir_id,
             workdir::http::RemoteWorkdirSessionOwner {
@@ -21668,8 +21855,7 @@ async fn open_current_worker_workdir_session_locked(
     .map_err(|error| error.into_error())?;
     let session = workdir::WorkdirToolBroker::with_capabilities(source, effective_capabilities)
         .tool_session();
-    let replaced = api
-        .workdir_sessions
+    let replaced = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .insert_attachment(worker.clone(), session.clone());
@@ -21691,14 +21877,20 @@ async fn close_current_worker_attachment_session_locked(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
 ) -> Result<()> {
-    let session = api
-        .workdir_sessions
+    close_worker_attachment_session_in(&api.workdir_sessions, worker).await
+}
+
+async fn close_worker_attachment_session_in(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    let session = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .remove_attachment(worker);
     if let Some(session) = session {
         close_registered_workdir_sessions(
-            &api.workdir_sessions,
+            sessions,
             vec![RegisteredWorkdirSession::Attachment {
                 worker: worker.clone(),
                 session,
@@ -21826,12 +22018,11 @@ fn prepare_runtime_worker_workdir_attachments_excluding(
 }
 
 fn replace_runtime_worker_workdir_attachments(
-    api: &WorkspaceApi,
+    runtime: &RuntimeRegistry,
     worker: &RuntimeWorkerRef,
     attachments: Vec<LogicalWorkdirAttachment>,
 ) -> ApiResult<()> {
-    let result = api
-        .runtime
+    let result = runtime
         .replace_worker_workdir_attachments(worker, attachments)
         .map_err(RuntimeRegistryError::into_error)?;
     if result.status != crate::hosts::RuntimeOperationStatus::Accepted {
@@ -21850,7 +22041,7 @@ fn sync_runtime_worker_workdir_attachments(
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<()> {
     let attachments = prepare_runtime_worker_workdir_attachments(api, worker)?;
-    replace_runtime_worker_workdir_attachments(api, worker, attachments)
+    replace_runtime_worker_workdir_attachments(&api.runtime, worker, attachments)
 }
 
 async fn sync_runtime_worker_workdir_attachments_locked(
@@ -21876,7 +22067,11 @@ async fn sync_runtime_worker_workdir_attachments_locked(
         .host()?
         .run(move || {
             let _session_guard = stage_guard;
-            replace_runtime_worker_workdir_attachments(&stage_api, &stage_worker, attachments)
+            replace_runtime_worker_workdir_attachments(
+                &stage_api.runtime,
+                &stage_worker,
+                attachments,
+            )
         })
         .await
 }
@@ -22000,8 +22195,21 @@ async fn current_worker_attachment_environment_locked(
             .environment());
         }
     }
-    if let Some(mut environment) = api
-        .workdir_sessions
+    Ok(cached_attachment_environment(
+        &api.workdir_sessions,
+        worker,
+        link,
+        capabilities,
+    ))
+}
+
+fn cached_attachment_environment(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    link: &WorkerWorkdirLinkRecord,
+    capabilities: workdir::WorkdirSessionCapabilities,
+) -> workdir::WorkdirSessionEnvironment {
+    if let Some(mut environment) = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .attachments
@@ -22010,11 +22218,48 @@ async fn current_worker_attachment_environment_locked(
         .map(|source| source.environment())
     {
         environment.capabilities = environment.capabilities.intersection(capabilities);
-        return Ok(environment);
+        return environment;
     }
     let mut environment = workdir::WorkdirSessionEnvironment::root(capabilities);
     environment.restrictions.push("Backend proxy: provider scope and availability are checked when each operation selects this attachment".into());
-    Ok(environment)
+    environment
+}
+
+fn ordinary_attachment_input(
+    alias: String,
+    requested_id: String,
+) -> ApiResult<(workdir::WorkdirAttachmentAlias, String)> {
+    let alias = workdir::WorkdirAttachmentAlias::new(alias)
+        .map_err(|error| Error::InvalidInput(error.to_string()))?;
+    let workdir_id = requested_id.trim();
+    if workdir_id.is_empty() || workdir_id.chars().any(char::is_control) {
+        return Err(Error::InvalidRecordId(requested_id).into());
+    }
+    Ok((alias, workdir_id.to_owned()))
+}
+
+fn validate_ordinary_attachment_materialization(workdir: &WorkdirRegistryRecord) -> ApiResult<()> {
+    use workdir::management_failure::{
+        WorkdirManagementOperation as Op, WorkdirManagementReason as Reason,
+    };
+    let workdir_id = &workdir.workdir_id;
+    // A failed removal must not prevent its owner from attaching a still usable
+    // repository checkout to resolve current blockers. Runtime binding validates
+    // the actual checkout; durable pending-removal reservations still fence this
+    // mutation. Other sources and missing/corrupted materializations stay denied.
+    let repository_retry = workdir.materialization_status == "pending"
+        && matches!(workdir.source, WorkdirRegistrySource::Repository { .. });
+    if workdir.materialization_status != "present" && !repository_retry {
+        return Err(ApiError::workdir_management_source(
+            Error::WorkdirAttachmentConflict(format!(
+                "Workdir `{workdir_id}` is not available for attachment ({})",
+                workdir.materialization_status
+            )),
+            Op::Attach,
+            Reason::AttachmentNotAvailable,
+        ));
+    }
+    Ok(())
 }
 
 async fn scoped_attach_current_worker_workdir(
@@ -22039,12 +22284,8 @@ async fn scoped_attach_current_worker_workdir(
             )?)
         })
         .await?;
-    let alias = workdir::WorkdirAttachmentAlias::new(request.alias)
-        .map_err(|error| Error::InvalidInput(error.to_string()))?;
-    let workdir_id = request.working_directory_id.trim();
-    if workdir_id.is_empty() || workdir_id.chars().any(char::is_control) {
-        return Err(Error::InvalidRecordId(request.working_directory_id).into());
-    }
+    let (alias, workdir_id) =
+        ordinary_attachment_input(request.alias, request.working_directory_id)?;
     let stage_api = api.clone();
     let stage_worker = worker.clone();
     let stage_workdir_id = workdir_id.to_string();
@@ -22071,22 +22312,7 @@ async fn scoped_attach_current_worker_workdir(
                         Reason::AttachmentRegistryNotFound,
                     )
                 })?;
-            // A failed removal must not prevent its owner from attaching a still usable
-            // repository checkout to resolve current blockers. Runtime binding validates
-            // the actual checkout; durable pending-removal reservations still fence this
-            // mutation. Other sources and missing/corrupted materializations stay denied.
-            let repository_retry = workdir.materialization_status == "pending"
-                && matches!(workdir.source, WorkdirRegistrySource::Repository { .. });
-            if workdir.materialization_status != "present" && !repository_retry {
-                return Err(ApiError::workdir_management_source(
-                    Error::WorkdirAttachmentConflict(format!(
-                        "Workdir `{workdir_id}` is not available for attachment ({})",
-                        workdir.materialization_status
-                    )),
-                    Op::Attach,
-                    Reason::AttachmentNotAvailable,
-                ));
-            }
+            validate_ordinary_attachment_materialization(&workdir)?;
             match &workdir.source {
                 WorkdirRegistrySource::Repository { .. } => {}
                 WorkdirRegistrySource::WorkspaceConfig { .. } => {
@@ -22144,165 +22370,9 @@ async fn scoped_attach_current_worker_workdir(
             Ok(worker_workdir_source_capabilities(&api, &worker, &workdir)?)
         })
         .await?;
-    let session_lock = current_worker_session_lock(&api, &worker);
-    let _session_guard = Arc::new(session_lock.lock_owned().await);
-    import_current_worker_workdir_observation(&api, &worker, Some(&_session_guard)).await?;
-    let stage_worker = worker.clone();
-    let stage_alias = alias.to_string();
-    let stage_workdir_id = workdir_id.to_string();
-    let existing =
-        run_worker_workdir_db_stage_locked(&api, &_session_guard, move |api| -> ApiResult<_> {
-            let existing = api
-                .store
-                .list_workdir_worker_links(&api.config.workspace_id, &stage_workdir_id)?
-                .into_iter()
-                .next();
-            if let Some(existing) = existing {
-                if existing.worker != stage_worker {
-                    return Err(Error::WorkdirOccupied {
-                        workdir_id: stage_workdir_id,
-                        runtime_id: existing.worker.runtime_id,
-                        worker_id: existing.worker.worker_id,
-                    }
-                    .into());
-                }
-                let effective_capabilities = existing.capabilities.intersection(capabilities);
-                if effective_capabilities != existing.capabilities {
-                    let mut attenuated = existing.clone();
-                    attenuated.capabilities = effective_capabilities;
-                    api.store.attach_worker_workdir(&attenuated)?;
-                }
-                Ok(Some((existing, effective_capabilities)))
-            } else {
-                if let Some(existing) = api
-                    .store
-                    .list_worker_workdir_links(&api.config.workspace_id, &stage_worker)?
-                    .into_iter()
-                    .find(|link| link.unlinked_at.is_none() && link.alias == stage_alias)
-                {
-                    return Err(Error::WorkdirAttachmentConflict(format!(
-                        "Worker {}:{} attachment alias '{}' is already bound to Workdir {}",
-                        stage_worker.runtime_id,
-                        stage_worker.worker_id,
-                        stage_alias,
-                        existing.workdir_id
-                    ))
-                    .into());
-                }
-                Ok(None)
-            }
-        })
-        .await?;
-    if let Some((link, effective_capabilities)) = existing {
-        sync_runtime_worker_workdir_attachments_locked(&api, &worker, &_session_guard).await?;
-        api.worker_projection
-            .refresh_async(&worker)
-            .await
-            .map_err(|error| ApiError::attachment_projection_failure(error, Op::Attach))?;
-        return Ok(Json(server_api::CurrentWorkerWorkdirAttachmentResponse {
-            workspace_id: api.config.workspace_id.clone(),
-            alias: link.alias.clone(),
-            working_directory_id: workdir_id.to_string(),
-            connection_id: link.connection_id.clone(),
-            capabilities: effective_capabilities,
-            environment: Some(
-                current_worker_attachment_environment_locked(
-                    &api,
-                    &worker,
-                    &link,
-                    effective_capabilities,
-                    false,
-                    &_session_guard,
-                )
-                .await?,
-            ),
-            attached: true,
-            already_attached: true,
-        }));
-    }
-    close_current_worker_attachment_session_locked(&api, &worker).await?;
-    let new_link = WorkerWorkdirLinkRecord {
-        connection_id: String::new(),
-        workspace_id: api.config.workspace_id.clone(),
-        worker: worker.clone(),
-        workdir_id: workdir_id.to_string(),
-        alias: alias.to_string(),
-        capabilities,
-        linked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-        unlinked_at: None,
-    };
-    let link = run_worker_workdir_db_stage_locked(&api, &_session_guard, move |api| {
-        api.store.attach_worker_workdir(&new_link)
-    })
-    .await?;
-    if let Err(error) =
-        sync_runtime_worker_workdir_attachments_locked(&api, &worker, &_session_guard).await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            &api,
-            &worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::DetachNewLink,
-            false,
-            false,
-            error,
-        )
-        .await);
-    }
-    let environment = match current_worker_attachment_environment_locked(
-        &api,
-        &worker,
-        &link,
-        capabilities,
-        true,
-        &_session_guard,
-    )
-    .await
-    {
-        Ok(environment) => environment,
-        Err(error) => {
-            return Err(attachment_failure::compensate_attachment(
-                &api,
-                &worker,
-                &link,
-                &_session_guard,
-                attachment_failure::Compensation::DetachNewLink,
-                true,
-                false,
-                error.into(),
-            )
-            .await);
-        }
-    };
-    if let Err(error) = api
-        .worker_projection
-        .refresh_async(&worker)
+    attachment_workflow::attach(&api, &worker, alias.as_str(), &workdir_id, capabilities)
         .await
-        .map_err(|error| ApiError::attachment_projection_failure(error, Op::Attach))
-    {
-        return Err(attachment_failure::compensate_attachment(
-            &api,
-            &worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::DetachNewLink,
-            true,
-            true,
-            error,
-        )
-        .await);
-    }
-    Ok(Json(server_api::CurrentWorkerWorkdirAttachmentResponse {
-        workspace_id: api.config.workspace_id.clone(),
-        alias: alias.to_string(),
-        working_directory_id: workdir_id.to_string(),
-        connection_id: link.connection_id.clone(),
-        capabilities,
-        environment: Some(environment),
-        attached: true,
-        already_attached: false,
-    }))
+        .map(Json)
 }
 
 #[cfg(test)]
@@ -22377,18 +22447,33 @@ fn list_current_worker_workdir_attachments(
 ) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentListResponse> {
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
-    if limit == 0 || limit > 100 {
-        return Err(
-            Error::InvalidInput("attachment page limit must be 1..=100".to_string()).into(),
-        );
-    }
-    let (mut links, digest) = api.store.list_worker_workdir_links_page_with_digest(
+    validate_worker_attachment_page_limit(limit)?;
+    let (links, digest) = api.store.list_worker_workdir_links_page_with_digest(
         &api.config.workspace_id,
         worker,
         limit + 1,
         offset,
         query.connection_id.as_deref(),
     )?;
+    project_worker_attachment_page(api.workspace_id(), links, digest, limit, offset)
+}
+
+fn validate_worker_attachment_page_limit(limit: u32) -> ApiResult<()> {
+    if limit == 0 || limit > 100 {
+        return Err(
+            Error::InvalidInput("attachment page limit must be 1..=100".to_string()).into(),
+        );
+    }
+    Ok(())
+}
+
+fn project_worker_attachment_page(
+    workspace: &str,
+    mut links: Vec<WorkerWorkdirLinkRecord>,
+    digest: String,
+    limit: u32,
+    offset: u32,
+) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentListResponse> {
     let next_offset =
         if links.len() > limit as usize {
             Some(offset.checked_add(limit).ok_or_else(|| {
@@ -22399,7 +22484,7 @@ fn list_current_worker_workdir_attachments(
         };
     links.truncate(limit as usize);
     Ok(server_api::CurrentWorkerWorkdirAttachmentListResponse {
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.into(),
         items: links
             .into_iter()
             .map(|link| server_api::CurrentWorkerWorkdirAttachmentItem {
@@ -22439,153 +22524,13 @@ async fn scoped_detach_current_worker_workdir(
     .map(Json)
 }
 
-async fn restore_worker_workdir_connection_stage_locked(
-    api: &WorkspaceApi,
-    link: &WorkerWorkdirLinkRecord,
-    session_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-) -> Result<()> {
-    let link = link.clone();
-    run_worker_workdir_db_stage_locked(api, session_guard, move |api| {
-        api.store.restore_worker_workdir_connection(&link)
-    })
-    .await
-}
-
 async fn detach_current_worker_workdir(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
     alias: &str,
     expected_connection_id: Option<&str>,
 ) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentResponse> {
-    let session_lock = current_worker_session_lock(api, worker);
-    let _session_guard = Arc::new(session_lock.lock_owned().await);
-    let stage_api = api.clone();
-    let stage_worker = worker.clone();
-    let stage_alias = alias.to_string();
-    let expected_connection_id = expected_connection_id.map(str::to_string);
-    let link = api
-        .store
-        .db_executor()
-        .run(move || -> ApiResult<_> {
-            let link = stage_api
-                .store
-                .list_worker_workdir_links(&stage_api.config.workspace_id, &stage_worker)?
-                .into_iter()
-                .find(|link| link.unlinked_at.is_none() && link.alias == stage_alias)
-                .ok_or_else(|| {
-                    Error::WorkdirAttachmentConflict(format!(
-                        "Worker {}:{} has no Workdir attachment `{stage_alias}`",
-                        stage_worker.runtime_id, stage_worker.worker_id
-                    ))
-                })?;
-            if expected_connection_id
-                .as_ref()
-                .is_some_and(|expected| *expected != link.connection_id)
-            {
-                return Err(Error::WorkdirAttachmentConflict(format!(
-                    "Workdir attachment `{stage_alias}` connection changed during detach"
-                ))
-                .into());
-            }
-            Ok(link)
-        })
-        .await?;
-    api.runtime
-        .close_owned_workdir_sessions(worker, Some(&link.connection_id))
-        .await
-        .map_err(|error| Error::WorkdirSessionCloseFailed {
-            runtime_id: worker.runtime_id.clone(),
-            failure: crate::workdir_cleanup_failure::WorkdirCleanupFailure::SessionCloses(vec![
-                error,
-            ]),
-        })?;
-    close_current_worker_attachment_session_locked(api, worker).await?;
-    close_current_worker_command_sessions_for_alias_locked(api, worker, alias).await?;
-    // Even unconditional HTTP requests condition the mutation on the lifetime just read
-    // under the session lock, so a concurrent ledger replacement cannot be removed.
-    let stage_link = link.clone();
-    run_worker_workdir_db_stage_locked(api, &_session_guard, move |api| {
-        api.store.detach_worker_workdir_connection(
-            &api.config.workspace_id,
-            &stage_link.worker,
-            &stage_link.alias,
-            &stage_link.connection_id,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        )
-    })
-    .await?;
-    if let Err(error) =
-        sync_runtime_worker_workdir_attachments_locked(api, worker, &_session_guard).await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            false,
-            false,
-            error,
-        )
-        .await);
-    }
-    let stage_api = api.clone();
-    let stage_worker = worker.clone();
-    let remaining = api
-        .store
-        .db_executor()
-        .run(move || active_filesystem_workdir_links(&stage_api, &stage_worker))
-        .await?;
-    if remaining.len() == 1
-        && let Err(error) =
-            open_current_worker_workdir_session_locked(api, worker, &remaining[0], &_session_guard)
-                .await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            true,
-            false,
-            error.into(),
-        )
-        .await);
-    }
-    if let Err(error) = api
-        .worker_projection
-        .refresh_async(&worker)
-        .await
-        .map_err(|error| {
-            ApiError::attachment_projection_failure(
-                error,
-                workdir::management_failure::WorkdirManagementOperation::Detach,
-            )
-        })
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            true,
-            true,
-            error,
-        )
-        .await);
-    }
-    Ok(server_api::CurrentWorkerWorkdirAttachmentResponse {
-        workspace_id: api.config.workspace_id.clone(),
-        alias: alias.to_string(),
-        working_directory_id: link.workdir_id,
-        connection_id: link.connection_id,
-        capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
-        environment: None,
-        attached: false,
-        already_attached: false,
-    })
+    attachment_workflow::detach(api, worker, alias, expected_connection_id).await
 }
 
 async fn validated_current_worker_attachment_async(
@@ -22785,142 +22730,181 @@ async fn scoped_execute_current_worker_workdir_operation(
         ..Default::default()
     };
     // Bound the diagnostic task-local frame without moving execution to another task.
-    let result = workdir::diagnostic::scope(reference, Box::pin(async {
-    context.stage = "workspace_scope";
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    context.stage = "worker_identity";
-    let stage_api = api.clone();
-    let worker = api.host_executors.host()?.run(move || {
-        current_worker_identity(&stage_api, &path.workspace_id, &headers)
-    }).await?;
-    context.runtime_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.runtime_id));
-    context.worker_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.worker_id));
-    let target_workdir = request.target_workdir;
-    let expected_connection_id = request.expected_connection_id;
-    context.stage = "attachment_validation";
-    let permission_link = validated_current_worker_attachment_async(&api, &worker, &target_workdir, None).await?;
-    require_workdir_connection(&permission_link, &expected_connection_id)?;
-    context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&permission_link.workdir_id));
-    context.stage = "operation_authorization";
-    workdir_authorization::authorize(&api, &worker, &permission_link, &request.operation)?;
-    let result = match request.operation {
-        WorkdirSessionOperation::CommandStart(command) => {
-            let session_lock = current_worker_session_lock(&api, &worker);
-            let _session_guard = Arc::new(session_lock.lock_owned().await);
+    let result = workdir::diagnostic::scope(
+        reference,
+        Box::pin(async {
+            context.stage = "workspace_scope";
+            validate_workspace_scope(&api, &path.workspace_id)?;
+            context.stage = "worker_identity";
+            let stage_api = api.clone();
+            let worker = api
+                .host_executors
+                .host()?
+                .run(move || current_worker_identity(&stage_api, &path.workspace_id, &headers))
+                .await?;
+            context.runtime_id_hash =
+                Some(crate::worker_source::diagnostic_id_hash(&worker.runtime_id));
+            context.worker_id_hash =
+                Some(crate::worker_source::diagnostic_id_hash(&worker.worker_id));
+            let target_workdir = request.target_workdir;
+            let expected_connection_id = request.expected_connection_id;
             context.stage = "attachment_validation";
-            let link = validated_current_worker_attachment_async(
-                &api, &worker, &target_workdir, Some(&_session_guard),
-            ).await?;
-            require_workdir_connection(&link, &expected_connection_id)?;
-            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
-            if api.workdir_sessions.lock().unwrap().active_command_count(&worker) >= MAX_ACTIVE_SERVER_COMMANDS {
-                return Err(InternalWorkdirOperationError::Provider(workdir_operation_transport_error(workdir::WorkdirError::Unavailable("Worker active command limit reached".to_string()))));
-            }
-            context.stage = "session_open";
-            let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
-            context.stage = "provider_dispatch";
-            let provider_handle = source
-                .start_command(command)
-                .await
-                .map_err(workdir_operation_transport_error)?;
-            context.stage = "command_registration";
-            let registered_source = api
-                .workdir_sessions
-                .lock()
-                .expect("Workdir session registry lock poisoned")
-                .remove_attachment(&worker)
-                .ok_or_else(|| Error::RuntimeOperationFailed {
-                    runtime_id: worker.runtime_id.clone(),
-                    code: "workdir_session_registration_failed".to_string(),
-                    message: "started command session was not registered as the active attachment session"
-                        .to_string(),
-                })?;
-            let external_handle = api
-                .workdir_sessions
-                .lock()
-                .expect("Workdir session registry lock poisoned")
-                .register_command(
-                    worker.clone(),
-                    target_workdir.clone(),
-                    registered_source,
-                    provider_handle,
-                );
-            WorkdirSessionOperationResult::CommandStart(external_handle)
-        }
-        WorkdirSessionOperation::CommandStatus(external_handle) => {
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            session
-                .command_status(provider_handle)
-                .await
-                .map(WorkdirSessionOperationResult::CommandStatus)
-                .map_err(workdir_operation_transport_error)?
-        }
-        WorkdirSessionOperation::CommandOutput(mut output) => {
-            let external_handle = output.handle.clone();
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            output.handle = provider_handle;
-            let page = session.command_output(output).await.map_err(workdir_operation_transport_error)?;
-            if page.terminal.is_some() {
-                // Extraction through close/restoration shares the cleanup fence.
-                let session_lock = current_worker_session_lock(&api, &worker);
-                let _session_guard = session_lock.lock_owned().await;
-                // Retain the binding for a retry after an unknown HTTP outcome.
-                api.workdir_sessions.lock().unwrap().mark_terminal(&worker, &external_handle);
-                // Output retry retention is not ownership of the evicted provider.
-                // Keep failed cleanup in the registry without overwriting the result.
-                let retired = api.workdir_sessions.lock().unwrap().take_retired(&worker, None);
-                if let Err(error) = close_registered_workdir_sessions(&api.workdir_sessions, retired).await {
-                    tracing::warn!(worker_id = %worker.worker_id, runtime_id = %worker.runtime_id,
-                        error = %error, "terminal command session cleanup remains unconfirmed");
+            let permission_link =
+                validated_current_worker_attachment_async(&api, &worker, &target_workdir, None)
+                    .await?;
+            require_workdir_connection(&permission_link, &expected_connection_id)?;
+            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(
+                &permission_link.workdir_id,
+            ));
+            context.stage = "operation_authorization";
+            workdir_authorization::authorize(&api, &worker, &permission_link, &request.operation)?;
+            let result = match request.operation {
+                WorkdirSessionOperation::CommandStart(command) => {
+                    let session_lock = current_worker_session_lock(&api, &worker);
+                    let _session_guard = Arc::new(session_lock.lock_owned().await);
+                    context.stage = "attachment_validation";
+                    let link = validated_current_worker_attachment_async(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        Some(&_session_guard),
+                    )
+                    .await?;
+                    require_workdir_connection(&link, &expected_connection_id)?;
+                    context.workdir_id_hash =
+                        Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
+                    require_workdir_command_capacity(&api.workdir_sessions, &worker)?;
+                    context.stage = "session_open";
+                    let source = open_current_worker_workdir_session_locked(
+                        &api,
+                        &worker,
+                        &link,
+                        &_session_guard,
+                    )
+                    .await?;
+                    context.stage = "provider_dispatch";
+                    let handle = start_registered_workdir_command(
+                        &api.workdir_sessions,
+                        &worker,
+                        &target_workdir,
+                        &source,
+                        command,
+                    )
+                    .await?;
+                    WorkdirSessionOperationResult::CommandStart(handle)
                 }
-            }
-            WorkdirSessionOperationResult::CommandOutput(page)
-        }
-        WorkdirSessionOperation::CommandCancel(external_handle) => {
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            session
-                .cancel_command(provider_handle)
-                .await
-                .map(|()| WorkdirSessionOperationResult::CommandCancel)
-                .map_err(workdir_operation_transport_error)?
-        }
-        operation @ (WorkdirSessionOperation::AuthorizeScope(_)
-        | WorkdirSessionOperation::ScopeRulesOverlap(_)
-        | WorkdirSessionOperation::CheckoutObserve(_)
-        | WorkdirSessionOperation::CheckoutExecute(_)
-        | WorkdirSessionOperation::CheckoutSearch(_)
-        | WorkdirSessionOperation::Stat(_)
-        | WorkdirSessionOperation::FilesystemCapacity(_)
-        | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
-        | WorkdirSessionOperation::Read(_)
-        | WorkdirSessionOperation::ReadBytes(_)
-        | WorkdirSessionOperation::Write(_)
-        | WorkdirSessionOperation::Edit(_)
-        | WorkdirSessionOperation::List(_)
-        | WorkdirSessionOperation::Glob(_)
-        | WorkdirSessionOperation::Grep(_)) => {
-            let session_lock = current_worker_session_lock(&api, &worker);
-            let _session_guard = Arc::new(session_lock.lock_owned().await);
-            context.stage = "attachment_validation";
-            let link = validated_current_worker_attachment_async(
-                &api, &worker, &target_workdir, Some(&_session_guard),
-            ).await?;
-            require_workdir_connection(&link, &expected_connection_id)?;
-            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
-            context.stage = "session_open";
-            let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
-            context.stage = "provider_dispatch";
-            let source = worker::authorized_workdir::authorized_workdir_session(source, subject_authorization::bind_operation_client(&api, &worker), link.workdir_id.clone());
-            execute_workdir_session_operation(&source, operation)
-                .await
-                .map_err(workdir_operation_transport_error)?
-        }
-    };
-    Ok(Json(result))
-    })).await;
+                WorkdirSessionOperation::CommandStatus(external_handle) => {
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    session
+                        .command_status(provider_handle)
+                        .await
+                        .map(WorkdirSessionOperationResult::CommandStatus)
+                        .map_err(workdir_operation_transport_error)?
+                }
+                WorkdirSessionOperation::CommandOutput(mut output) => {
+                    let external_handle = output.handle.clone();
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    output.handle = provider_handle;
+                    let page = session
+                        .command_output(output)
+                        .await
+                        .map_err(workdir_operation_transport_error)?;
+                    if page.terminal.is_some() {
+                        // Extraction through close/restoration shares the cleanup fence.
+                        let session_lock = current_worker_session_lock(&api, &worker);
+                        let _session_guard = session_lock.lock_owned().await;
+                        retire_terminal_workdir_command(
+                            &api.workdir_sessions,
+                            &worker,
+                            &external_handle,
+                        )
+                        .await;
+                    }
+                    WorkdirSessionOperationResult::CommandOutput(page)
+                }
+                WorkdirSessionOperation::CommandCancel(external_handle) => {
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    session
+                        .cancel_command(provider_handle)
+                        .await
+                        .map(|()| WorkdirSessionOperationResult::CommandCancel)
+                        .map_err(workdir_operation_transport_error)?
+                }
+                operation @ (WorkdirSessionOperation::AuthorizeScope(_)
+                | WorkdirSessionOperation::ScopeRulesOverlap(_)
+                | WorkdirSessionOperation::CheckoutObserve(_)
+                | WorkdirSessionOperation::CheckoutExecute(_)
+                | WorkdirSessionOperation::CheckoutSearch(_)
+                | WorkdirSessionOperation::Stat(_)
+                | WorkdirSessionOperation::FilesystemCapacity(_)
+                | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
+                | WorkdirSessionOperation::Read(_)
+                | WorkdirSessionOperation::ReadBytes(_)
+                | WorkdirSessionOperation::Write(_)
+                | WorkdirSessionOperation::Edit(_)
+                | WorkdirSessionOperation::List(_)
+                | WorkdirSessionOperation::Glob(_)
+                | WorkdirSessionOperation::Grep(_)) => {
+                    let session_lock = current_worker_session_lock(&api, &worker);
+                    let _session_guard = Arc::new(session_lock.lock_owned().await);
+                    context.stage = "attachment_validation";
+                    let link = validated_current_worker_attachment_async(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        Some(&_session_guard),
+                    )
+                    .await?;
+                    require_workdir_connection(&link, &expected_connection_id)?;
+                    context.workdir_id_hash =
+                        Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
+                    context.stage = "session_open";
+                    let source = open_current_worker_workdir_session_locked(
+                        &api,
+                        &worker,
+                        &link,
+                        &_session_guard,
+                    )
+                    .await?;
+                    context.stage = "provider_dispatch";
+                    let source = worker::authorized_workdir::authorized_workdir_session(
+                        source,
+                        subject_authorization::bind_operation_client(&api, &worker),
+                        link.workdir_id.clone(),
+                    );
+                    execute_workdir_session_operation(&source, operation)
+                        .await
+                        .map_err(workdir_operation_transport_error)?
+                }
+            };
+            Ok(Json(result))
+        }),
+    )
+    .await;
     result.map_err(|error| InternalWorkdirOperationError::Contextual {
         error: Box::new(error),
         context,
@@ -22940,6 +22924,66 @@ fn require_workdir_connection(
         .into());
     }
     Ok(())
+}
+
+fn require_workdir_command_capacity(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+) -> std::result::Result<(), InternalWorkdirOperationError> {
+    if sessions.lock().unwrap().active_command_count(worker) >= MAX_ACTIVE_SERVER_COMMANDS {
+        return Err(
+            workdir_operation_transport_error(workdir::WorkdirError::Unavailable(
+                "Worker active command limit reached".into(),
+            ))
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+async fn start_registered_workdir_command(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    alias: &str,
+    source: &WorkdirSessionHandle,
+    command: workdir::CommandRequest,
+) -> std::result::Result<CommandHandle, InternalWorkdirOperationError> {
+    let handle = source
+        .start_command(command)
+        .await
+        .map_err(workdir_operation_transport_error)?;
+    let mut sessions = sessions
+        .lock()
+        .expect("Workdir session registry lock poisoned");
+    let source =
+        sessions
+            .remove_attachment(worker)
+            .ok_or_else(|| Error::RuntimeOperationFailed {
+                runtime_id: worker.runtime_id.clone(),
+                code: "workdir_session_registration_failed".into(),
+                message:
+                    "started command session was not registered as the active attachment session"
+                        .into(),
+            })?;
+    Ok(sessions.register_command(worker.clone(), alias.to_owned(), source, handle))
+}
+
+async fn retire_terminal_workdir_command(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    external_handle: &CommandHandle,
+) {
+    // Retain the binding after an unknown output response. Evicted sources still
+    // need confirmed cleanup, without overwriting the completed command result.
+    let retired = {
+        let mut sessions = sessions.lock().unwrap();
+        sessions.mark_terminal(worker, external_handle);
+        sessions.take_retired(worker, None)
+    };
+    if let Err(error) = close_registered_workdir_sessions(sessions, retired).await {
+        tracing::warn!(worker_id = %worker.worker_id, runtime_id = %worker.runtime_id,
+            error = %error, "terminal command session cleanup remains unconfirmed");
+    }
 }
 
 async fn current_worker_command_session(
@@ -30021,6 +30065,21 @@ fn finish_rejected_workdir_create_operation(
     diagnostics: &[RuntimeDiagnostic],
     updated_at: &str,
 ) -> Result<String> {
+    let (code, evidence) = project_workdir_create_rejection(diagnostics)?;
+    store.finish_workdir_create_operation(
+        workspace_id,
+        operation_id,
+        request_fingerprint,
+        false,
+        Some(evidence.as_deref().unwrap_or(&code)),
+        updated_at,
+    )?;
+    Ok(code)
+}
+
+fn project_workdir_create_rejection(
+    diagnostics: &[RuntimeDiagnostic],
+) -> Result<(String, Option<String>)> {
     let failure_code = workdir_rejection_failure_code(diagnostics);
     use error_contract::{FailureFacts, Storage, project_failure};
     use protocol::background_failure::BackgroundFailure;
@@ -30045,19 +30104,10 @@ fn finish_rejected_workdir_create_operation(
         .map_err(|_| {
             Error::Store("Workdir creation failure evidence could not be projected".into())
         })?;
-    store.finish_workdir_create_operation(
-        workspace_id,
-        operation_id,
-        request_fingerprint,
-        false,
-        Some(
-            evidence
-                .as_ref()
-                .map_or(failure_code.as_str(), |e| e.as_storage_str()),
-        ),
-        updated_at,
-    )?;
-    Ok(failure_code)
+    Ok((
+        failure_code,
+        evidence.map(|e| e.as_storage_str().to_owned()),
+    ))
 }
 
 async fn fail_workdir_create_stage(
@@ -30104,6 +30154,51 @@ fn prepare_workspace_workdir_create(
     WorkdirCreateOperationRecord,
 )> {
     validate_workspace_scope(api, workspace_id)?;
+    let requested_runtime_id = normalize_workdir_create_input(&mut request, route_runtime_id)?;
+    let repository = api.require_configured_workspace_repository_by_key(&request.repository_key)?;
+    let mut working_directory_request =
+        working_directory_request_for_browser(&repository, &request)?;
+    let operation_id = workdir_create_operation_id(&request)?;
+    let existing = api
+        .config_store
+        .load_workdir_create_operation(workspace_id, &operation_id)?;
+    let request_fingerprint = bind_workdir_create_input(
+        &request,
+        requested_runtime_id.as_deref(),
+        existing.as_ref(),
+        &mut working_directory_request,
+    )?;
+    let reserved = if let Some(existing) = existing {
+        existing
+    } else {
+        let config_state = api.current_workspace_config()?;
+        let runtime_projection = crate::runtime_settings::project_runtime_from_workspace_config(
+            workspace_id,
+            &config_state,
+        )?;
+        let record = pending_workdir_create(
+            workspace_id,
+            &operation_id,
+            &request_fingerprint,
+            &request.repository_key,
+            requested_runtime_id,
+            runtime_projection,
+            &working_directory_request,
+        )?;
+        api.config_store.reserve_workdir_create_operation(&record)?
+    };
+    Ok((
+        working_directory_request,
+        operation_id,
+        request_fingerprint,
+        reserved,
+    ))
+}
+
+fn normalize_workdir_create_input(
+    request: &mut BrowserWorkingDirectoryCreateRequest,
+    route_runtime_id: Option<&str>,
+) -> ApiResult<Option<String>> {
     request.display_name = request
         .display_name
         .as_deref()
@@ -30128,11 +30223,14 @@ fn prepare_workspace_workdir_create(
         )
         .into());
     }
-    let requested_runtime_id = route_runtime_id
-        .map(str::to_string)
-        .or_else(|| request.runtime_id.clone());
-    let mut working_directory_request =
-        working_directory_request_for_browser(api, request.clone())?;
+    Ok(route_runtime_id
+        .map(str::to_owned)
+        .or_else(|| request.runtime_id.clone()))
+}
+
+fn workdir_create_operation_id(
+    request: &BrowserWorkingDirectoryCreateRequest,
+) -> ApiResult<String> {
     let operation_id = request
         .operation_id
         .clone()
@@ -30143,10 +30241,18 @@ fn prepare_workspace_workdir_create(
         )
         .into());
     }
-    let existing = api
-        .config_store
-        .load_workdir_create_operation(workspace_id, &operation_id)?;
-    if let Some(existing) = existing.as_ref() {
+    Ok(operation_id)
+}
+
+/// Replay uses the saved source and selector to verify request identity; it does
+/// not resolve a new Runtime from today's defaults.
+fn bind_workdir_create_input(
+    request: &BrowserWorkingDirectoryCreateRequest,
+    requested_runtime_id: Option<&str>,
+    existing: Option<&WorkdirCreateOperationRecord>,
+    working_directory_request: &mut WorkingDirectoryRequest,
+) -> ApiResult<String> {
+    if let Some(existing) = existing {
         working_directory_request.repository.selector =
             crate::workdir_create_operations::selector_for_retry(
                 request.selector.as_deref(),
@@ -30181,90 +30287,89 @@ fn prepare_workspace_workdir_create(
         .repository
         .selector
         .as_ref()
-        .map(|selector| selector.as_ref().to_string());
-    let request_fingerprint = crate::workdir_create_operations::request_fingerprint_for_replay(
+        .map(|selector| selector.as_ref());
+    crate::workdir_create_operations::request_fingerprint_for_replay(
         &request.repository_key,
-        selector.as_deref(),
-        requested_runtime_id.as_deref(),
+        selector,
+        requested_runtime_id,
         working_directory_request.display_name.as_deref(),
         &working_directory_request.repository.source_fingerprint,
-        existing.as_ref().map(|r| r.request_fingerprint.as_str()),
-    )?;
-    let reserved = if let Some(existing) = existing {
-        existing
-    } else {
-        let config_state = api.current_workspace_config()?;
-        let runtime_projection = crate::runtime_settings::project_runtime_from_workspace_config(
-            workspace_id,
-            &config_state,
-        )?;
-        let resolved_runtime_id = requested_runtime_id
-            .clone()
-            .or(runtime_projection.default_runtime_id.clone())
-            .ok_or_else(|| {
-                ApiError::with_diagnostics(
-                    Error::InvalidInput(
-                        "runtime_id was omitted and Workspace configuration has no runtime.default_runtime_id"
-                            .to_string(),
-                    ),
-                    vec![RuntimeDiagnostic {
-            command: None,
-            session: None,
-            workdir: None,
-            startup: None,
-            control: None,
-                        code: "default_runtime_not_configured".to_string(),
-                        severity: HostDiagnosticSeverity::Error,
-                        message: "Workspace default Runtime is not configured".to_string(),
-                    }],
-                )
-            })?;
-        let now = now_registry_timestamp();
-        api.config_store
-            .reserve_workdir_create_operation(&WorkdirCreateOperationRecord {
-                workspace_id: workspace_id.to_string(),
-                operation_id: operation_id.clone(),
-                request_fingerprint: request_fingerprint.clone(),
-                repository_id: working_directory_request.repository.id.clone(),
-                selector,
-                requested_runtime_id,
-                resolved_runtime_id,
-                config_projection_digest: runtime_projection.projection_digest,
-                source_kind: Some(
-                    working_directory_request
-                        .repository
-                        .source
-                        .kind
-                        .as_str()
+        existing.map(|r| r.request_fingerprint.as_str()),
+    )
+    .map_err(ApiError::from)
+}
+
+fn pending_workdir_create(
+    workspace_id: &str,
+    operation_id: &str,
+    request_fingerprint: &str,
+    repository_key: &str,
+    requested_runtime_id: Option<String>,
+    runtime_projection: crate::runtime_settings::RuntimeConfigProjection,
+    working_directory_request: &WorkingDirectoryRequest,
+) -> ApiResult<WorkdirCreateOperationRecord> {
+    let resolved_runtime_id = requested_runtime_id
+        .clone()
+        .or(runtime_projection.default_runtime_id)
+        .ok_or_else(|| {
+            ApiError::with_diagnostics(
+                Error::InvalidInput(
+                    "runtime_id was omitted and Workspace configuration has no runtime.default_runtime_id"
                         .to_string(),
                 ),
-                source_uri: Some(working_directory_request.repository.source.uri.clone()),
-                source_fingerprint: Some(
-                    working_directory_request
-                        .repository
-                        .source_fingerprint
-                        .clone(),
-                ),
-                credential_id: None,
-                credential_fingerprint: None,
-                host_trust_id: None,
-                host_trust_fingerprint: None,
-                repository_access_mode: None,
-                credential_candidates: Vec::new(),
-                working_directory_id: next_backend_workdir_id(&request.repository_key),
-                state: "pending".to_string(),
-                failure: None,
-                created_at: now.clone(),
-                updated_at: now,
-            })?
-    };
-
-    Ok((
-        working_directory_request,
-        operation_id,
-        request_fingerprint,
-        reserved,
-    ))
+                vec![RuntimeDiagnostic {
+        command: None,
+        session: None,
+        workdir: None,
+        startup: None,
+        control: None,
+                    code: "default_runtime_not_configured".to_string(),
+                    severity: HostDiagnosticSeverity::Error,
+                    message: "Workspace default Runtime is not configured".to_string(),
+                }],
+            )
+        })?;
+    let now = now_registry_timestamp();
+    Ok(WorkdirCreateOperationRecord {
+        workspace_id: workspace_id.to_owned(),
+        operation_id: operation_id.to_owned(),
+        request_fingerprint: request_fingerprint.to_owned(),
+        repository_id: working_directory_request.repository.id.clone(),
+        selector: working_directory_request
+            .repository
+            .selector
+            .as_ref()
+            .map(|selector| selector.as_ref().to_owned()),
+        requested_runtime_id,
+        resolved_runtime_id,
+        config_projection_digest: runtime_projection.projection_digest,
+        source_kind: Some(
+            working_directory_request
+                .repository
+                .source
+                .kind
+                .as_str()
+                .to_string(),
+        ),
+        source_uri: Some(working_directory_request.repository.source.uri.clone()),
+        source_fingerprint: Some(
+            working_directory_request
+                .repository
+                .source_fingerprint
+                .clone(),
+        ),
+        credential_id: None,
+        credential_fingerprint: None,
+        host_trust_id: None,
+        host_trust_fingerprint: None,
+        repository_access_mode: None,
+        credential_candidates: Vec::new(),
+        working_directory_id: next_backend_workdir_id(repository_key),
+        state: "pending".to_string(),
+        failure: None,
+        created_at: now.clone(),
+        updated_at: now,
+    })
 }
 
 async fn create_workspace_working_directory(
@@ -30273,97 +30378,56 @@ async fn create_workspace_working_directory(
     route_runtime_id: Option<&str>,
     request: BrowserWorkingDirectoryCreateRequest,
 ) -> ApiResult<(StatusCode, Json<BrowserWorkingDirectoryCreateResponse>)> {
-    let stage_api = api.clone();
-    let stage_workspace_id = workspace_id.to_string();
-    let route_runtime_id = route_runtime_id.map(str::to_string);
-    let (mut working_directory_request, operation_id, request_fingerprint, reserved) = api
-        .store
-        .db_executor()
-        .run(move || {
-            prepare_workspace_workdir_create(
-                &stage_api,
-                &stage_workspace_id,
-                route_runtime_id.as_deref(),
-                request,
-            )
-        })
-        .await?;
+    create_repository_workdir(
+        WorkdirCreation::Sqlite(api),
+        workspace_id,
+        route_runtime_id,
+        request,
+    )
+    .await
+}
 
+async fn create_repository_workdir(
+    backend: WorkdirCreation<'_>,
+    workspace_id: &str,
+    route_runtime_id: Option<&str>,
+    request: BrowserWorkingDirectoryCreateRequest,
+) -> ApiResult<(StatusCode, Json<BrowserWorkingDirectoryCreateResponse>)> {
+    let (working_directory_request, _operation_id, request_fingerprint, reserved) = backend
+        .prepare(workspace_id, route_runtime_id, request)
+        .await?;
     if reserved.state == "succeeded" {
-        let stage_api = api.clone();
-        return api
-            .host_executors
-            .host()?
-            .run(move || {
-                working_directory_detail_for_runtime(
-                    stage_api,
-                    &reserved.resolved_runtime_id,
-                    &reserved.working_directory_id,
-                )
-                .map(|Json(response)| {
-                    (
-                        StatusCode::OK,
-                        Json(BrowserWorkingDirectoryCreateResponse {
-                            workspace_id: response.workspace_id,
-                            runtime_id: response
-                                .runtime_id
-                                .expect("Repository Workdir detail has Runtime"),
-                            item: response.item,
-                            diagnostics: response.diagnostics,
-                            http_status: StatusCode::OK.as_u16(),
-                        }),
-                    )
-                })
-            })
-            .await;
+        let Json(response) = backend.detail(&reserved).await?;
+        return Ok((
+            StatusCode::OK,
+            Json(BrowserWorkingDirectoryCreateResponse {
+                workspace_id: response.workspace_id,
+                runtime_id: response
+                    .runtime_id
+                    .expect("Repository Workdir detail has Runtime"),
+                item: response.item,
+                diagnostics: response.diagnostics,
+                http_status: StatusCode::OK.as_u16(),
+            }),
+        ));
     }
     let reserved = if reserved.state == "failed" {
-        let stage_api = api.clone();
-        let stage_workspace_id = workspace_id.to_string();
-        let stage_operation_id = operation_id.clone();
-        let stage_fingerprint = request_fingerprint.clone();
-        api.store
-            .db_executor()
-            .run(move || {
-                stage_api.config_store.begin_failed_workdir_create_retry(
-                    &stage_workspace_id,
-                    &stage_operation_id,
-                    &stage_fingerprint,
-                    &now_registry_timestamp(),
-                )
-            })
-            .await?
+        backend.retry(&reserved, &request_fingerprint).await?
     } else {
         reserved
     };
 
-    let stage_api = api.clone();
-    let stage_runtime_id = reserved.resolved_runtime_id.clone();
-    let runtime = match api
-        .host_executors
-        .host()?
-        .run(move || {
-            Ok::<_, Error>(
-                stage_api
-                    .runtime
-                    .list_runtimes(usize::MAX)
-                    .items
-                    .into_iter()
-                    .find(|runtime| runtime.runtime_id == stage_runtime_id),
-            )
-        })
-        .await?
-    {
+    let connected = match backend.connected(&reserved.resolved_runtime_id).await? {
         Some(runtime) => runtime,
         None => {
-            fail_workdir_create_stage(
-                api,
-                &reserved,
-                &request_fingerprint,
-                "runtime_unavailable",
-                false,
-            )
-            .await?;
+            backend
+                .fail(
+                    &reserved,
+                    &request_fingerprint,
+                    "runtime_unavailable",
+                    false,
+                )
+                .await?;
             return Err(ApiError::with_diagnostics(
                 Error::UnknownRuntime(reserved.resolved_runtime_id),
                 vec![RuntimeDiagnostic {
@@ -30379,15 +30443,15 @@ async fn create_workspace_working_directory(
             ));
         }
     };
-    if runtime.kind == "remote_http" && runtime.status != "connected" {
-        fail_workdir_create_stage(
-            api,
-            &reserved,
-            &request_fingerprint,
-            "runtime_unavailable",
-            false,
-        )
-        .await?;
+    if !connected {
+        backend
+            .fail(
+                &reserved,
+                &request_fingerprint,
+                "runtime_unavailable",
+                false,
+            )
+            .await?;
         return Err(ApiError::with_diagnostics(
             Error::RuntimeOperationFailed {
                 runtime_id: reserved.resolved_runtime_id,
@@ -30407,51 +30471,27 @@ async fn create_workspace_working_directory(
         ));
     }
 
-    let stage_api = api.clone();
-    let stage_reserved = reserved.clone();
-    let stage_fingerprint = request_fingerprint.clone();
-    let (authorization, mut working_directory_request) = api
-        .store
-        .db_executor()
-        .run(move || {
-            let authorization = authorize_repository_materialization_operation(
-                &stage_api,
-                &stage_reserved,
-                &stage_fingerprint,
-                &mut working_directory_request,
-            );
-            Ok::<_, Error>((authorization, working_directory_request))
-        })
+    let (authorization, mut working_directory_request) = backend
+        .materialization(&reserved, &request_fingerprint, working_directory_request)
         .await?;
     if let Err(error) = authorization {
-        fail_workdir_create_stage(
-            api,
-            &reserved,
-            &request_fingerprint,
-            "working_directory_remote_repository_access_required",
-            false,
-        )
-        .await?;
+        backend
+            .fail(
+                &reserved,
+                &request_fingerprint,
+                "working_directory_remote_repository_access_required",
+                false,
+            )
+            .await?;
         return Err(error);
     }
     working_directory_request.backend_workdir_id = Some(reserved.working_directory_id.clone());
-    let stage_api = api.clone();
-    let stage_reserved = reserved.clone();
-    let existing = match api
-        .host_executors
-        .host()?
-        .run(move || {
-            Ok::<_, Error>(stage_api.runtime.working_directory(
-                &stage_reserved.resolved_runtime_id,
-                &stage_reserved.working_directory_id,
-            ))
-        })
-        .await?
-    {
+    let existing = match backend.observe(&reserved).await? {
         Ok(existing) => existing,
         Err(error) => {
             let failure_code = workdir_runtime_failure_code(&error);
-            fail_workdir_create_stage(api, &reserved, &request_fingerprint, &failure_code, false)
+            backend
+                .fail(&reserved, &request_fingerprint, &failure_code, false)
                 .await?;
             return Err(ApiError::with_diagnostics(
                 error.into_error(),
@@ -30471,31 +30511,16 @@ async fn create_workspace_working_directory(
     let result = if existing.working_directory.is_some() {
         existing
     } else {
-        let stage_api = api.clone();
-        let stage_runtime_id = reserved.resolved_runtime_id.clone();
-        match api
-            .host_executors
-            .host()?
-            .run(move || {
-                Ok::<_, Error>(
-                    stage_api
-                        .runtime
-                        .create_working_directory(&stage_runtime_id, working_directory_request),
-                )
-            })
+        match backend
+            .dispatch(&reserved, working_directory_request)
             .await?
         {
             Ok(result) => result,
             Err(error) => {
                 let failure_code = workdir_runtime_failure_code(&error);
-                fail_workdir_create_stage(
-                    api,
-                    &reserved,
-                    &request_fingerprint,
-                    &failure_code,
-                    true,
-                )
-                .await?;
+                backend
+                    .fail(&reserved, &request_fingerprint, &failure_code, true)
+                    .await?;
                 return Err(ApiError::with_diagnostics(
                     error.into_error(),
                     vec![RuntimeDiagnostic {
@@ -30514,29 +30539,9 @@ async fn create_workspace_working_directory(
     };
     let Some(working_directory) = result.working_directory else {
         let mut diagnostics = result.diagnostics;
-        let stage_api = api.clone();
-        let stage_reserved = reserved.clone();
-        let stage_fingerprint = request_fingerprint.clone();
-        let (failure_code, returned_diagnostics) = api
-            .store
-            .db_executor()
-            .run(move || -> Result<_> {
-                let _ = stage_api.store.delete_workdir_registry(
-                    &stage_reserved.workspace_id,
-                    &stage_reserved.working_directory_id,
-                );
-                let failure_code = finish_rejected_workdir_create_operation(
-                    &stage_api.config_store,
-                    &stage_reserved.workspace_id,
-                    &stage_reserved.operation_id,
-                    &stage_fingerprint,
-                    &diagnostics,
-                    &now_registry_timestamp(),
-                )?;
-                Ok((failure_code, diagnostics))
-            })
+        let failure_code = backend
+            .reject(&reserved, &request_fingerprint, &diagnostics)
             .await?;
-        diagnostics = returned_diagnostics;
         if !diagnostics.iter().any(|diagnostic| {
             diagnostic.severity == HostDiagnosticSeverity::Error && diagnostic.code == failure_code
         }) {
@@ -30563,28 +30568,8 @@ async fn create_workspace_working_directory(
             diagnostics,
         ));
     };
-    let stage_api = api.clone();
-    let stage_reserved = reserved.clone();
-    let summary = api
-        .store
-        .db_executor()
-        .run(move || -> ApiResult<_> {
-            let record = workdir_record_from_summary(
-                &stage_api,
-                &stage_reserved.resolved_runtime_id,
-                &working_directory.summary,
-            );
-            stage_api.store.upsert_workdir_registry(&record)?;
-            stage_api.config_store.finish_workdir_create_operation(
-                &stage_reserved.workspace_id,
-                &stage_reserved.operation_id,
-                &request_fingerprint,
-                true,
-                None,
-                &now_registry_timestamp(),
-            )?;
-            Ok(projected_workdir_summary_from_record(&stage_api, &record)?)
-        })
+    let summary = backend
+        .succeed(&reserved, &request_fingerprint, &working_directory.summary)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -30929,11 +30914,40 @@ fn run_workdir_removal(
     provider: &dyn WorkdirRemovalRuntimeProvider,
     confirm_absence: impl FnOnce(&WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
 ) -> Result<WorkdirRemovalOperation> {
+    run_workdir_removal_on(
+        &WorkdirRemovalStorage::Sqlite(&api.config_store),
+        api.workdir_remove_attempt_owner,
+        operation,
+        if recovery {
+            WorkdirRemovalExecution::Recovery
+        } else {
+            WorkdirRemovalExecution::Request
+        },
+        provider,
+        confirm_absence,
+    )
+}
+
+enum WorkdirRemovalExecution {
+    Request,
+    #[cfg(unix)]
+    NewReservation,
+    Recovery,
+}
+
+fn run_workdir_removal_on(
+    store: &WorkdirRemovalStorage<'_>,
+    owner: WorkdirRemovalAttemptOwner,
+    operation: WorkdirRemovalOperation,
+    execution: WorkdirRemovalExecution,
+    provider: &dyn WorkdirRemovalRuntimeProvider,
+    confirm_absence: impl FnOnce(&WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
+) -> Result<WorkdirRemovalOperation> {
     if operation.state != WorkdirRemovalOperationState::Pending {
         return Ok(operation);
     }
     let unstarted = operation.attempt_id.is_none();
-    let reconcile_only = recovery || !unstarted;
+    let reconcile_only = matches!(execution, WorkdirRemovalExecution::Recovery) || !unstarted;
     let operation = if reconcile_only {
         if !workdir_removal_attempt_is_orphaned(&operation)? {
             return Err(Error::WorkdirAttachmentConflict(format!(
@@ -30941,53 +30955,58 @@ fn run_workdir_removal(
                 operation.operation_id
             )));
         }
-        api.config_store
-            .reclaim_workdir_removal_attempt_for_recovery(
-                &operation.workspace_id,
-                &operation.operation_id,
-                &operation.request_fingerprint,
-                api.workdir_remove_attempt_owner,
-                operation.attempt_owner,
-                operation.attempt_id.as_deref(),
-            )?
-    } else {
-        api.config_store.begin_workdir_removal_attempt(
+        store.reclaim_workdir_removal_attempt_for_recovery(
             &operation.workspace_id,
             &operation.operation_id,
             &operation.request_fingerprint,
-            api.workdir_remove_attempt_owner,
+            owner,
+            operation.attempt_owner,
+            operation.attempt_id.as_deref(),
         )?
+    } else {
+        match store.begin_workdir_removal_attempt(
+            &operation.workspace_id,
+            &operation.operation_id,
+            &operation.request_fingerprint,
+            owner,
+        ) {
+            // The claim was definitely refused. Only the reservation inserted
+            // by this request may be finished with the original, unclaimed CAS.
+            #[cfg(unix)]
+            Err(error @ Error::WorkspacePermissionDenied(_))
+                if matches!(execution, WorkdirRemovalExecution::NewReservation)
+                    && operation.attempt_owner.is_none() =>
+            {
+                return Err(finish_refused_workdir_removal(store, &operation, error));
+            }
+            result => result?,
+        }
     };
     if operation.state != WorkdirRemovalOperationState::Pending {
         return Ok(operation);
     }
     if reconcile_only {
         if unstarted {
-            return api.config_store.fail_workdir_removal_operation(
-                &operation,
-                "request_interrupted",
-                true,
-            );
+            return store.fail_workdir_removal_operation(&operation, "request_interrupted", true);
         }
-        return reconcile_workdir_removal(api, &operation, provider);
+        return reconcile_workdir_removal(store, &operation, provider);
     }
-    let guards = match api.config_store.workdir_removal_guards(&operation) {
+    let guards = match store.workdir_removal_guards(&operation) {
         Ok(guards) => guards,
+        Err(error @ Error::WorkspacePermissionDenied(_)) => {
+            return Err(finish_refused_workdir_removal(store, &operation, error));
+        }
         Err(
             Error::InvalidInput(_)
             | Error::WorkdirAttachmentConflict(_)
             | Error::RegistryInconsistency(_),
         ) => {
-            return api.config_store.fail_workdir_removal_operation(
-                &operation,
-                "authority_changed",
-                false,
-            );
+            return store.fail_workdir_removal_operation(&operation, "authority_changed", false);
         }
         Err(error) => return Err(error),
     };
     if !guards.is_empty() {
-        return api.config_store.complete_workdir_removal_retained(
+        return store.complete_workdir_removal_retained(
             &operation,
             WorkdirRemovalDisposition::Retained,
             "blocked_by_live_authority",
@@ -31002,9 +31021,7 @@ fn run_workdir_removal(
         Ok(observed) => observed,
         Err(error) => {
             let (category, retryable) = classify_workdir_provider_error(&error);
-            return api
-                .config_store
-                .fail_workdir_removal_operation(&operation, category, retryable);
+            return store.fail_workdir_removal_operation(&operation, category, retryable);
         }
     };
     if runtime_reports_workdir_not_found(&observed) {
@@ -31017,7 +31034,7 @@ fn run_workdir_removal(
         } else {
             category
         };
-        return api.config_store.fail_workdir_removal_operation(
+        return store.fail_workdir_removal_operation(
             &operation,
             category,
             category != "unsupported_target",
@@ -31028,7 +31045,7 @@ fn run_workdir_removal(
     // repaired into a fabricated identity here.
     let summary = &status.summary;
     if summary.occupied_by.is_some() {
-        return api.config_store.complete_workdir_removal_retained(
+        return store.complete_workdir_removal_retained(
             &operation,
             WorkdirRemovalDisposition::Retained,
             "blocked_by_live_authority",
@@ -31039,31 +31056,46 @@ fn run_workdir_removal(
             && summary.status != WorkingDirectoryStatusKind::Corrupted)
         || (summary.repository_id != "unknown"
             && crate::workdir_removal::workdir_materialization_fingerprint(
-                &workdir_record_from_summary(api, &operation.runtime_id, summary),
+                &repository_workdir_record_from_observation(
+                    &operation.workspace_id,
+                    &operation.runtime_id,
+                    summary,
+                ),
             ) != operation.materialization_fingerprint)
     {
-        return api.config_store.fail_workdir_removal_operation(
-            &operation,
-            "provider_identity_changed",
-            true,
-        );
+        return store.fail_workdir_removal_operation(&operation, "provider_identity_changed", true);
     }
     // Past lifecycle failure is not a current dirtiness observation. Runtime
     // must revalidate unknown/partial checkouts at the actual deletion boundary.
     if summary.cleanliness.as_deref() == Some("dirty") {
-        return api.config_store.complete_workdir_removal_retained(
+        return store.complete_workdir_removal_retained(
             &operation,
             WorkdirRemovalDisposition::Retained,
             "dirty_or_unknown",
         );
     }
 
+    // Recheck current request authority after the provider read and before
+    // dispatch. Recovery never enters this path or starts a new deletion.
+    match store.authorize_workdir_removal_dispatch(&operation) {
+        Ok(()) => {}
+        Err(
+            error @ (Error::WorkspacePermissionDenied(_)
+            | Error::UnknownRuntime(_)
+            | Error::InvalidInput(_)
+            | Error::WorkdirAttachmentConflict(_)
+            | Error::RegistryInconsistency(_)),
+        ) => {
+            return Err(finish_refused_workdir_removal(store, &operation, error));
+        }
+        Err(error) => return Err(error),
+    }
     let deleted = provider.cleanup_workdir(&operation.runtime_id, &operation.working_directory_id);
     let deleted = match deleted {
         Ok(deleted) => deleted,
         // A failed call after dispatch is not an authoritative rejection, even
         // when legacy diagnostic prose/code resembles a known cleanup reason.
-        Err(_) => return api.config_store.record_workdir_removal_unknown(&operation),
+        Err(_) => return store.record_workdir_removal_unknown(&operation),
     };
     let deletion_confirmed = runtime_reports_workdir_not_found(&deleted)
         || (deleted.state == InternalWorkerOperationState::Accepted
@@ -31085,9 +31117,9 @@ fn run_workdir_removal(
             "Runtime did not confirm Workdir removal; registry retained"
         );
         if deleted.state == InternalWorkerOperationState::Accepted {
-            return api.config_store.record_workdir_removal_unknown(&operation);
+            return store.record_workdir_removal_unknown(&operation);
         }
-        return api.config_store.fail_workdir_removal_operation(
+        return store.fail_workdir_removal_operation(
             &operation,
             category,
             category != "unsupported_target",
@@ -31096,12 +31128,37 @@ fn run_workdir_removal(
     confirm_absence(&operation)
 }
 
+/// Record a definite refusal before cleanup was called. The existing attempt
+/// CAS leaves a changed owner or other terminal outcome alone. Do not replace
+/// the caller's refusal or retry if the bookkeeping outcome is uncertain.
+fn finish_refused_workdir_removal(
+    store: &WorkdirRemovalStorage<'_>,
+    operation: &WorkdirRemovalOperation,
+    refusal: Error,
+) -> Error {
+    if let Err(error) = store.fail_workdir_removal_operation(operation, "authority_changed", false)
+    {
+        tracing::warn!(operation_id = %operation.operation_id,
+            error = %sanitize_backend_error(&error.to_string()),
+            "Workdir removal was refused before dispatch but its terminal state could not be confirmed");
+    }
+    refusal
+}
+
+type WorkdirRemovalLocks = Arc<Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>>;
+
 fn workdir_removal_execution_lock(
     api: &WorkspaceApi,
     working_directory_id: &str,
 ) -> Result<Arc<std::sync::Mutex<()>>> {
-    let mut locks = api
-        .workdir_remove_locks
+    lock_workdir_removal(&api.workdir_remove_locks, working_directory_id)
+}
+
+fn lock_workdir_removal(
+    locks: &WorkdirRemovalLocks,
+    working_directory_id: &str,
+) -> Result<Arc<std::sync::Mutex<()>>> {
+    let mut locks = locks
         .lock()
         .map_err(|_| Error::Store("Workdir removal lock registry was poisoned".to_string()))?;
     Ok(locks
@@ -31117,15 +31174,28 @@ fn reserve_requested_workdir_removal(
     reason: &str,
     request_id: &str,
 ) -> Result<WorkdirRemovalOperation> {
-    let operation_id = crate::workdir_removal::workdir_removal_request_id(
+    reserve_requested_workdir_removal_on(
+        &WorkdirRemovalStorage::Sqlite(&api.config_store),
         api.workspace_id(),
+        working_directory_id,
         source_actor,
+        reason,
         request_id,
-    )?;
-    if let Some(existing) = api
-        .config_store
-        .get_workdir_removal_operation(api.workspace_id(), &operation_id)?
-    {
+    )
+    .map(WorkdirRemovalReservation::into_operation)
+}
+
+fn reserve_requested_workdir_removal_on(
+    store: &WorkdirRemovalStorage<'_>,
+    workspace: &str,
+    working_directory_id: &str,
+    source_actor: &str,
+    reason: &str,
+    request_id: &str,
+) -> Result<WorkdirRemovalReservation> {
+    let operation_id =
+        crate::workdir_removal::workdir_removal_request_id(workspace, source_actor, request_id)?;
+    if let Some(existing) = store.get_workdir_removal_operation(workspace, &operation_id)? {
         if existing.working_directory_id != working_directory_id
             || existing.source_actor != source_actor
             || existing.reason != reason
@@ -31134,21 +31204,28 @@ fn reserve_requested_workdir_removal(
                 "Workdir removal request ID was reused with different input".into(),
             ));
         }
-        return Ok(existing);
+        return Ok(WorkdirRemovalReservation::Observed(existing));
     }
-    let Some(workdir) = api
-        .config_store
-        .get_workdir_registry(api.workspace_id(), working_directory_id)?
-    else {
-        return api
-            .config_store
-            .completed_workdir_removal(api.workspace_id(), working_directory_id)?
+    let Some(workdir) = store.get_workdir_registry(workspace, working_directory_id)? else {
+        return store
+            .completed_workdir_removal(workspace, working_directory_id)?
+            .map(WorkdirRemovalReservation::Observed)
             .ok_or_else(|| {
                 Error::InvalidInput(format!("Unknown Workdir \x60{working_directory_id}\x60"))
             });
     };
     let intent = workdir_removal_intent(&workdir, source_actor, reason, request_id)?;
-    api.config_store.reserve_workdir_removal_operation(&intent)
+    store.reserve_workdir_removal_operation(&intent)
+}
+
+fn validate_workdir_removal_reason(reason: &str) -> Result<&str> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
+        return Err(Error::InvalidInput(
+            "Workdir removal reason must be between 1 and 500 bytes without controls".into(),
+        ));
+    }
+    Ok(reason)
 }
 
 fn execute_workdir_removal(
@@ -31158,12 +31235,7 @@ fn execute_workdir_removal(
     reason: &str,
     request_id: &str,
 ) -> Result<WorkingDirectoryRemovalResponse> {
-    let reason = reason.trim();
-    if reason.is_empty() || reason.len() > 500 || reason.chars().any(char::is_control) {
-        return Err(Error::InvalidInput(
-            "Workdir removal reason must be between 1 and 500 bytes without controls".into(),
-        ));
-    }
+    let reason = validate_workdir_removal_reason(reason)?;
     let lock = workdir_removal_execution_lock(api, working_directory_id)?;
     let _guard = lock
         .lock()
@@ -31204,62 +31276,67 @@ fn execute_workdir_removal_for_workspace_deletion(
 
 // Recovery may confirm an external effect, but never issues another deletion.
 fn reconcile_workdir_removal(
-    api: &WorkspaceApi,
+    store: &WorkdirRemovalStorage<'_>,
     operation: &WorkdirRemovalOperation,
     provider: &dyn WorkdirRemovalRuntimeProvider,
 ) -> Result<WorkdirRemovalOperation> {
-    let current = api
-        .config_store
-        .get_workdir_registry(&operation.workspace_id, &operation.working_directory_id)?;
+    let current =
+        store.get_workdir_registry(&operation.workspace_id, &operation.working_directory_id)?;
     if current.is_none() {
-        if api
-            .config_store
+        if store
             .completed_workdir_removal(&operation.workspace_id, &operation.working_directory_id)?
             .is_some_and(|removed| {
                 removed.materialization_fingerprint == operation.materialization_fingerprint
             })
         {
-            return api.config_store.commit_workdir_removal_removed(operation);
+            return store.commit_workdir_removal_removed(operation);
         }
-        return api.config_store.fail_workdir_removal_operation(
-            operation,
-            "authority_changed",
-            false,
-        );
+        return store.fail_workdir_removal_operation(operation, "authority_changed", false);
     }
     if current.as_ref().is_some_and(|record| {
         crate::workdir_removal::workdir_materialization_fingerprint(record)
             != operation.materialization_fingerprint
     }) {
-        return api.config_store.fail_workdir_removal_operation(
-            operation,
-            "authority_changed",
-            false,
-        );
+        return store.fail_workdir_removal_operation(operation, "authority_changed", false);
     }
     match provider.observe_workdir(&operation.runtime_id, &operation.working_directory_id) {
         Ok(observed) if runtime_reports_workdir_not_found(&observed) => {
-            api.config_store.commit_workdir_removal_removed(operation)
+            store.commit_workdir_removal_removed(operation)
         }
-        _ => api.config_store.record_workdir_removal_unknown(operation),
+        _ => store.record_workdir_removal_unknown(operation),
     }
 }
 
 fn recover_workdir_removals(api: &WorkspaceApi) -> Result<()> {
-    for operation in api
+    let operations = api
         .config_store
-        .recoverable_workdir_removal_operations(api.workspace_id(), 100)?
-    {
+        .recoverable_workdir_removal_operations(api.workspace_id(), 100)?;
+    recover_workdir_removals_on(
+        &api.workdir_remove_locks,
+        api.workspace_id(),
+        operations,
+        |operation| execute_reserved_workdir_removal(api, operation, true),
+    );
+    Ok(())
+}
+
+fn recover_workdir_removals_on(
+    locks: &WorkdirRemovalLocks,
+    workspace: &str,
+    operations: Vec<WorkdirRemovalOperation>,
+    mut reconcile: impl FnMut(WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
+) {
+    for operation in operations {
         let result =
-            workdir_removal_execution_lock(api, &operation.working_directory_id).and_then(|lock| {
+            lock_workdir_removal(locks, &operation.working_directory_id).and_then(|lock| {
                 let _guard = lock
                     .lock()
                     .map_err(|_| Error::Store("Workdir removal lock was poisoned".to_string()))?;
-                execute_reserved_workdir_removal(api, operation.clone(), true)
+                reconcile(operation.clone())
             });
         if let Err(error) = result {
             tracing::warn!(
-                workspace_id = %api.workspace_id(),
+                workspace_id = %workspace,
                 workdir_id = %operation.working_directory_id,
                 operation_id = %operation.operation_id,
                 category = "workdir_removal_recovery_failed",
@@ -31267,7 +31344,6 @@ fn recover_workdir_removals(api: &WorkspaceApi) -> Result<()> {
             );
         }
     }
-    Ok(())
 }
 
 fn cleanup_workdir_decision(
@@ -38195,12 +38271,7 @@ fn reconcile_runtime_workdir_observations(
             continue;
         }
         observed.insert(status.summary.working_directory_id.clone());
-        if status.summary.status == WorkingDirectoryStatusKind::NotFound {
-            persist_workdir_not_found(api, existing)?;
-            continue;
-        }
-        let mut record = workdir_record_from_summary(api, runtime_id, &status.summary);
-        preserve_workdir_identity_for_corrupted_summary(&mut record, Some(&existing));
+        let record = project_runtime_workdir_observation(existing, Some(&status.summary), &[]);
         api.store.upsert_workdir_registry(&record)?;
     }
     Ok(observed)
@@ -38215,42 +38286,20 @@ fn sync_runtime_workdir_observations(
         .list_working_directories(runtime_id)
         .map_err(|err| err.into_error())?;
     let observed = reconcile_runtime_workdir_observations(api, runtime_id, &response.items)?;
-    for mut record in api
+    for record in api
         .store
-        .list_workdir_registry(&api.config.workspace_id, 500)?
+        .list_workdir_registry(&api.config.workspace_id, WORKDIR_OBSERVATION_LIMIT)?
         .into_iter()
         .filter(|record| {
             record.source.runtime_id() == Some(runtime_id) && !observed.contains(&record.workdir_id)
         })
     {
-        match api
+        let result = api
             .runtime
-            .working_directory(runtime_id, record.workdir_id.as_str())
-        {
-            Ok(result) => {
-                if let Some(status) = result.working_directory {
-                    if status.summary.status == WorkingDirectoryStatusKind::NotFound {
-                        persist_workdir_not_found(api, record)?;
-                    } else {
-                        let mut updated =
-                            workdir_record_from_summary(api, runtime_id, &status.summary);
-                        preserve_workdir_identity_for_corrupted_summary(
-                            &mut updated,
-                            Some(&record),
-                        );
-                        api.store.upsert_workdir_registry(&updated)?;
-                    }
-                } else {
-                    persist_workdir_runtime_miss(api, record, result.diagnostics.as_slice())?;
-                }
-            }
-            Err(_) => {
-                record.materialization_status = "unknown".to_string();
-                record.cleanliness = "unknown".to_string();
-                record.updated_at = now_registry_timestamp();
-                api.store.upsert_workdir_registry(&record)?;
-            }
-        }
+            .working_directory(runtime_id, &record.workdir_id)
+            .ok();
+        let record = project_runtime_workdir_lookup(record, result.as_ref());
+        api.store.upsert_workdir_registry(&record)?;
     }
     Ok(response.diagnostics)
 }
@@ -38276,34 +38325,76 @@ fn workdir_status_from_runtime_miss(diagnostics: &[RuntimeDiagnostic]) -> &'stat
     }
 }
 
-fn persist_workdir_not_found(
-    api: &WorkspaceApi,
+const WORKDIR_OBSERVATION_LIMIT: usize = 500;
+
+fn project_runtime_workdir_lookup(
+    record: WorkdirRegistryRecord,
+    result: Option<&crate::hosts::RuntimeWorkingDirectoryResult>,
+) -> WorkdirRegistryRecord {
+    project_runtime_workdir_observation(
+        record,
+        result.and_then(|r| r.working_directory.as_ref().map(|s| &s.summary)),
+        result.map_or(&[], |r| r.diagnostics.as_slice()),
+    )
+}
+
+fn project_runtime_workdir_observation(
+    record: WorkdirRegistryRecord,
+    summary: Option<&worker_runtime::catalog::WorkingDirectorySummary>,
+    diagnostics: &[RuntimeDiagnostic],
+) -> WorkdirRegistryRecord {
+    if let Some(summary) =
+        summary.filter(|summary| summary.working_directory_id == record.workdir_id)
+        && summary.status != WorkingDirectoryStatusKind::NotFound
+        && let Some(runtime_id) = record.source.runtime_id()
+    {
+        let mut updated =
+            repository_workdir_record_from_observation(&record.workspace_id, runtime_id, summary);
+        preserve_workdir_identity_for_corrupted_summary(&mut updated, Some(&record));
+        return updated;
+    }
+    let not_found = summary.is_some_and(|summary| {
+        summary.working_directory_id == record.workdir_id
+            && summary.status == WorkingDirectoryStatusKind::NotFound
+    }) || summary.is_none() && workdir_runtime_miss_is_not_found(diagnostics);
+    project_runtime_workdir_miss(record, not_found)
+}
+
+fn project_runtime_workdir_miss(
     mut record: WorkdirRegistryRecord,
-) -> ApiResult<()> {
-    record.materialization_status = "not_found".to_string();
-    record.cleanliness = "unknown".to_string();
-    record.observed_at_epoch_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs());
+    not_found: bool,
+) -> WorkdirRegistryRecord {
+    record.materialization_status = if not_found { "not_found" } else { "unknown" }.into();
+    record.cleanliness = "unknown".into();
+    if not_found {
+        record.observed_at_epoch_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+    }
     record.updated_at = now_registry_timestamp();
-    api.store.upsert_workdir_registry(&record)?;
+    record
+}
+
+#[cfg(test)]
+fn persist_workdir_not_found(api: &WorkspaceApi, record: WorkdirRegistryRecord) -> ApiResult<()> {
+    api.store
+        .upsert_workdir_registry(&project_runtime_workdir_miss(record, true))?;
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_workdir_runtime_miss(
     api: &WorkspaceApi,
-    mut record: WorkdirRegistryRecord,
+    record: WorkdirRegistryRecord,
     diagnostics: &[RuntimeDiagnostic],
 ) -> ApiResult<()> {
-    if workdir_runtime_miss_is_not_found(diagnostics) {
-        persist_workdir_not_found(api, record)?;
-    } else {
-        record.materialization_status = "unknown".to_string();
-        record.cleanliness = "unknown".to_string();
-        record.updated_at = now_registry_timestamp();
-        api.store.upsert_workdir_registry(&record)?;
-    }
+    api.store
+        .upsert_workdir_registry(&project_runtime_workdir_observation(
+            record,
+            None,
+            diagnostics,
+        ))?;
     Ok(())
 }
 
@@ -38365,9 +38456,17 @@ fn workdir_record_from_summary(
     runtime_id: &str,
     summary: &worker_runtime::catalog::WorkingDirectorySummary,
 ) -> WorkdirRegistryRecord {
+    repository_workdir_record_from_observation(&api.config.workspace_id, runtime_id, summary)
+}
+
+fn repository_workdir_record_from_observation(
+    workspace: &str,
+    runtime_id: &str,
+    summary: &worker_runtime::catalog::WorkingDirectorySummary,
+) -> WorkdirRegistryRecord {
     let timestamp = now_registry_timestamp();
     WorkdirRegistryRecord {
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.to_owned(),
         workdir_id: summary.working_directory_id.clone(),
         display_name: summary.display_name.clone(),
         source: WorkdirRegistrySource::Repository {
@@ -38874,13 +38973,7 @@ fn authorize_repository_materialization_operation(
             context
         }
     } else {
-        RepositoryMaterializationContext {
-            workspace_id: api.config.workspace_id.clone(),
-            runtime_id: operation.resolved_runtime_id.clone(),
-            operation_id: operation.operation_id.clone(),
-            config_projection_digest: operation.config_projection_digest.clone(),
-            ssh: None,
-        }
+        workdir_creation_backend::uncredentialed_workdir_materialization(operation)
     };
     request.materialization = Some(context);
     Ok(())
@@ -39169,10 +39262,9 @@ fn repository_access_request_for_workdir(
 }
 
 fn working_directory_request_for_browser(
-    api: &WorkspaceApi,
-    request: BrowserWorkingDirectoryCreateRequest,
+    repository: &ConfiguredRepository,
+    request: &BrowserWorkingDirectoryCreateRequest,
 ) -> ApiResult<WorkingDirectoryRequest> {
-    let repository = api.require_configured_workspace_repository_by_key(&request.repository_key)?;
     let display_name = request
         .display_name
         .as_deref()
@@ -39190,6 +39282,7 @@ fn working_directory_request_for_browser(
     }
     let selector = request
         .selector
+        .clone()
         .or_else(|| repository.default_selector.clone())
         .filter(|selector| !selector.trim().is_empty());
     Ok(WorkingDirectoryRequest {
@@ -73007,6 +73100,16 @@ impl From<subjektiv::api::OperationError> for ApiError {
 
 #[cfg(unix)]
 pub(crate) use drive_grants::WRITE_CAPABILITY_OPERATIONS as DRIVE_WRITE_OPERATIONS;
+
+#[cfg(unix)]
+pub(crate) fn account_grant_allows_operation(
+    workspace: &str,
+    state: crate::config_source::WorkspaceConfigState,
+    grant: &server_api::authorization::CoreWorkerExecutionGrant,
+    operation: &str,
+) -> Result<bool> {
+    account_grant_allows_operations(workspace, state, grant, &[operation])
+}
 
 #[cfg(unix)]
 pub(crate) fn account_grant_allows_operations(

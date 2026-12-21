@@ -41,7 +41,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 9;
+const CURRENT_CATALOG_VERSION: i32 = 10;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
@@ -731,13 +731,13 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v7_worker_history_and_current_retention() {
-    product_preserves_prior_catalog(7).await;
+async fn product_preserves_v9_workdir_and_worker_history() {
+    product_preserves_prior_catalog(9).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v6_without_modification() {
-    product_preserves_prior_catalog(6).await;
+async fn product_refuses_retired_v7_without_modification() {
+    product_preserves_prior_catalog(7).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -837,12 +837,41 @@ async fn product_preserves_prior_catalog(version: i32) {
     if version >= 8 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v8.sql"))
             .await.unwrap();
+        db.batch_execute("UPDATE core_worker_launch_bindings SET runtime_binding_id=NULL WHERE operation_id='retained-op'")
+            .await.unwrap();
     }
     if version >= 7 {
         db.batch_execute("INSERT INTO worker_registry_projection_removals VALUES ('old-w','legacy-runtime','retired-worker');
             INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
             VALUES ('old-w','runtime','worker','Retained Worker','normal','1','1');").await.unwrap();
     }
+    if version == 9 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_workdir_schema.sql"))
+            .await.unwrap();
+        db.batch_execute("INSERT INTO workdir_registry
+            (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+            VALUES ('old-w','retained-workdir','external_grant','retained-external','unknown','unknown','1','2');
+            INSERT INTO worker_workdir_links
+            (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,connection_id,capabilities)
+            VALUES ('old-w','runtime','worker','retained-workdir','main','3','existing-link','read_only');")
+            .await.unwrap();
+    }
+    let snapshot_workdir = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(to_jsonb(w),to_jsonb(l))::text
+            FROM workdir_registry w JOIN worker_workdir_links l USING (workspace_id,workdir_id)
+            WHERE w.workspace_id='old-w' AND w.workdir_id='retained-workdir'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained_workdir = if version == 9 {
+        Some(snapshot_workdir().await)
+    } else {
+        None
+    };
     let retained_worker = async || {
         db.query_one("SELECT to_jsonb(w)::text FROM worker_registry w WHERE workspace_id='old-w' AND worker_id='worker'", &[])
             .await.unwrap().get::<_, String>(0)
@@ -919,17 +948,19 @@ async fn product_preserves_prior_catalog(version: i32) {
         version >= 6
     );
     assert_eq!(snapshot_admin().await, before);
-    if version == 6 {
+    if version == 7 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
         );
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
+        assert_eq!(Some(snapshot_launch().await), retained_launch);
+        assert_eq!(Some(snapshot_retention().await), retained_policy);
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.legacy_core_worker_launch_bindings') IS NULL,
+                "SELECT to_regclass('yoi_catalog.workdir_registry') IS NULL,
                     to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
                     (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
                 &[],
@@ -944,8 +975,8 @@ async fn product_preserves_prior_catalog(version: i32) {
         product.finish();
         return;
     }
-    if version == 7 {
-        // A late v9 failure must also roll back the earlier v8 ALTER.
+    if version == 8 {
+        // Failed Drive DDL must also roll back the newly installed Workdir schema.
         db.batch_execute("CREATE TABLE workspace_drive_grants (injected_fault BOOL)")
             .await
             .unwrap();
@@ -953,15 +984,16 @@ async fn product_preserves_prior_catalog(version: i32) {
         let row = db
             .query_one(
                 "SELECT is_nullable,
-                to_regclass('yoi_catalog.subject_permission_operations') IS NULL
+                to_regclass('yoi_catalog.subject_permission_operations') IS NULL,
+                to_regclass('yoi_catalog.workdir_registry') IS NULL
             FROM information_schema.columns WHERE table_schema='yoi_catalog'
               AND table_name='core_worker_launch_bindings' AND column_name='runtime_binding_id'",
                 &[],
             )
             .await
             .unwrap();
-        assert_eq!(row.get::<_, &str>(0), "NO");
-        assert!(row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, &str>(0), "YES");
+        assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
         assert_eq!(snapshot_launch().await, *retained_launch.as_ref().unwrap());
@@ -975,6 +1007,9 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
     assert_eq!(retained_worker().await, worker_before.unwrap());
+    if let Some(expected) = retained_workdir {
+        assert_eq!(snapshot_workdir().await, expected);
+    }
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry_projection_removals

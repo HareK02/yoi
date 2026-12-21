@@ -4,7 +4,7 @@ use super::*;
 use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
-    BoundOperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
+    BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
     SubjektivWorkerConnection, TicketParentGet,
 };
 
@@ -12,11 +12,13 @@ use server_api::server_api_operations::{
 struct WorkerReadRoutes {
     store: Arc<crate::worker_source::PostgresCatalog>,
     audience: String,
+    workdir_enabled: bool,
 }
 
 pub(in crate::server) fn postgres_worker_read_router(
     store: Arc<crate::worker_source::PostgresCatalog>,
     listen: std::net::SocketAddr,
+    workdir_enabled: bool,
 ) -> Router {
     Router::new()
         .route(
@@ -33,7 +35,11 @@ pub(in crate::server) fn postgres_worker_read_router(
         )
         .route(
             BoundOperationAuthorize::METADATA.path,
-            axum::routing::post(authorize_subject_resident),
+            axum::routing::post(authorize_bound),
+        )
+        .route(
+            OperationAuthorize::METADATA.path,
+            axum::routing::post(authorize_operation),
         )
         .route(
             SubjektivMemoryBackend::METADATA.path,
@@ -42,6 +48,7 @@ pub(in crate::server) fn postgres_worker_read_router(
         .with_state(WorkerReadRoutes {
             store,
             audience: format!("http://{listen}"),
+            workdir_enabled,
         })
 }
 
@@ -85,9 +92,12 @@ async fn verified_worker_read(
     ];
     if hints.iter().any(|(key, _)| headers.contains_key(*key))
         && !hints.iter().all(|(key, value)| {
-            headers
-                .get(*key)
+            let values = headers.get_all(*key);
+            let mut values = values.iter();
+            values
+                .next()
                 .is_some_and(|header| header.as_bytes() == value.as_bytes())
+                && values.next().is_none()
         })
     {
         return Err(deny());
@@ -181,7 +191,56 @@ async fn record_subject_session(
     }
 }
 
-async fn authorize_subject_resident(
+// These transport operations are shared by Features. Verify the signed request
+// once and dispatch by the typed resource, never by an alternate credential.
+async fn authorize_operation(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    use server_api::authorization::{OperationAuthorizationRequest, PermissionResource};
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Authorization requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(input)) =
+        Json::<OperationAuthorizationRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match &input.resource {
+        PermissionResource::Workdir { .. } | PermissionResource::WorkdirAttachment { .. }
+            if route.workdir_enabled =>
+        {
+            super::workdir_authorization::authorize_workdir_operation(
+                &route.store,
+                &workspace_id,
+                &source,
+                input,
+            )
+            .await
+        }
+        _ => {
+            super::drive_routes::authorize_drive_operation(
+                &route.store,
+                &workspace_id,
+                &source,
+                input,
+            )
+            .await
+        }
+    }
+}
+
+async fn authorize_bound(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
@@ -207,6 +266,20 @@ async fn authorize_subject_resident(
     else {
         return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
     };
+    if route.workdir_enabled
+        && matches!(
+            &request.target,
+            BoundAuthorizationTarget::WorkdirAttachment { .. }
+        )
+    {
+        return super::workdir_authorization::authorize_workdir_bound(
+            &route.store,
+            workspace_id,
+            &source,
+            request,
+        )
+        .await;
+    }
     let authorized = match request.target {
         BoundAuthorizationTarget::Subject {} => {
             route

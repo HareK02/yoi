@@ -18,6 +18,8 @@ mod drive_grants;
 mod feature_worker_launch;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
+#[path = "postgres_managed_workdirs.rs"]
+mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
 #[path = "postgres_subject_body.rs"]
@@ -38,6 +40,14 @@ mod subject_session;
 mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+#[path = "postgres_workdir.rs"]
+mod workdir;
+#[path = "postgres_workdir_create.rs"]
+mod workdir_create;
+#[path = "postgres_workdir_links.rs"]
+mod workdir_links;
+#[path = "postgres_workdir_removal.rs"]
+mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
 pub(crate) use worker_lifecycle::AccountWorkerFinalization;

@@ -182,9 +182,26 @@ impl CatalogLaunch {
                     creation.clone(),
                 )
                 .router(workspace_routes.clone());
-                let create_router =
-                    catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation)
-                        .router(workspace_routes.clone());
+                let attachments = creation.as_ref().map(|native| {
+                    Arc::new(postgres_attachment::PostgresAttachmentHost::new(
+                        postgres.clone(),
+                        native,
+                    ))
+                });
+                let create =
+                    catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation);
+                create.recover_workdir_removals().await?;
+                let mut create_router = create.router(workspace_routes.clone());
+                let workdir_enabled = attachments.is_some();
+                if let Some(attachments) = attachments {
+                    create_router = create_router.merge(
+                        super::catalog_hosting_routes::postgres_workdir_authorization_router(
+                            postgres.clone(),
+                            listen,
+                            attachments,
+                        ),
+                    );
+                }
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(create_router)
@@ -198,6 +215,7 @@ impl CatalogLaunch {
                         .merge(super::catalog_hosting_routes::postgres_worker_read_router(
                             postgres.clone(),
                             listen,
+                            workdir_enabled,
                         ))
                         .merge(
                             super::catalog_hosting_routes::postgres_runtime_config_router(

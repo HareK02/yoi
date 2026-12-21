@@ -1550,7 +1550,7 @@ impl std::fmt::Debug for BoundOperationClient {
 }
 // Both bindings select closed facts from typed authority errors, never Display
 // text or HTTP status. Private causes share a reference with public diagnostics.
-fn authorization_failure(
+pub(super) fn authorization_failure(
     error: &ApiError,
     verification: workdir::authorization::HostAuthorizationVerification,
 ) -> workdir::authorization::HostAuthorizationFailure {

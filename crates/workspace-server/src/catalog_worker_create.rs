@@ -7,6 +7,9 @@ use crate::{
     worker_source::{AccountWorkerFinalization, PostgresCatalog},
 };
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
+use catalog_workdir_worker::{
+    apply_worker_workdirs, finalize_worker_workdirs, prepare_worker_workdirs,
+};
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
@@ -22,6 +25,7 @@ pub(super) struct VerifiedWorkerRuntime {
 pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
     native: Option<VerifiedWorkerRuntime>,
+    workdir_removal_locks: WorkdirRemovalLocks,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -31,6 +35,30 @@ impl PostgresWorkerCreate {
             self,
         )));
         server_api::server_api_axum::workspace_worker_create(service.clone())
+            .merge(server_api::server_api_axum::workspace_workdir_list(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::workspace_workdir_create(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::workspace_workdir_detail(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::workspace_workdir_cleanup(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::runtime_workdir_list(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::runtime_workdir_create(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::runtime_workdir_detail(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::runtime_workdir_cleanup(
+                service.clone(),
+            ))
             .merge(server_api::server_api_axum::runtime_cleanup_plan(
                 service.clone(),
             ))
@@ -40,12 +68,56 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    pub(super) async fn workdirs(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: &str,
+        runtime: Option<&str>,
+    ) -> ApiResult<workdir_creation_backend::PgWorkdirs> {
+        let actor = context
+            .actor
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        let native = self.native.as_ref().ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "Workdir management requires the selected Workspace Runtime".into(),
+            )
+        })?;
+        let project = workdir_creation_backend::PgWorkdirs {
+            store: self.store.clone(),
+            binding: native.binding.clone(),
+            runtime: native.runtime.clone(),
+            account: actor.account_id,
+            removal_locks: self.workdir_removal_locks.clone(),
+        };
+        project.require_scope(workspace, runtime)?;
+        if runtime.is_some() {
+            self.store
+                .require_selected_workdir_runtime(&project.account, &project.binding)
+                .await?;
+        }
+        Ok(project)
+    }
+
     pub(super) fn new(store: Arc<PostgresCatalog>, native: Option<VerifiedWorkerRuntime>) -> Self {
         Self {
             store,
             native,
+            workdir_removal_locks: Default::default(),
             prompt_cache: Default::default(),
         }
+    }
+
+    pub(super) async fn recover_workdir_removals(&self) -> Result<()> {
+        let Some(native) = &self.native else {
+            return Ok(());
+        };
+        workdir_removal_backend::recover_postgres_workdir_removals(
+            self.store.clone(),
+            native.binding.clone(),
+            native.runtime.clone(),
+            self.workdir_removal_locks.clone(),
+        )
+        .await
     }
 
     pub(super) async fn create(
@@ -125,13 +197,11 @@ impl PostgresWorkerCreate {
             )
             .into());
         };
-        if !request.feature_connections.is_empty()
-            || !request.workdir_attachments.is_empty()
-            || !request.initial_submit.is_empty()
-        {
-            return Err(Error::InvalidInput("this catalog supports only Worker creation without initial input, Workdir attachments or Feature connections".into()).into());
+        if !request.feature_connections.is_empty() || !request.initial_submit.is_empty() {
+            return Err(Error::InvalidInput("this catalog supports only Worker creation without initial input or Feature connections".into()).into());
         }
         validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
+        let mut prepared_workdirs = Vec::new();
         let (launch, dispatch) = if let Some(saved) = self
             .store
             .load_account_worker_launch(
@@ -208,7 +278,15 @@ impl PostgresWorkerCreate {
                 },
             };
             // Validate the shared launch inputs before the durable reservation.
-            let _ = spawn_request(&request, &operation, &grant, &bundle)?;
+            let (display_name, spawn) = spawn_request(&request, &operation, &grant, &bundle)?;
+            prepared_workdirs = prepare_worker_workdirs(
+                &self.store,
+                &native.binding,
+                &native.runtime,
+                &account,
+                &spawn,
+            )
+            .await?;
             self.store
                 .reserve_account_worker_launch(
                     &account,
@@ -219,6 +297,8 @@ impl PostgresWorkerCreate {
                     &grant,
                     &bundle,
                     request.singleton_key.as_deref(),
+                    &display_name,
+                    &prepared_workdirs,
                 )
                 .await?
         };
@@ -258,6 +338,10 @@ impl PostgresWorkerCreate {
             worker.worker == expected
                 && worker.workspace.workspace_id.as_deref() == Some(workspace.as_str())
         };
+        if dispatch {
+            apply_worker_workdirs(&mut spawn, &prepared_workdirs)?;
+        }
+        let requested_workdirs = spawn.resolved_workdir_attachments.clone();
         let (mut worker, diagnostics) = if dispatch {
             let create = WorkerCreateBinding {
                 worker_id: launch.reservation.worker_id,
@@ -352,6 +436,7 @@ impl PostgresWorkerCreate {
                 } else {
                     AccountWorkerFinalization::Reconcile(&launch)
                 },
+                finalize_worker_workdirs(&record, &requested_workdirs, &worker),
             )
             .await
         {
@@ -908,23 +993,45 @@ async fn account_context(
             "Worker-source creation is not available on this catalog",
         );
     }
-    let actor = match routes.actor(headers).await {
-        Ok(Some(actor)) if actor.auth_method == ActorAuthMethod::BrowserSession => {
-            return repository_api_rejection(
-                path,
-                StatusCode::FORBIDDEN,
-                "cross-origin browser mutation denied",
-            );
+    let mut segments = path.split('/').skip(4);
+    let workdir_route = match segments.next() {
+        Some("working-directories") => true,
+        Some("runtimes") => segments.nth(1) == Some("working-directories"),
+        _ => false,
+    };
+    let actor = if workdir_route {
+        match catalog_hosting_routes::catalog_actor_for_request(&routes, headers, request.method())
+            .await
+        {
+            Ok(Some(actor)) => actor,
+            Ok(None) => {
+                return repository_api_rejection(
+                    path,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication required",
+                );
+            }
+            Err(rejection) => return *rejection,
         }
-        Ok(Some(actor)) => actor,
-        Ok(None) => {
-            return repository_api_rejection(
-                path,
-                StatusCode::UNAUTHORIZED,
-                "authentication required",
-            );
+    } else {
+        match routes.actor(headers).await {
+            Ok(Some(actor)) if actor.auth_method == ActorAuthMethod::BrowserSession => {
+                return repository_api_rejection(
+                    path,
+                    StatusCode::FORBIDDEN,
+                    "cross-origin browser mutation denied",
+                );
+            }
+            Ok(Some(actor)) => actor,
+            Ok(None) => {
+                return repository_api_rejection(
+                    path,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication required",
+                );
+            }
+            Err(error) => return server_error_response(error),
         }
-        Err(error) => return server_error_response(error),
     };
     let context = server_request_context(Some(actor), None, None, request_origin(headers), headers);
     request.extensions_mut().insert(context);

@@ -363,7 +363,7 @@ async fn insert_repository(tx: &Transaction<'_>, repository: &RepositoryRecord) 
     Ok(())
 }
 
-async fn read_repository(
+pub(super) async fn read_repository(
     tx: &Transaction<'_>,
     workspace: &str,
     key: &str,
