@@ -396,6 +396,26 @@ async fn lock_owned_workspace(
     Ok(())
 }
 
+pub(super) async fn lock_workspace_settings_owner(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    account: &str,
+    write: bool,
+) -> Result<()> {
+    let result = async {
+        lock_owned_workspace(tx, workspace, account, write).await?;
+        lock_identities(tx, account, None).await?;
+        require_eligible_owner(tx, workspace, account).await
+    }
+    .await;
+    result.map_err(|error| match error {
+        Error::WorkspacePermissionDenied(_) => Error::WorkspacePermissionDenied(
+            "Workspace settings require the active owner account".into(),
+        ),
+        other => other,
+    })
+}
+
 pub(super) async fn lock_identities(
     tx: &Transaction<'_>,
     actor: &str,

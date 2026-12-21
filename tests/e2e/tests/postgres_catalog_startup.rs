@@ -28,8 +28,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 4;
-const UNKNOWN_CATALOG_VERSION: i32 = 5;
+const CURRENT_CATALOG_VERSION: i32 = 5;
+const UNKNOWN_CATALOG_VERSION: i32 = 6;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -709,12 +709,12 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_setup_v2_admin_and_reopens_catalog() {
-    product_preserves_prior_catalog(2).await;
+async fn product_preserves_v4_workspace_and_adds_retention() {
+    product_preserves_prior_catalog(4).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v3_ticket_and_enables_v4_writes() {
+async fn product_preserves_v3_ticket_and_adds_retention() {
     product_preserves_prior_catalog(3).await;
 }
 
@@ -727,7 +727,7 @@ async fn product_preserves_prior_catalog(version: i32) {
     let config = product.config("prior-catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
 
-    // Use the prior catalog layout, not a v4 database with a relabelled marker.
+    // Use the prior catalog layout, not a current database with a relabelled marker.
     db.batch_execute(concat!(
         "CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_authority_schema.sql"),
@@ -739,7 +739,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         INSERT INTO users VALUES ('v2-user', 'v2-account', 'v2-admin', 'Prior Admin', '1', '1');
         INSERT INTO hosting_administrators VALUES ('v2-user', '1');",
     )).await.unwrap();
-    if version == 3 {
+    {
         db.batch_execute(concat!(
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v3.sql"),
             "INSERT INTO workspaces VALUES ('old-w','Existing Workspace','active','1','1','v2-account');
@@ -749,6 +749,10 @@ async fn product_preserves_prior_catalog(version: i32) {
              INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,author,body)
                  VALUES ('old-w','old-t',-1,'old-t:-1','comment','legacy','old v3 body');",
         )).await.unwrap();
+    }
+    if version == 4 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v4.sql"))
+            .await.unwrap();
     }
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
@@ -787,7 +791,7 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(catalog_version(&db).await, version);
     assert!(
         db.query_one(
-            "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL",
+            "SELECT to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL",
             &[]
         )
         .await
@@ -800,6 +804,25 @@ async fn product_preserves_prior_catalog(version: i32) {
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
+    let retention = db.query_one(
+        "SELECT p.policy_id, r.created_at, p.updated_at, r.session_disposition, r.metadata_disposition
+           FROM workspace_worker_retention_policies p
+           JOIN workspace_worker_retention_policy_snapshots r USING (workspace_id, policy_id, policy_digest)
+          WHERE p.workspace_id = 'old-w'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        (0..5)
+            .map(|i| retention.get::<_, &str>(i))
+            .collect::<Vec<_>>(),
+        [
+            yoi_workspace_server::retention::CONSERVATIVE_POLICY_ID,
+            "1",
+            "1",
+            "archive",
+            "tombstone"
+        ]
+    );
     assert_eq!(
         workspace_json(
             http.get(format!("{url}{ACCESS}")).bearer_auth(token),
@@ -809,7 +832,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         json!({"is_admin": true})
     );
     assert!(last_used(&db, &hash).await.is_some());
-    if version == 3 {
+    {
         let ticket = format!("{url}/api/w/old-w/tickets/T-1");
         let response = http.get(&ticket).bearer_auth(token).send().await.unwrap();
         let status = response.status();
@@ -1974,3 +1997,6 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
     pg.stop();
     product.finish();
 }
+
+#[path = "postgres_catalog_startup/worker_retention.rs"]
+mod worker_retention;

@@ -58,6 +58,82 @@ pub struct WorkerRetentionPolicyUpdate {
     pub diagnostics_retention_seconds: Option<u64>,
 }
 
+/// A saved, immutable version, independent of the Workspace's current pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRetentionPolicySnapshot {
+    pub workspace_id: String,
+    pub policy_digest: String,
+    pub policy: WorkerRetentionPolicyUpdate,
+    pub created_at: String,
+}
+
+impl WorkerRetentionPolicySnapshot {
+    pub(crate) fn into_current(self, updated_at: String) -> WorkerRetentionPolicy {
+        let Self {
+            workspace_id,
+            policy_digest,
+            policy,
+            created_at,
+        } = self;
+        WorkerRetentionPolicy {
+            workspace_id,
+            policy_id: policy.policy_id,
+            policy_digest,
+            session_disposition: policy.session_disposition,
+            metadata_disposition: policy.metadata_disposition,
+            archive_retention: policy.archive_retention,
+            diagnostics_disposition: policy.diagnostics_disposition,
+            diagnostics_retention_seconds: policy.diagnostics_retention_seconds,
+            created_at,
+            updated_at,
+        }
+    }
+}
+
+/// Storage vocabulary shared by the two catalog engines, not a second policy.
+pub(crate) struct StoredWorkerRetentionPolicy<'a> {
+    pub workspace: &'a str,
+    pub policy_id: String,
+    pub policy_digest: String,
+    pub session_disposition: &'a str,
+    pub metadata_disposition: &'a str,
+    pub archive_retention_kind: &'a str,
+    pub archive_retention_seconds: Option<i64>,
+    pub diagnostics_disposition: &'a str,
+    pub diagnostics_retention_seconds: Option<i64>,
+    pub created_at: String,
+}
+
+impl StoredWorkerRetentionPolicy<'_> {
+    pub(crate) fn decode(
+        self,
+    ) -> std::result::Result<WorkerRetentionPolicySnapshot, (&'static str, String)> {
+        let invalid = |field, value: &str| (field, value.to_owned());
+        let session_disposition = decode_session(self.session_disposition)
+            .ok_or_else(|| invalid("session", self.session_disposition))?;
+        let metadata_disposition = decode_metadata(self.metadata_disposition)
+            .ok_or_else(|| invalid("metadata", self.metadata_disposition))?;
+        let archive_retention =
+            decode_archive(self.archive_retention_kind, self.archive_retention_seconds)
+                .ok_or_else(|| invalid("archive retention", self.archive_retention_kind))?;
+        let diagnostics_disposition = decode_diagnostics(self.diagnostics_disposition)
+            .ok_or_else(|| invalid("diagnostics", self.diagnostics_disposition))?;
+        Ok(WorkerRetentionPolicySnapshot {
+            workspace_id: self.workspace.into(),
+            policy_digest: self.policy_digest,
+            policy: WorkerRetentionPolicyUpdate {
+                policy_id: self.policy_id,
+                session_disposition,
+                metadata_disposition,
+                archive_retention,
+                diagnostics_disposition,
+                diagnostics_retention_seconds: self.diagnostics_retention_seconds.map(|v| v as u64),
+            },
+            created_at: self.created_at,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRemovalPlanRequest {
     pub workspace_id: String,
@@ -300,10 +376,8 @@ impl SqliteWorkspaceStore {
         validate_policy(update)?;
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let current=load_policy(&tx,workspace_id)?.ok_or_else(|| StoreError::InvalidInput(format!("policy-missing:{workspace_id}")))?;
-            if current.policy_digest != expected {
-                return Err(StoreError::InvalidInput(format!("policy-conflict:{}", serde_json::to_string(&(expected, &current.policy_digest)).unwrap())));
-            }
+            let current = load_policy(&tx, workspace_id)?;
+            let actual = check_policy_digest(workspace_id, expected, current.as_ref().map(|p| p.policy_digest.as_str()))?;
             let digest = worker_retention_policy_digest(update);
             let now = Utc::now().to_rfc3339();
             tx.execute("INSERT OR IGNORE INTO workspace_worker_retention_policy_snapshots
@@ -311,7 +385,7 @@ impl SqliteWorkspaceStore {
               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![workspace_id,update.policy_id,digest,sess(update.session_disposition),meta(update.metadata_disposition),archive_kind(update.archive_retention),archive_seconds(update.archive_retention),diag(update.diagnostics_disposition),update.diagnostics_retention_seconds,now])?;
             let changed=tx.execute("UPDATE workspace_worker_retention_policies SET policy_id=?1,policy_digest=?2,updated_at=?3 WHERE workspace_id=?4 AND policy_digest=?5",
               params![update.policy_id,digest,now,workspace_id,expected])?;
-            if changed!=1 { return Err(StoreError::InvalidInput(format!("policy-conflict:{}", serde_json::to_string(&(expected, &current.policy_digest)).unwrap()))); }
+            if changed!=1 { return Err(policy_conflict(expected, actual)); }
             tx.commit()?; load_policy(conn,workspace_id)?.ok_or_else(|| StoreError::InvalidInput("updated policy missing".into()))
         }).map_err(map_error)
     }
@@ -1330,23 +1404,19 @@ fn load_policy(c: &Connection, w: &str) -> crate::Result<Option<WorkerRetentionP
          WHERE p.workspace_id=?1",
         params![w],
         |row| {
-            let session: String = row.get(2)?;
-            let metadata: String = row.get(3)?;
-            let archive_kind: String = row.get(4)?;
-            let archive_seconds: Option<i64> = row.get(5)?;
-            let diagnostics: String = row.get(6)?;
-            Ok(WorkerRetentionPolicy {
-                workspace_id: w.into(),
+            let snapshot = StoredWorkerRetentionPolicy {
+                workspace: w,
                 policy_id: row.get(0)?,
                 policy_digest: row.get(1)?,
-                session_disposition: parse_s(&session)?,
-                metadata_disposition: parse_m(&metadata)?,
-                archive_retention: parse_archive(&archive_kind, archive_seconds)?,
-                diagnostics_disposition: parse_d(&diagnostics)?,
-                diagnostics_retention_seconds: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                session_disposition: &row.get::<_, String>(2)?,
+                metadata_disposition: &row.get::<_, String>(3)?,
+                archive_retention_kind: &row.get::<_, String>(4)?,
+                archive_retention_seconds: row.get(5)?,
+                diagnostics_disposition: &row.get::<_, String>(6)?,
+                diagnostics_retention_seconds: row.get(7)?,
                 created_at: row.get(8)?,
-                updated_at: row.get(9)?,
-            })
+            }.decode().map_err(|(field, value)| bad(field, &value))?;
+            Ok(snapshot.into_current(row.get(9)?))
         },
     )
     .optional()
@@ -1512,7 +1582,7 @@ fn validate_plan(
     }
     Ok(())
 }
-fn validate_policy(u: &WorkerRetentionPolicyUpdate) -> Result<(), WorkerRetentionError> {
+pub(crate) fn validate_policy(u: &WorkerRetentionPolicyUpdate) -> Result<(), WorkerRetentionError> {
     bounded("policy id", &u.policy_id, 160)?;
     if matches!(
         u.archive_retention,
@@ -1540,7 +1610,28 @@ fn bounded(k: &str, v: &str, n: usize) -> Result<(), WorkerRetentionError> {
         Ok(())
     }
 }
-fn map_error(e: StoreError) -> WorkerRetentionError {
+pub(crate) fn check_policy_digest<'a>(
+    workspace: &str,
+    expected: &str,
+    actual: Option<&'a str>,
+) -> crate::Result<&'a str> {
+    match actual {
+        None => Err(StoreError::InvalidInput(format!(
+            "policy-missing:{workspace}"
+        ))),
+        Some(actual) if actual != expected => Err(policy_conflict(expected, actual)),
+        Some(actual) => Ok(actual),
+    }
+}
+
+fn policy_conflict(expected: &str, actual: &str) -> StoreError {
+    StoreError::InvalidInput(format!(
+        "policy-conflict:{}",
+        serde_json::to_string(&(expected, actual)).unwrap()
+    ))
+}
+
+pub(crate) fn map_error(e: StoreError) -> WorkerRetentionError {
     if let StoreError::RemovalAttempt(conflict) = e {
         return WorkerRetentionError::ManagedConflict(conflict);
     }
@@ -1579,40 +1670,43 @@ fn map_error(e: StoreError) -> WorkerRetentionError {
     }
     WorkerRetentionError::Store(e)
 }
-fn archive_kind(value: ArchiveRetention) -> &'static str {
+pub(crate) fn archive_kind(value: ArchiveRetention) -> &'static str {
     match value {
         ArchiveRetention::Forever => "forever",
         ArchiveRetention::ForSeconds { .. } => "for_seconds",
     }
 }
-fn archive_seconds(value: ArchiveRetention) -> Option<u64> {
+pub(crate) fn archive_seconds(value: ArchiveRetention) -> Option<u64> {
     match value {
         ArchiveRetention::Forever => None,
         ArchiveRetention::ForSeconds { seconds } => Some(seconds),
     }
 }
-fn parse_archive(kind: &str, seconds: Option<i64>) -> rusqlite::Result<ArchiveRetention> {
+fn decode_archive(kind: &str, seconds: Option<i64>) -> Option<ArchiveRetention> {
     match (kind, seconds) {
-        ("forever", None) => Ok(ArchiveRetention::Forever),
-        ("for_seconds", Some(seconds)) if seconds > 0 => Ok(ArchiveRetention::ForSeconds {
+        ("forever", None) => Some(ArchiveRetention::Forever),
+        ("for_seconds", Some(seconds)) if seconds > 0 => Some(ArchiveRetention::ForSeconds {
             seconds: seconds as u64,
         }),
-        _ => Err(bad("archive retention", kind)),
+        _ => None,
     }
 }
-fn sess(v: SessionDisposition) -> &'static str {
+fn parse_archive(kind: &str, seconds: Option<i64>) -> rusqlite::Result<ArchiveRetention> {
+    decode_archive(kind, seconds).ok_or_else(|| bad("archive retention", kind))
+}
+pub(crate) fn sess(v: SessionDisposition) -> &'static str {
     match v {
         SessionDisposition::Archive => "archive",
         SessionDisposition::Purge => "purge",
     }
 }
-fn meta(v: MetadataDisposition) -> &'static str {
+pub(crate) fn meta(v: MetadataDisposition) -> &'static str {
     match v {
         MetadataDisposition::Tombstone => "tombstone",
         MetadataDisposition::Purge => "purge",
     }
 }
-fn diag(v: DiagnosticsDisposition) -> &'static str {
+pub(crate) fn diag(v: DiagnosticsDisposition) -> &'static str {
     match v {
         DiagnosticsDisposition::Purge => "purge",
         DiagnosticsDisposition::Retain => "retain",
@@ -1642,26 +1736,35 @@ fn bad(k: &str, v: &str) -> rusqlite::Error {
         format!("invalid {k}: {v}").into(),
     )
 }
-fn parse_s(v: &str) -> rusqlite::Result<SessionDisposition> {
-    match v {
-        "archive" => Ok(SessionDisposition::Archive),
-        "purge" => Ok(SessionDisposition::Purge),
-        _ => Err(bad("session", v)),
+fn decode_session(value: &str) -> Option<SessionDisposition> {
+    match value {
+        "archive" => SessionDisposition::Archive,
+        "purge" => SessionDisposition::Purge,
+        _ => None,
     }
 }
-fn parse_m(v: &str) -> rusqlite::Result<MetadataDisposition> {
-    match v {
-        "tombstone" => Ok(MetadataDisposition::Tombstone),
-        "purge" => Ok(MetadataDisposition::Purge),
-        _ => Err(bad("metadata", v)),
+fn parse_s(value: &str) -> rusqlite::Result<SessionDisposition> {
+    decode_session(value).ok_or_else(|| bad("session", value))
+}
+fn decode_metadata(value: &str) -> Option<MetadataDisposition> {
+    match value {
+        "tombstone" => MetadataDisposition::Tombstone,
+        "purge" => MetadataDisposition::Purge,
+        _ => None,
     }
 }
-fn parse_d(v: &str) -> rusqlite::Result<DiagnosticsDisposition> {
-    match v {
-        "purge" => Ok(DiagnosticsDisposition::Purge),
-        "retain" => Ok(DiagnosticsDisposition::Retain),
-        _ => Err(bad("diagnostics", v)),
+fn parse_m(value: &str) -> rusqlite::Result<MetadataDisposition> {
+    decode_metadata(value).ok_or_else(|| bad("metadata", value))
+}
+fn decode_diagnostics(value: &str) -> Option<DiagnosticsDisposition> {
+    match value {
+        "purge" => DiagnosticsDisposition::Purge,
+        "retain" => DiagnosticsDisposition::Retain,
+        _ => None,
     }
+}
+fn parse_d(value: &str) -> rusqlite::Result<DiagnosticsDisposition> {
+    decode_diagnostics(value).ok_or_else(|| bad("diagnostics", value))
 }
 fn parse_state(v: &str) -> rusqlite::Result<WorkerRemovalPlanState> {
     match v {

@@ -22,11 +22,12 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
 const TICKET_UPDATES_SCHEMA: &str = include_str!("postgres_catalog_v4.sql");
+const WORKER_RETENTION_SCHEMA: &str = include_str!("postgres_catalog_v5.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -241,17 +242,18 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        2 | 3 => (),
+        3 | 4 => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 2 {
-        tx.batch_execute(TICKET_CREATION_SCHEMA)
+    if version == 3 {
+        tx.batch_execute(TICKET_UPDATES_SCHEMA)
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(TICKET_UPDATES_SCHEMA)
+    tx.batch_execute(WORKER_RETENTION_SCHEMA)
         .await
         .map_err(unavailable)?;
+    super::worker_retention::seed_initial_policies(tx, None).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -336,6 +338,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(TICKET_UPDATES_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(WORKER_RETENTION_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
