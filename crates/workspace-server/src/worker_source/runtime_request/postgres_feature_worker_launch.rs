@@ -1,11 +1,15 @@
 //! Frozen Feature-owned create evidence. An operation alias names an existing
 //! reservation; it is not a grant, launch receipt, or Subject-body admission.
 
+use protocol::feature_initialization::FeatureInitializations;
 use tokio_postgres::{Row, Transaction};
 use worker_runtime::{config_bundle::ConfigBundle, identity::RuntimeWorkerRef};
 
 use super::unavailable;
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    store::feature_initialization::{CreateEvidence, decode_saved, require_binding},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct BoundFeatureWorkerProfile {
@@ -125,6 +129,78 @@ pub(super) async fn bound_feature_worker_profile(
             "inconsistent bound Feature Worker Profile evidence".into(),
         )),
     }
+}
+
+/// Recover frozen initialization from the canonical saved allocation, not
+/// the public alias. The caller must still verify current launch authority.
+pub(super) async fn saved_worker_feature_initialization(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    allocation: &str,
+) -> Result<Option<FeatureInitializations>> {
+    let saved = tx
+        .query_opt(
+            "SELECT runtime_id,worker_id,state,request_fingerprint,create_fingerprint,
+                initialization_binding,feature_initialization_json,subjektiv_memory_language
+         FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$2",
+            &[&workspace, &allocation],
+        )
+        .await
+        .map_err(unavailable)?;
+    saved
+        .map(|row| decode_initialization(workspace, row, false))
+        .transpose()
+}
+
+/// Immutable Worker origin evidence. A removed origin is not replay authority.
+pub(super) async fn worker_feature_initializations(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<Option<FeatureInitializations>> {
+    let saved = tx.query_opt(
+        "SELECT runtime_id,worker_id,state,request_fingerprint,create_fingerprint,
+                initialization_binding,feature_initialization_json,subjektiv_memory_language
+         FROM worker_create_reservations
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND feature_initialization_json IS NOT NULL",
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    ).await.map_err(unavailable)?;
+    saved
+        .map(|row| decode_initialization(workspace, row, true))
+        .transpose()
+}
+
+fn decode_initialization(
+    workspace: &str,
+    row: Row,
+    retained: bool,
+) -> Result<FeatureInitializations> {
+    if !retained {
+        require_non_removed(row.try_get(2).map_err(unavailable)?)?;
+    }
+    let request: &str = row
+        .try_get::<_, Option<&str>>(3)
+        .map_err(unavailable)?
+        .ok_or_else(|| Error::Store("original Worker create request fingerprint missing".into()))?;
+    let worker = RuntimeWorkerRef::new(
+        row.try_get::<_, &str>(0).map_err(unavailable)?,
+        row.try_get::<_, &str>(1).map_err(unavailable)?,
+    );
+    let (initialization, canonical) = decode_saved(row.try_get(6).map_err(unavailable)?)?;
+    let expected = CreateEvidence {
+        workspace,
+        worker: &worker,
+        request,
+        create: row.try_get(4).map_err(unavailable)?,
+        initialization: &canonical,
+        memory_language: row.try_get(7).map_err(unavailable)?,
+        // The current PG launch path has no Plugin plan. A binding that
+        // included a plan fingerprint will fail, not bypass verification.
+        plugin_plan: None,
+    }
+    .fingerprint();
+    require_binding(row.try_get(5).map_err(unavailable)?, &expected)?;
+    Ok(initialization)
 }
 
 /// Bind the actual reservation chosen by the trusted caller. Call inside the
@@ -358,3 +434,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "postgres_feature_initialization_tests.rs"]
+mod initialization_tests;

@@ -166,7 +166,7 @@ pub(crate) use subject_release_input_handoff_store::{
 };
 
 #[path = "store/feature_initialization.rs"]
-mod feature_initialization;
+pub(crate) mod feature_initialization;
 
 #[path = "passkey_addition_code.rs"]
 mod passkey_addition_code;
