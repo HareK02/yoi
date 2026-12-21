@@ -22,7 +22,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 9;
+const VERSION: i32 = 10;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -31,7 +31,8 @@ const WORKER_RETENTION_SCHEMA: &str = include_str!("postgres_catalog_v5.sql");
 const WORKER_AUTHORITY_SCHEMA: &str = include_str!("postgres_catalog_v6.sql");
 const LEGACY_WORKER_EVIDENCE_SCHEMA: &str = include_str!("postgres_catalog_v7.sql");
 const OPTIONAL_LAUNCH_BINDING_SCHEMA: &str = include_str!("postgres_catalog_v8.sql");
-const LEGACY_WORKER_RETIREMENT_SCHEMA: &str = include_str!("postgres_catalog_v9.sql");
+const WORKDIR_SCHEMA: &str = include_str!("postgres_workdir_schema.sql");
+const LEGACY_WORKER_RETIREMENT_SCHEMA: &str = include_str!("postgres_catalog_v10.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -249,11 +250,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        7 | 8 => (),
+        8 | 9 => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 7 {
-        tx.batch_execute(OPTIONAL_LAUNCH_BINDING_SCHEMA)
+    if version == 8 {
+        tx.batch_execute(WORKDIR_SCHEMA)
             .await
             .map_err(unavailable)?;
     }
@@ -356,6 +357,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(OPTIONAL_LAUNCH_BINDING_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(WORKDIR_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.batch_execute(LEGACY_WORKER_RETIREMENT_SCHEMA)

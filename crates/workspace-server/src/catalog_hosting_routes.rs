@@ -22,6 +22,12 @@ mod worker_ticket;
 #[cfg(unix)]
 pub(super) use worker_ticket::postgres_worker_ticket_router;
 
+#[cfg(unix)]
+#[path = "catalog_workdir_authorization.rs"]
+mod workdir_authorization;
+#[cfg(unix)]
+pub(super) use workdir_authorization::postgres_workdir_authorization_router;
+
 #[derive(Clone)]
 pub(super) enum CatalogStore {
     Current(Arc<dyn ControlPlaneStore>),
@@ -396,7 +402,7 @@ async fn authenticate_catalog(
     next.run(request).await
 }
 
-async fn catalog_actor_for_request(
+pub(super) async fn catalog_actor_for_request(
     catalog: &WorkspaceCatalogRoutes,
     headers: &HeaderMap,
     method: &Method,

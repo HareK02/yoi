@@ -171,16 +171,22 @@ fn close_abandoned_remote_sessions(
             .enable_all()
             .build()
             .map_err(|error| WorkdirError::Unavailable(error.to_string()))?
-            .block_on(async move {
-                tokio::time::timeout(timeout, sessions.close_abandoned(&workdir_id))
-                    .await
-                    .map_err(|_| {
-                        WorkdirError::Unavailable(
-                            "Workdir session cleanup is still unconfirmed".into(),
-                        )
-                    })?
-            })
+            .block_on(confirm_abandoned_remote_sessions(
+                sessions, workdir_id, timeout,
+            ))
     })
+}
+
+async fn confirm_abandoned_remote_sessions(
+    sessions: workdir::http::RemoteWorkdirSessionRegistry,
+    workdir_id: String,
+    timeout: Duration,
+) -> Result<(), WorkdirError> {
+    tokio::time::timeout(timeout, sessions.close_abandoned(&workdir_id))
+        .await
+        .map_err(|_| {
+            WorkdirError::Unavailable("Workdir session cleanup is still unconfirmed".into())
+        })?
 }
 
 fn unconfirmed_workdir_session_cleanup(error: WorkdirError) -> RuntimeWorkingDirectoryResult {
@@ -6103,6 +6109,12 @@ pub(crate) fn is_disallowed_remote_runtime_address(address: IpAddr) -> bool {
     }
 }
 
+/// Remote provider adapter. With PostgreSQL Workspace authorization, run the
+/// synchronous Workdir management and Worker attachment methods inside
+/// `run_workdir_on_host`, passing the existing bounded Host lane (cleanup lane
+/// for teardown). Do not call them directly from an async task or a future
+/// polled by `run_host_workflow`. The async Workdir session methods do not use
+/// this bridge.
 #[derive(Clone)]
 pub struct RemoteWorkerRuntime {
     runtime_id: String,
@@ -6122,6 +6134,43 @@ pub struct RemoteWorkerRuntime {
     async_http: AsyncHttpClient,
     request_timeout: Duration,
     workdir_sessions: workdir::http::RemoteWorkdirSessionRegistry,
+}
+
+#[cfg(unix)]
+fn is_workdir_management_request(method: &str, path: &str) -> bool {
+    match (method, path) {
+        ("GET" | "POST", "/v1/working-directories") => true,
+        ("GET" | "DELETE", path) => path
+            .strip_prefix("/v1/working-directories/")
+            .is_some_and(|id| validate_backend_identifier("working_directory_id", id).is_ok()),
+        _ => false,
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
+    for (method, path) in [
+        ("POST", "/v1/working-directories"),
+        ("GET", "/v1/working-directories"),
+        ("GET", "/v1/working-directories/workdir-id"),
+        ("DELETE", "/v1/working-directories/workdir-id"),
+    ] {
+        assert!(is_workdir_management_request(method, path));
+        assert_eq!(workspace_runtime_operation(method, path), "workers:create");
+        assert_eq!(worker_id_from_remote_path(path), None);
+    }
+    for (method, path) in [
+        ("POST", "/v1/workers"),
+        ("POST", "/v1/working-directories/repository-access"),
+        (
+            "GET",
+            "/v1/working-directories/workdir-id/filesystem-capacity",
+        ),
+        ("POST", "/v1/working-directories/workdir-id/sessions"),
+    ] {
+        assert!(!is_workdir_management_request(method, path));
+    }
 }
 
 fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static str {
@@ -6603,6 +6652,31 @@ impl RemoteWorkerRuntime {
             > + Send
             + 'static,
     {
+        #[cfg(unix)]
+        if let Some(WorkspaceRuntimeAuthorization {
+            authority: WorkspaceRuntimeAuthority::Postgres(authority),
+            ..
+        }) = &self.workspace_authorization
+        {
+            use postgres_runtime::WorkdirHostBridgeFailure;
+            use runtime_api::client_support::{ClientError, ClientFailure};
+
+            let client = self.runtime_api_client(timeout, response_body_limit)?;
+            return match authority
+                .run_from_workdir_blocking_lane(async move { operation(client).await })
+            {
+                Ok(result) => Ok(result),
+                Err(WorkdirHostBridgeFailure::NotAdmitted) => {
+                    Err(runtime_authorization_unavailable())
+                }
+                // Once scheduled, loss of the result does not prove that the
+                // Runtime did not receive the request. Keep it a transport failure.
+                Err(WorkdirHostBridgeFailure::ResultUnavailable) => {
+                    Ok(Err(ClientError::failure(ClientFailure::Transport)))
+                }
+            };
+        }
+
         match self.run_runtime_api_typed(timeout, response_body_limit, operation) {
             Ok(value) => Ok(Ok(value)),
             Err(RemoteRuntimeApiError::ClientSetup(diagnostic)) => Err(diagnostic),
@@ -6884,17 +6958,30 @@ impl RemoteWorkerRuntime {
                     )
                 })?;
         let capability_token = match &self.workspace_authorization {
-            Some(authorization) => Some(
-                authorization.issue(
-                    method,
-                    path,
-                    publication_permission
-                        .as_deref()
-                        .unwrap_or_else(|| workspace_runtime_operation(method, path)),
-                    worker_id_from_remote_path(path).as_deref(),
-                    body,
-                )?,
-            ),
+            Some(authorization) => {
+                let operation = publication_permission
+                    .as_deref()
+                    .unwrap_or_else(|| workspace_runtime_operation(method, path));
+                let worker_id = worker_id_from_remote_path(path);
+                Some(match &authorization.authority {
+                    #[cfg(unix)]
+                    WorkspaceRuntimeAuthority::Postgres(authority)
+                        if is_workdir_management_request(method, path) =>
+                    {
+                        authority.issue_for_workdir_blocking(
+                            authorization,
+                            method,
+                            path,
+                            operation,
+                            worker_id.as_deref(),
+                            body,
+                        )?
+                    }
+                    _ => {
+                        authorization.issue(method, path, operation, worker_id.as_deref(), body)?
+                    }
+                })
+            }
             None => None,
         };
         let request = request
@@ -6906,6 +6993,32 @@ impl RemoteWorkerRuntime {
             } else {
                 request
             },
+        )
+    }
+
+    fn close_abandoned_workdir_sessions(&self, workdir_id: &str) -> Result<(), WorkdirError> {
+        #[cfg(unix)]
+        if let Some(WorkspaceRuntimeAuthorization {
+            authority: WorkspaceRuntimeAuthority::Postgres(authority),
+            ..
+        }) = &self.workspace_authorization
+        {
+            // Session-close requests may also require PG signing. Keep their
+            // connection drivers off the legacy per-call runtime.
+            return authority
+                .run_from_workdir_blocking_lane(confirm_abandoned_remote_sessions(
+                    self.workdir_sessions.clone(),
+                    workdir_id.to_owned(),
+                    self.request_timeout,
+                ))
+                .map_err(|_| {
+                    WorkdirError::Unavailable(runtime_authorization_unavailable().message)
+                })?;
+        }
+        close_abandoned_remote_sessions(
+            self.workdir_sessions.clone(),
+            workdir_id.to_owned(),
+            self.request_timeout,
         )
     }
 
@@ -8103,11 +8216,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         &self,
         working_directory_id: &str,
     ) -> RuntimeWorkingDirectoryResult {
-        if let Err(error) = close_abandoned_remote_sessions(
-            self.workdir_sessions.clone(),
-            working_directory_id.to_owned(),
-            self.request_timeout,
-        ) {
+        if let Err(error) = self.close_abandoned_workdir_sessions(working_directory_id) {
             return unconfirmed_workdir_session_cleanup(error);
         }
         let path = format!("/v1/working-directories/{working_directory_id}");

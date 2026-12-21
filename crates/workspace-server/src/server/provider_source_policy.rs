@@ -105,8 +105,18 @@ pub(super) fn current(
             prompt.as_ref(),
         )?
         .ok_or_else(|| Error::WorkspacePermissionDenied("current Profile is unavailable".into()))?;
-    let (launch_allow, mut deny) = resolve(&launch, &profile)?;
-    let (current_allow, current_deny) = resolve(&current, &profile)?;
+    compile(&launch_identity, &profile, &launch, &current, capabilities)
+}
+
+pub(super) fn compile(
+    launch_identity: &str,
+    profile: &str,
+    launch: &worker_runtime::config_bundle::ConfigBundle,
+    current: &worker_runtime::config_bundle::ConfigBundle,
+    capabilities: workdir::WorkdirSessionCapabilities,
+) -> ApiResult<ProviderWorkdirSourcePolicy> {
+    let (launch_allow, mut deny) = resolve(launch, profile)?;
+    let (current_allow, current_deny) = resolve(current, profile)?;
     // Reusable Profile scope intents grant one whole-workspace rule or nothing.
     // Refuse unknown shapes rather than widening a future richer contract.
     let root = |rules: &[WorkdirToolScopeRule]| -> ApiResult<Option<WorkdirToolScopeRule>> {

@@ -436,12 +436,12 @@ async fn detach_compensation_preserves_recreated_same_alias_connection_and_origi
             .unwrap();
         let replacement = fixture.api.store.attach_worker_workdir(&original).unwrap();
         assert_ne!(original.connection_id, replacement.connection_id);
-        let error = attachment_failure::compensate_attachment(
+        let error = attachment_workflow::compensate(
             &fixture.api,
             &fixture.worker,
             &original,
             &guard,
-            attachment_failure::Compensation::DetachNewLink,
+            attachment_workflow::Compensation::DetachNewLink,
             true,
             true,
             open_error.into(),

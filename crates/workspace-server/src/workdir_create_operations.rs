@@ -140,7 +140,7 @@ impl WorkdirCreateOperationRecord {
     }
 }
 
-fn same_failure_observation(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn same_failure_observation(a: Option<&str>, b: Option<&str>) -> bool {
     if a == b {
         return true;
     }
@@ -195,20 +195,10 @@ impl SqliteWorkspaceStore {
                     record.updated_at,
                 ],
             )?;
-            let persisted =
-                read_workdir_create_operation(&tx, &record.workspace_id, &record.operation_id)?
-                    .ok_or_else(|| {
-                        Error::RegistryInconsistency(format!(
-                            "Workdir create operation `{}` was not persisted",
-                            record.operation_id
-                        ))
-                    })?;
-            if persisted.request_fingerprint != record.request_fingerprint {
-                return Err(Error::InvalidInput(format!(
-                    "Workdir create operation `{}` was reused with different input",
-                    record.operation_id
-                )));
-            }
+            let persisted = check_create_reservation_identity(
+                read_workdir_create_operation(&tx, &record.workspace_id, &record.operation_id)?,
+                record,
+            )?;
             tx.commit()?;
             Ok(persisted)
         })
@@ -586,23 +576,49 @@ fn read_workdir_create_operation(
                     credential_fingerprint,
                 });
         }
-        if !operation.credential_candidates.is_empty() {
-            validate_workdir_create_credential_candidates(
-                operation.credential_id.as_deref().unwrap_or_default(),
-                operation
-                    .credential_fingerprint
-                    .as_deref()
-                    .unwrap_or_default(),
-                &operation.credential_candidates,
-            )
-            .map_err(|error| {
-                Error::Store(format!(
-                    "invalid persisted Workdir create credential snapshot: {error}"
-                ))
-            })?;
-        }
+        validate_loaded_workdir_create_candidates(operation)?;
     }
     Ok(operation)
+}
+
+pub(crate) fn check_create_reservation_identity(
+    persisted: Option<WorkdirCreateOperationRecord>,
+    request: &WorkdirCreateOperationRecord,
+) -> Result<WorkdirCreateOperationRecord> {
+    let persisted = persisted.ok_or_else(|| {
+        Error::RegistryInconsistency(format!(
+            "Workdir create operation `{}` was not persisted",
+            request.operation_id
+        ))
+    })?;
+    if persisted.request_fingerprint != request.request_fingerprint {
+        return Err(Error::InvalidInput(format!(
+            "Workdir create operation `{}` was reused with different input",
+            request.operation_id
+        )));
+    }
+    Ok(persisted)
+}
+
+pub(crate) fn validate_loaded_workdir_create_candidates(
+    operation: &WorkdirCreateOperationRecord,
+) -> Result<()> {
+    if !operation.credential_candidates.is_empty() {
+        validate_workdir_create_credential_candidates(
+            operation.credential_id.as_deref().unwrap_or_default(),
+            operation
+                .credential_fingerprint
+                .as_deref()
+                .unwrap_or_default(),
+            &operation.credential_candidates,
+        )
+        .map_err(|error| {
+            Error::Store(format!(
+                "invalid persisted Workdir create credential snapshot: {error}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn validate_content_fingerprint(fingerprint: &str) -> Result<()> {

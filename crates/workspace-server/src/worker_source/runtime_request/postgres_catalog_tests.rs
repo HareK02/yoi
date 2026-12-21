@@ -721,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v7_retirement_upgrade_is_atomic_and_does_not_mint_authority() {
+async fn v8_catalog_upgrade_rolls_back_workdirs_when_retirement_schema_fails() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -741,16 +741,17 @@ async fn v7_retirement_upgrade_is_atomic_and_does_not_mint_authority() {
         include_str!("postgres_catalog_v5.sql"),
         include_str!("postgres_catalog_v6.sql"),
         include_str!("postgres_catalog_v7.sql"),
+        include_str!("postgres_catalog_v8.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 7)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 8)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v7-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v8-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
@@ -760,7 +761,7 @@ async fn v7_retirement_upgrade_is_atomic_and_does_not_mint_authority() {
         let row = db
             .query_one(
                 "SELECT schema_version,
-            to_regclass('yoi_catalog.worker_registry') IS NOT NULL,
+            to_regclass('yoi_catalog.workdir_registry') IS NOT NULL,
             to_regclass('yoi_catalog.legacy_worker_removal_operations') IS NOT NULL,
             (SELECT next_sequence FROM workspace_resource_key_counters
              WHERE workspace_id='existing' AND resource_kind='ticket'),
@@ -780,13 +781,13 @@ async fn v7_retirement_upgrade_is_atomic_and_does_not_mint_authority() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (7, true, false, 11, 12345));
+    assert_eq!(observe().await, (8, false, false, 11, 12345));
     db.batch_execute("ALTER TABLE worker_removal_operations RENAME CONSTRAINT fixture_blocker TO worker_removal_operations_workspace_id_runtime_id_worker_i_fkey")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (9, true, true, 11, 12345));
+    assert_eq!(observe().await, (10, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -803,7 +804,7 @@ async fn v7_retirement_upgrade_is_atomic_and_does_not_mint_authority() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v7_upgrade_preserves_notification_and_cursor() {
+async fn adopted_v8_upgrade_preserves_notification_and_cursor() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -823,24 +824,25 @@ async fn adopted_v7_upgrade_preserves_notification_and_cursor() {
         include_str!("postgres_catalog_v5.sql"),
         include_str!("postgres_catalog_v6.sql"),
         include_str!("postgres_catalog_v7.sql"),
+        include_str!("postgres_catalog_v8.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 7)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 8)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v7-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v8-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
-        VALUES ('existing','owner','ticket','v7-event','{}','1');").await.unwrap();
+        VALUES ('existing','owner','ticket','v8-event','{}','1');").await.unwrap();
     let snapshot = async || {
         db.query_one(
             "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c))::text
              FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
-             WHERE n.source_event_id='v7-event'",
+             WHERE n.source_event_id='v8-event'",
             &[],
         )
         .await
@@ -864,7 +866,7 @@ async fn adopted_v7_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (9, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (10, 0));
     fixture.stop();
 }
 
