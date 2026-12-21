@@ -377,15 +377,18 @@ async fn check_archived_reads(http: &Client, url: &str, source: &ArchivedWorkspa
                 StatusCode::OK,
             )
             .await;
-            for field in [
-                "id",
-                "resource_key",
-                "initial_post",
-                "current_closure",
-                "targets",
-            ] {
+            for field in ["id", "resource_key", "current_closure", "targets"] {
                 assert_eq!(got[field], expected[field], "{key}: {field}");
             }
+            // SQLite adds two redundant attributes on read, not in storage.
+            // Compare the canonical event reference and the rest of the post
+            // verbatim, including the stored actor attributes.
+            let mut sqlite_post = expected["initial_post"].clone();
+            let reference = sqlite_post["event_ref"].clone();
+            let attrs = sqlite_post["attributes"].as_object_mut().unwrap();
+            assert_eq!(attrs.remove("event_id"), Some(reference));
+            assert_eq!(attrs.remove("event_sequence"), Some(json!("-1")));
+            assert_eq!(got["initial_post"], sqlite_post, "{key}: initial_post");
         }
         assert_search(http, &collection, token, "T-1", &source.open).await;
     }
