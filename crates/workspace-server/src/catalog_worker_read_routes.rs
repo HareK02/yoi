@@ -45,6 +45,10 @@ pub(in crate::server) fn postgres_worker_read_router(
             SubjektivMemoryBackend::METADATA.path,
             axum::routing::post(read_subject_resident),
         )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/startup",
+            axum::routing::get(read_subject_journal_startup),
+        )
         .with_state(WorkerReadRoutes {
             store,
             audience: format!("http://{listen}"),
@@ -284,7 +288,7 @@ async fn authorize_bound(
         BoundAuthorizationTarget::Subject {} => {
             route
                 .store
-                .authorize_subject_resident(workspace_id, source, request.operation)
+                .authorize_subject_startup_operation(workspace_id, source, request.operation)
                 .await
         }
         _ => Err(Error::WorkspacePermissionDenied(
@@ -328,6 +332,32 @@ async fn read_subject_resident(
     match route
         .store
         .read_subject_resident(workspace_id, source, request.operation)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn read_subject_journal_startup(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Journal startup requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    match route
+        .store
+        .read_subject_journal_startup(workspace_id, source)
         .await
     {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),

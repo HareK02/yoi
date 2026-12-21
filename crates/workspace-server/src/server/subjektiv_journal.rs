@@ -1214,43 +1214,51 @@ pub(super) async fn startup_route(
                 subject,
                 "journal.startup.read",
             )?;
-            let reader = JournalHostContext::validated_reader(&store, subject).map_err(domain)?;
-            let mut current_writer = None;
-            for attr in store
-                .subject_session_attributions(subject)
-                .map_err(|e| Error::Store(e.to_string()))?
-                .into_iter()
-                .filter(|a| a.runtime_id == worker.runtime_id && a.worker_id == worker.worker_id)
-            {
-                let host = JournalHostContext::validated_session(&store, attr).map_err(domain)?;
-                if let Some(id) = host.writer_binding_id() {
-                    let binding = JournalWriterBinding {
-                        subject_id: subject.into(),
-                        runtime_id: worker.runtime_id.clone(),
-                        worker_id: worker.worker_id.clone(),
-                        binding_id: id.into(),
-                    };
-                    if store.journal_writer_active(&binding).map_err(domain)? {
-                        current_writer = Some(binding);
-                        break;
-                    }
-                }
-            }
-            let current_writer = current_writer.ok_or_else(|| {
-                Error::RepositoryConflict(
-                    "startup requires the current Host-bound writer lifetime".into(),
-                )
-            })?;
-            let previous = store
-                .journal_predecessor_session(&current_writer)
-                .map_err(domain)?;
-            store
-                .journal_startup_snapshot(&reader, previous.as_deref())
+            read_startup_snapshot(&store, &worker, subject)
                 .map(Json)
-                .map_err(domain)
                 .map_err(ApiError::from)
         })
         .await
+}
+
+/// Select the predecessor through the active writer for this exact body.
+/// The caller must hold current subject authority through selection and read.
+pub(crate) fn read_startup_snapshot(
+    store: &subjektiv::SubjektivStore,
+    worker: &RuntimeWorkerRef,
+    subject: &str,
+) -> Result<journal::startup::JournalStartupSnapshot> {
+    let reader = JournalHostContext::validated_reader(store, subject).map_err(domain)?;
+    let mut current_writer = None;
+    for attr in store
+        .subject_session_attributions(subject)
+        .map_err(|e| Error::Store(e.to_string()))?
+        .into_iter()
+        .filter(|a| a.runtime_id == worker.runtime_id && a.worker_id == worker.worker_id)
+    {
+        let host = JournalHostContext::validated_session(store, attr).map_err(domain)?;
+        if let Some(id) = host.writer_binding_id() {
+            let binding = JournalWriterBinding {
+                subject_id: subject.into(),
+                runtime_id: worker.runtime_id.clone(),
+                worker_id: worker.worker_id.clone(),
+                binding_id: id.into(),
+            };
+            if store.journal_writer_active(&binding).map_err(domain)? {
+                current_writer = Some(binding);
+                break;
+            }
+        }
+    }
+    let current_writer = current_writer.ok_or_else(|| {
+        Error::RepositoryConflict("startup requires the current Host-bound writer lifetime".into())
+    })?;
+    let previous = store
+        .journal_predecessor_session(&current_writer)
+        .map_err(domain)?;
+    store
+        .journal_startup_snapshot(&reader, previous.as_deref())
+        .map_err(domain)
 }
 
 pub(super) async fn compaction_route(

@@ -190,6 +190,7 @@ async fn product_subject_body_start_publishes_session_and_replays_after_server_r
             execution: serde_json::from_value::<AssignmentSource>(json!({
                 "namespaces":[
                     {"namespace":"session","keys":["session.record"]},
+                    {"namespace":"journal","keys":["journal.startup.read","journal.startup.supply"]},
                     {"namespace":"memory","keys":["memory.resident.read","memory.resident.supply"]}
                 ]
             }))
