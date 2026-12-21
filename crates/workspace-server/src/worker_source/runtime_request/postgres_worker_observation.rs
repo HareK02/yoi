@@ -10,7 +10,7 @@ use protocol::subscription::{
 use super::{catalog::PostgresCatalog, unavailable, workdir::require_access};
 use crate::{
     Error, Result,
-    runtime_subscription::BrokerSubscriptionEvent,
+    runtime_subscription::{BrokerSubscriptionEvent, ObservationDelivery, ObservationFreshness},
     store::{
         WorkerRegistryProjectionRecord, WorkerRegistryRecord, WorkspaceRuntimeBinding,
         decode_worker_observation,
@@ -99,6 +99,54 @@ impl PostgresCatalog {
                 Ok(WorkerRegistryProjectionRecord { registry, resource_key, observation, job: None })
             }).collect()
         }).await
+    }
+
+    /// Admit only complete snapshots and deltas from a contiguous stream. A
+    /// lost queue marks the Runtime unavailable without committing its backlog.
+    pub(crate) async fn apply_worker_observation_delivery(
+        &self,
+        binding: &WorkspaceRuntimeBinding,
+        delivery: Option<ObservationDelivery>,
+        ready: &tokio::sync::watch::Sender<Option<ObservationFreshness>>,
+    ) -> Result<()> {
+        let (event, freshness) = match delivery {
+            Some(delivery) => (delivery.event, delivery.freshness),
+            None => (
+                BrokerSubscriptionEvent::Disconnected {
+                    message: "Worker observation delivery was interrupted".into(),
+                },
+                None,
+            ),
+        };
+        let snapshot = matches!(
+            event,
+            BrokerSubscriptionEvent::Snapshot {
+                snapshot: SubscriptionSnapshot::Workers { .. },
+                ..
+            }
+        );
+        if matches!(
+            event,
+            BrokerSubscriptionEvent::Snapshot { .. } | BrokerSubscriptionEvent::Event { .. }
+        ) {
+            if !freshness
+                .as_ref()
+                .is_some_and(ObservationFreshness::is_current)
+            {
+                // The sender has already invalidated this buffered sample.
+                return Ok(());
+            }
+        } else {
+            ready.send_replace(None);
+        }
+        self.apply_worker_registry_observation_event(binding, event)
+            .await?;
+        if snapshot {
+            // Loss during commit invalidates this same lease; it cannot
+            // enable a current read even though the sample was committed.
+            ready.send_replace(freshness);
+        }
+        Ok(())
     }
 
     /// Called sequentially for the selected binding's RuntimeWorkers subscription.

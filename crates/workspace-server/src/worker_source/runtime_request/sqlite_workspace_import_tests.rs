@@ -440,10 +440,9 @@ const WORKDIR_CREATE_HISTORY: &str = "INSERT INTO workdir_create_operations
      config_projection_digest, working_directory_id, state, created_at, updated_at)
     VALUES ('workspace','create','fingerprint','repository','external','config','gone','succeeded','t0','t1');";
 
-// The product E2E refuses an untouched archive with unported Worker
-// observations. This separate source fixture starts with only supported facts;
-// it is not carved out of that archive. Compare the six populated tables on a
-// fresh connection and exercise the same persisted inventory after reopening.
+// Complement the unmodified product archive with a separate fixture that
+// populates all six Workdir tables, including retained managed operations.
+// Compare them from a fresh connection and read the inventory after reopening.
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn workdir_six_tables_preserve_saved_authority_boundaries() {

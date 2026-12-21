@@ -91,6 +91,10 @@ pub(super) enum CatalogServices {
 }
 
 #[cfg(unix)]
+pub(super) type WorkerObservationStatus =
+    tokio::sync::watch::Receiver<Option<crate::runtime_subscription::ObservationFreshness>>;
+
+#[cfg(unix)]
 pub(super) struct WorkerObservationTask {
     stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
@@ -102,61 +106,40 @@ impl WorkerObservationTask {
         store: Arc<crate::worker_source::PostgresCatalog>,
         binding: WorkspaceRuntimeBinding,
         source: RemoteRuntimeConfig,
-    ) -> Result<(Self, tokio::sync::watch::Receiver<bool>)> {
-        use crate::runtime_subscription::{BrokerSubscriptionEvent, RuntimeSubscriptionBroker};
-        use protocol::subscription::{EventSubscriptionSelector, SubscriptionSnapshot};
+    ) -> Result<(Self, WorkerObservationStatus)> {
+        use crate::runtime_subscription::RuntimeSubscriptionBroker;
 
         let broker = RuntimeSubscriptionBroker::new(&binding.workspace_id);
         broker.register_remote_runtime(source);
         let mut subscription = broker
-            .subscribe(
-                &binding.runtime_id,
-                EventSubscriptionSelector::RuntimeWorkers,
-            )
+            .subscribe_worker_observations(&binding.runtime_id)
             .map_err(|error| Error::Config(format!("Worker observation subscription: {error}")))?;
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let (ready, status) = tokio::sync::watch::channel(false);
+        let (ready, status) = tokio::sync::watch::channel(None);
         let task = tokio::spawn(async move {
             // Only this consumer writes samples for the selected binding. Stop
             // between transactions, not by cancelling a possibly committed write.
             loop {
-                let event = tokio::select! {
+                let delivery = tokio::select! {
                     biased;
                     _ = &mut stopped => break,
-                    event = subscription.recv() => match event {
-                        Some(event) => event,
-                        None => break,
-                    },
+                    delivery = subscription.recv_observation() => delivery,
                 };
-                if matches!(
-                    event,
-                    BrokerSubscriptionEvent::Disconnected { .. }
-                        | BrokerSubscriptionEvent::Rejected { .. }
-                        | BrokerSubscriptionEvent::Closed { .. }
-                ) {
-                    ready.send_replace(false);
-                }
-                let snapshot = matches!(
-                    event,
-                    BrokerSubscriptionEvent::Snapshot {
-                        snapshot: SubscriptionSnapshot::Workers { .. },
-                        ..
-                    }
-                );
+                let gap = delivery.is_none();
                 if let Err(error) = store
-                    .apply_worker_registry_observation_event(&binding, event)
+                    .apply_worker_observation_delivery(&binding, delivery, &ready)
                     .await
                 {
                     // Do not replay an observation after an unconfirmed commit.
-                    ready.send_replace(false);
+                    ready.send_replace(None);
                     tracing::warn!(%error, "PostgreSQL Worker observation stopped");
                     break;
                 }
-                if snapshot {
-                    ready.send_replace(true);
+                if gap && subscription.restart().is_err() {
+                    break;
                 }
             }
-            ready.send_replace(false);
+            ready.send_replace(None);
             broker.unregister_runtime(&binding.runtime_id);
         });
         Ok((Self { stop, task }, status))

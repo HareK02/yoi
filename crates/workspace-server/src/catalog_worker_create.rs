@@ -25,7 +25,7 @@ pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
     native: Option<VerifiedWorkerRuntime>,
     workdir_removal_locks: WorkdirRemovalLocks,
-    observation_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    observation_ready: Option<super::catalog_startup::WorkerObservationStatus>,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -80,14 +80,15 @@ impl PostgresWorkerCreate {
         let actor = context
             .actor
             .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
-        let ready = self
+        let freshness = self
             .observation_ready
             .as_ref()
-            .is_some_and(|ready| *ready.borrow());
+            .and_then(|ready| ready.borrow().clone());
+        let current = || freshness.as_ref().is_some_and(|lease| lease.is_current());
         let selected = self
             .native
             .as_ref()
-            .filter(|_| ready)
+            .filter(|_| current())
             .map(|native| &native.binding);
         let projections = self
             .store
@@ -95,7 +96,14 @@ impl PostgresWorkerCreate {
             .await?;
         let items = projections
             .into_iter()
-            .map(|projection| {
+            .map(|mut projection| {
+                // The transport can drop while the catalog read is in flight.
+                if !current()
+                    && let Some(observation) = projection.observation.as_mut()
+                {
+                    observation.availability =
+                        protocol::subscription::SubscriptionWorkerAvailability::Unavailable;
+                }
                 let summary = worker_summary_from_projection(&projection)
                     .unwrap_or_else(|| worker_summary_from_registry(&projection.registry));
                 let key = projection

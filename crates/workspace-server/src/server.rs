@@ -37924,7 +37924,7 @@ fn worker_summary_from_registry(record: &WorkerRegistryRecord) -> InternalWorker
     }
 }
 
-fn worker_summary_from_projection(
+pub(crate) fn worker_summary_from_projection(
     projection: &crate::store::WorkerRegistryProjectionRecord,
 ) -> Option<InternalWorkerSummary> {
     let observation = projection.observation.as_ref()?;

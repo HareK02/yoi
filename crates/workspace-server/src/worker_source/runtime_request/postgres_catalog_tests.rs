@@ -1126,12 +1126,15 @@ async fn adopted_v9_upgrade_preserves_workdir_history_notification_and_cursor() 
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn worker_observations_keep_last_sample_without_changing_authority() {
     use protocol::subscription::{
-        SubscriptionEventPayload, SubscriptionWorkdirId, SubscriptionWorker,
+        SubscriptionEventPayload, SubscriptionSnapshot, SubscriptionWorkdirId, SubscriptionWorker,
         SubscriptionWorkerAvailability::{Observed, Unavailable},
         SubscriptionWorkerId, SubscriptionWorkerState, SubscriptionWorkerWorkdirAttachment,
     };
 
-    use crate::{runtime_subscription::BrokerSubscriptionEvent, store::WorkspaceRuntimeBinding};
+    use crate::{
+        runtime_subscription::{BrokerSubscriptionEvent, observation_fixture},
+        store::WorkspaceRuntimeBinding,
+    };
 
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
@@ -1204,7 +1207,7 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
     let old = selected().await;
     assert!(project(&old).await.is_none());
     let sample = SubscriptionWorker {
-        restore_observation_token: None,
+        restore_observation_token: Some("fixture-token".into()),
         worker_id: SubscriptionWorkerId::new("fixture-worker").unwrap(),
         runtime_id: None,
         resource_key: None,
@@ -1232,10 +1235,96 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
     let disconnect = || BrokerSubscriptionEvent::Disconnected {
         message: "fixture disconnect".into(),
     };
+    let mut delivery = observation_fixture::Fixture::new();
+    let (ready, status) = tokio::sync::watch::channel::<
+        Option<crate::runtime_subscription::ObservationFreshness>,
+    >(None);
+    let snapshot = |worker| BrokerSubscriptionEvent::Snapshot {
+        snapshot: SubscriptionSnapshot::Workers {
+            workers: vec![worker],
+        },
+        method_lease: None,
+    };
+    let current_summary = async || {
+        let lease = status.borrow().clone();
+        let selected = lease
+            .as_ref()
+            .filter(|lease| lease.is_current())
+            .map(|_| &old);
+        let rows = catalog
+            .list_worker_observations("worker-space", "owner", selected, 10)
+            .await
+            .unwrap();
+        crate::server::worker_summary_from_projection(&rows[0]).unwrap()
+    };
+    delivery.send(snapshot(sample.clone()));
+    let first = delivery.subscription.recv_observation().await;
+    assert!(first.is_some());
+    // A received complete snapshot does not enable reads before commit.
+    assert!(status.borrow().is_none());
     catalog
-        .apply_worker_registry_observation_event(&old, upsert())
+        .apply_worker_observation_delivery(&old, first, &ready)
         .await
         .unwrap();
+    let current = current_summary().await;
+    assert_eq!(current.state, "running");
+    assert_eq!(
+        current.restore_observation_token.as_deref(),
+        Some("fixture-token")
+    );
+
+    let before_gap = stored().await;
+    let mut stale_delta = sample.clone();
+    stale_delta.restore_observation_token = Some("buffered-stale-token".into());
+    delivery.fill_and_disconnect(BrokerSubscriptionEvent::Event {
+        payload: SubscriptionEventPayload::WorkerUpserted {
+            worker: stale_delta,
+        },
+    });
+    // Even before the writer drains/reacts, a lost delivery invalidates the
+    // previously committed lease. The exact saved observation hasn't changed.
+    assert!(!status.borrow().as_ref().unwrap().is_current());
+    assert_eq!(stored().await, before_gap);
+    let unavailable = current_summary().await;
+    assert_eq!(unavailable.state, "unavailable");
+    assert!(unavailable.worker_state.is_none());
+    assert!(unavailable.restore_observation_token.is_none());
+    let gap = delivery.subscription.recv_observation().await;
+    assert!(gap.is_none());
+    catalog
+        .apply_worker_observation_delivery(&old, gap, &ready)
+        .await
+        .unwrap();
+    assert_eq!(stored().await.1, before_gap.1);
+    assert_eq!(stored().await.0, "unavailable");
+
+    delivery.restart_offline();
+    use futures::FutureExt as _;
+    assert!(
+        delivery
+            .subscription
+            .recv_observation()
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(current_summary().await.state, "unavailable");
+    assert_eq!(stored().await.1, before_gap.1);
+
+    // The reconnect delivers a new full snapshot, not a replay of the abandoned queue.
+    delivery.send(snapshot(sample.clone()));
+    let recovered = delivery.subscription.recv_observation().await;
+    assert!(recovered.is_some());
+    assert_eq!(current_summary().await.state, "unavailable");
+    catalog
+        .apply_worker_observation_delivery(&old, recovered, &ready)
+        .await
+        .unwrap();
+    let current = current_summary().await;
+    assert_eq!(current.state, "running");
+    assert_eq!(
+        current.restore_observation_token.as_deref(),
+        Some("fixture-token")
+    );
     let mut last_worker = sample.clone();
     last_worker.runtime_id = Some(old.runtime_id.clone());
     let first_observation = stored().await;
