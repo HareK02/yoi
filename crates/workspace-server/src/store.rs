@@ -13806,7 +13806,7 @@ fn require_current_worker_singleton_lease(
     Ok(())
 }
 
-fn bound_worker_create_fingerprint(
+pub(crate) fn bound_worker_create_fingerprint(
     request_fingerprint: &str,
     workspace_id: &str,
     subjektiv_settings: Option<&manifest::SubjektivMemorySettingsSnapshot>,

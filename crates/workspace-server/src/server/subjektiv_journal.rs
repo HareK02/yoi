@@ -823,11 +823,19 @@ pub(super) fn check_start_allowed(api: &WorkspaceApi, subject: &str) -> Result<(
     let owner = api
         .store
         .current_worker_singleton_owner(api.workspace_id(), &key)?;
+    check_start_writer(&store, subject, owner.as_ref())
+}
+
+pub(crate) fn check_start_writer(
+    store: &crate::subjektiv::SubjektivStore,
+    subject: &str,
+    owner: Option<&crate::store::WorkerSingletonLease>,
+) -> Result<()> {
     for attr in store
         .subject_session_attributions(subject)
         .map_err(|e| Error::Store(e.to_string()))?
     {
-        let host = JournalHostContext::validated_session(&store, attr.clone()).map_err(domain)?;
+        let host = JournalHostContext::validated_session(store, attr.clone()).map_err(domain)?;
         if let Some(id) = host.writer_binding_id() {
             let binding = JournalWriterBinding {
                 subject_id: subject.into(),
@@ -836,7 +844,7 @@ pub(super) fn check_start_allowed(api: &WorkspaceApi, subject: &str) -> Result<(
                 binding_id: id.into(),
             };
             if store.journal_writer_active(&binding).map_err(domain)?
-                && owner.as_ref().is_none_or(|o| {
+                && owner.is_none_or(|o| {
                     o.worker.runtime_id != attr.runtime_id || o.worker.worker_id != attr.worker_id
                 })
             {

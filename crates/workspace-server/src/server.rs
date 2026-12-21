@@ -58,7 +58,7 @@ pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
 mod subjektiv_job;
-mod subjektiv_journal;
+pub(crate) mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
 mod workdir_authorization;

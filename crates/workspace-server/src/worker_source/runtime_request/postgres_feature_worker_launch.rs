@@ -6,6 +6,7 @@ use subjektiv_api::worker_initialization::{
     FEATURE_ID, ResolvedWorkerConnection, VERSION, WorkerConnectionKind,
 };
 use tokio_postgres::{Row, Transaction};
+use worker::feature::contracts::WorkerManagementOwnerConnection;
 use worker_runtime::{
     config_bundle::ConfigBundle,
     identity::{RuntimeWorkerRef, WorkerId},
@@ -357,6 +358,140 @@ pub(super) async fn replay_subject_feature_launch(
     Ok(Some(current))
 }
 
+/// Durable operation evidence only. `Missing` is an absent alias, not proof
+/// that an earlier attempt had no side effects. `Current` is saved `created`
+/// evidence for the exact owner, not a Runtime liveness observation.
+#[derive(Debug)]
+pub(super) enum SubjectFeatureLaunchReplay {
+    Missing,
+    Current(CurrentSubjectFeatureLaunch),
+    Removed { allocation_key: String, worker: RuntimeWorkerRef },
+    Unresolved,
+}
+
+/// Inspect the original alias without first knowing its Worker ID. Never
+/// follows a successor or turns a reserved/unknown attempt into a dispatch.
+pub(super) async fn read_subject_feature_launch_replay(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    singleton_key: &str,
+    operation: &str,
+    caller_fingerprint: &str,
+) -> Result<SubjectFeatureLaunchReplay> {
+    validate_subject_singleton_key(singleton_key)?;
+    let Some(alias) = tx.query_opt(
+        "SELECT b.allocation_key,b.caller_fingerprint,r.runtime_id,r.worker_id
+         FROM worker_create_operation_bindings b
+         LEFT JOIN worker_create_reservations r
+           ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
+         WHERE b.workspace_id=$1 AND b.operation_id=$2",
+        &[&workspace, &operation],
+    ).await.map_err(unavailable)? else {
+        return Ok(SubjectFeatureLaunchReplay::Missing);
+    };
+    if alias.try_get::<_, &str>(1).map_err(unavailable)? != caller_fingerprint {
+        return Err(Error::RepositoryConflict(
+            "creation operation reused with different full input".into(),
+        ));
+    }
+    let allocation_key: String = alias.try_get(0).map_err(unavailable)?;
+    let saved_runtime: Option<&str> = alias.try_get(2).map_err(unavailable)?;
+    let saved_worker: Option<&str> = alias.try_get(3).map_err(unavailable)?;
+    let (Some(saved_runtime), Some(saved_worker)) = (saved_runtime, saved_worker) else {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    };
+    let worker = RuntimeWorkerRef::new(saved_runtime, saved_worker);
+    lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+    let Some(row) = tx.query_opt(
+        "SELECT r.state,r.singleton_key,r.singleton_generation,
+                EXISTS (SELECT 1 FROM worker_singleton_owners o
+                        WHERE o.workspace_id=r.workspace_id AND o.singleton_key=r.singleton_key
+                          AND o.runtime_id=r.runtime_id AND o.worker_id=r.worker_id
+                          AND o.generation=r.singleton_generation)
+         FROM worker_create_reservations r
+         WHERE r.workspace_id=$1 AND r.allocation_key=$2 AND r.runtime_id=$3 AND r.worker_id=$4
+         FOR NO KEY UPDATE OF r",
+        &[&workspace, &allocation_key, &worker.runtime_id, &worker.worker_id],
+    ).await.map_err(unavailable)? else {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    };
+    if !allocation_key.starts_with("manual:")
+        || row.try_get::<_, Option<&str>>(1).map_err(unavailable)? != Some(singleton_key)
+    {
+        return Err(Error::RepositoryConflict(
+            "Worker create operation reused with different reservation input".into(),
+        ));
+    }
+    let Some(generation) = row.try_get::<_, Option<i64>>(2).map_err(unavailable)?
+        .and_then(|generation| u64::try_from(generation).ok())
+        .filter(|generation| *generation > 0)
+    else {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    };
+    let state: &str = row.try_get(0).map_err(unavailable)?;
+    if state == "removed" {
+        return Ok(SubjectFeatureLaunchReplay::Removed { allocation_key, worker });
+    }
+    if state != "created" || !row.try_get::<_, bool>(3).map_err(unavailable)? {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    }
+    // An absent row is unknown legacy evidence, never a NULL selection.
+    if tx.query_opt(
+        "SELECT 1 FROM worker_plugin_launches
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND plan_id IS NULL FOR SHARE",
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    ).await.map_err(unavailable)?.is_none() {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    }
+    let expected = WorkerSingletonLease { key: singleton_key.into(), generation, worker };
+    let Some(current) = replay_subject_feature_launch(
+        tx, workspace, &expected, operation, caller_fingerprint,
+    ).await? else {
+        return Ok(SubjectFeatureLaunchReplay::Unresolved);
+    };
+    if current.profile.allocation_key != allocation_key {
+        return Err(Error::RepositoryConflict(
+            "Worker create operation reused with different reservation input".into(),
+        ));
+    }
+    Ok(SubjectFeatureLaunchReplay::Current(current))
+}
+
+/// Fence the exact old management-owner identity and its canonical allocation
+/// until the surrounding transaction ends. Does not authorize or adopt children.
+pub(super) async fn require_subject_management_owner(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    owner: &WorkerManagementOwnerConnection,
+) -> Result<WorkerSingletonLease> {
+    validate_subject_singleton_key(&owner.owner_key)?;
+    let generation = i64::try_from(owner.owner_generation)
+        .ok()
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| Error::InvalidInput("Invalid Subject singleton generation".into()))?;
+    let worker = &owner.controller;
+    lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+    if tx.query_opt(
+        "SELECT 1 FROM worker_singleton_owners o
+         JOIN worker_create_reservations r
+           ON r.workspace_id=o.workspace_id AND r.runtime_id=o.runtime_id AND r.worker_id=o.worker_id
+           AND r.singleton_key=o.singleton_key AND r.singleton_generation=o.generation
+         WHERE o.workspace_id=$1 AND o.singleton_key=$2 AND o.runtime_id=$3 AND o.worker_id=$4
+           AND o.generation=$5 AND r.allocation_key=$6 AND r.state IN ('reserved','created')
+         FOR NO KEY UPDATE OF r, o",
+        &[&workspace, &owner.owner_key, &worker.runtime_id, &worker.worker_id, &generation, &owner.allocation_key],
+    ).await.map_err(unavailable)?.is_none() {
+        return Err(Error::WorkspacePermissionDenied(
+            "Management connection differs from its current lease or create allocation".into(),
+        ));
+    }
+    Ok(WorkerSingletonLease {
+        key: owner.owner_key.clone(),
+        generation: owner.owner_generation,
+        worker: worker.clone(),
+    })
+}
+
 fn require_same_subject_launch(
     current: &CurrentSubjectFeatureLaunch,
     saved: &SavedFeatureWorkerLaunch,
@@ -436,9 +571,10 @@ pub(super) struct NewSubjectFeatureReservation<'a> {
 
 /// First reservation only. The caller allocates the ordinary Worker resource
 /// key under `lock_worker_authority` in this same transaction. The exact
-/// Subject admission must stay fenced through commit. Propagate any rejection
-/// to roll back all writes; do not fallback to fresh reservation after an
-/// unknown result or a replay rejection.
+/// Subject admission must stay fenced through commit, and the caller must
+/// already have verified there are no Plugin selections. Propagate any
+/// rejection to roll back all writes; do not fall back to fresh reservation
+/// after an unknown result or a replay rejection.
 pub(super) async fn reserve_new_subject_feature_launch(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -538,6 +674,20 @@ pub(super) async fn reserve_new_subject_feature_launch(
             "worker_singleton_release_required: Subject has a prior reservation; lifecycle proof is required for replacement".into(),
         ));
     }
+    // A first launch cannot inherit management edges, including revoked
+    // history. Retained continuation records may outlive their controller.
+    if tx.query_opt(
+        "SELECT 1 FROM worker_control_grants g
+         WHERE g.workspace_id=$1 AND (g.continuation_key=$2 OR
+           (g.controller_runtime_id=$3 AND g.controller_worker_id=$4
+            AND g.relation='spawned' AND g.origin='worker_spawn'))
+         LIMIT 1",
+        &[&workspace, &new.singleton_key, &new.runtime, &worker.worker_id],
+    ).await.map_err(unavailable)?.is_some() {
+        return Err(Error::RepositoryConflict(
+            "Subject has existing management child history; first launch cannot adopt it".into(),
+        ));
+    }
     let allocation = format!("manual:{}", input.operation);
     if tx.execute(
         "INSERT INTO worker_create_reservations
@@ -550,6 +700,15 @@ pub(super) async fn reserve_new_subject_feature_launch(
     ).await.map_err(unavailable)? != 1 {
         return Err(Error::RepositoryConflict("Worker create allocation or Worker ID is already reserved".into()));
     }
+    // Only first creation writes this row. An explicit NULL is the admitted
+    // empty selection, distinct from a missing row on an older reservation.
+    tx.execute(
+        "INSERT INTO worker_plugin_launches (workspace_id,worker_id,runtime_id,plan_id)
+         VALUES ($1,$2,$3,NULL)",
+        &[&workspace, &worker.worker_id, &new.runtime],
+    )
+    .await
+    .map_err(unavailable)?;
     bind_feature_worker_operation(
         tx,
         workspace,

@@ -1065,7 +1065,7 @@ async fn require_launch_member(tx: &Transaction<'_>, workspace: &str, issuer: &s
     Ok(())
 }
 
-async fn require_launch_binding(
+pub(super) async fn require_launch_binding(
     tx: &Transaction<'_>,
     workspace: &str,
     runtime: &str,
@@ -1282,7 +1282,7 @@ pub(super) fn read_registry_record(row: &Row) -> Result<WorkerRegistryRecord> {
     })
 }
 
-async fn allocate_worker_key(
+pub(super) async fn allocate_worker_key(
     tx: &Transaction<'_>,
     workspace: &str,
     worker: &RuntimeWorkerRef,

@@ -23,7 +23,7 @@ use crate::{Error, Result, policy_config::AdoptedSubjectPolicy, subject_policy a
 
 // Pin owner and workspace activity for the full transaction. Writers serialize
 // on the existing operation and Subject identities, not on all workspace work.
-async fn require_owner_writer(tx: &Transaction<'_>, workspace: &str, account: &str) -> Result<()> {
+pub(super) async fn require_owner_writer(tx: &Transaction<'_>, workspace: &str, account: &str) -> Result<()> {
     if workspace.contains('\0') || account.contains('\0') {
         return Err(Error::WorkspacePermissionDenied(
             "Subject permission policy requires the active Workspace owner".into(),
@@ -301,7 +301,12 @@ impl NativeSubjectPlacement {
         }
     }
 
-    fn open(&self, workspace: &str) -> Result<subjektiv::SubjektivStore> {
+    pub(super) fn open(&self, workspace: &str) -> Result<subjektiv::SubjektivStore> {
+        subjektiv::SubjektivStore::from_database(self.database(workspace)?)
+            .map_err(crate::server::subjektiv_store_error)
+    }
+
+    fn database(&self, workspace: &str) -> Result<feature_storage::FeatureDatabase> {
         self.host.verify_directories()?;
         let scope = self.host.workspace_storage(workspace)?;
         let registration = {
@@ -319,8 +324,27 @@ impl NativeSubjectPlacement {
                 }
             }
         };
-        subjektiv::SubjektivStore::open(&scope, &registration)
-            .map_err(crate::server::subjektiv_store_error)
+        scope.open(&registration).map_err(Error::from)
+    }
+
+    pub(super) fn executor(&self) -> Result<crate::db_executor::DbExecutor> {
+        self.host.executor()
+    }
+
+    // Hold the native writer through catalog admission. Nested reads use a
+    // separate query-only connection as on the attached Drive path.
+    pub(super) fn with_writer_fence<T>(
+        &self,
+        workspace: &str,
+        action: impl FnOnce(&subjektiv::SubjektivStore) -> Result<T>,
+    ) -> Result<T> {
+        let database = self.database(workspace)?;
+        subjektiv::SubjektivStore::from_database(database.clone())
+            .map_err(crate::server::subjektiv_store_error)?;
+        let reader = subjektiv::SubjektivStore::from_database(database.query_reader()?)
+            .map_err(crate::server::subjektiv_store_error)?;
+        let _authority = database.writer_fence()?;
+        action(&reader)
     }
 }
 

@@ -248,7 +248,7 @@ pub(crate) fn fixture_subject_initialization(
     )
 }
 
-fn resolved_connection(
+pub(crate) fn resolved_connection(
     workspace: &str,
     subject: Option<String>,
     kind: WorkerConnectionKind,
