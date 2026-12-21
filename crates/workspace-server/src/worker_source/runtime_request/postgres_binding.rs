@@ -1,18 +1,18 @@
-//! Unwired Runtime key mutations for the PostgreSQL catalog. The caller binds
-//! the authenticated actor; storage checks current ownership and account
-//! eligibility in the mutation transaction. No removal, enrollment, Host publication or HTTP
-//! routing is implemented here. Before activation, the same authoritative
-//! catalog must enforce removal guards against all relevant writers.
+//! Runtime key storage. The caller binds the authenticated actor; storage
+//! checks current ownership in the mutation transaction. Revocation does not
+//! imply physical removal. Enrollment and live Runtime publication are not
+//! attached to this catalog yet.
 
 use server_api::RequestActor;
 use tokio_postgres::{Row, Transaction, error::SqlState};
 
-use super::{PostgresProofStore, unavailable};
+use super::{PostgresProofStore, catalog::PostgresCatalog, unavailable};
 use crate::{
     Error, Result,
     store::{
         WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
-        WorkspaceRuntimeBindingMutation, new_runtime_binding_id,
+        WorkspaceRuntimeBindingAuditRecord, WorkspaceRuntimeBindingMutation,
+        WorkspaceSigningIdentityRecord, new_runtime_binding_id,
         normalize_workspace_runtime_binding_key, validate_identifier, validate_non_empty,
         validate_runtime_base_url,
     },
@@ -320,5 +320,122 @@ fn generation_conflict(expected: Option<&str>, actual: Option<&str>) -> Error {
 fn fingerprint_conflict(fingerprint: &str) -> Error {
     Error::RuntimeBindingFingerprintConflict {
         fingerprint: fingerprint.to_owned(),
+    }
+}
+
+impl PostgresCatalog {
+    /// Read destination and signer metadata from one current snapshot. The
+    /// expected binding includes its endpoint, trust key and generation.
+    pub(crate) async fn outbound_runtime_signing_identity(
+        &self,
+        expected: &WorkspaceRuntimeBinding,
+    ) -> Result<Option<WorkspaceSigningIdentityRecord>> {
+        if expected.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity
+            || expected.revoked_at.is_some()
+        {
+            return Ok(None);
+        }
+        self.pool().transact(async |tx| {
+            let row = tx.query_opt(
+                "SELECT b.workspace_id,b.runtime_id,b.display_name,b.base_url,b.public_key,
+                        b.public_key_fingerprint,b.binding_id,b.authentication_mode,
+                        b.created_at,b.updated_at,b.revoked_at,
+                        i.key_id,i.algorithm,i.public_key,i.public_key_fingerprint,
+                        i.private_material_ref,i.state,i.created_at,i.provisioned_at,i.updated_at
+                   FROM workspace_runtime_bindings b
+                   JOIN workspaces w ON w.workspace_id=b.workspace_id AND w.state='active'
+                   JOIN workspace_signing_identities i ON i.workspace_id=b.workspace_id AND i.state='active'
+                  WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL",
+                &[&expected.workspace_id, &expected.runtime_id],
+            ).await.map_err(unavailable)?;
+            let Some(row) = row else { return Ok(None) };
+            let identity = WorkspaceSigningIdentityRecord {
+                workspace_id: row.try_get(0).map_err(unavailable)?,
+                key_id: row.try_get(11).map_err(unavailable)?,
+                algorithm: row.try_get(12).map_err(unavailable)?,
+                public_key: row.try_get(13).map_err(unavailable)?,
+                public_key_fingerprint: row.try_get(14).map_err(unavailable)?,
+                private_material_ref: row.try_get(15).map_err(unavailable)?,
+                state: row.try_get(16).map_err(unavailable)?,
+                created_at: row.try_get(17).map_err(unavailable)?,
+                provisioned_at: row.try_get(18).map_err(unavailable)?,
+                updated_at: row.try_get(19).map_err(unavailable)?,
+            };
+            Ok((read_binding(row)? == *expected).then_some(identity))
+        }).await
+    }
+
+    pub(crate) async fn revoke_runtime_trust(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        actor: &RequestActor,
+        expected_binding_id: &str,
+    ) -> Result<(
+        WorkspaceRuntimeBinding,
+        Vec<server_api::RuntimeTrustAuditEntry>,
+    )> {
+        let (_, revoked) = self
+            .authority()
+            .revoke_workspace_runtime_binding_key(
+                workspace,
+                runtime,
+                expected_binding_id,
+                actor,
+                &crate::auth::now_rfc3339(),
+            )
+            .await?;
+        // Observing the acknowledged generation and its audit is separate from
+        // the committed decision. A failed read must not claim a rollback.
+        self.pool()
+            .transact(async |tx| {
+                require_current_owner(tx, workspace, actor).await?;
+                let binding = lock_binding(tx, workspace, runtime)
+                    .await?
+                    .filter(|current| {
+                        current.binding_id == revoked.binding_id && current.revoked_at.is_some()
+                    })
+                    .ok_or(crate::RuntimeMutationFollowUpFailure::RevocationObservation)?;
+                let audit = tx.query(
+                "SELECT actor_account_id,action,old_fingerprint,new_fingerprint,binding_id,at
+                 FROM workspace_runtime_binding_audit WHERE workspace_id=$1 AND runtime_id=$2
+                 ORDER BY at COLLATE \"C\" DESC,binding_id COLLATE \"C\" DESC LIMIT 20",
+                &[&workspace, &runtime],
+            ).await.map_err(unavailable)?;
+                let audit = audit
+                    .into_iter()
+                    .map(|row| {
+                        crate::server::project_runtime_trust_audit(
+                            WorkspaceRuntimeBindingAuditRecord {
+                                workspace_id: workspace.into(),
+                                runtime_id: runtime.into(),
+                                actor_account_id: row.try_get(0).map_err(unavailable)?,
+                                action: row.try_get(1).map_err(unavailable)?,
+                                old_fingerprint: row.try_get(2).map_err(unavailable)?,
+                                new_fingerprint: row.try_get(3).map_err(unavailable)?,
+                                binding_id: row.try_get(4).map_err(unavailable)?,
+                                at: row.try_get(5).map_err(unavailable)?,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((binding, audit))
+            })
+            .await
+            .map_err(|_| crate::RuntimeMutationFollowUpFailure::RevocationObservation.into())
+    }
+
+    pub(crate) async fn observe_runtime_trust_for_owner(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        actor: &RequestActor,
+    ) -> Result<Option<WorkspaceRuntimeBinding>> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_owner(tx, workspace, actor).await?;
+                lock_binding(tx, workspace, runtime).await
+            })
+            .await
     }
 }

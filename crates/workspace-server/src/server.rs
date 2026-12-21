@@ -20,6 +20,9 @@ mod backend_job_profile;
 mod backend_job_receipt;
 mod backend_job_recovery;
 mod backend_recording_job;
+#[cfg(unix)]
+#[path = "catalog_worker_create.rs"]
+mod catalog_worker_create;
 mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
@@ -2376,17 +2379,31 @@ impl From<&WorkspaceApi> for ServerAuthApi {
 enum ServerApiContractService {
     Server(WorkspaceServerApi),
     Workspace(WorkspaceApi),
+    #[cfg(unix)]
+    PostgresWorkerCreate(Arc<catalog_worker_create::PostgresWorkerCreate>),
 }
 
 impl ServerApiContractService {
-    fn auth_api(&self) -> ServerAuthApi {
-        match self {
+    fn auth_api(&self) -> std::result::Result<ServerAuthApi, server_api::RepositoryApiError> {
+        Ok(match self {
             Self::Server(api) => ServerAuthApi {
                 config: api.template.as_ref().clone(),
                 store: api.store.clone(),
             },
             Self::Workspace(api) => ServerAuthApi::from(api),
-        }
+            #[cfg(unix)]
+            Self::PostgresWorkerCreate(_) => return Err(Self::unavailable_contract()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn unavailable_contract() -> server_api::RepositoryApiError {
+        server_api::RepositoryApiError::new(
+            StatusCode::NOT_FOUND.as_u16(),
+            "Not Found",
+            "Operation unavailable on this catalog",
+            Vec::new(),
+        )
     }
 
     fn server_api(
@@ -2394,6 +2411,8 @@ impl ServerApiContractService {
     ) -> std::result::Result<&WorkspaceServerApi, server_api::RepositoryApiError> {
         match self {
             Self::Server(api) => Ok(api),
+            #[cfg(unix)]
+            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2406,6 +2425,8 @@ impl ServerApiContractService {
     fn workspace_api(&self) -> std::result::Result<&WorkspaceApi, server_api::RepositoryApiError> {
         match self {
             Self::Workspace(api) => Ok(api),
+            #[cfg(unix)]
+            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -8537,7 +8558,10 @@ async fn attach_server_request_context(
     let actor = if let Some(actor) = request.extensions().get::<RequestActor>().cloned() {
         Some(actor)
     } else {
-        let auth = service.auth_api();
+        let auth = match service.auth_api() {
+            Ok(auth) => auth,
+            Err(error) => return catalog_hosting_routes::catalog_error_response(error),
+        };
         match resolve_request_actor(
             auth.store.clone(),
             request.headers(),
@@ -8577,7 +8601,9 @@ async fn attach_server_request_context(
 }
 
 fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
-    let auth_api = service.auth_api();
+    let Ok(auth_api) = service.auth_api() else {
+        return Router::new();
+    };
     let cookie_name = auth_cookie_name(&auth_api.config).to_owned();
     let access = if matches!(&service, ServerApiContractService::Workspace(_)) {
         catalog_hosting_routes::access_router(
@@ -9781,14 +9807,14 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<AuthPublicConfig, server_api::RepositoryApiError> {
         let headers = contract_request_headers(&context)?;
-        auth_config_for_request(&self.auth_api().config, &headers, None)
+        auth_config_for_request(&self.auth_api()?.config, &headers, None)
             .map_err(ApiError::into_repository_api_error)
     }
 
     async fn auth_registration_policy(
         &self,
     ) -> std::result::Result<server_api::HostingSettings, server_api::RepositoryApiError> {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9806,7 +9832,7 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<server_api::HostingAccess, server_api::RepositoryApiError> {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         let headers = contract_request_headers(&context).map_err(|error| {
             ApiError::from(Error::WorkspacePermissionDenied(error.message))
                 .into_repository_api_error()
@@ -9824,7 +9850,7 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<server_api::HostingSettings, server_api::RepositoryApiError> {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9843,7 +9869,7 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         request: server_api::HostingSettings,
     ) -> std::result::Result<server_api::HostingSettings, server_api::RepositoryApiError> {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9864,7 +9890,7 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::ProvisionalAccountRequest,
     ) -> std::result::Result<server_api::ActivationCodeResponse, server_api::RepositoryApiError>
     {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9886,7 +9912,7 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::ProvisionalAccountRequest,
     ) -> std::result::Result<server_api::ActivationCodeResponse, server_api::RepositoryApiError>
     {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9909,7 +9935,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -9939,7 +9965,7 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         let headers = contract_request_headers(&context)?;
         let (body, header_set_cookie) = complete_passkey_enrollment(
-            self.auth_api(),
+            self.auth_api()?,
             request,
             EnrollmentCompletion::Activation,
             headers,
@@ -9957,7 +9983,7 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         request: AuthBootstrapUserRequest,
     ) -> std::result::Result<AuthUserResponse, server_api::RepositoryApiError> {
-        post_auth_bootstrap_user(State(self.auth_api()), Json(request))
+        post_auth_bootstrap_user(State(self.auth_api()?), Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -9970,7 +9996,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
         let headers = contract_request_headers(&context)?;
-        post_passkey_registration_options(State(self.auth_api()), headers, Json(request))
+        post_passkey_registration_options(State(self.auth_api()?), headers, Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -9986,7 +10012,7 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         let headers = contract_request_headers(&context)?;
         let (body, header_set_cookie) = complete_passkey_enrollment(
-            self.auth_api(),
+            self.auth_api()?,
             request,
             EnrollmentCompletion::NewAccount,
             headers,
@@ -10008,7 +10034,7 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10035,7 +10061,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<server_api::PasskeyAdditionCodeResponse, server_api::RepositoryApiError>
     {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10071,7 +10097,7 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10103,7 +10129,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10135,7 +10161,7 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         let headers = contract_request_headers(&context)?;
         let (body, header_set_cookie) = complete_passkey_enrollment(
-            self.auth_api(),
+            self.auth_api()?,
             request,
             EnrollmentCompletion::AdditionCode,
             headers,
@@ -10154,7 +10180,7 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<server_api::PasskeyListResponse, server_api::RepositoryApiError> {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10177,7 +10203,7 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10215,7 +10241,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<PasskeyRegistrationOptionsResponse, server_api::RepositoryApiError>
     {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10251,7 +10277,7 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         let headers = contract_request_headers(&context)?;
         let (body, header_set_cookie) = complete_passkey_enrollment(
-            self.auth_api(),
+            self.auth_api()?,
             request,
             EnrollmentCompletion::Addition,
             headers,
@@ -10271,7 +10297,7 @@ impl server_api::ServerApi for ServerApiContractService {
         request: PasskeyLoginOptionsRequest,
     ) -> std::result::Result<PasskeyLoginOptionsResponse, server_api::RepositoryApiError> {
         let headers = contract_request_headers(&context)?;
-        post_passkey_login_options(State(self.auth_api()), headers, Json(request))
+        post_passkey_login_options(State(self.auth_api()?), headers, Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -10286,7 +10312,7 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         let (body, header_set_cookie) = api
             .store
             .db_executor()
@@ -10305,7 +10331,7 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         request: DeviceLoginStartRequest,
     ) -> std::result::Result<DeviceLoginStartResponse, server_api::RepositoryApiError> {
-        post_device_login_start(State(self.auth_api()), Json(request))
+        post_device_login_start(State(self.auth_api()?), Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -10316,7 +10342,7 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         request: DeviceLoginApproveRequest,
     ) -> std::result::Result<DeviceLoginApproveResponse, server_api::RepositoryApiError> {
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         api.store
             .db_executor()
             .run(move || {
@@ -10341,7 +10367,7 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         request: DeviceLoginPollRequest,
     ) -> std::result::Result<DeviceLoginPollResponse, server_api::RepositoryApiError> {
-        post_device_login_poll(State(self.auth_api()), Json(request))
+        post_device_login_poll(State(self.auth_api()?), Json(request))
             .await
             .map(|Json(response)| response)
             .map_err(ApiError::into_repository_api_error)
@@ -10352,7 +10378,7 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<WhoamiResponse, server_api::RepositoryApiError> {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         crate::auth::resolve_whoami(api.store.clone(), &headers, auth_cookie_name(&api.config))
             .await
             .map_err(|error| ApiError::from(error).into_repository_api_error())
@@ -10367,7 +10393,7 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
+        let api = self.auth_api()?;
         let (body, header_set_cookie) = api
             .store
             .db_executor()
@@ -12510,6 +12536,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::BrowserCreateWorkerResponse,
         server_api::WorkerCreateApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(creation) = self {
+            return creation
+                .create(context, workspace_id, request)
+                .await
+                .map_err(ApiError::into_worker_create_api_error);
+        }
         validate_workspace_scope(self.workspace_api()?, &workspace_id)
             .map_err(|error| ApiError::from(error).into_repository_api_error())?;
         create_workspace_worker_authenticated(
@@ -12950,19 +12983,7 @@ impl server_api::ServerApi for ServerApiContractService {
         require_workspace_owner(&api, &workspace_id, &actor, "Runtime trust changes")
             .await
             .map_err(map_error)?;
-        if runtime_id == EMBEDDED_WORKER_RUNTIME_ID {
-            return Err(map_error(settings_bad_request(
-                "embedded_runtime_trust_managed_internally",
-                "the embedded Runtime trust key is managed by the embedded Runtime authority",
-            )));
-        }
-        if request.expected_binding_id.trim().is_empty() || request.expected_binding_id.len() > 256
-        {
-            return Err(map_error(settings_bad_request(
-                "invalid_runtime_binding_id",
-                "expected_binding_id must contain between 1 and 256 bytes",
-            )));
-        }
+        validate_runtime_trust_revocation(&runtime_id, &request).map_err(map_error)?;
         // Own the whole revoke outcome through local publication and response.
         // The accepted DB mutation outlives a cancelled HTTP waiter; its Host
         // parent must also remove expectations and terminate subscriptions.
@@ -34309,7 +34330,7 @@ async fn create_workspace_worker_authenticated_on_host(
         workdir_attachments,
         feature_connections,
         authorization,
-        control_operation_id,
+        control_operation_id: _,
     } = request;
     let source = if let Some(context) = context {
         authenticated_ticket_worker_source(&headers, context)?
@@ -34361,26 +34382,10 @@ async fn create_workspace_worker_authenticated_on_host(
                 "Worker creation requires authenticated owner context".into(),
             )
         })?;
-        let key = control_operation_id
-            .as_deref()
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(|| {
-                Error::InvalidInput(
-                    "control_operation_id is required for replay-safe Worker creation".into(),
-                )
-            })?;
-        let encoded = serde_json::to_vec(&(account, &caller_request))
-            .map_err(|error| Error::Config(error.to_string()))?;
-        Some(WorkerControlOperation {
-            operation_id: format!("human-worker:{account}:{key}"),
-            input_fingerprint: format!(
-                "sha256:{}",
-                Sha256::digest(encoded)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
-        })
+        Some(core_worker_creation::account_creation_operation(
+            account,
+            &caller_request,
+        )?)
     };
     // Serialize resolution through dispatch for this exact caller intent. The DB
     // reservation independently fences competing server instances.
@@ -34447,6 +34452,40 @@ async fn create_workspace_worker_authenticated_on_host(
     if connection_authority == feature_initialization::CreationAuthority::Ordinary {
         validate_caller_worker_singleton_key(singleton_key.as_deref())?;
     }
+    let (display_name, request) = prepare_browser_worker_spawn(
+        display_name,
+        singleton_key,
+        profile_selector,
+        initial_submit,
+        workdir_attachments,
+        feature_connections,
+        authorization,
+        resolved_control_operation,
+        resolved_config_bundle,
+        resolved_core_execution_grant,
+        resolved_feature_initialization.clone(),
+    )?;
+    let result = api.spawn_workspace_worker(&runtime_id, request)?;
+    let result =
+        initialization_registry.accepted(&api, &resolved_feature_initialization, result)?;
+    let response = record_browser_worker_spawn(&api, runtime_id, display_name, result)?;
+    Ok(Json(response))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_browser_worker_spawn(
+    display_name: String,
+    singleton_key: Option<String>,
+    profile_selector: ProfileSelector,
+    initial_submit: Vec<Segment>,
+    workdir_attachments: Vec<server_api::BrowserWorkerWorkingDirectorySelection>,
+    feature_connections: protocol::feature_initialization::FeatureInitializations,
+    authorization: server_api::launch_policy::WorkerCreationAuthorization,
+    resolved_control_operation: Option<WorkerControlOperation>,
+    resolved_config_bundle: Option<worker_runtime::config_bundle::ConfigBundle>,
+    resolved_core_execution_grant: Option<server_api::authorization::CoreWorkerExecutionGrant>,
+    resolved_feature_initialization: protocol::feature_initialization::FeatureInitializations,
+) -> ApiResult<(String, WorkerSpawnRequest)> {
     let display_name = sanitize_worker_display_name(&display_name).ok_or_else(|| {
         settings_bad_request(
             "invalid_worker_display_name",
@@ -34497,13 +34536,9 @@ async fn create_workspace_worker_authenticated_on_host(
         resolved_workspace_api: None,
         resolved_subjektiv_memory_settings: None,
         feature_connections,
-        resolved_feature_initialization: resolved_feature_initialization.clone(),
+        resolved_feature_initialization,
     };
-    let result = api.spawn_workspace_worker(&runtime_id, request)?;
-    let result =
-        initialization_registry.accepted(&api, &resolved_feature_initialization, result)?;
-    let response = record_browser_worker_spawn(&api, runtime_id, display_name, result)?;
-    Ok(Json(response))
+    Ok((display_name, request))
 }
 
 fn restore_reused_subject_worker(
@@ -34606,7 +34641,6 @@ fn browser_worker_response_for_committed_summary(
     _display_name: String,
     diagnostics: Vec<RuntimeDiagnostic>,
 ) -> ApiResult<BrowserCreateWorkerResponse> {
-    let runtime_id = worker.worker.runtime_id.clone();
     let worker_id = worker.worker.worker_id.clone();
     let workspace_id = api.workspace_id().to_string();
     let resource_key = api
@@ -34620,19 +34654,34 @@ fn browser_worker_response_for_committed_summary(
             })
         })
         .map_err(|error| worker_startup::publication_error(api, &worker.worker, error.into()))?;
+    Ok(browser_created_worker_response(
+        &workspace_id,
+        &resource_key,
+        worker,
+        diagnostics,
+    ))
+}
+
+fn browser_created_worker_response(
+    workspace_id: &str,
+    resource_key: &str,
+    worker: InternalWorkerSummary,
+    diagnostics: Vec<RuntimeDiagnostic>,
+) -> BrowserCreateWorkerResponse {
+    let runtime_id = worker.worker.runtime_id.clone();
+    let worker_id = worker.worker.worker_id.clone();
     let worker = worker_launch_worker_summary(worker);
-    let console_href = browser_worker_console_href(&workspace_id, &resource_key);
-    Ok(BrowserCreateWorkerResponse {
-        workspace_id,
+    BrowserCreateWorkerResponse {
+        workspace_id: workspace_id.into(),
         runtime_id,
         worker_id,
-        console_href,
+        console_href: browser_worker_console_href(workspace_id, resource_key),
         worker,
         diagnostics: diagnostics
             .into_iter()
             .map(server_api::Diagnostic::from)
             .collect(),
-    })
+    }
 }
 
 // Server membership and connection identities precede Runtime startup effects.
@@ -36939,6 +36988,41 @@ fn runtime_binding_summary(binding: &WorkspaceRuntimeBinding) -> WorkspaceRuntim
     }
 }
 
+fn unconnected_runtime_binding_resource(
+    binding: &WorkspaceRuntimeBinding,
+) -> WorkspaceRuntimeResource {
+    WorkspaceRuntimeResource {
+        runtime: server_api::RuntimeSummary {
+            runtime_id: binding.runtime_id.clone(),
+            label: binding.display_name.clone(),
+            kind: "remote_http".to_string(),
+            status: "unavailable".to_string(),
+            source: server_api::RuntimeSourceSummary {
+                kind: server_api::RuntimeSourceKind::RemoteHttp,
+                status: server_api::RuntimeSourceStatus::Reserved,
+                identity_authority:
+                    server_api::RuntimeIdentityAuthority::ServerRuntimeConfiguration,
+                note: "The Runtime trust binding is not active in the Runtime registry."
+                    .to_string(),
+            },
+            host_ids: Vec::new(),
+            worker_creation_available: false,
+            os: String::new(),
+            arch: String::new(),
+            diagnostics: Vec::new(),
+        },
+        management: RuntimeManagementSummary {
+            built_in: false,
+            config_managed: true,
+            removable: false,
+            endpoint_configured: !binding.base_url.trim().is_empty(),
+            token_ref_configured: false,
+            binding: Some(runtime_binding_summary(binding)),
+        },
+        http_status: StatusCode::OK.as_u16(),
+    }
+}
+
 async fn workspace_runtime_detail(
     api: &WorkspaceApi,
     workspace_id: &str,
@@ -36968,36 +37052,7 @@ async fn workspace_runtime_detail_on_host(
         .into_iter()
         .find(|resource| resource.runtime.runtime_id == runtime_id);
     if resource.is_none() {
-        resource = binding.as_ref().map(|binding| WorkspaceRuntimeResource {
-            runtime: server_api::RuntimeSummary {
-                runtime_id: binding.runtime_id.clone(),
-                label: binding.display_name.clone(),
-                kind: "remote_http".to_string(),
-                status: "unavailable".to_string(),
-                source: server_api::RuntimeSourceSummary {
-                    kind: server_api::RuntimeSourceKind::RemoteHttp,
-                    status: server_api::RuntimeSourceStatus::Reserved,
-                    identity_authority:
-                        server_api::RuntimeIdentityAuthority::ServerRuntimeConfiguration,
-                    note: "The Runtime trust binding is not active in the Runtime registry."
-                        .to_string(),
-                },
-                host_ids: Vec::new(),
-                worker_creation_available: false,
-                os: String::new(),
-                arch: String::new(),
-                diagnostics: Vec::new(),
-            },
-            management: RuntimeManagementSummary {
-                built_in: false,
-                config_managed: true,
-                removable: false,
-                endpoint_configured: !binding.base_url.trim().is_empty(),
-                token_ref_configured: false,
-                binding: Some(runtime_binding_summary(binding)),
-            },
-            http_status: StatusCode::OK.as_u16(),
-        });
+        resource = binding.as_ref().map(unconnected_runtime_binding_resource);
     }
     let mut resource = resource.ok_or_else(|| Error::UnknownRuntime(runtime_id.to_string()))?;
     if let Some(binding) = &binding {
@@ -37026,18 +37081,7 @@ async fn workspace_runtime_detail_on_host(
             updated_at: None,
             revoked_at: None,
         },
-        |binding| RuntimeTrustKeyState {
-            status: if binding.revoked_at.is_some() {
-                RuntimeTrustKeyStatus::Revoked
-            } else {
-                RuntimeTrustKeyStatus::Active
-            },
-            fingerprint: Some(binding.public_key_fingerprint.clone()),
-            binding_id: Some(binding.binding_id.clone()),
-            created_at: Some(binding.created_at.clone()),
-            updated_at: Some(binding.updated_at.clone()),
-            revoked_at: binding.revoked_at.clone(),
-        },
+        project_runtime_trust_key,
     );
     let recent_audit = api
         .store
@@ -37055,7 +37099,44 @@ async fn workspace_runtime_detail_on_host(
     })
 }
 
-fn project_runtime_trust_audit(
+fn validate_runtime_trust_revocation(
+    runtime_id: &str,
+    request: &server_api::RevokeRuntimeTrustKeyRequest,
+) -> ApiResult<()> {
+    if runtime_id == EMBEDDED_WORKER_RUNTIME_ID {
+        return Err(settings_bad_request(
+            "embedded_runtime_trust_managed_internally",
+            "the embedded Runtime trust key is managed by the embedded Runtime authority",
+        ));
+    }
+    if request.expected_binding_id.trim().is_empty()
+        || request.expected_binding_id.len() > 256
+        || request.expected_binding_id.contains('\0')
+    {
+        return Err(settings_bad_request(
+            "invalid_runtime_binding_id",
+            "expected_binding_id must contain between 1 and 256 bytes and no NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn project_runtime_trust_key(binding: &WorkspaceRuntimeBinding) -> RuntimeTrustKeyState {
+    RuntimeTrustKeyState {
+        status: if binding.revoked_at.is_some() {
+            RuntimeTrustKeyStatus::Revoked
+        } else {
+            RuntimeTrustKeyStatus::Active
+        },
+        fingerprint: Some(binding.public_key_fingerprint.clone()),
+        binding_id: Some(binding.binding_id.clone()),
+        created_at: Some(binding.created_at.clone()),
+        updated_at: Some(binding.updated_at.clone()),
+        revoked_at: binding.revoked_at.clone(),
+    }
+}
+
+pub(crate) fn project_runtime_trust_audit(
     record: WorkspaceRuntimeBindingAuditRecord,
 ) -> Result<RuntimeTrustAuditEntry> {
     let action = match record.action.as_str() {
@@ -72782,4 +72863,40 @@ impl From<subjektiv::api::OperationError> for ApiError {
     fn from(error: subjektiv::api::OperationError) -> Self {
         Error::from(error).into()
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn account_grant_allows_ticket_relation(
+    workspace: &str,
+    state: crate::config_source::WorkspaceConfigState,
+    grant: &server_api::authorization::CoreWorkerExecutionGrant,
+) -> Result<bool> {
+    let schema = builtin_workspace_config_schema_registry().compose()?;
+    crate::config_source::validate_current_evaluation(&state, schema)?;
+    let evaluation = config_source::SnapshotEnvironment::new(state.snapshot)
+        .evaluate_contract(&state.contract)
+        .map_err(|_| {
+            Error::RegistryInconsistency("Workspace permission source unavailable".into())
+        })?;
+    if evaluation.projection_digest != state.projection_digest {
+        return Err(Error::RegistryInconsistency(
+            "Workspace permission projection identity mismatch".into(),
+        ));
+    }
+    let registry = worker::feature::permissions::builtin_permission_registry(
+        feature_permissions::WorkspaceId::parse(workspace).map_err(Error::InvalidInput)?,
+    )
+    .map_err(|error| Error::Config(error.to_string()))?;
+    let host = crate::policy_config::configured_host(
+        registry.host(),
+        &crate::policy_config::source(&evaluation)?,
+    )?;
+    subject_authorization::key_allowed_with_host(
+        workspace,
+        &registry,
+        &host,
+        "ticket.relation.read",
+        Some(&grant.effective_assignment()),
+    )
+    .map_err(|error| error.error)
 }

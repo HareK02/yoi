@@ -531,8 +531,6 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
 
 #[cfg(unix)]
 impl PostgresCatalog {
-    /// Worker-bound proofs need additional current authority that this
-    /// catalog has not ported. Never downgrade them to Runtime-only proofs.
     pub(crate) async fn verify_runtime_config_source(
         &self,
         audience: &str,
@@ -542,20 +540,70 @@ impl PostgresCatalog {
         path: &str,
         body_digest: &str,
     ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+        self.verify_catalog_source(
+            audience,
+            proof,
+            workspace_id,
+            method,
+            path,
+            body_digest,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_ticket_worker_source(
+        &self,
+        audience: &str,
+        proof: &str,
+        workspace_id: &str,
+        method: &str,
+        path: &str,
+        body_digest: &str,
+    ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+        self.verify_catalog_source(
+            audience,
+            proof,
+            workspace_id,
+            method,
+            path,
+            body_digest,
+            true,
+        )
+        .await
+    }
+
+    // Verify the signed request and consume JTI; the operation must check
+    // the current binding and Worker authority again in its transaction.
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_catalog_source(
+        &self,
+        audience: &str,
+        proof: &str,
+        workspace_id: &str,
+        method: &str,
+        path: &str,
+        body_digest: &str,
+        worker_required: bool,
+    ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
         let clock = || i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
         let consumed = verify_and_consume_proof(
             self.authority(),
             Some(audience),
             proof,
             workspace_id,
-            worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
+            if worker_required {
+                worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION
+            } else {
+                worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION
+            },
             method,
             path,
             body_digest,
             &clock,
         )
         .await?;
-        if consumed.worker_id.is_some() {
+        if consumed.worker_id.is_some() != worker_required {
             return Err(consumed.diagnostic.reason("worker_catalog_membership"));
         }
         // A replay-key wait can straddle expiry. Deny even after an acknowledged
@@ -573,7 +621,7 @@ impl PostgresCatalog {
         Ok(VerifiedRuntimeRequestSource {
             token_id_hash: Some(consumed.token_id_hash),
             runtime_id: consumed.runtime_id,
-            worker_id: None,
+            worker_id: consumed.worker_id,
             authentication_binding_id: consumed.binding_id,
         })
     }

@@ -1,0 +1,711 @@
+//! Exercise signed Ticket parent reads against current PostgreSQL Worker authority.
+//! The read-only boundary test stages authority rows directly; the Worker Create
+//! test obtains them only through the product's HTTP lifecycle.
+
+use super::*;
+use server_api::authorization::{
+    CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+};
+use worker_runtime::auth::{
+    RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial, RuntimeRequestSourceSigner,
+    WORKSPACE_REQUEST_PERMISSION,
+};
+
+async fn assert_status(request: RequestBuilder, expected: StatusCode, case: &str) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), expected, "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_signed_ticket_parent_requires_current_postgres_worker_authority() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let server = product.serve(&config, true);
+    let audience = ready(&server, &http).await;
+    let owner = product.hosting_admin(&config, "worker-proof-owner");
+    let token = owner["access_token"].as_str().unwrap();
+    let account_id = owner["user"]["account_id"].as_str().unwrap();
+    let workspace = workspace_json(
+        http.post(format!("{audience}{WORKSPACES}"))
+            .bearer_auth(token)
+            .json(&json!({"operation_key":"worker-proof", "display_name":"Worker authority"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["workspace_id"].as_str().unwrap();
+    let runtime = RuntimeIdentityMaterial::generate("catalog-worker-runtime").unwrap();
+    let worker_id = uuid::Uuid::now_v7().to_string();
+    let path = format!("/api/w/{workspace_id}/tickets/T-2/parent");
+    let endpoint = format!("{audience}{path}");
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime);
+    let issue = |worker: Option<&str>| {
+        signer
+            .issue(
+                &audience,
+                workspace_id,
+                worker,
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &path,
+                b"",
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap()
+    };
+    let worker_proof = || issue(Some(&worker_id));
+    let send = |proof: &str| {
+        http.get(&endpoint)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+    };
+    db.batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+
+    // Seed a non-null parent observation without calling any Ticket write API.
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_tickets
+         (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+         VALUES ($1,'fixture-parent','parent','Fixture parent','open','task','P2','open',true),
+                ($1,'fixture-child','child','Fixture child','open','task','P2','open',true)",
+        &[&workspace_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_resource_keys
+         (workspace_id,resource_kind,resource_id,sequence,resource_key,allocated_at)
+         VALUES ($1,'ticket','fixture-parent',1,'T-1','1'), ($1,'ticket','fixture-child',2,'T-2','1')",
+        &[&workspace_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_parent_links
+         (workspace_id,ticket_id,parent_ticket_id,last_operation_key)
+         VALUES ($1,'fixture-child','fixture-parent','parent-op')",
+        &[&workspace_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Fixture','https://runtime.invalid',$3,'fixture-key','generation-1',
+                 'workspace_identity','1','1')",
+        &[&workspace_id, &runtime.identity_id, &runtime.public_key],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "Runtime binding alone is not Worker authority",
+    )
+    .await;
+
+    // Exercise the active reservation path without a worker_registry row.
+    let mut grant = CoreWorkerExecutionGrant {
+        grant_id: "fixture-grant".into(),
+        workspace_id: workspace_id.into(),
+        creation_operation_id: "fixture-allocation".into(),
+        runtime_id: runtime.identity_id.clone(),
+        worker_id: worker_id.clone(),
+        profile: "builtin:coder".into(),
+        profile_digest: "fixture-profile".into(),
+        assignment: Default::default(),
+        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+        issuance_ceiling: serde_json::from_value(json!(["ticket.relation.read"])).unwrap(),
+        source: CoreWorkerGrantSource::Account {
+            account_id: account_id.into(),
+        },
+    };
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_create_reservations
+         (workspace_id,runtime_id,worker_id,allocation_key,request_fingerprint,create_fingerprint,
+          state,created_at,updated_at,singleton_key,singleton_generation)
+         VALUES ($1,$2,$3,$4,'request','create','reserved','1','1','fixture-singleton',1)",
+        &[
+            &workspace_id,
+            &runtime.identity_id,
+            &worker_id,
+            &grant.creation_operation_id,
+        ],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_singleton_owners
+         (workspace_id,runtime_id,worker_id,singleton_key,generation,created_at,updated_at)
+         VALUES ($1,$2,$3,'fixture-singleton',1,'1','1')",
+        &[&workspace_id, &runtime.identity_id, &worker_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.core_worker_execution_grants
+         (workspace_id,runtime_id,worker_id,grant_id,creation_operation_id,grant_json)
+         VALUES ($1,$2,$3,$4,$5,$6)",
+        &[
+            &workspace_id,
+            &runtime.identity_id,
+            &worker_id,
+            &grant.grant_id,
+            &grant.creation_operation_id,
+            &serde_json::to_string(&grant).unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "live grant with relation in its ceiling but not its effective assignment",
+    )
+    .await;
+
+    // Change just the assignment in the synthetic observation, not via a
+    // product grant mutation. Lifecycle callers cannot rewrite a saved grant.
+    grant.assignment = serde_json::from_value(json!({
+        "grants":[{"kind":"namespace","value":{"namespace":"ticket","keys":["ticket.relation.read"]}}],
+        "exclusions":[], "revoked":false,
+    }))
+    .unwrap();
+    db.execute(
+        "UPDATE yoi_catalog.core_worker_execution_grants SET grant_json=$3
+         WHERE workspace_id=$1 AND grant_id=$2",
+        &[
+            &workspace_id,
+            &grant.grant_id,
+            &serde_json::to_string(&grant).unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    let accepted = worker_proof();
+    assert_eq!(
+        workspace_json(send(&accepted), StatusCode::OK).await,
+        json!({
+            "ticket_id":"fixture-child",
+            "observation":{"parent_ticket_id":"fixture-parent","last_operation_key":"parent-op"},
+            "parent":{"id":"fixture-parent","resource_key":"T-1","title":"Fixture parent",
+                      "state":"open","closure_reason":null},
+        }),
+    );
+    assert_status(send(&accepted), StatusCode::UNAUTHORIZED, "proof replay").await;
+    assert_status(
+        send(&issue(None)),
+        StatusCode::UNAUTHORIZED,
+        "Runtime-only proof",
+    )
+    .await;
+    assert_status(
+        http.get(&endpoint).bearer_auth(token),
+        StatusCode::FORBIDDEN,
+        "human bearer access is outside the signed Worker route",
+    )
+    .await;
+
+    let set_generation = async |generation: i64| {
+        assert_eq!(
+            db.execute(
+                "UPDATE yoi_catalog.worker_singleton_owners SET generation=$2
+                 WHERE workspace_id=$1 AND singleton_key='fixture-singleton'",
+                &[&workspace_id, &generation],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    };
+    set_generation(2).await;
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "stale reservation generation",
+    )
+    .await;
+    set_generation(1).await;
+
+    // Break only the protected Worker grant read; binding lookup and replay
+    // consumption still work. Restore the table before testing revocation.
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.core_worker_execution_grants RENAME TO unavailable_grants",
+    )
+    .await
+    .unwrap();
+    let unavailable = worker_proof();
+    assert_status(
+        send(&unavailable),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Worker grant query failure",
+    )
+    .await;
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.unavailable_grants RENAME TO core_worker_execution_grants",
+    )
+    .await
+    .unwrap();
+    assert_status(
+        send(&unavailable),
+        StatusCode::UNAUTHORIZED,
+        "proof consumed before grant query failure",
+    )
+    .await;
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::OK,
+        "fresh proof after grant table restoration",
+    )
+    .await;
+
+    assert_eq!(
+        db.execute(
+            "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=1
+             WHERE workspace_id=$1 AND grant_id=$2",
+            &[&workspace_id, &grant.grant_id],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "revoked Worker grant",
+    )
+    .await;
+
+    // Restore the test-only grant fixture so the following denial depends
+    // solely on the existing product trust-revocation operation.
+    db.execute(
+        "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=0 WHERE workspace_id=$1 AND grant_id=$2",
+        &[&workspace_id, &grant.grant_id],
+    ).await.unwrap();
+    let other = product.hosting_admin(&config, "worker-proof-member");
+    let other_token = other["access_token"].as_str().unwrap();
+    workspace_json(http.post(format!("{audience}/api/w/{workspace_id}/members"))
+        .bearer_auth(token).json(&json!({"operation_key":"add-worker-proof-member", "expected_membership_change_key": null,"account_handle":"worker-proof-member"})), StatusCode::OK).await;
+    let trust = format!(
+        "{audience}/api/w/{workspace_id}/runtimes/{}/trust-key",
+        runtime.identity_id
+    );
+    let revoke = |token: &str, binding: &str| {
+        http.delete(&trust)
+            .bearer_auth(token)
+            .json(&json!({"expected_binding_id": binding}))
+    };
+    assert_status(
+        revoke(other_token, "generation-1"),
+        StatusCode::FORBIDDEN,
+        "Workspace member cannot revoke trust",
+    )
+    .await;
+    assert_status(
+        revoke(token, "generation-1").header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, worker_proof()),
+        StatusCode::FORBIDDEN,
+        "proof must not select the owner credential path",
+    )
+    .await;
+    let conflict = workspace_json(revoke(token, "stale"), StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"], "stale_binding");
+    assert_eq!(conflict["current_binding_id"], "generation-1");
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::OK,
+        "refused trust changes do not revoke the current binding",
+    )
+    .await;
+    let jtis = async || {
+        db.query_one("SELECT count(*) FROM yoi_catalog.worker_mutation_source_proof_jtis WHERE workspace_id=$1 AND runtime_id=$2", &[&workspace_id, &runtime.identity_id]).await.unwrap().get::<_, i64>(0)
+    };
+    let before = jtis().await;
+    let revoked = workspace_json(revoke(token, "generation-1"), StatusCode::OK).await;
+    let new_binding = revoked["trust_key"]["binding_id"].as_str().unwrap();
+    assert_ne!(new_binding, "generation-1");
+    assert_eq!(revoked["trust_key"]["status"], "revoked");
+    assert_eq!(revoked["recent_audit"][0]["binding_id"], new_binding);
+    assert_eq!(revoked["recent_audit"][0]["action"], "revoked");
+    assert_eq!(revoked["recent_audit"][0]["actor_account_id"], account_id);
+    assert_eq!(revoked["runtime"]["worker_creation_available"], false);
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::UNAUTHORIZED,
+        "fresh Worker proof after owner revocation",
+    )
+    .await;
+    assert_eq!(
+        jtis().await,
+        before,
+        "revocation cannot consume or erase replay keys"
+    );
+    assert_eq!(
+        workspace_json(revoke(token, new_binding), StatusCode::OK).await["recent_audit"],
+        revoked["recent_audit"]
+    );
+
+    server.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
+// The product Profile factory builds the real execution; no model calls are
+// expected or allowed in this ordinary create with no initial submit.
+struct NoInitialModel;
+
+#[async_trait::async_trait]
+impl agen::llm_client::client::LlmClient for NoInitialModel {
+    async fn stream(
+        &self,
+        _: agen::llm_client::types::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::error::ClientError>
+    {
+        panic!("ordinary creation without input must not invoke a model")
+    }
+
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::client::LlmClient> {
+        Box::new(Self)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
+    use std::sync::Arc;
+    use worker_runtime::http_server::{
+        WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
+    };
+    use worker_runtime::worker_backend::{
+        ProfileRuntimeWorkerFactory, WorkerRuntimeExecutionBackend,
+    };
+    use worker_runtime::workspace_issuer::{
+        InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+        WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+    };
+    use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
+
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap();
+    let bootstrap = product.serve(&config, true);
+    let backend = ready(&bootstrap, &http).await;
+    let owner = product.hosting_admin(&config, "worker-create-owner");
+    let token = owner["access_token"].as_str().unwrap();
+    let account = owner["user"]["account_id"].as_str().unwrap();
+    let workspace = workspace_json(
+        http.post(format!("{backend}{WORKSPACES}"))
+            .bearer_auth(token)
+            .json(&json!({"operation_key":"worker-create", "display_name":"Worker Create"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = workspace["workspace"]["workspace_id"].as_str().unwrap();
+    db.batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+
+    let ticket = |title: &str| {
+        workspace_json(
+            http.post(format!("{backend}/api/w/{workspace}/tickets"))
+                .bearer_auth(token)
+                .json(
+                    &json!({"title":title,"body":"Worker parent-read fixture","kind":"task",
+                         "priority":"P2","labels":[],"risk_flags":[],"targets":[]}),
+                ),
+            StatusCode::OK,
+        )
+    };
+    let parent = ticket("Launch fixture parent").await;
+    let child = ticket("Launch fixture child").await;
+    let parent_id = parent["id"].as_str().unwrap();
+    let child_id = child["id"].as_str().unwrap();
+    let child_key = child["resource_key"].as_str().unwrap();
+    // The isolated catalog does not mount TicketParentSet or Runtime enrollment.
+    // These are the only data fixtures: no reservation, grant, or registry seed.
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_parent_links
+         (workspace_id,ticket_id,parent_ticket_id,last_operation_key)
+         VALUES ($1,$2,$3,'worker-create-parent')",
+        &[&workspace, &child_id, &parent_id],
+    )
+    .await
+    .unwrap();
+    let issuer = db
+        .query_one(
+            "SELECT key_id,public_key,public_key_fingerprint
+         FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let verifier = WorkspaceCapabilityVerifier::new(
+        vec![WorkspaceIssuerTrustRecord {
+            workspace_id: workspace.into(),
+            backend_url: backend.clone(),
+            key_id: issuer.get(0),
+            algorithm: "ed25519".into(),
+            public_key: issuer.get(1),
+            public_key_fingerprint: issuer.get(2),
+            trust_id: uuid::Uuid::now_v7().to_string(),
+            state: WorkspaceIssuerTrustState::Active,
+            registered_at_unix: now,
+            updated_at_unix: now,
+        }],
+        Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+    )
+    .unwrap();
+    let runtime_id = "catalog-worker-create-runtime";
+    let runtime_key = RuntimeIdentityMaterial::generate(runtime_id).unwrap();
+    let runtime_root = tempfile::tempdir().unwrap();
+    let client = RuntimeWorkspaceRequestClient::new(workspace, &backend, runtime_id)
+        .with_runtime_request_source(&runtime_key, &backend);
+    let factory = ProfileRuntimeWorkerFactory::new(runtime_root.path().join("profiles"))
+        .with_runtime_store_dir(runtime_root.path())
+        .with_remote_worker_mutation_identity(runtime_key.clone())
+        .with_workspace_request_client(client)
+        .with_spawn_model_client_factory(|| Box::new(NoInitialModel));
+    let execution = WorkerRuntimeExecutionBackend::new(factory).unwrap();
+    let runtime =
+        worker_runtime::Runtime::with_execution_backend(Default::default(), Arc::new(execution))
+            .unwrap();
+    runtime.bind_runtime_identity(runtime_id).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
+        runtime.clone(),
+        listener,
+        None,
+        WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: runtime_id.into(),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let binding_url = format!("http://{endpoint}");
+    let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
+        &runtime_key.public_key,
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Create fixture',$3,$4,$5,'create-generation-1',
+                 'workspace_identity','1','1')",
+        &[
+            &workspace,
+            &runtime_id,
+            &binding_url,
+            &runtime_key.public_key,
+            &fingerprint,
+        ],
+    )
+    .await
+    .unwrap();
+    bootstrap.shutdown().unwrap();
+    let base = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{base}\nisolated_runtime = {:?}\n", endpoint.to_string()),
+    )
+    .unwrap();
+    let server = product.command(&[
+        "serve",
+        "--listen",
+        backend.strip_prefix("http://").unwrap(),
+        "--catalog-validation",
+        config.to_str().unwrap(),
+    ]);
+    assert_eq!(ready(&server, &http).await, backend);
+
+    let payload = |key: &str| {
+        serde_json::to_vec(&json!({
+        "runtime_id":runtime_id,"display_name":key,"profile":"builtin:coder",
+        "control_operation_id":key,"workdir_attachments":[],"initial_submit":[],"feature_connections":[],
+        "authorization":{"kind":"assignment","assignment":{
+            "grants":[{"kind":"namespace","value":{"namespace":"ticket","keys":["ticket.relation.read"]}}],
+            "exclusions":[],"revoked":false,
+        }},
+    })).unwrap()
+    };
+    let create = |bytes: &[u8]| {
+        http.post(format!("{backend}/api/w/{workspace}/workers"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(bytes.to_vec())
+    };
+    let observe = async |key: &str| {
+        let operation_id = format!("human-worker:{account}:{key}");
+        let row = db.query_one(
+            "SELECT jsonb_build_object('worker_id',l.worker_id,'state',s.state,
+                 'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
+                 'receipt',l.completion_json::jsonb)::text
+             FROM yoi_catalog.core_worker_launch_bindings l
+             JOIN yoi_catalog.worker_create_reservations s
+               ON s.workspace_id=l.workspace_id AND s.allocation_key=l.operation_id
+             JOIN yoi_catalog.core_worker_execution_grants g
+               ON g.workspace_id=l.workspace_id AND g.grant_id=l.grant_id AND g.worker_id=l.worker_id
+             LEFT JOIN yoi_catalog.worker_registry r
+               ON r.workspace_id=l.workspace_id AND r.runtime_id=l.runtime_id AND r.worker_id=l.worker_id
+             WHERE l.workspace_id=$1 AND l.operation_id=$2 AND l.runtime_id=$3",
+            &[&workspace, &operation_id, &runtime_id],
+        ).await.unwrap();
+        serde_json::from_str::<Value>(row.get(0)).unwrap()
+    };
+    let worker_keys = async || {
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.workspace_resource_keys
+             WHERE workspace_id=$1 AND resource_kind='worker'",
+            &[&workspace],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    assert!(runtime.list_workers().unwrap().is_empty());
+    assert_eq!(worker_keys().await, 0);
+    let first = payload("signed-create");
+    let created = workspace_json(create(&first), StatusCode::OK).await;
+    let worker = created["worker_id"].as_str().unwrap();
+    assert_eq!(created["workspace_id"], workspace);
+    assert_eq!(created["runtime_id"], runtime_id);
+    assert_eq!(
+        observe("signed-create").await,
+        json!({
+            "worker_id":worker,"state":"created","registered":true,"revoked":0,"receipt":created,
+        })
+    );
+    let workers = runtime.list_workers().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].worker_id.to_string(), worker);
+    assert_eq!(workers[0].workspace_id.as_deref(), Some(workspace));
+    assert!(workers[0].workdir_attachments.is_empty());
+    assert_eq!(
+        workspace_json(create(&first), StatusCode::OK).await,
+        created
+    );
+    assert_eq!(runtime.list_workers().unwrap().len(), 1);
+    assert_eq!(worker_keys().await, 1);
+
+    let path = format!("/api/w/{workspace}/tickets/{child_key}/parent");
+    let proof = RuntimeRequestSourceSigner::from_identity(&runtime_key)
+        .issue(
+            &backend,
+            workspace,
+            Some(worker),
+            WORKSPACE_REQUEST_PERMISSION,
+            "GET",
+            &path,
+            b"",
+            chrono::Utc::now().timestamp(),
+            60,
+        )
+        .unwrap();
+    let link = workspace_json(
+        http.get(format!("{backend}{path}"))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(link["ticket_id"], child_id);
+    assert_eq!(
+        link["observation"],
+        json!({"parent_ticket_id":parent_id,"last_operation_key":"worker-create-parent"})
+    );
+    assert_eq!(link["parent"]["id"], parent_id);
+    assert_eq!(link["parent"]["resource_key"], parent["resource_key"]);
+
+    // Fail the last write in the finalization transaction, after the Runtime
+    // accepted the create and PostgreSQL staged the registry and public key.
+    db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_fail_create_receipt() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected create receipt failure'; END; $$;
+         CREATE TRIGGER fixture_fail_create_receipt BEFORE UPDATE OF completion_json
+         ON yoi_catalog.core_worker_launch_bindings FOR EACH ROW
+         WHEN (OLD.completion_json IS NULL AND NEW.completion_json IS NOT NULL)
+         EXECUTE FUNCTION yoi_catalog.fixture_fail_create_receipt();",
+    )
+    .await
+    .unwrap();
+    let second = payload("finalize-fault");
+    let failure = workspace_json(create(&second), StatusCode::INTERNAL_SERVER_ERROR).await;
+    let facts = &failure["yoi_startup"]["operation"];
+    assert_eq!(facts["acceptance"], "accepted");
+    assert_eq!(facts["finalize"]["stage"], "create_reservation");
+    assert_eq!(facts["finalize"]["compensation"], "unknown");
+    let pending = observe("finalize-fault").await;
+    let retained = pending["worker_id"].as_str().unwrap();
+    assert_ne!(retained, worker);
+    assert_eq!(
+        pending,
+        json!({
+            "worker_id":retained,"state":"reserved","registered":false,"revoked":0,"receipt":null,
+        })
+    );
+    let workers = runtime.list_workers().unwrap();
+    assert_eq!(workers.len(), 2);
+    assert!(
+        workers
+            .iter()
+            .any(|found| found.worker_id.to_string() == retained)
+    );
+    assert_eq!(
+        worker_keys().await,
+        1,
+        "rolled-back finalization cannot allocate a public key"
+    );
+    // Reconcile the exact saved operation; don't generate another Worker ID.
+    db.batch_execute(
+        "DROP TRIGGER fixture_fail_create_receipt ON yoi_catalog.core_worker_launch_bindings;
+         DROP FUNCTION yoi_catalog.fixture_fail_create_receipt();",
+    )
+    .await
+    .unwrap();
+    let recovered = workspace_json(create(&second), StatusCode::OK).await;
+    assert_eq!(recovered["worker_id"], retained);
+    assert_eq!(
+        observe("finalize-fault").await,
+        json!({
+            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":recovered,
+        })
+    );
+    assert_eq!(runtime.list_workers().unwrap().len(), 2);
+    assert_eq!(worker_keys().await, 2);
+
+    server.shutdown().unwrap();
+    let _ = shutdown.send(());
+    tokio::time::timeout(WAIT, runtime_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::task::spawn_blocking(move || runtime.stop_runtime())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}

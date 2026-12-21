@@ -454,11 +454,14 @@ async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     read_config(tx, workspace).await.map(drop)
 }
 
-async fn read_config(tx: &Transaction<'_>, workspace: &str) -> Result<WorkspaceConfigState> {
+pub(super) async fn read_config(
+    tx: &Transaction<'_>,
+    workspace: &str,
+) -> Result<WorkspaceConfigState> {
     let row = tx.query_opt(
         "SELECT content_digest, schema_version, entrypoints_json, decodal_version, import_policy_version,
                 schema_bundle_json, toolchain_fingerprint, projection_digest
-         FROM workspace_config_trees WHERE workspace_id = $1",
+         FROM workspace_config_trees WHERE workspace_id = $1 FOR SHARE",
         &[&workspace],
     ).await.map_err(unavailable)?
         .ok_or_else(|| Error::Store("Workspace config is missing".into()))?;
@@ -527,5 +530,26 @@ impl PostgresCatalog {
                 Ok((created_at, read_config(tx, workspace).await?))
             })
             .await
+    }
+}
+
+impl PostgresCatalog {
+    pub(crate) async fn read_account_worker_launch_config(
+        &self,
+        workspace: &str,
+        issuer: &str,
+    ) -> Result<(String, WorkspaceConfigState)> {
+        self.pool().transact(async |tx| {
+            if !super::membership::workspace_access_in_transaction(tx, workspace, issuer).await? {
+                return Err(Error::WorkspacePermissionDenied("Workspace membership required".into()));
+            }
+            let row = tx.query_opt(
+                "SELECT created_at FROM workspaces WHERE workspace_id=$1 AND state='active' FOR SHARE",
+                &[&workspace],
+            ).await.map_err(unavailable)?.ok_or_else(||
+                Error::WorkspacePermissionDenied("Active Workspace required".into()))?;
+            let created_at = row.try_get(0).map_err(unavailable)?;
+            Ok((created_at, read_config(tx, workspace).await?))
+        }).await
     }
 }

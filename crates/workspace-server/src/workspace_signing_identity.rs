@@ -238,19 +238,7 @@ impl WorkspaceSigningIdentityService {
         claims: &WorkspaceCapabilityClaims,
     ) -> Result<String> {
         let (identity, signing_key) = self.select_signing_key(workspace_id)?;
-        if claims.issuer_workspace_id != identity.workspace_id
-            || claims.issuer_key_id != identity.key_id
-            || Some(claims.issuer_public_key_fingerprint.as_str())
-                != identity.public_key_fingerprint.as_deref()
-        {
-            return Err(identity_error(
-                "workspace_capability_identity_mismatch",
-                "Workspace capability claims do not match the current signing identity",
-            ));
-        }
-        let input = workspace_capability_signing_input(claims).map_err(capability_error)?;
-        let signature = signing_key.sign(input.bytes());
-        assemble_workspace_capability_token(input, signature.as_ref()).map_err(capability_error)
+        sign_workspace_capability(&identity, &signing_key, claims)
     }
 
     pub fn delete_material(&self, workspace_id: &str) -> Result<()> {
@@ -301,28 +289,54 @@ impl WorkspaceSigningIdentityService {
         &self,
         identity: &WorkspaceSigningIdentityRecord,
     ) -> Result<ring::signature::Ed25519KeyPair> {
-        let material = self
-            .materials
-            .load(&identity.private_material_ref)?
-            .ok_or_else(|| {
-                identity_error(
-                    "workspace_signing_identity_material_missing",
-                    "Workspace signing private material is missing",
-                )
-            })?;
-        let signing_key = material.signing_key(&identity.workspace_id, &identity.key_id)?;
-        let public_key = encode_public_key(signing_key.public_key().as_ref());
-        let fingerprint = public_key_fingerprint(&public_key)?;
-        if identity.public_key.as_deref() != Some(public_key.as_str())
-            || identity.public_key_fingerprint.as_deref() != Some(fingerprint.as_str())
-        {
-            return Err(identity_error(
-                "workspace_signing_identity_material_mismatch",
-                "Workspace signing private material does not match public metadata",
-            ));
-        }
-        Ok(signing_key)
+        validated_signing_key(self.materials.as_ref(), identity)
     }
+}
+
+pub(crate) fn validated_signing_key(
+    materials: &dyn WorkspaceSigningMaterialStore,
+    identity: &WorkspaceSigningIdentityRecord,
+) -> Result<ring::signature::Ed25519KeyPair> {
+    let material = materials
+        .load(&identity.private_material_ref)?
+        .ok_or_else(|| {
+            identity_error(
+                "workspace_signing_identity_material_missing",
+                "Workspace signing private material is missing",
+            )
+        })?;
+    let signing_key = material.signing_key(&identity.workspace_id, &identity.key_id)?;
+    let public_key = encode_public_key(signing_key.public_key().as_ref());
+    let fingerprint = public_key_fingerprint(&public_key)?;
+    if identity.public_key.as_deref() != Some(public_key.as_str())
+        || identity.public_key_fingerprint.as_deref() != Some(fingerprint.as_str())
+    {
+        return Err(identity_error(
+            "workspace_signing_identity_material_mismatch",
+            "Workspace signing private material does not match public metadata",
+        ));
+    }
+    Ok(signing_key)
+}
+
+pub(crate) fn sign_workspace_capability(
+    identity: &WorkspaceSigningIdentityRecord,
+    signing_key: &ring::signature::Ed25519KeyPair,
+    claims: &WorkspaceCapabilityClaims,
+) -> Result<String> {
+    if claims.issuer_workspace_id != identity.workspace_id
+        || claims.issuer_key_id != identity.key_id
+        || Some(claims.issuer_public_key_fingerprint.as_str())
+            != identity.public_key_fingerprint.as_deref()
+    {
+        return Err(identity_error(
+            "workspace_capability_identity_mismatch",
+            "Workspace capability claims do not match the current signing identity",
+        ));
+    }
+    let input = workspace_capability_signing_input(claims).map_err(capability_error)?;
+    let signature = signing_key.sign(input.bytes());
+    assemble_workspace_capability_token(input, signature.as_ref()).map_err(capability_error)
 }
 
 pub(crate) fn workspace_create_reservation(

@@ -1,8 +1,8 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
-//! `ControlPlaneStore` or a source of authenticated principals. The mounted
-//! Runtime-level config consumer does not use Worker authority. Worker-bound
-//! consumers still require registration, reservations, singleton ownership,
-//! and caller fences on the same catalog before they can be mounted.
+//! `ControlPlaneStore` or a source of authenticated principals. Each mounted
+//! consumer checks the current binding in its effect transaction. The signed
+//! Ticket parent read adds current Worker and grant checks; other Worker
+//! operations and live lifecycle dispatch are not ported here.
 
 #[path = "postgres_activation.rs"]
 mod activation;
@@ -16,8 +16,12 @@ mod hosting_access;
 mod membership;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+#[path = "postgres_worker_lifecycle.rs"]
+mod worker_lifecycle;
 #[path = "postgres_worker_retention.rs"]
 mod worker_retention;
+#[path = "postgres_worker_ticket.rs"]
+mod worker_ticket;
 #[path = "postgres_workspace_bootstrap.rs"]
 mod workspace_bootstrap;
 

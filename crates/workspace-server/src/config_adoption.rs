@@ -418,6 +418,8 @@ fn prepare(
 }
 
 mod worker_permissions;
+#[cfg(unix)]
+pub(crate) use worker_permissions::worker_assignment_from_state;
 
 #[cfg(test)]
 #[path = "config_adoption/worker_permissions_tests.rs"]

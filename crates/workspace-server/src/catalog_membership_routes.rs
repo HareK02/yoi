@@ -27,7 +27,7 @@ impl WorkspaceCatalogRoutes {
     }
 }
 
-async fn authorize(
+pub(super) async fn authorize(
     State(routes): State<WorkspaceCatalogRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,

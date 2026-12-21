@@ -151,6 +151,17 @@ impl std::error::Error for AuthorizationError {}
 /// Supplies credential headers for an exact encoded request.
 pub trait RequestAuthorizer: Send + Sync {
     fn authorize(&self, request: AuthorizerRequest<'_>) -> Result<HeaderMap, AuthorizationError>;
+
+    /// Resolve live authority before sending without blocking the HTTP executor.
+    fn authorize_async<'a>(
+        &'a self,
+        request: AuthorizerRequest<'a>,
+    ) -> impl std::future::Future<Output = Result<HeaderMap, AuthorizationError>> + Send + 'a
+    where
+        Self: Sized,
+    {
+        async move { self.authorize(request) }
+    }
 }
 
 /// Authorizer used by default; it adds no headers.
@@ -369,11 +380,12 @@ impl<A: RequestAuthorizer> ClientCore<A> {
         let path_and_query = &url[url::Position::BeforePath..url::Position::AfterQuery];
         let authorization = self
             .authorizer
-            .authorize(AuthorizerRequest {
+            .authorize_async(AuthorizerRequest {
                 method: &method,
                 path_and_query,
                 body: body_bytes,
             })
+            .await
             .map_err(|_| ClientFailure::Authorization)?;
         headers.extend(authorization);
         if let Some(body) = body.as_ref() {

@@ -19,7 +19,13 @@ fn current_source(
 ) -> Result<policy_config::PermissionSource> {
     let state = crate::config_source::load_state(connection, workspace)?
         .ok_or_else(|| Error::RegistryInconsistency("Workspace source not materialized".into()))?;
-    let evaluation = config_source::SnapshotEnvironment::new(state.snapshot)
+    permission_source_from_state(&state)
+}
+
+fn permission_source_from_state(
+    state: &crate::config_source::WorkspaceConfigState,
+) -> Result<policy_config::PermissionSource> {
+    let evaluation = config_source::SnapshotEnvironment::new(state.snapshot.clone())
         .evaluate_contract(&state.contract)
         .map_err(|error| {
             Error::RegistryInconsistency(format!(
@@ -115,15 +121,7 @@ impl SqliteWorkspaceStore {
         require_workspace(workspace, feature_host)?;
         self.with_permission_snapshot(|transaction| {
             let source = current_source(transaction, workspace)?;
-            let host = policy_config::configured_host(feature_host, &source)?;
-            let assignment = explicit
-                .cloned()
-                .unwrap_or_else(|| source.worker_default.assignment());
-            policy_config::validate_assignment(
-                &host,
-                &policy_config::AssignmentSource::from_assignment(&assignment),
-            )?;
-            Ok((host, assignment))
+            resolve_assignment(feature_host, explicit, &source)
         })
     }
 
@@ -136,4 +134,30 @@ impl SqliteWorkspaceStore {
         self.worker_permissions(workspace, feature_host, explicit)
             .map(|(_, assignment)| assignment)
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn worker_assignment_from_state(
+    state: &crate::config_source::WorkspaceConfigState,
+    feature_host: &PermissionHost,
+    explicit: Option<&PermissionAssignment>,
+) -> Result<PermissionAssignment> {
+    let source = permission_source_from_state(state)?;
+    resolve_assignment(feature_host, explicit, &source).map(|(_, assignment)| assignment)
+}
+
+fn resolve_assignment(
+    feature_host: &PermissionHost,
+    explicit: Option<&PermissionAssignment>,
+    source: &policy_config::PermissionSource,
+) -> Result<(PermissionHost, PermissionAssignment)> {
+    let host = policy_config::configured_host(feature_host, source)?;
+    let assignment = explicit
+        .cloned()
+        .unwrap_or_else(|| source.worker_default.assignment());
+    policy_config::validate_assignment(
+        &host,
+        &policy_config::AssignmentSource::from_assignment(&assignment),
+    )?;
+    Ok((host, assignment))
 }

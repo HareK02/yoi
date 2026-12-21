@@ -7,12 +7,20 @@ use server_api::server_api_operations::{Health, HostingAccess};
 #[cfg(unix)]
 #[path = "catalog_membership_routes.rs"]
 mod membership;
+#[cfg(unix)]
+#[path = "catalog_runtime_trust_route.rs"]
+mod runtime_trust;
 
 #[cfg(unix)]
 #[path = "catalog_runtime_config_route.rs"]
 mod runtime_config;
 #[cfg(unix)]
 pub(super) use runtime_config::postgres_runtime_config_router;
+#[cfg(unix)]
+#[path = "catalog_worker_ticket_route.rs"]
+mod worker_ticket;
+#[cfg(unix)]
+pub(super) use worker_ticket::postgres_worker_ticket_router;
 
 #[derive(Clone)]
 pub(super) enum CatalogStore {
@@ -120,7 +128,7 @@ impl WorkspaceCatalogRoutes {
         }
     }
 
-    async fn actor(&self, headers: &HeaderMap) -> Result<Option<RequestActor>> {
+    pub(super) async fn actor(&self, headers: &HeaderMap) -> Result<Option<RequestActor>> {
         match self {
             Self::Current(api) => resolve_server_actor(api, headers).await,
             #[cfg(unix)]
@@ -368,7 +376,7 @@ fn contract_error(error: Error) -> server_api::RepositoryApiError {
     ApiError::from(error).into_repository_api_error()
 }
 
-fn catalog_error_response(error: server_api::RepositoryApiError) -> Response {
+pub(super) fn catalog_error_response(error: server_api::RepositoryApiError) -> Response {
     let status = api_macros::HttpError::status_code(&error);
     api_macros::axum::http_error_response(api_macros::axum::status(status), error)
 }

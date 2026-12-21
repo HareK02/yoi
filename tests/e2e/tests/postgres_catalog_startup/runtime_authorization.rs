@@ -281,3 +281,149 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
     pg.stop();
     product.finish();
 }
+
+// Only enrollment is seeded: requests go through the real Server process and
+// the Runtime product HTTP router/verification, not a fake ping responder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_startup_uses_signed_ping_to_isolated_runtime() {
+    use worker_runtime::http_server::{
+        WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
+    };
+    use worker_runtime::workspace_issuer::{
+        InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+        WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+    };
+
+    let pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let server = product.serve(&config, true);
+    let backend = ready(&server, &http).await;
+    let owner = product.hosting_admin(&config, "runtime-start-owner");
+    let workspace = workspace_json(
+        http.post(format!("{backend}{WORKSPACES}"))
+            .bearer_auth(owner["access_token"].as_str().unwrap())
+            .json(&json!({"operation_key":"runtime-start", "display_name":"Runtime startup"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = workspace["workspace"]["workspace_id"].as_str().unwrap();
+    let identity = db
+        .query_one(
+            "SELECT key_id, public_key, public_key_fingerprint
+           FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let runtime_id = "catalog-isolated-runtime";
+    let runtime_key = RuntimeIdentityMaterial::generate(runtime_id).unwrap();
+    let runtime = worker_runtime::Runtime::new_memory();
+    runtime.bind_runtime_identity(runtime_id).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let verifier = WorkspaceCapabilityVerifier::new(
+        vec![WorkspaceIssuerTrustRecord {
+            workspace_id: workspace.into(),
+            backend_url: backend.clone(),
+            key_id: identity.get(0),
+            algorithm: "ed25519".into(),
+            public_key: identity.get(1),
+            public_key_fingerprint: identity.get(2),
+            trust_id: uuid::Uuid::now_v7().to_string(),
+            state: WorkspaceIssuerTrustState::Active,
+            registered_at_unix: now,
+            updated_at_unix: now,
+        }],
+        std::sync::Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+    )
+    .unwrap();
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
+        runtime,
+        listener,
+        None,
+        WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: runtime_id.into(),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let runtime_url = format!("http://{endpoint}");
+    assert!(
+        !http
+            .get(format!("{runtime_url}/v1/ping"))
+            .header("x-yoi-workspace-id", workspace)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Isolated Runtime',$3,$4,$5,'generation-1',
+                 'workspace_identity','1','1')",
+        &[
+            &workspace,
+            &runtime_id,
+            &runtime_url,
+            &runtime_key.public_key,
+            &yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
+                &runtime_key.public_key,
+            )
+            .unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    server.shutdown().unwrap();
+    product.refused(
+        product.serve(&config, false),
+        "PostgreSQL Workspace Runtime startup is not available",
+    );
+    let base = fs::read_to_string(&config).unwrap();
+    let addr = backend.strip_prefix("http://").unwrap();
+    let restart = || {
+        product.command(&[
+            "serve",
+            "--listen",
+            addr,
+            "--catalog-validation",
+            config.to_str().unwrap(),
+        ])
+    };
+    fs::write(&config, format!("{base}\nisolated_runtime = {addr:?}\n")).unwrap();
+    product.refused(
+        restart(),
+        "PostgreSQL Workspace Runtime startup is not available",
+    );
+    fs::write(
+        &config,
+        format!("{base}\nisolated_runtime = {:?}\n", endpoint.to_string()),
+    )
+    .unwrap();
+    let restarted = restart();
+    assert_eq!(ready(&restarted, &http).await, backend);
+    restarted.shutdown().unwrap();
+    db.execute("UPDATE yoi_catalog.workspace_signing_identities SET private_material_ref=$2 WHERE workspace_id=$1",
+        &[&workspace, &format!("workspace-signing/{workspace}/WK-missing")]).await.unwrap();
+    product.refused(restart(), "PostgreSQL Runtime startup ping failed");
+    let _ = shutdown.send(());
+    tokio::time::timeout(WAIT, runtime_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(db);
+    driver.abort();
+}

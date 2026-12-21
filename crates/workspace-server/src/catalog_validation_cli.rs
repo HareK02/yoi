@@ -25,6 +25,7 @@ struct CatalogConfig {
     user: String,
     catalog_id: String,
     signing_material_dir: Option<PathBuf>,
+    isolated_runtime: Option<SocketAddr>,
 }
 
 fn read_config(path: &Path) -> Result<(CatalogConfig, Uuid)> {
@@ -124,7 +125,7 @@ pub(super) async fn select_for_serve(
     }
     let catalog = open(&config, id, mode).await?;
     Ok((
-        CatalogLaunch::isolated_postgres(catalog, material_dir),
+        CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
         listener,
     ))
 }

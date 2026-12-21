@@ -80,6 +80,7 @@ enum CatalogBackend {
     Postgres {
         store: Arc<crate::worker_source::PostgresCatalog>,
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
+        isolated_runtime: Option<std::net::SocketAddr>,
     },
 }
 
@@ -95,10 +96,12 @@ impl CatalogLaunch {
     pub fn isolated_postgres(
         catalog: crate::worker_source::PostgresCatalog,
         signing_material_dir: PathBuf,
+        isolated_runtime: Option<std::net::SocketAddr>,
     ) -> Self {
         Self(CatalogBackend::Postgres {
             store: Arc::new(catalog),
             signing_materials: Arc::new(FsWorkspaceSigningMaterialStore::new(signing_material_dir)),
+            isolated_runtime,
         })
     }
 
@@ -143,6 +146,7 @@ impl CatalogLaunch {
             CatalogBackend::Postgres {
                 store: postgres,
                 signing_materials,
+                isolated_runtime,
             } => {
                 let operations = store.deletions().await.map_err(|error| {
                     Error::Config(format!(
@@ -154,28 +158,44 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                if !sources.is_empty() {
-                    return Err(Error::Config(
-                        "PostgreSQL Workspace Runtime startup is not available".into(),
-                    ));
-                }
+                let listen = _listen.ok_or_else(|| {
+                    Error::Config("PostgreSQL catalog requires a listening address".into())
+                })?;
+                let creation = match (sources.as_slice(), isolated_runtime) {
+                    ([], None) => None,
+                    ([source], Some(endpoint)) if endpoint.ip().is_loopback() && endpoint.port() != 0
+                        && source.base_url == format!("http://{endpoint}") => {
+                        Some(verify_isolated_runtime(
+                            &postgres, &signing_materials, listen, source.clone(),
+                        ).await?)
+                    }
+                    _ => return Err(Error::Config(
+                        "PostgreSQL Workspace Runtime startup is not available for this binding configuration".into(),
+                    )),
+                };
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials,
                 };
+                let create_router = creation
+                    .map(|create| create.router(workspace_routes.clone()))
+                    .unwrap_or_default();
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
+                        .merge(create_router)
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
+                        .merge(workspace_routes.postgres_runtime_trust_routes())
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(
+                            super::catalog_hosting_routes::postgres_worker_ticket_router(
+                                postgres.clone(),
+                                listen,
+                            ),
+                        )
+                        .merge(
                             super::catalog_hosting_routes::postgres_runtime_config_router(
-                                postgres,
-                                _listen.ok_or_else(|| {
-                                    Error::Config(
-                                        "PostgreSQL catalog requires a listening address".into(),
-                                    )
-                                })?,
+                                postgres, listen,
                             ),
                         ),
                     None,
@@ -207,4 +227,54 @@ impl CatalogLaunch {
         result?;
         storage_result
     }
+}
+
+/// The isolated catalog opts into an exact local endpoint. The probe uses the
+/// normal Runtime client and request permission, not a saved health response.
+/// No Worker execution or recovery is enabled by this connectivity check.
+#[cfg(unix)]
+async fn verify_isolated_runtime(
+    store: &Arc<crate::worker_source::PostgresCatalog>,
+    materials: &Arc<dyn WorkspaceSigningMaterialStore>,
+    listen: std::net::SocketAddr,
+    mut source: RemoteRuntimeConfig,
+) -> Result<catalog_worker_create::PostgresWorkerCreate> {
+    let workspace = source.workspace_id.clone().ok_or_else(|| {
+        Error::Config("PostgreSQL Runtime source has no Workspace binding".into())
+    })?;
+    let binding = store
+        .list_startup_bindings(&workspace)
+        .await?
+        .into_iter()
+        .find(|binding| {
+            binding.runtime_id == source.runtime_id && binding.base_url == source.base_url
+        })
+        .ok_or_else(|| Error::Config("PostgreSQL Runtime startup binding changed".into()))?;
+    let backend_url = format!("http://{listen}");
+    source.workspace_authorization = Some(WorkspaceRuntimeAuthorization::postgres(
+        store.clone(),
+        materials.clone(),
+        backend_url.clone(),
+        binding.clone(),
+    ));
+    let expected_runtime = source.runtime_id.clone();
+    let runtime = RemoteWorkerRuntime::new(source, workspace, backend_url.clone())
+        .map_err(|error| error.into_error())?;
+    let ping = runtime.ping_postgres().await.map_err(|diagnostic| {
+        Error::Config(format!(
+            "PostgreSQL Runtime startup ping failed: {}",
+            diagnostic.code
+        ))
+    })?;
+    if ping.runtime_id != expected_runtime {
+        return Err(Error::Config(
+            "PostgreSQL Runtime startup identity mismatch".into(),
+        ));
+    }
+    Ok(catalog_worker_create::PostgresWorkerCreate::new(
+        store.clone(),
+        binding,
+        runtime,
+        backend_url,
+    ))
 }

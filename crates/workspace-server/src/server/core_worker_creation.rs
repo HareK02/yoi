@@ -88,6 +88,107 @@ pub(super) fn resolve_core_creation_grant(
     }
 }
 
+/// An account's replay key addresses the full public create intent. Resolve
+/// it before profile/default evaluation or allocating a Worker identity.
+pub(super) fn account_creation_operation(
+    account: &str,
+    request: &CreateWorkspaceWorkerRequest,
+) -> ApiResult<WorkerControlOperation> {
+    let key = request
+        .control_operation_id
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "control_operation_id is required for replay-safe Worker creation".into(),
+            )
+        })?;
+    let encoded = serde_json::to_vec(&(account, request))
+        .map_err(|error| Error::Config(error.to_string()))?;
+    Ok(WorkerControlOperation {
+        operation_id: format!("human-worker:{account}:{key}"),
+        input_fingerprint: format!(
+            "sha256:{}",
+            Sha256::digest(encoded)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+    })
+}
+
+/// Project a new launch from the catalog's current configuration. Replays
+/// must instead load the exact saved bundle and grant.
+pub(super) fn project_new_creation_profile(
+    workspace_id: &str,
+    created_at: &str,
+    config_state: &crate::config_source::WorkspaceConfigState,
+    prompt_cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
+    profile: Option<String>,
+    policy_selection: bool,
+) -> ApiResult<(
+    String,
+    ProfileSelector,
+    worker_runtime::config_bundle::ConfigBundle,
+)> {
+    let profile_projection = crate::profile_settings::project_profiles_from_workspace_config(
+        workspace_id,
+        config_state,
+    )?;
+    let profile = if policy_selection {
+        let profile = profile.as_deref().ok_or_else(|| {
+            Error::InvalidInput(
+                "policy launch requires an explicit canonical Profile selector".into(),
+            )
+        })?;
+        server_api::launch_policy::validate_canonical_profile(profile)
+            .map_err(Error::InvalidInput)?;
+        profile.to_owned()
+    } else {
+        profile
+            .filter(|profile| !profile.trim().is_empty())
+            .or_else(|| profile_projection.settings.default_profile.clone())
+            .ok_or_else(|| {
+                settings_bad_request(
+                    "workspace_default_profile_missing",
+                    "profile is required because this Workspace has no default profile",
+                )
+            })?
+    };
+    let profile_selector = if policy_selection {
+        crate::profile_settings::selector_for_registered_profile(&profile_projection, &profile)
+    } else {
+        crate::profile_settings::selector_for_workspace_candidate(&profile_projection, &profile)
+    }
+    .ok_or_else(|| {
+        settings_bad_request(
+            "unsupported_worker_profile",
+            "profile must be an exact Backend-published profile candidate",
+        )
+    })?;
+    let canonical_profile = match &profile_selector {
+        ProfileSelector::Builtin(name) | ProfileSelector::Named(name) => name.clone(),
+    };
+    if policy_selection && profile != canonical_profile {
+        return Err(Error::InvalidInput(
+            "policy Profile must be canonical and source-qualified".into(),
+        )
+        .into());
+    }
+    let prompt_catalog = prompt_cache.resolve(workspace_id, config_state)?;
+    let bundle =
+        crate::profile_settings::build_virtual_profile_config_bundle_with_prompt_projection(
+            &profile_projection,
+            config_state,
+            workspace_id,
+            created_at,
+            &profile,
+            prompt_catalog.as_ref(),
+        )?
+        .ok_or_else(|| Error::Config("resolved Worker Profile bundle is missing".into()))?;
+    Ok((canonical_profile, profile_selector, bundle))
+}
+
 /// Shared public entrypoint resolution. Caller holds the operation lock; replays
 /// use only the immutable saved bundle, never current Profile/default resolution.
 #[allow(clippy::too_many_arguments)]
@@ -174,63 +275,14 @@ pub(super) fn resolve_creation_profile(
             (grant.profile.clone(), selector, Some(bundle), Some(grant))
         } else {
             let config_state = api.current_workspace_config()?;
-            let profile_projection =
-                crate::profile_settings::project_profiles_from_workspace_config(
-                    &api.config.workspace_id,
-                    &config_state,
-                )?;
-            let policy_selection =
-                matches!(authorization, WorkerCreationAuthorization::Policy { .. });
-            let profile = if policy_selection {
-                let profile = profile.as_deref().ok_or_else(|| {
-                    Error::InvalidInput(
-                        "policy launch requires an explicit canonical Profile selector".into(),
-                    )
-                })?;
-                server_api::launch_policy::validate_canonical_profile(profile)
-                    .map_err(Error::InvalidInput)?;
-                profile.to_owned()
-            } else {
-                profile
-                    .filter(|profile| !profile.trim().is_empty())
-                    .or_else(|| profile_projection.settings.default_profile.clone())
-                    .ok_or_else(|| {
-                        settings_bad_request(
-                            "workspace_default_profile_missing",
-                            "profile is required because this Workspace has no default profile",
-                        )
-                    })?
-            };
-            let profile_selector = if policy_selection {
-                crate::profile_settings::selector_for_registered_profile(
-                    &profile_projection,
-                    &profile,
-                )
-            } else {
-                crate::profile_settings::selector_for_workspace_candidate(
-                    &profile_projection,
-                    &profile,
-                )
-            }
-            .ok_or_else(|| {
-                settings_bad_request(
-                    "unsupported_worker_profile",
-                    "profile must be an exact Backend-published profile candidate",
-                )
-            })?;
-            let canonical_profile = match &profile_selector {
-                ProfileSelector::Builtin(name) | ProfileSelector::Named(name) => name.clone(),
-            };
-            if policy_selection && profile != canonical_profile {
-                return Err(Error::InvalidInput(
-                    "policy Profile must be canonical and source-qualified".into(),
-                )
-                .into());
-            }
-            let prompt_catalog = api
-                .prompt_projection_cache
-                .resolve(&api.config.workspace_id, &config_state)?;
-            let bundle = crate::profile_settings::build_virtual_profile_config_bundle_with_prompt_projection(&profile_projection, &config_state, &api.config.workspace_id, &api.config.workspace_created_at, &profile, prompt_catalog.as_ref())?.ok_or_else(|| Error::Config("resolved Worker Profile bundle is missing".into()))?;
+            let (canonical_profile, profile_selector, bundle) = project_new_creation_profile(
+                api.workspace_id(),
+                &api.config.workspace_created_at,
+                &config_state,
+                &api.prompt_projection_cache,
+                profile,
+                matches!(authorization, WorkerCreationAuthorization::Policy { .. }),
+            )?;
             let grant = if connection_authority
                 == feature_initialization::CreationAuthority::FeatureOwned
             {
