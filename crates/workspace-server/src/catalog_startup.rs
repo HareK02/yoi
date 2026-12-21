@@ -102,7 +102,11 @@ impl CatalogLaunch {
         catalog: crate::worker_source::PostgresCatalog,
         signing_material_dir: PathBuf,
     ) -> Self {
-        Self::with_postgres(catalog, signing_material_dir, PostgresRuntime::Detached)
+        Self::with_postgres(
+            catalog.with_local_runtime_config_only(),
+            signing_material_dir,
+            PostgresRuntime::Detached,
+        )
     }
 
     #[cfg(all(unix, feature = "postgres-catalog-validation"))]
@@ -194,21 +198,34 @@ impl CatalogLaunch {
                     .merge(workspace_routes.clone().router())
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(workspace_routes.postgres_ticket_routes());
+                let listen = listen.ok_or_else(|| {
+                    Error::Config("PostgreSQL catalog requires a listening address".into())
+                })?;
+                let router = router.merge(
+                    super::catalog_hosting_routes::postgres_runtime_config_router(
+                        postgres.clone(),
+                        listen,
+                    ),
+                );
                 let isolated_runtime = match runtime {
                     PostgresRuntime::Detached => {
-                        if !sources.is_empty() {
+                        if sources.iter().any(|source| {
+                            !crate::hosts::is_local_catalog_runtime_origin(&source.base_url)
+                        }) {
                             return Err(unsupported_runtime_startup());
                         }
                         postgres
                             .require_detached_startup_without_pending_recovery()
                             .await?;
-                        return Ok((router, None));
+                        // Trust a registered signer for inbound Config requests only.
+                        // Do not connect to a Runtime or expose its lifecycle routes.
+                        return Ok((
+                            router.merge(workspace_routes.postgres_local_runtime_trust_routes()),
+                            None,
+                        ));
                     }
                     PostgresRuntime::Validation(isolated_runtime) => isolated_runtime,
                 };
-                let listen = listen.ok_or_else(|| {
-                    Error::Config("PostgreSQL catalog requires a listening address".into())
-                })?;
                 let creation = match (sources.as_slice(), isolated_runtime) {
                     ([], None) => None,
                     ([source], Some(endpoint))
@@ -256,11 +273,6 @@ impl CatalogLaunch {
                             super::catalog_hosting_routes::postgres_worker_ticket_router(
                                 postgres.clone(),
                                 listen,
-                            ),
-                        )
-                        .merge(
-                            super::catalog_hosting_routes::postgres_runtime_config_router(
-                                postgres, listen,
                             ),
                         ),
                     None,

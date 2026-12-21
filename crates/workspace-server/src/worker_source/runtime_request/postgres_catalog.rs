@@ -110,6 +110,11 @@ impl PostgresCatalog {
         Ok(catalog)
     }
 
+    pub(crate) fn with_local_runtime_config_only(mut self) -> Self {
+        self.authority.0.local_runtime_config_only = true;
+        self
+    }
+
     pub(super) fn pool(&self) -> &PgPool {
         &self.authority.0
     }

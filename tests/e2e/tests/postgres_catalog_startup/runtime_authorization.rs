@@ -4,15 +4,32 @@ use worker_runtime::auth::{
     RuntimeIdentityMaterial, RuntimeRequestSourceSigner, decode_runtime_request_source_claims,
 };
 
+#[cfg(not(feature = "postgres-catalog-validation"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_signed_runtime_config_uses_current_authority() {
+    signed_runtime_config_uses_current_authority(CatalogSelector::Product).await;
+}
+
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_signed_runtime_config_uses_current_postgres_authority() {
+    signed_runtime_config_uses_current_authority(CatalogSelector::Validation).await;
+}
+
+async fn signed_runtime_config_uses_current_authority(selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (mut db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let (observer, connection) = pg_config.connect(NoTls).await.unwrap();
     let observer_driver = tokio::spawn(connection);
-    let product = Product::new();
+    for session in [&db, &observer] {
+        session
+            .batch_execute("SET statement_timeout = '5s'")
+            .await
+            .unwrap();
+    }
+    let product = Product::with_selector(selector);
     let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let server = product.serve(&config, true);
@@ -30,24 +47,45 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
     let runtime = RuntimeIdentityMaterial::generate("catalog-proof-runtime").unwrap();
     let path = format!("/api/w/{workspace_id}/runtime-config?profile=builtin%3Acoder");
     let endpoint = format!("{audience}{path}");
-    let issue = |worker, aud: &str| {
+    let issue_at = |worker, aud: &str, workspace: &str, issued_at| {
         RuntimeRequestSourceSigner::from_identity(&runtime)
             .issue(
                 aud,
-                workspace_id,
+                workspace,
                 worker,
                 BACKEND_RESOURCE_FETCH_PERMISSION,
                 "GET",
                 &path,
                 b"",
-                chrono::Utc::now().timestamp(),
+                issued_at,
                 60,
             )
             .unwrap()
     };
-    let send = |proof: &str| {
-        http.get(&endpoint)
+    let issue_for = |worker, aud: &str, workspace: &str| {
+        issue_at(worker, aud, workspace, chrono::Utc::now().timestamp())
+    };
+    let issue = |worker, aud: &str| issue_for(worker, aud, workspace_id);
+    let send_at = |aud: &str, proof: &str| {
+        http.get(format!("{aud}{path}"))
             .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+    };
+    let send = |proof: &str| send_at(&audience, proof);
+    let consumed = async |proof: &str| {
+        let jti = decode_runtime_request_source_claims(proof).unwrap().jti;
+        let rows = observer
+            .query(
+                "SELECT workspace_id, runtime_id FROM yoi_catalog.worker_mutation_source_proof_jtis
+                 WHERE jti=$1",
+                &[&jti],
+            )
+            .await
+            .unwrap();
+        for row in &rows {
+            assert_eq!(row.get::<_, &str>(0), workspace_id);
+            assert_eq!(row.get::<_, &str>(1), runtime.identity_id);
+        }
+        rows.len()
     };
     assert_eq!(
         http.get(&endpoint)
@@ -58,31 +96,78 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    let unregistered = issue(None, &audience);
     assert_eq!(
-        send(&issue(None, &audience)).send().await.unwrap().status(),
+        send(&unregistered).send().await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(consumed(&unregistered).await, 0);
 
-    // Synthetic state only, staged after readiness: the isolated catalog still
-    // refuses startup that would require unported Runtime execution/recovery.
-    db.execute(
-        "INSERT INTO yoi_catalog.workspace_runtime_bindings
-         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
-          binding_id,authentication_mode,created_at,updated_at)
-         VALUES ($1,$2,'Fixture','https://runtime.invalid',$3,'fixture-key','generation-1',
-                 'workspace_identity','1','1')",
-        &[&workspace_id, &runtime.identity_id, &runtime.public_key],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        send(&issue(None, "http://wrong.invalid"))
-            .send()
+    let (binding_id, _origin_socket) = match selector {
+        CatalogSelector::Product => {
+            // Reserve the port through restart, without ever listening on it.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            let register = |bearer: &str| {
+                http.post(format!("{audience}/api/w/{workspace_id}/runtimes"))
+                    .bearer_auth(bearer)
+                    .json(&json!({"endpoint": origin, "public_bundle": {
+                        "identity_id": runtime.identity_id, "public_key": runtime.public_key
+                    }}))
+            };
+            let outsider = product.hosting_admin(&config, "proof-outsider");
+            assert_eq!(
+                register(outsider["access_token"].as_str().unwrap())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let resource = workspace_json(register(token), StatusCode::CREATED).await;
+            assert_eq!(resource["runtime_id"], runtime.identity_id);
+            assert_eq!(resource["status"], "unavailable");
+            assert_eq!(resource["source"]["status"], "reserved");
+            assert_eq!(resource["worker_creation_available"], false);
+            let binding_id = resource["management"]["binding"]["binding_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (binding_id, Some(socket))
+        }
+        #[cfg(feature = "postgres-catalog-validation")]
+        CatalogSelector::Validation => {
+            // Keep the validation-only startup refusal for an unsupported origin.
+            db.execute(
+                "INSERT INTO yoi_catalog.workspace_runtime_bindings
+                 (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+                  binding_id,authentication_mode,created_at,updated_at)
+                 VALUES ($1,$2,'Fixture','https://runtime.invalid',$3,'fixture-key','generation-1',
+                         'workspace_identity','1','1')",
+                &[&workspace_id, &runtime.identity_id, &runtime.public_key],
+            )
             .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+            .unwrap();
+            ("generation-1".to_owned(), None)
+        }
+    };
+    for proof in [
+        issue(None, "http://wrong.invalid"),
+        issue_for(None, &audience, "wrong-workspace"),
+        issue_at(
+            None,
+            &audience,
+            workspace_id,
+            chrono::Utc::now().timestamp() - 300,
+        ),
+    ] {
+        assert_eq!(
+            send(&proof).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(consumed(&proof).await, 0);
+    }
     assert_eq!(
         send(&issue(Some("not-a-registered-worker"), &audience))
             .send()
@@ -91,17 +176,20 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let correct_path_proof = issue(None, &audience);
+    let wrong_target = issue(None, &audience);
     assert_eq!(
         http.get(format!("{endpoint}&extra=true"))
-            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, &correct_path_proof)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, &wrong_target)
             .send()
             .await
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(consumed(&wrong_target).await, 0);
 
+    // The only duplicate is deliberate: one fresh synthetic proof, two consumers.
+    let correct_path_proof = issue(None, &audience);
     let (one, two) = tokio::join!(
         send(&correct_path_proof).send(),
         send(&correct_path_proof).send()
@@ -135,22 +223,22 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
             .status(),
         StatusCode::NOT_MODIFIED
     );
-    let consumed = async |proof: &str| {
-        let jti = decode_runtime_request_source_claims(proof).unwrap().jti;
-        observer
-            .query_one(
-                "SELECT count(*) FROM yoi_catalog.worker_mutation_source_proof_jtis
-            WHERE workspace_id=$1 AND runtime_id=$2 AND jti=$3",
-                &[&workspace_id, &runtime.identity_id, &jti],
-            )
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
-    };
     assert_eq!(consumed(&correct_path_proof).await, 1);
 
+    let tickets = format!("{audience}/api/w/{workspace_id}/tickets");
+    let ticket = workspace_json(
+        http.post(&tickets).bearer_auth(token).json(&json!({
+            "title": "Independent Ticket", "body": "Initial body", "kind": "task",
+            "priority": "P2", "labels": [], "risk_flags": [], "targets": []
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let ticket_id = ticket["id"].as_str().unwrap();
+    let ticket_key = ticket["resource_key"].as_str().unwrap();
+
     // Pin a single replay key until PostgreSQL confirms a product backend is
-    // blocked on it. A normal Ticket write must commit before it is released.
+    // blocked on it. A normal Ticket edit must commit before it is released.
     let pending_proof = issue(None, &audience);
     let claims = decode_runtime_request_source_claims(&pending_proof).unwrap();
     let tx = db.transaction().await.unwrap();
@@ -175,39 +263,44 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }).await.expect("signed request did not reach the replay write");
-    let ticket = tokio::time::timeout(Duration::from_secs(3), workspace_json(
-        http.post(format!("{audience}/api/w/{workspace_id}/tickets")).bearer_auth(token)
-            .json(&json!({"title":"Unrelated write", "body":"Committed while the replay key was locked", "kind":"task", "priority":"P2", "labels":[], "risk_flags":[], "targets":[]})),
-        StatusCode::OK,
-    )).await.expect("independent Ticket write was blocked");
-    assert!(!pending.is_finished());
-    assert_eq!(
-        observer
-            .query_one(
-                "SELECT count(*) FROM yoi_catalog.typed_tickets WHERE workspace_id = $1",
-                &[&workspace_id]
-            )
-            .await
-            .unwrap()
-            .get::<_, i64>(0),
-        1
-    );
-    assert_eq!(ticket["resource_key"], "T-1");
-    // Same key but a different binding generation: the old proof already
-    // checked its signature, so only the protected recheck can refuse it.
-    observer
-        .execute(
-            "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id='generation-2'
-        WHERE workspace_id=$1 AND runtime_id=$2",
-            &[&workspace_id, &runtime.identity_id],
-        )
-        .await
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let edited = workspace_json(
+            http.patch(format!("{tickets}/{ticket_key}/item")).bearer_auth(token)
+                .json(&json!({"title": "Edited during JTI wait"})),
+            StatusCode::OK,
+        ).await;
+        assert_eq!(edited["meta"]["title"], "Edited during JTI wait");
+        assert_eq!(
+            observer
+                .query_one(
+                    "SELECT title FROM yoi_catalog.typed_tickets WHERE workspace_id = $1 AND ticket_id = $2",
+                    &[&workspace_id, &ticket_id],
+                )
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "Edited during JTI wait"
+        );
+        assert!(!pending.is_finished());
+    }).await.expect("independent Ticket write was not observed before unlocking the replay key");
+
+    let pending_status =
+        match selector {
+            CatalogSelector::Product => StatusCode::OK,
+            #[cfg(feature = "postgres-catalog-validation")]
+            CatalogSelector::Validation => {
+                // Same key but a different binding generation: only the protected
+                // recheck can refuse after the signature has already been checked.
+                observer.execute(
+                "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id='generation-2'
+                 WHERE workspace_id=$1 AND runtime_id=$2",
+                &[&workspace_id, &runtime.identity_id],
+            ).await.unwrap();
+                StatusCode::FORBIDDEN
+            }
+        };
     tx.rollback().await.unwrap();
-    assert_eq!(
-        pending.await.unwrap().unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(pending.await.unwrap().unwrap().status(), pending_status);
     assert_eq!(consumed(&pending_proof).await, 1);
     assert_eq!(
         send(&issue(None, &audience)).send().await.unwrap().status(),
@@ -239,15 +332,49 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
         .unwrap();
         assert_eq!(consumed(&proof).await, jti_committed, "{table}");
     }
-    product.refused(
-        product.serve(&config, false),
-        "PostgreSQL Workspace Runtime startup is not available",
-    );
-    db.execute("UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='2', binding_id='generation-3'
-        WHERE workspace_id=$1 AND runtime_id=$2", &[&workspace_id, &runtime.identity_id]).await.unwrap();
+    let (server, audience) = match selector {
+        CatalogSelector::Product => {
+            server.shutdown().unwrap();
+            let restarted = product.serve(&config, false);
+            let reopened = ready(&restarted, &http).await;
+            let proof = issue(None, &reopened);
+            assert_eq!(
+                send_at(&reopened, &proof).send().await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(consumed(&proof).await, 1);
+            let revoked = workspace_json(
+                http.delete(format!(
+                    "{reopened}/api/w/{workspace_id}/runtimes/{}/trust-key",
+                    runtime.identity_id
+                ))
+                .bearer_auth(token)
+                .json(&json!({"expected_binding_id": binding_id})),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(revoked["trust_key"]["status"], "revoked");
+            (restarted, reopened)
+        }
+        #[cfg(feature = "postgres-catalog-validation")]
+        CatalogSelector::Validation => {
+            product.refused(
+                product.serve(&config, false),
+                "PostgreSQL Workspace Runtime startup is not available",
+            );
+            db.execute(
+                "UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='2', binding_id='generation-3'
+                 WHERE workspace_id=$1 AND runtime_id=$2",
+                &[&workspace_id, &runtime.identity_id],
+            )
+            .await
+            .unwrap();
+            (server, audience)
+        }
+    };
     let revoked = issue(None, &audience);
     assert_eq!(
-        send(&revoked)
+        send_at(&audience, &revoked)
             .header("if-none-match", &etag)
             .send()
             .await
@@ -257,23 +384,22 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
     );
     assert_eq!(consumed(&revoked).await, 0);
     assert_eq!(consumed(&correct_path_proof).await, 1);
-
     server.shutdown().unwrap();
-    let restarted = product.serve(&config, false);
-    let restarted_audience = ready(&restarted, &http).await;
-    assert_eq!(
-        http.get(format!("{restarted_audience}{path}"))
-            .header(
-                RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
-                issue(None, &restarted_audience)
-            )
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED,
-    );
-    restarted.shutdown().unwrap();
+
+    #[cfg(feature = "postgres-catalog-validation")]
+    if selector == CatalogSelector::Validation {
+        let restarted = product.serve(&config, false);
+        let reopened = ready(&restarted, &http).await;
+        assert_eq!(
+            send_at(&reopened, &issue(None, &reopened))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        restarted.shutdown().unwrap();
+    }
     drop(observer);
     drop(db);
     driver.abort();
@@ -284,16 +410,19 @@ async fn product_signed_runtime_config_uses_current_postgres_authority() {
 
 // Only enrollment is seeded: requests go through the real Server process and
 // the Runtime product HTTP router/verification, not a fake ping responder.
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_postgres_startup_uses_signed_ping_to_isolated_runtime() {
     product_postgres_isolated_runtime_startup(false).await;
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_rejects_unrepresentable_imported_runtime_origin_before_cas() {
     product_postgres_isolated_runtime_startup(true).await;
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 async fn product_postgres_isolated_runtime_startup(replace_imported: bool) {
     use worker_runtime::http_server::{
         WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,

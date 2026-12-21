@@ -507,11 +507,13 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 let row = tx
                     .query_opt(
-                        "SELECT w.created_at FROM workspaces w
+                        "SELECT w.created_at, b.base_url FROM workspaces w
                  JOIN workspace_runtime_bindings b USING (workspace_id)
                  WHERE w.workspace_id = $1 AND w.state = 'active' AND b.runtime_id = $2
                    AND b.binding_id = $3 AND b.revoked_at IS NULL
                    AND b.authentication_mode = 'workspace_identity'
+                   AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                       WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)
                  FOR SHARE OF b, w",
                         &[
                             &workspace,
@@ -526,6 +528,14 @@ impl PostgresCatalog {
                             "Current Runtime binding and active Workspace required".into(),
                         )
                     })?;
+                if self.pool().local_runtime_config_only {
+                    let origin: &str = row.try_get(1).map_err(unavailable)?;
+                    if !super::admits_local_runtime_config(&source.runtime_id, origin, "workspace_identity") {
+                        return Err(Error::WorkspacePermissionDenied(
+                            "Current local Runtime binding required".into(),
+                        ));
+                    }
+                }
                 let created_at = row.try_get(0).map_err(unavailable)?;
                 Ok((created_at, read_config(tx, workspace).await?))
             })

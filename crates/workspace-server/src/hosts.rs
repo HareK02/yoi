@@ -6077,6 +6077,15 @@ pub fn is_loopback_runtime_origin(endpoint: &str) -> bool {
         .is_some_and(|address| address.is_loopback())
 }
 
+/// Origin form supported by the local PostgreSQL catalog. Neither a default
+/// port nor an address that requires DNS resolution selects a Runtime.
+#[cfg(unix)]
+pub(crate) fn is_local_catalog_runtime_origin(endpoint: &str) -> bool {
+    is_loopback_runtime_origin(endpoint)
+        && Url::parse(endpoint.trim())
+            .is_ok_and(|url| url.scheme() == "http" && url.port().is_some_and(|port| port != 0))
+}
+
 pub(crate) fn is_disallowed_remote_runtime_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {

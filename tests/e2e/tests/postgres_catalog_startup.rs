@@ -10,7 +10,6 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
@@ -1705,11 +1704,9 @@ async fn ticket_create_and_read_after_restart(selector: CatalogSelector) {
     assert_eq!(next["resource_key"], "T-2");
 
     if selector == CatalogSelector::Product {
-        // These validation/Runtime entry points must not be mounted, even for
-        // an authenticated Workspace owner.
+        // Registering a signing key must not expose Runtime enrollment, even
+        // to an authenticated Workspace owner.
         for request in [
-            http.post(format!("{url}/api/w/{a}/runtimes"))
-                .json(&json!({})),
             http.post(format!("{url}/api/w/{a}/runtime-enrollment"))
                 .json(&json!({})),
             http.get(format!("{url}/api/w/{a}/runtime-enrollments")),

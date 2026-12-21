@@ -131,7 +131,7 @@ cargo test -p yoi-e2e --features e2e --test worker_environment
 cargo test -p yoi-e2e --features e2e --test panel --test rewind
 ```
 
-## 通常ビルドの明示 PostgreSQL 選択 (T-1093 #76)
+## 通常ビルドの明示 PostgreSQL 選択 (T-1093 #76・#78)
 
 通常の `yoi-server serve --postgres-catalog <CATALOG.toml> --listen <LOOPBACK>` と
 `yoi-server hosting-admin --postgres-catalog <CATALOG.toml> --handle <HANDLE>` は、同じ専用 PG カタログを選ぶ。
@@ -140,7 +140,8 @@ cargo test -p yoi-e2e --features e2e --test panel --test rewind
 空の専用 DB を別途用意した場合に限り、初回の `serve` で `--initialize-empty-catalog` を明示する。
 再開と `hosting-admin` は既設カタログのみ。明示選択しない場合の SQLite 設定は変わらず、PG エラー時に SQLite で補完しない。
 
-通常 PG 構成は loopback 限定で、対応済みの Hosting 認可、Workspace・メンバー、通常 Ticket ルートを提供する。
+通常 PG 構成は loopback 限定。通常の権限で Workspace owner がローカルの Runtime 署名鍵を登録・失効し、登録済み Runtime の署名で Runtime Config を取得する。登録は鍵の信頼を設定するだけで、Server から Runtime への接続や Worker 作成を有効にしない。
+同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
 検証専用 Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
 
