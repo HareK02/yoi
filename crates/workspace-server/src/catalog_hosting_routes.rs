@@ -21,10 +21,10 @@ mod runtime_config;
 #[cfg(unix)]
 pub(super) use runtime_config::postgres_runtime_config_router;
 #[cfg(unix)]
-#[path = "catalog_worker_ticket_route.rs"]
-mod worker_ticket;
+#[path = "catalog_worker_read_routes.rs"]
+mod worker_read;
 #[cfg(unix)]
-pub(super) use worker_ticket::postgres_worker_ticket_router;
+pub(super) use worker_read::postgres_worker_read_router;
 
 #[derive(Clone)]
 pub(super) enum CatalogStore {

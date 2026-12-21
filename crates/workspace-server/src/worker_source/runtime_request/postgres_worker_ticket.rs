@@ -18,6 +18,34 @@ fn denied() -> Error {
 }
 
 impl PostgresCatalog {
+    /// Startup inspects the connection before registry publication. A current
+    /// reserved lease is sufficient for this projection, but not for Drive.
+    pub(crate) async fn read_worker_subject_connection(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<server_api::ResolvedWorkerConnection> {
+        let deny = || Error::WorkspacePermissionDenied("Current Subject body required".into());
+        let worker = source.worker_id.as_deref().ok_or_else(deny)?;
+        self.pool()
+            .transact(async |tx| {
+                let origin = current_worker_origin(
+                    tx,
+                    workspace,
+                    &source.runtime_id,
+                    worker,
+                    &source.authentication_binding_id,
+                    false,
+                )
+                .await?;
+                let lease = origin.singleton.ok_or_else(deny)?;
+                crate::server::subjektiv_worker_initialization::subject_body_connection(
+                    workspace, &lease.key,
+                )
+            })
+            .await
+    }
+
     pub(crate) async fn read_worker_ticket_parent(
         &self,
         workspace: &str,

@@ -60,12 +60,19 @@ fn current_subject_connection(
                 "current Worker has no keyed singleton ownership".into(),
             )
         })?;
-    let (subject_id, authority) = subjektiv_scope_from_singleton_key(&lease.key)?;
+    subject_body_connection(workspace, &lease.key).map_err(Into::into)
+}
+
+/// A projection of an already validated current lease, not operation authority.
+pub(crate) fn subject_body_connection(
+    workspace: &str,
+    key: &str,
+) -> Result<ResolvedWorkerConnection> {
+    let (subject_id, authority) = subjektiv_scope_from_singleton_key(key).map_err(|e| e.error)?;
     if !matches!(authority, SubjektivWorkerAuthority::Subject) {
         return Err(Error::WorkspacePermissionDenied(
             "legacy consolidator has no versioned connection".into(),
-        )
-        .into());
+        ));
     }
     Ok(ResolvedWorkerConnection {
         workspace_id: workspace.into(),
