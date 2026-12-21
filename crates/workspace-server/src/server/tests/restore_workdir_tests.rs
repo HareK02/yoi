@@ -263,6 +263,7 @@ async fn durable_managed_intent_blocks_new_and_owned_restore_before_execution() 
             operation: ManagedWorkerWorkdirOperation {
                 failure: None,
                 runtime_observation: None,
+                current_connection: None,
                 workspace_id: TEST_WORKSPACE_ID.into(),
                 request: ManagedWorkerWorkdirMutationRequest {
                     operation_id: "pending-connection-before-reserve".into(),

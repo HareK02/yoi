@@ -13,9 +13,9 @@ use runtime_api::{
 };
 use server_api::worker_workdirs::{
     ChangeCause, ChangeFailure, ChangeObservation as Observation, ChangeStage as Stage,
-    ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirInspectRequest as Inspect,
-    ManagedWorkerWorkdirInspection as Inspection, ManagedWorkerWorkdirMutationRequest as Mutation,
-    ManagedWorkerWorkdirOperation as Operation,
+    CurrentConnectionObservation, ManagedWorkerWorkdirConnection as Connection,
+    ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
+    ManagedWorkerWorkdirMutationRequest as Mutation, ManagedWorkerWorkdirOperation as Operation,
     ManagedWorkerWorkdirOperationState as OperationState, ParentFailure,
     RuntimeCheckpoint as Checkpoint,
 };
@@ -583,6 +583,85 @@ async fn target(api: &WorkspaceApi, request: &Mutation) -> ApiResult<WorkspaceWo
     Ok(worker)
 }
 
+/// The catalog owns connection lifetimes and the Runtime owns the routing set.
+/// A matching read of both is needed to report current state, including absence.
+/// The caller holds the Worker session lock and checks current observation scope.
+async fn read_current_links(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+) -> ApiResult<Vec<WorkerWorkdirLinkRecord>> {
+    async fn catalog_links(
+        api: &WorkspaceApi,
+        worker: &RuntimeWorkerRef,
+    ) -> ApiResult<Vec<WorkerWorkdirLinkRecord>> {
+        let stage = api.clone();
+        let worker = worker.clone();
+        let mut links = api
+            .store
+            .db_executor()
+            .run(move || {
+                stage
+                    .store
+                    .list_worker_workdir_links(stage.workspace_id(), &worker)
+            })
+            .await?;
+        links.sort_by(|left, right| left.alias.cmp(&right.alias));
+        Ok(links)
+    }
+
+    let links = catalog_links(api, worker).await?;
+    let expectation = links
+        .iter()
+        .map(|link| {
+            Ok(LogicalWorkdirAttachment {
+                alias: workdir::WorkdirAttachmentAlias::new(link.alias.clone())
+                    .map_err(|error| Error::RegistryInconsistency(error.to_string()))?,
+                working_directory_id: link.workdir_id.clone(),
+                capabilities: link.capabilities,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let observed_worker = worker.clone();
+    let registry = api.runtime.clone();
+    let runtime = api
+        .host_executors
+        .host()?
+        .run(move || {
+            registry
+                .observe_worker_workdir_attachments(&observed_worker, expectation)
+                .map_err(RuntimeRegistryError::into_error)
+        })
+        .await?;
+    match runtime.result {
+        Some(runtime_api::WorkerWorkdirAttachmentsMatch::Matching)
+            if runtime
+                .current_generation
+                .as_ref()
+                .is_some_and(|generation| !generation.trim().is_empty()) => {}
+        Some(runtime_api::WorkerWorkdirAttachmentsMatch::Different) => {
+            return Err(Error::WorkdirAttachmentConflict(
+                "current Runtime attachments differ from the catalog connections".into(),
+            )
+            .into());
+        }
+        _ => {
+            return Err(Error::RuntimeControlFailed {
+                runtime_id: worker.runtime_id.clone(),
+                cause: runtime.cause.unwrap_or(Cause::ResultUnavailable),
+            }
+            .into());
+        }
+    }
+    let current = catalog_links(api, worker).await?;
+    if links != current {
+        return Err(Error::WorkdirAttachmentConflict(
+            "catalog connections changed during Runtime observation".into(),
+        )
+        .into());
+    }
+    Ok(current)
+}
+
 pub(crate) async fn inspect_managed_worker_workdir(
     api: &WorkspaceApi,
     context: &WorkerOperationContext,
@@ -600,25 +679,20 @@ pub(crate) async fn inspect_managed_worker_workdir(
         )
         .into());
     }
-    let session_guard = Arc::new(
-        current_worker_session_lock(api, &identity)
-            .lock_owned()
-            .await,
-    );
+    let _session_guard = current_worker_session_lock(api, &identity)
+        .lock_owned()
+        .await;
     recheck_control(api, context, &identity, "observe").await?;
+    let current = read_current_links(api, &identity).await;
+    recheck_control(api, context, &identity, "observe").await?;
+    let link = current?
+        .into_iter()
+        .find(|link| link.alias == request.alias);
     let stage = api.clone();
-    let alias = request.alias.clone();
-    let held = session_guard.clone();
     let (connection, effective) = api
         .store
         .db_executor()
         .run(move || -> ApiResult<_> {
-            let _held = held;
-            let link = stage
-                .store
-                .list_worker_workdir_links(stage.workspace_id(), &identity)?
-                .into_iter()
-                .find(|link| link.unlinked_at.is_none() && link.alias == alias);
             let Some(link) = link else {
                 return Ok((None, None));
             };
@@ -865,7 +939,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
     // and observation-only responses after an asynchronous boundary.
     let responder = api.clone();
     let caller = context.clone();
-    let operation = tokio::spawn(async move {
+    let mut operation = tokio::spawn(async move {
         let worker = target(&api, &request).await?;
         let authorization = Arc::new(
             worker
@@ -933,6 +1007,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     state: OperationState::Accepted,
                     failure: None,
                     runtime_observation: None,
+                    current_connection: None,
                 },
                 source_namespace: source,
                 runtime_request: child.clone(),
@@ -1259,7 +1334,27 @@ pub(crate) async fn mutate_managed_worker_workdir(
     .map_err(|error| Error::Store(format!("managed Workdir task outcome unknown: {error}")))??;
     let target = &operation.request.target;
     let worker = RuntimeWorkerRef::new(&target.runtime_id, &target.worker_id);
+    let _session_guard = current_worker_session_lock(&responder, &worker)
+        .lock_owned()
+        .await;
     recheck_control(&responder, &caller, &worker, "workdir_connections").await?;
+    let current = read_current_links(&responder, &worker).await;
+    recheck_control(&responder, &caller, &worker, "workdir_connections").await?;
+    operation.current_connection = Some(match current {
+        Ok(links) => CurrentConnectionObservation::Confirmed {
+            connection: links
+                .into_iter()
+                .find(|link| link.alias == operation.request.alias)
+                .map(|link| Connection {
+                    connection_id: link.connection_id,
+                    working_directory_id: link.workdir_id,
+                    capabilities: link.capabilities,
+                }),
+        },
+        Err(error) => CurrentConnectionObservation::Unconfirmed {
+            cause: failure_cause(&error.error),
+        },
+    });
     Ok(operation)
 }
 

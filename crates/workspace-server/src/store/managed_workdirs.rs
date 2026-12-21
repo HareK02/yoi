@@ -122,6 +122,7 @@ fn load(
             operation: Operation {
                 failure: None,
                 runtime_observation: None,
+                current_connection: None,
                 workspace_id: workspace.to_owned(),
                 request: serde_json::from_str(&request)
                     .map_err(|error| Error::Store(error.to_string()))?,
@@ -403,6 +404,7 @@ fn read_evidence(
                     state,
                     failure: None,
                     runtime_observation: None,
+                    current_connection: None,
                 },
                 source_namespace: source.to_owned(),
                 runtime_request,
@@ -1013,6 +1015,7 @@ mod tests {
                 operation: Operation {
                     failure: None,
                     runtime_observation: None,
+                    current_connection: None,
                     workspace_id: "w".into(),
                     request,
                     state: State::Accepted,

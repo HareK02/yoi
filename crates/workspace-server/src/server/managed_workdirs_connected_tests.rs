@@ -34,6 +34,7 @@ struct RuntimeState {
     lose_apply_ack: bool,
     lose_reserve_ack: bool,
     disconnect: bool,
+    attachments_unavailable: bool,
     on_apply: Option<Box<dyn FnOnce() + Send>>,
     application_failure: Option<host::RuntimeOperationStatus>,
     fail_settlement: bool,
@@ -213,7 +214,17 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         worker: &str,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> host::RuntimeAttachmentObservation {
-        self.state.lock().unwrap().calls.push("observe_attachments");
+        {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push("observe_attachments");
+            if state.attachments_unavailable {
+                return host::RuntimeAttachmentObservation {
+                    result: None,
+                    current_generation: None,
+                    cause: Some(Cause::TransportFailed),
+                };
+            }
+        }
         let mut current = self.inner.logical_attachments(worker);
         let mut attachments = attachments;
         current.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -861,10 +872,12 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
         f.status(&mutation).await.is_none(),
         "no accepted parent record serializes as null"
     );
-    assert!(
-        f.runtime.calls().is_empty(),
-        "inspection/status are read-only and do not open or dispatch Runtime routes"
+    assert_eq!(
+        f.runtime.calls(),
+        ["observe_attachments"; 4],
+        "inspection is read-only"
     );
+    let before_change = f.runtime.calls().len();
     let applied = f.change(&mutation).await;
     let OperationState::Applied {
         connection: Some(connection),
@@ -893,26 +906,36 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
         "connection mutation is not a case judgment"
     );
     assert_eq!(
-        f.runtime.calls(),
+        f.runtime.calls()[before_change..],
         [
             "observe_attachments",
             "observe_route",
             "reserve",
             "apply",
-            "settle"
+            "settle",
+            "observe_attachments",
+            "observe_attachments",
+            "observe_attachments",
         ]
     );
+    let calls_before_replay = f.runtime.calls();
+    assert_eq!(f.change(&mutation).await, applied);
     let calls = f.runtime.calls();
     assert_eq!(
-        f.change(&mutation).await,
-        applied,
-        "exact replay returns the saved connection lifetime despite stale original CAS"
+        &calls[calls_before_replay.len()..],
+        &["observe_attachments"]
     );
-    assert_eq!(f.status(&mutation).await, Some(applied.clone()));
+    assert_eq!(
+        f.status(&mutation).await,
+        Some(Operation {
+            current_connection: None,
+            ..applied.clone()
+        })
+    );
     assert_eq!(
         f.runtime.calls(),
         calls,
-        "exact replay/status are journal only"
+        "Status does not dispatch or reread current links"
     );
     let (status, body) = f
         .public(
@@ -1013,6 +1036,23 @@ async fn signed_evidence_conceals_operation_scope_and_control_grant_denials_as_m
 }
 
 #[tokio::test]
+async fn inspect_rechecks_runtime_before_reporting_an_absent_alias() {
+    let f = Fixture::new(true).await;
+    let request = json!({"target": f.target(), "alias": "missing"});
+    f.runtime.state.lock().unwrap().attachments_unavailable = true;
+    let (status, body) = f.public(&f.source, "inspect", request.clone()).await;
+    assert!(!status.is_success(), "{status}: {body}");
+    assert!(body.get("connection").is_none(), "{body}");
+    f.runtime.state.lock().unwrap().attachments_unavailable = false;
+    let (status, body) = f.public(&f.source, "inspect", request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.get("connection"), Some(&serde_json::Value::Null));
+    assert_eq!(f.runtime.count("observe_attachments"), 2);
+    assert_eq!(f.runtime.count("reserve"), 0);
+    assert_eq!(f.runtime.count("apply"), 0);
+}
+
+#[tokio::test]
 async fn lost_runtime_apply_ack_status_is_pure_and_exact_retry_observes_without_double_dispatch() {
     let f = Fixture::new(true).await;
     let before = f.ticket_snapshot();
@@ -1020,6 +1060,10 @@ async fn lost_runtime_apply_ack_status_is_pure_and_exact_retry_observes_without_
     f.runtime.state.lock().unwrap().lose_apply_ack = true;
     let unknown = f.change(&mutation).await;
     assert!(matches!(unknown.state, OperationState::Unknown { .. }));
+    assert!(matches!(
+        unknown.current_connection,
+        Some(server_api::worker_workdirs::CurrentConnectionObservation::Unconfirmed { .. })
+    ));
     assert_eq!(
         f.current_link("checkout"),
         *mutation.expected_connection.as_ref().unwrap(),
@@ -1065,6 +1109,7 @@ async fn lost_runtime_apply_ack_status_is_pure_and_exact_retry_observes_without_
         f.status(&mutation).await,
         Some(Operation {
             failure: None,
+            current_connection: None,
             ..unknown
         })
     );
@@ -1123,11 +1168,20 @@ async fn lost_reservation_ack_never_authorizes_apply_or_a_second_reservation() {
         matches!(first.state, OperationState::Unknown { .. }),
         "{first:?}"
     );
+    assert_eq!(
+        first.current_connection,
+        Some(
+            server_api::worker_workdirs::CurrentConnectionObservation::Confirmed {
+                connection: mutation.expected_connection.clone(),
+            },
+        )
+    );
     let calls = f.runtime.calls();
     assert_eq!(
         f.status(&mutation).await,
         Some(Operation {
             failure: None,
+            current_connection: None,
             ..first
         })
     );
@@ -1466,6 +1520,7 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
         f.status(&mutation).await,
         Some(Operation {
             failure: None,
+            current_connection: None,
             ..unknown
         })
     );
@@ -1575,6 +1630,15 @@ async fn exact_retry_without_runtime_keeps_applied_checkpoint() {
             cause: Cause::RuntimeMissing
         })
     ));
+    assert!(matches!(
+        observed.current_connection.take(),
+        Some(
+            server_api::worker_workdirs::CurrentConnectionObservation::Unconfirmed {
+                cause: Cause::RuntimeMissing,
+            },
+        )
+    ));
+    saved.current_connection = None;
     assert_eq!(observed, saved);
     assert_eq!(f.status(&mutation).await, Some(saved));
     assert_eq!(calls, f.runtime.calls());

@@ -164,6 +164,22 @@ pub struct ManagedWorkerWorkdirOperation {
     pub failure: Option<ChangeFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_observation: Option<ChangeObservation>,
+    /// Fresh read after a change response, independent of application and release.
+    /// Legacy history/Status does not populate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_connection: Option<CurrentConnectionObservation>,
+}
+
+/// Current state is not a receipt for the requested mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CurrentConnectionObservation {
+    Confirmed {
+        connection: Option<ManagedWorkerWorkdirConnection>,
+    },
+    Unconfirmed {
+        cause: protocol::control_failure::RuntimeControlCause,
+    },
 }
 
 /// This response only; never part of a journal checkpoint. A confirmed Runtime

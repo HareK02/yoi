@@ -250,6 +250,15 @@ impl Runtime {
         if guard.owners.contains_key(&reservation.request.request_id) {
             return Err(conflict());
         }
+        // Exact refusal replay above is read-only. An exact pending retry can
+        // still acquire the live route, so it must also respect the freeze.
+        #[cfg(feature = "fs-store")]
+        state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
+        let backend = state.execution_backend.clone().ok_or_else(|| {
+            RuntimeError::ExecutionBackendUnavailable {
+                message: "live Controller backend unavailable".into(),
+            }
+        })?;
         if let Some(saved) = &guard.pending_route {
             if saved != &reservation {
                 return Err(conflict());
@@ -290,11 +299,6 @@ impl Runtime {
             state.persist_worker_record_with_fence(&candidate)?;
             state.workers.insert(worker_ref.worker_id, candidate);
         }
-        let backend = state.execution_backend.clone().ok_or_else(|| {
-            RuntimeError::ExecutionBackendUnavailable {
-                message: "live Controller backend unavailable".into(),
-            }
-        })?;
         drop(state);
         let outcome = backend
             .reserve_source_bound_workdir_change(worker_ref, &reservation)
@@ -368,6 +372,8 @@ impl Runtime {
             state.ensure_workdir_not_removing(&attachment.working_directory_id)?;
         }
         let worker = state.worker(worker_ref)?;
+        #[cfg(feature = "fs-store")]
+        state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
         if !matches!(
             worker.workdir_attachments_guard.outcome(
                 worker_ref,
@@ -602,6 +608,10 @@ impl Runtime {
         {
             Outcome::Receipt { receipt } => {
                 if reserved_live_change {
+                    // This path still enters the Controller's mutating apply
+                    // API. Only receipt observation is guaranteed read-only.
+                    #[cfg(feature = "fs-store")]
+                    state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
                     let backend = state.execution_backend.clone().ok_or_else(|| {
                         RuntimeError::ExecutionBackendUnavailable {
                             message: "reserved live apply evidence requires its Controller".into(),
@@ -622,6 +632,12 @@ impl Runtime {
                 });
             }
             _ => {}
+        }
+        // Projection-only operations include the separate grant cleanup path;
+        // only the source-bound path can publish a reserved route.
+        #[cfg(feature = "fs-store")]
+        if reserved_live_change {
+            state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
         }
         if worker.workdir_attachments_guard.generation != request.expected_generation {
             return Err(RuntimeError::WorkdirAttachmentsGenerationStale {
@@ -797,5 +813,209 @@ impl Runtime {
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
         self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, Some(scope))
+    }
+}
+
+#[cfg(all(test, feature = "fs-store"))]
+mod removal_tests {
+    use super::*;
+    use crate::retention::{DiagnosticsDisposition, SessionDisposition};
+    use session_store::WorkerMetadataStore;
+    use session_store::worker_sources::{WorkerSessionOwner, WorkerSessionSources};
+
+    #[test]
+    fn removal_freeze_excludes_live_workdir_changes_but_not_history() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::with_fs_store(FsRuntimeStoreOptions::new(root.path())).unwrap();
+        runtime.bind_runtime_identity("runtime").unwrap();
+        let scope = RuntimeWorkspaceScope::new("workspace", "server");
+        runtime
+            .lock()
+            .unwrap()
+            .ensure_workspace_owner(&scope, true)
+            .unwrap();
+        let worker_id = WorkerId::now_v7();
+        let worker = WorkerRef::new(worker_id);
+        let owner = WorkerSessionSources::new(
+            root.path(),
+            WorkerSessionOwner {
+                workspace_id: scope.workspace_id.clone(),
+                worker_id: worker_id.to_string(),
+            },
+        )
+        .unwrap();
+        let name = crate::worker_backend::ProfileRuntimeWorkerFactory::runtime_worker_name_for_ref(
+            &worker,
+        );
+        let mut metadata = session_store::WorkerMetadata::new(
+            &name,
+            Some(session_store::WorkerActiveSegmentRef::pending_segment(
+                session_store::new_session_id(),
+            )),
+        );
+        metadata.workspace_id = Some(scope.workspace_id.clone());
+        session_store::WorkerAggregateStore::new(owner.worker_root(), name)
+            .unwrap()
+            .write(&metadata)
+            .unwrap();
+
+        let mut guard = WorkdirAttachmentsGuard::default();
+        let generation = guard.generation.clone();
+        let reservation = |id: &str| runtime_api::WorkerWorkdirRouteReservationRequest {
+            request: Request {
+                request_id: id.into(),
+                expected_generation: generation.clone(),
+                logical_workdir_attachments: Vec::new(),
+            },
+            alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
+            expected_runtime_owner: "old-controller".into(),
+            expected_route_generation: None,
+        };
+        let rejected = reservation("rejected");
+        guard
+            .rejected_routes
+            .insert("rejected".into(), rejected.clone());
+        let receipt = Receipt {
+            worker_ref: runtime_api::WorkerRef { worker_id },
+            request: Request {
+                expected_generation: "old-generation".into(),
+                ..reservation("applied").request
+            },
+            resulting_generation: generation.clone(),
+        };
+        guard.owners.insert(
+            "applied".into(),
+            WorkdirAttachmentsOwner {
+                workspace_id: Some(scope.workspace_id.clone()),
+                receipt: receipt.clone(),
+                source_bound: true,
+                settled: true,
+            },
+        );
+        let install = |guard| {
+            let mut state = runtime.lock().unwrap();
+            let record = PersistedWorkerRecord {
+                cancel_results: BTreeMap::new(),
+                workdir_attachments_guard: guard,
+                restore_guard: RestoreGuard::default(),
+                worker_ref: worker.clone(),
+                worker_id,
+                workspace_id: Some(scope.workspace_id.clone()),
+                profile: ProfileSelector::Builtin("default".into()),
+                display_name: None,
+                profile_source: ProfileSourceArchiveRef {
+                    id: "test-profile".into(),
+                    digest: "test-digest".into(),
+                    size_bytes: 0,
+                    source_graph: crate::profile_archive::ProfileSourceGraphSummary {
+                        source_count: 0,
+                        total_source_bytes: 0,
+                        entrypoints: BTreeMap::new(),
+                        import_count: 0,
+                    },
+                },
+                config_bundle: None,
+                created_at_ms: None,
+                status: WorkerStatus::Stopped,
+                last_finished_submission_request_id: None,
+                execution_state: PersistedWorkerExecutionState::Stopped(None),
+                workdir_attachments: Vec::new(),
+                logical_workdir_attachments: Vec::new(),
+            };
+            state
+                .fs_store()
+                .unwrap()
+                .write_worker_record(&record)
+                .unwrap();
+            state
+                .workers
+                .insert(worker_id, WorkerRecord::from_persisted(record));
+        };
+        let removal = WorkerRetentionExecutionRequest {
+            operation_id: "remove-worker".into(),
+            input_fingerprint: "remove-worker-input".into(),
+            archive_id: None,
+            workspace_id: scope.workspace_id.clone(),
+            source_runtime_id: "runtime".into(),
+            worker_id,
+            source_created_at: "2026-01-01T00:00:00Z".into(),
+            removed_at: "2026-01-01T01:00:00Z".into(),
+            effective_profile: None,
+            retention_class: None,
+            policy_id: "removal-policy".into(),
+            session_disposition: SessionDisposition::Purge,
+            diagnostics_disposition: DiagnosticsDisposition::Purge,
+        };
+        let freeze = || runtime.freeze_worker_removal_scoped(&scope, &removal);
+        let reserve =
+            |request| runtime.reserve_source_bound_workdir_change_scoped(&scope, &worker, request);
+        let observe = |request| {
+            runtime
+                .observe_worker_workdir_attachments_operation_scoped(&scope, &worker, request)
+                .unwrap()
+                .result
+        };
+        let fresh = reservation("fresh");
+        install(guard.clone());
+        assert!(matches!(
+            reserve(fresh.clone()),
+            Err(RuntimeError::ExecutionBackendUnavailable { .. })
+        ));
+        assert_eq!(observe(fresh.request.clone()), Outcome::Absent);
+
+        // A cold, pre-upgrade pending value cannot be assumed to be history.
+        let mut legacy_pending = guard.clone();
+        legacy_pending.pending_route = Some(fresh.clone());
+        install(legacy_pending);
+        assert!(
+            matches!(freeze(), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
+        );
+        assert!(
+            matches!(runtime.execute_worker_retention(&removal), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
+        );
+        assert!(!owner.freeze_path().exists());
+
+        // Rejection and settled receipt alone do not block an actual freeze.
+        install(guard);
+        let frozen = freeze().unwrap();
+        assert_eq!(freeze().unwrap(), frozen);
+        assert_eq!(
+            reserve(rejected).unwrap().outcome,
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected
+        );
+        assert_eq!(
+            observe(receipt.request.clone()),
+            Outcome::Settled {
+                receipt: receipt.clone()
+            }
+        );
+        let assert_frozen = |error| {
+            assert!(
+                matches!(error, RuntimeError::InvalidRequest(message) if message.contains("permanently frozen"))
+            );
+        };
+        assert_frozen(reserve(fresh.clone()).unwrap_err());
+        assert_frozen(
+            runtime
+                .reserve_worker_workdir_change_scoped(
+                    &scope,
+                    &worker,
+                    crate::execution::WorkerWorkdirRouteChange {
+                        request: fresh.request.clone(),
+                        alias: fresh.alias,
+                        expected_route_generation: None,
+                        source: None,
+                    },
+                )
+                .unwrap_err(),
+        );
+        for request in [fresh.request.clone(), receipt.request] {
+            assert_frozen(
+                runtime
+                    .apply_reserved_worker_workdir_change_scoped(&scope, &worker, request)
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(observe(fresh.request), Outcome::Absent);
     }
 }

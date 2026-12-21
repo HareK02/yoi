@@ -1981,6 +1981,15 @@ fn targeted_tool_output(
                 attachments: Vec::new(),
             });
         };
+        if operation == WorkerOperation::WorkdirChange
+            && let Some(failure) = receipt.failure
+        {
+            let cause = match failure.cause {
+                server_api::worker_workdirs::ChangeCause::Control(cause) => cause,
+                server_api::worker_workdirs::ChangeCause::Parent { .. } => C::ResultUnavailable,
+            };
+            return Err(worker_tool_failure(cause, B::Execution, &receipt));
+        }
         let summary = match &receipt.state {
             ManagedWorkerWorkdirOperationState::Accepted => {
                 "accepted; application unconfirmed, retain the exact original request for status"
@@ -1989,7 +1998,25 @@ fn targeted_tool_output(
                 "application confirmed; reservation settlement unconfirmed, retain the exact original request"
             }
             ManagedWorkerWorkdirOperationState::Applied { .. } => {
-                "applied; connection and reservation settlement confirmed"
+                match &receipt.current_connection {
+                    Some(
+                        server_api::worker_workdirs::CurrentConnectionObservation::Confirmed {
+                            ..
+                        },
+                    ) => {
+                        "applied; reservation settlement confirmed; see the independent current connection observation"
+                    }
+                    Some(
+                        server_api::worker_workdirs::CurrentConnectionObservation::Unconfirmed {
+                            ..
+                        },
+                    ) => {
+                        "applied; reservation settlement confirmed; current connection unconfirmed, inspect again"
+                    }
+                    None => {
+                        "historical application and reservation settlement confirmed; no current connection observation"
+                    }
+                }
             }
             ManagedWorkerWorkdirOperationState::Failed { .. } => {
                 return Err(worker_tool_failure(
@@ -4397,7 +4424,7 @@ mod tests {
                 ),
                 (
                     serde_json::json!({"state":"applied", "connection":null}),
-                    "applied; connection and reservation settlement confirmed",
+                    "historical application and reservation settlement confirmed",
                     None,
                 ),
                 (

@@ -86,6 +86,7 @@ fn decode_record(
             state: decode_json(state_json, "state_json")?,
             failure: None,
             runtime_observation: None,
+            current_connection: None,
         },
         source_namespace: source_namespace.to_owned(),
         runtime_request: decode_json(runtime_request_json, "runtime_request_json")?,

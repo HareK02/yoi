@@ -7330,6 +7330,16 @@ impl Runtime {
                 "Worker retention requires a settled NotStarted or Stopped Worker".to_string(),
             ));
         }
+        // A stopped Controller does not prove an unresolved route is released.
+        // Check the current exclusion under the same lock as application, not
+        // replay receipts or historical rejection entries.
+        if worker.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::RecordingExecutionUnconfirmed {
+                message:
+                    "Worker retention cannot proceed with an unresolved Workdir route reservation"
+                        .into(),
+            });
+        }
         // Keep accepted submissions and diagnostics as history, not as a second
         // eligibility check. Cold settled Workers need no execution owner.
         let shutdown = worker.request.as_ref().and_then(|create| {
