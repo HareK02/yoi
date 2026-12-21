@@ -1394,7 +1394,7 @@ async fn product_postgres_worker_attaches_reads_and_detaches_workdir_across_rest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_postgres_worker_compensation_releases_startup_workdir_only_after_absence() {
+async fn product_postgres_worker_compensation_releases_startup_workdir_after_confirmed_absence() {
     let (fixture, _model, workdirs, base) = workdir_tool_fixture().await;
     let server = fixture.serve();
     assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
@@ -1458,7 +1458,7 @@ async fn product_postgres_worker_compensation_releases_startup_workdir_only_afte
         &fixture,
         &base,
         "successor-attached-worker",
-        "builtin:default",
+        "builtin:coder",
         Some(&id),
         json!([]),
     )
