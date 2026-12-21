@@ -18,6 +18,8 @@ mod membership;
 mod ticket_store;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_removal.rs"]
+mod worker_removal;
 #[path = "postgres_worker_retention.rs"]
 mod worker_retention;
 #[path = "postgres_worker_ticket.rs"]

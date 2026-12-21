@@ -83,11 +83,60 @@ impl Target<'_> {
     }
 }
 
+// Explicit Send futures keep the adapter usable from the HTTP service.
+type ActionFuture<'a> = std::pin::Pin<Box<dyn Future<Output = ApiResult<()>> + Send + 'a>>;
+
 pub(super) async fn execute(
     api: &WorkspaceApi,
     runtime: &str,
     request: ExecuteRuntimeCleanupRequest,
     context: &WorkerOperationContext,
+) -> ApiResult<Batch> {
+    execute_with(
+        runtime,
+        &request,
+        context,
+        || context.authorize_workspace(api),
+        || plan(api, runtime),
+        &(api, context),
+        |&(api, context), c, worker, discard, item| {
+            Box::pin(remove_worker(api, context, c, worker, discard, item))
+        },
+        |&(api, _), c, item| Box::pin(remove_workdir(api, c, item)),
+    )
+    .await
+}
+
+/// The cleanup workflow owns preflight, selection and outcome reporting. The
+/// adapter owns current account authorization and inventory, and must recheck
+/// live blockers at durable removal admission. A verified plan is not a grant
+/// or a receipt. Only call this from the existing account cleanup path, never
+/// from target-bound Worker control.
+pub(super) async fn execute_with<
+    S: Sync,
+    A: Future<Output = ApiResult<()>> + Send,
+    O: Future<Output = ApiResult<RuntimeCleanupPlanResponse>> + Send,
+>(
+    runtime: &str,
+    request: &ExecuteRuntimeCleanupRequest,
+    context: &WorkerOperationContext,
+    authorize: impl Fn() -> A + Send,
+    observe: impl Fn() -> O + Send,
+    adapter: &S,
+    worker_action: impl for<'a> Fn(
+        &'a S,
+        &'a CleanupWorkerCandidate,
+        &'a RuntimeWorkerRef,
+        bool,
+        &'a mut Item,
+    ) -> ActionFuture<'a>
+    + Send,
+    workdir_action: impl for<'a> Fn(
+        &'a S,
+        &'a CleanupWorkdirCandidate,
+        &'a mut Item,
+    ) -> ActionFuture<'a>
+    + Send,
 ) -> ApiResult<Batch> {
     if matches!(context, WorkerOperationContext::WorkerControl { .. }) {
         return Err(Error::WorkspacePermissionDenied(
@@ -95,8 +144,8 @@ pub(super) async fn execute(
         )
         .into());
     }
-    context.authorize_workspace(api).await?;
-    let snapshot = plan(api, runtime).await?;
+    authorize().await?;
+    let snapshot = observe().await?;
     if request.expected_plan_digest != snapshot.digest {
         return Err(cleanup_api_error(
             runtime,
@@ -105,28 +154,36 @@ pub(super) async fn execute(
         ));
     }
     dispatch(
-        api,
-        context,
         &snapshot,
-        &request,
-        remove_worker,
-        plan(api, runtime),
+        request,
+        authorize,
+        adapter,
+        worker_action,
+        workdir_action,
+        observe(),
     )
     .await
 }
 
-async fn dispatch(
-    api: &WorkspaceApi,
-    context: &WorkerOperationContext,
+async fn dispatch<S: Sync, A: Future<Output = ApiResult<()>> + Send>(
     snapshot: &RuntimeCleanupPlanResponse,
     request: &ExecuteRuntimeCleanupRequest,
-    worker_action: impl AsyncFn(
-        &WorkspaceApi,
-        &WorkerOperationContext,
-        &CleanupWorkerCandidate,
+    authorize: impl Fn() -> A + Send,
+    adapter: &S,
+    worker_action: impl for<'a> Fn(
+        &'a S,
+        &'a CleanupWorkerCandidate,
+        &'a RuntimeWorkerRef,
         bool,
-        &mut Item,
-    ) -> ApiResult<()>,
+        &'a mut Item,
+    ) -> ActionFuture<'a>
+    + Send,
+    workdir_action: impl for<'a> Fn(
+        &'a S,
+        &'a CleanupWorkdirCandidate,
+        &'a mut Item,
+    ) -> ActionFuture<'a>
+    + Send,
     observe: impl Future<Output = ApiResult<RuntimeCleanupPlanResponse>>,
 ) -> ApiResult<Batch> {
     let targets = selection(snapshot, request)?;
@@ -149,19 +206,22 @@ async fn dispatch(
     let mut results: Vec<_> = targets.iter().map(Target::pending).collect();
     for (target, item) in targets.iter().zip(&mut results) {
         let outcome = match target {
-            Target::Worker(c) => {
-                worker_action(
-                    api,
-                    context,
-                    c,
-                    discard_targets.contains(c.target_id.as_str()),
-                    item,
-                )
-                .await
-            }
+            Target::Worker(c) => match worker_target(c) {
+                Ok(worker) => {
+                    worker_action(
+                        adapter,
+                        c,
+                        &worker,
+                        discard_targets.contains(c.target_id.as_str()),
+                        item,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            },
             Target::Workdir(c) => {
-                context.authorize_workspace(api).await?;
-                remove_workdir(api, c, item).await
+                authorize().await?;
+                workdir_action(adapter, c, item).await
             }
             Target::Missing(_) => continue,
         };
@@ -176,7 +236,7 @@ async fn dispatch(
                 }
             ) || matches!(&error.error, Error::RuntimeOperationFailed {code,..} if code == WORKER_COMMIT_UNCONFIRMED);
             if targets.len() == 1 && !item_outcome {
-                context.authorize_workspace(api).await?;
+                authorize().await?;
                 if let Error::RuntimeControlFailed {
                     cause:
                         cause @ (protocol::control_failure::RuntimeControlCause::RemovalBlocked
@@ -197,7 +257,7 @@ async fn dispatch(
             break;
         }
     }
-    context.authorize_workspace(api).await?;
+    authorize().await?;
     let (plan_after, mut diagnostics) = match observe.await {
         Ok(plan) => {
             let diagnostics = plan.diagnostics.clone();
@@ -226,7 +286,7 @@ async fn dispatch(
             message: "Selected targets missing from the verified plan were not executed".into(),
         });
     }
-    context.authorize_workspace(api).await?;
+    authorize().await?;
     Ok(Batch {
         workspace_id: snapshot.workspace_id.clone(),
         runtime_id: snapshot.runtime_id.clone(),
@@ -237,13 +297,7 @@ async fn dispatch(
     })
 }
 
-async fn remove_worker(
-    api: &WorkspaceApi,
-    context: &WorkerOperationContext,
-    c: &CleanupWorkerCandidate,
-    discard_unrecorded: bool,
-    item: &mut Item,
-) -> ApiResult<()> {
+fn worker_target(c: &CleanupWorkerCandidate) -> ApiResult<RuntimeWorkerRef> {
     if let Some(reason) = &c.blocking_reason {
         return Err(cleanup_api_error(
             &c.runtime_id,
@@ -259,7 +313,17 @@ async fn remove_worker(
         ));
     }
     parse_runtime_worker_id_for_registry(&c.runtime_worker_id)?;
-    let worker = RuntimeWorkerRef::new(&c.runtime_id, &c.runtime_worker_id);
+    Ok(RuntimeWorkerRef::new(&c.runtime_id, &c.runtime_worker_id))
+}
+
+async fn remove_worker(
+    api: &WorkspaceApi,
+    context: &WorkerOperationContext,
+    c: &CleanupWorkerCandidate,
+    worker: &RuntimeWorkerRef,
+    discard_unrecorded: bool,
+    item: &mut Item,
+) -> ApiResult<()> {
     let result = WorkspaceWorker::resolve_async(api, &worker.runtime_id, &worker.worker_id)
         .await?
         .delete_from_plan(context, c, discard_unrecorded)
@@ -278,7 +342,7 @@ async fn remove_worker(
         api.workdir_session_locks
             .lock()
             .expect("Workdir session lock registry poisoned")
-            .remove(&worker);
+            .remove(worker);
     } else if result.observation().is_none() {
         return Err(Error::Store("Missing Worker removal observation".into()).into());
     }
@@ -286,7 +350,10 @@ async fn remove_worker(
     Ok(())
 }
 
-fn worker_result(item: &mut Item, removal: Option<server_api::WorkerRemovalObservation>) {
+pub(super) fn worker_result(
+    item: &mut Item,
+    removal: Option<server_api::WorkerRemovalObservation>,
+) {
     item.status = match removal.as_ref().map(|o| o.state) {
         None => "deleted",
         Some(server_api::WorkerRemovalState::Held) => "held",

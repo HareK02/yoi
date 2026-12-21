@@ -1,0 +1,579 @@
+//! Product Browser cleanup, real loopback Runtime retention, and signed parent
+//! reads against a private PG catalog. Only the model is stubbed; the fixture
+//! stops Workers but never deletes them. Run with the postgres_catalog_startup
+//! target, pinned PostgreSQL, and a prebuilt validation yoi-server binary.
+
+use super::*;
+use protocol::WorkerLifecycleState;
+use server_api::{CleanupTargetKind, RuntimeCleanupExecutionResponse, RuntimeCleanupPlanResponse};
+use tokio_postgres::Client as PgClient;
+use worker_runtime::error::RuntimeError;
+
+const SINGLETON: &str = "ordinary-retirement";
+const FIRST: &str = "first-generation";
+
+fn singleton_create(operation: &str) -> Value {
+    let mut payload = account_create_payload(operation);
+    payload["singleton_key"] = json!(SINGLETON);
+    payload
+}
+
+async fn reply(request: RequestBuilder) -> (StatusCode, Value) {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    let body = serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+    (status, body)
+}
+
+#[track_caller]
+fn body_at((actual, body): (StatusCode, Value), expected: StatusCode) -> Value {
+    assert_eq!(actual, expected, "response: {body}");
+    body
+}
+
+impl WorkerProduct {
+    fn owner_token(&self) -> &str {
+        self.owner["access_token"].as_str().unwrap()
+    }
+
+    fn create_worker(&self, payload: &Value) -> RequestBuilder {
+        self.http
+            .post(format!("{}/api/w/{}/workers", self.backend, self.workspace))
+            .bearer_auth(self.owner_token())
+            .json(payload)
+    }
+
+    fn runtime_url(&self, action: &str) -> String {
+        format!(
+            "{}/api/w/{}/runtimes/{RUNTIME_ID}/{action}",
+            self.backend, self.workspace
+        )
+    }
+
+    async fn cleanup_plan(&self) -> RuntimeCleanupPlanResponse {
+        let body = body_at(
+            reply(
+                self.http
+                    .get(self.runtime_url("cleanup-plan"))
+                    .bearer_auth(self.owner_token()),
+            )
+            .await,
+            StatusCode::OK,
+        );
+        let plan: RuntimeCleanupPlanResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(plan.workspace_id, self.workspace);
+        assert_eq!(plan.runtime_id, RUNTIME_ID);
+        assert!(!plan.digest.is_empty());
+        plan
+    }
+
+    fn execute_cleanup(&self, payload: &Value) -> RequestBuilder {
+        self.http
+            .post(self.runtime_url("cleanup-executions"))
+            .bearer_auth(self.owner_token())
+            .json(payload)
+    }
+
+    fn parent_request(&self, worker_id: &str) -> RequestBuilder {
+        let child_key = self.child["resource_key"].as_str().unwrap();
+        let path = format!("/api/w/{}/tickets/{child_key}/parent", self.workspace);
+        // Every probe uses a fresh JTI and the unchanged trusted Runtime key.
+        // A replay or revoked Runtime binding would test a different boundary.
+        let proof = RuntimeRequestSourceSigner::from_identity(&self.runtime_key)
+            .issue(
+                &self.backend,
+                &self.workspace,
+                Some(worker_id),
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &path,
+                b"",
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap();
+        self.http
+            .get(format!("{}{path}", self.backend))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+    }
+
+    async fn assert_parent(&self, worker_id: &str) {
+        let body = body_at(reply(self.parent_request(worker_id)).await, StatusCode::OK);
+        assert_eq!(body["ticket_id"], self.child["id"]);
+        assert_eq!(body["parent"]["resource_key"], self.parent["resource_key"]);
+        assert_eq!(body["observation"]["parent_ticket_id"], self.parent["id"]);
+    }
+
+    async fn stop_worker_for_cleanup(&self, worker_id: &str) {
+        let worker_ref = self
+            .runtime
+            .list_workers()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.worker_id.to_string() == worker_id)
+            .unwrap()
+            .worker_ref;
+        let runtime = self.runtime.clone();
+        tokio::time::timeout(
+            WAIT,
+            tokio::task::spawn_blocking(move || {
+                let ack = runtime.stop_worker(&worker_ref, None).unwrap();
+                assert_eq!(ack.lifecycle, WorkerLifecycleState::Stopped);
+                assert_eq!(
+                    runtime.worker_detail(&worker_ref).unwrap().lifecycle,
+                    WorkerLifecycleState::Stopped
+                );
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn observe_launch(&self, db: &PgClient, operation: &str) -> Option<Value> {
+        let account = self.owner["user"]["account_id"].as_str().unwrap();
+        let operation = format!("human-worker:{account}:{operation}");
+        db.query_opt(
+            "SELECT jsonb_build_object('worker',s.worker_id,'state',s.state,
+              'generation',s.singleton_generation,'singleton',s.singleton_key,
+              'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
+              'receipt',l.completion_json::jsonb)::text
+             FROM yoi_catalog.worker_create_reservations s
+             JOIN yoi_catalog.core_worker_launch_bindings l ON l.workspace_id=s.workspace_id
+               AND l.operation_id=s.allocation_key AND l.runtime_id=s.runtime_id AND l.worker_id=s.worker_id
+             JOIN yoi_catalog.core_worker_execution_grants g ON g.workspace_id=l.workspace_id
+               AND g.grant_id=l.grant_id AND g.creation_operation_id=l.operation_id
+               AND g.runtime_id=l.runtime_id AND g.worker_id=l.worker_id
+             LEFT JOIN yoi_catalog.worker_registry r ON r.workspace_id=s.workspace_id
+               AND r.runtime_id=s.runtime_id AND r.worker_id=s.worker_id
+             WHERE s.workspace_id=$1 AND s.runtime_id=$2 AND s.allocation_key=$3",
+            &[&self.workspace, &RUNTIME_ID, &operation],
+        ).await.unwrap().map(|r| serde_json::from_str(r.get(0)).unwrap())
+    }
+
+    async fn singleton_owner(&self, db: &PgClient) -> (String, String, i64) {
+        let row = db
+            .query_one(
+                "SELECT runtime_id,worker_id,generation FROM yoi_catalog.worker_singleton_owners
+             WHERE workspace_id=$1 AND singleton_key=$2",
+                &[&self.workspace, &SINGLETON],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    }
+
+    async fn assert_catalog_counts(&self, reservations: i64, worker_keys: i64) {
+        let row = self.db.query_one(
+            "SELECT (SELECT count(*) FROM yoi_catalog.worker_create_reservations WHERE workspace_id=$1),
+                    (SELECT count(*) FROM yoi_catalog.workspace_resource_keys
+                     WHERE workspace_id=$1 AND resource_kind='worker')", &[&self.workspace],
+        ).await.unwrap();
+        assert_eq!(
+            (row.get::<_, i64>(0), row.get::<_, i64>(1)),
+            (reservations, worker_keys)
+        );
+    }
+}
+
+fn cleanup_selection(plan: &RuntimeCleanupPlanResponse, worker_id: &str, pinned: bool) -> Value {
+    let target = plan
+        .workers
+        .iter()
+        .find(|c| c.runtime_worker_id == worker_id)
+        .unwrap_or_else(|| panic!("Worker {worker_id} missing from {plan:?}"));
+    assert_eq!(target.runtime_id, RUNTIME_ID);
+    assert_eq!(target.action, CleanupTargetKind::WorkerDelete);
+    assert_eq!(target.pinned, pinned);
+    assert_eq!(target.blocking_reason.is_some(), pinned);
+    // Same body as SQLite. Neither dirty Workdir nor abandoned input is approved.
+    json!({
+        "expected_plan_digest":plan.digest,
+        "worker_target_ids":[target.target_id],
+        "workdir_target_ids":[],"confirm_dirty_discard_target_ids":[],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
+    let f = WorkerProduct::start(true).await;
+    let server = f.serve();
+    assert_eq!(ready(&server, &f.http).await, f.backend);
+    let first = body_at(
+        reply(f.create_worker(&singleton_create(FIRST))).await,
+        StatusCode::OK,
+    );
+    let old_id = first["worker_id"].as_str().unwrap();
+    let old_ref = f
+        .runtime
+        .list_workers()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .worker_ref;
+    assert_eq!(old_ref.worker_id.to_string(), old_id);
+    f.assert_parent(old_id).await;
+    let live = json!({"worker":old_id,"state":"created","generation":1,"singleton":SINGLETON,
+                     "registered":true,"revoked":0,"receipt":first});
+    assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(live.clone()));
+    assert_eq!(
+        f.singleton_owner(&f.db).await,
+        (RUNTIME_ID.into(), old_id.into(), 1)
+    );
+
+    let pre_stop = cleanup_selection(&f.cleanup_plan().await, old_id, false);
+    let idle_refusal = body_at(
+        reply(f.execute_cleanup(&pre_stop)).await,
+        StatusCode::BAD_REQUEST,
+    );
+    assert!(
+        idle_refusal["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "workspace_cleanup_worker_removal_rejected"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("worker_not_stopped"))),
+        "{idle_refusal}"
+    );
+    assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(live));
+    f.stop_worker_for_cleanup(old_id).await;
+    f.assert_parent(old_id).await; // Stop alone is not retirement or revocation.
+
+    let selection = cleanup_selection(&f.cleanup_plan().await, old_id, false);
+    let execution: RuntimeCleanupExecutionResponse = serde_json::from_value(body_at(
+        reply(f.execute_cleanup(&selection)).await,
+        StatusCode::OK,
+    ))
+    .unwrap();
+    assert_eq!(execution.workspace_id, f.workspace);
+    assert_eq!(execution.runtime_id, RUNTIME_ID);
+    let [result] = execution.results.as_slice() else {
+        panic!("{execution:?}");
+    };
+    assert_eq!(
+        result.target_id,
+        selection["worker_target_ids"][0].as_str().unwrap()
+    );
+    assert_eq!(result.action, Some(CleanupTargetKind::WorkerDelete));
+    assert_eq!(result.status, "deleted", "{execution:?}");
+    assert!(result.removal.is_none());
+    assert!(matches!(
+        f.runtime.worker_detail(&old_ref),
+        Err(RuntimeError::WorkerNotFound { .. })
+    ));
+    // Crucially this happens BEFORE the next create, with a fresh proof under
+    // exactly the same Runtime trust. The generation change cannot mask a gap.
+    body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
+    let retired = json!({"worker":old_id,"state":"removed","generation":1,"singleton":SINGLETON,
+                        "registered":false,"revoked":1,"receipt":first});
+    assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(retired.clone()));
+    assert_eq!(
+        f.singleton_owner(&f.db).await,
+        (RUNTIME_ID.into(), old_id.into(), 1)
+    );
+    f.assert_catalog_counts(1, 1).await;
+
+    // Distinct control operation IDs, the same singleton, and concurrent sends.
+    // Exact replay of one operation would instead return two 200s and one ID.
+    let left = singleton_create("replacement-left");
+    let right = singleton_create("replacement-right");
+    let (a, b) = tokio::join!(
+        reply(f.create_worker(&left)),
+        reply(f.create_worker(&right))
+    );
+    let (winner, winner_op, loser_op) = match (a.0, b.0) {
+        (StatusCode::OK, StatusCode::CONFLICT) => (a.1, "replacement-left", "replacement-right"),
+        (StatusCode::CONFLICT, StatusCode::OK) => (b.1, "replacement-right", "replacement-left"),
+        _ => panic!("expected one created and one occupied conflict; left={a:?}, right={b:?}"),
+    };
+    let new_id = winner["worker_id"].as_str().unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(winner["runtime_id"], RUNTIME_ID);
+    assert_eq!(winner["workspace_id"], f.workspace);
+    f.assert_parent(new_id).await;
+    body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
+    let workers = f.runtime.list_workers().unwrap();
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    assert_eq!(workers[0].worker_id.to_string(), new_id);
+    f.assert_catalog_counts(2, 2).await;
+
+    server.shutdown().unwrap();
+    let restarted = f.serve();
+    assert_eq!(ready(&restarted, &f.http).await, f.backend);
+    let pg_config = f.pg.config();
+    let (independent, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    independent
+        .batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+    assert_eq!(f.observe_launch(&independent, FIRST).await, Some(retired));
+    assert_eq!(
+        f.observe_launch(&independent, winner_op).await,
+        Some(json!({
+            "worker":new_id,"state":"created","generation":2,"singleton":SINGLETON,
+            "registered":true,"revoked":0,"receipt":winner,
+        }))
+    );
+    assert_eq!(f.observe_launch(&independent, loser_op).await, None);
+    assert_eq!(
+        f.singleton_owner(&independent).await,
+        (RUNTIME_ID.into(), new_id.into(), 2)
+    );
+    assert_eq!(
+        body_at(
+            reply(f.create_worker(&singleton_create(winner_op))).await,
+            StatusCode::OK
+        ),
+        winner
+    );
+    f.assert_parent(new_id).await;
+    body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
+    assert_eq!(f.runtime.list_workers().unwrap().len(), 1);
+    drop(independent);
+    driver.await.unwrap().unwrap();
+    restarted.shutdown().unwrap();
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_cleanup_cannot_retire_a_pinned_singleton() {
+    let f = WorkerProduct::start(true).await;
+    let server = f.serve();
+    assert_eq!(ready(&server, &f.http).await, f.backend);
+    let created = body_at(
+        reply(f.create_worker(&singleton_create(FIRST))).await,
+        StatusCode::OK,
+    );
+    let id = created["worker_id"].as_str().unwrap();
+    f.stop_worker_for_cleanup(id).await;
+    // Negative-only retention fixture: no PG Browser pin writer in the base.
+    // Nothing changes the reservation, singleton owner, grant, or Runtime.
+    assert_eq!(
+        f.db.execute(
+            "UPDATE yoi_catalog.worker_registry SET retention_state='pinned'
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+            &[&f.workspace, &RUNTIME_ID, &id],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let before = f.observe_launch(&f.db, FIRST).await.unwrap();
+    let selection = cleanup_selection(&f.cleanup_plan().await, id, true);
+    let blocked = body_at(
+        reply(f.execute_cleanup(&selection)).await,
+        StatusCode::CONFLICT,
+    );
+    assert!(
+        blocked["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "workspace_cleanup_worker_blocked"),
+        "{blocked}"
+    );
+    assert!(blocked.get("results").is_none(), "{blocked}");
+    body_at(
+        reply(f.create_worker(&singleton_create("while-pinned"))).await,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(before));
+    assert_eq!(
+        f.singleton_owner(&f.db).await,
+        (RUNTIME_ID.into(), id.into(), 1)
+    );
+    f.assert_parent(id).await;
+    assert_eq!(
+        f.runtime.list_workers().unwrap()[0].worker_id.to_string(),
+        id
+    );
+    f.assert_catalog_counts(1, 1).await;
+    server.shutdown().unwrap();
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_input_never_reserves_a_singleton() {
+    let f = WorkerProduct::start(true).await;
+    let server = f.serve();
+    assert_eq!(ready(&server, &f.http).await, f.backend);
+    let mut unsupported = singleton_create("unsupported-initial-input");
+    unsupported["initial_submit"] = json!([{"kind":"text","content":"must not be dispatched"}]);
+    let refusal = body_at(
+        reply(f.create_worker(&unsupported)).await,
+        StatusCode::BAD_REQUEST,
+    );
+    assert!(
+        refusal.to_string().contains("without initial input"),
+        "{refusal}"
+    );
+    assert!(f.runtime.list_workers().unwrap().is_empty());
+    f.assert_catalog_counts(0, 0).await;
+    let owners =
+        f.db.query_one(
+            "SELECT count(*) FROM yoi_catalog.worker_singleton_owners WHERE workspace_id=$1",
+            &[&f.workspace],
+        )
+        .await
+        .unwrap();
+    assert_eq!(owners.get::<_, i64>(0), 0);
+    server.shutdown().unwrap();
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_create_keeps_the_singleton_reserved_not_retired() {
+    let mut f = WorkerProduct::start(true).await;
+    let server = f.serve();
+    assert_eq!(ready(&server, &f.http).await, f.backend);
+    // Cut only the fixture listener: the product cannot observe acceptance;
+    // PostgreSQL and the Backend HTTP server are still online.
+    f.stop_listener().await;
+    let unknown = body_at(
+        reply(f.create_worker(&singleton_create(FIRST))).await,
+        StatusCode::BAD_GATEWAY,
+    );
+    assert_eq!(unknown["yoi_startup"]["operation"]["acceptance"], "unknown");
+    let saved = f.observe_launch(&f.db, FIRST).await.unwrap();
+    let id = saved["worker"].as_str().unwrap();
+    assert_eq!(
+        saved,
+        json!({"worker":id,"state":"reserved","generation":1,"singleton":SINGLETON,
+                            "registered":false,"revoked":0,"receipt":null})
+    );
+    body_at(
+        reply(f.create_worker(&singleton_create("while-unknown"))).await,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(saved.clone()));
+    assert_eq!(
+        f.singleton_owner(&f.db).await,
+        (RUNTIME_ID.into(), id.into(), 1)
+    );
+    f.assert_catalog_counts(1, 0).await;
+    assert!(f.runtime.list_workers().unwrap().is_empty());
+    server.shutdown().unwrap();
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() {
+    let f = WorkerProduct::start(true).await;
+    let server = f.serve();
+    ready(&server, &f.http).await;
+    let first = body_at(
+        reply(f.create_worker(&singleton_create(FIRST))).await,
+        StatusCode::OK,
+    );
+    let old_id = first["worker_id"].as_str().unwrap();
+    f.stop_worker_for_cleanup(old_id).await;
+    let plan = f.cleanup_plan().await;
+    let selection = cleanup_selection(&plan, old_id, false);
+    body_at(
+        reply(
+            f.http
+                .post(f.runtime_url("cleanup-executions"))
+                .json(&selection),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+    );
+    f.db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_decline_removal_commit() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'fixture failure after verified receipt'; END $$;
+         CREATE TRIGGER fixture_decline_removal_commit BEFORE UPDATE OF state
+         ON yoi_catalog.worker_removal_operations
+         FOR EACH ROW WHEN (NEW.state='succeeded') EXECUTE FUNCTION yoi_catalog.fixture_decline_removal_commit();",
+    ).await.unwrap();
+    let response = body_at(reply(f.execute_cleanup(&selection)).await, StatusCode::OK);
+    assert_eq!(response["results"][0]["status"], "unknown", "{response}");
+    assert!(
+        response["results"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("worker_removal_commit_unconfirmed")
+    );
+    assert!(f.runtime.list_workers().unwrap().is_empty());
+    let pending =
+        f.db.query_one(
+            "SELECT operation_id,state,completion_fingerprint,
+        (SELECT count(*) FROM yoi_catalog.worker_session_archives WHERE worker_id=$1),
+        (SELECT count(*) FROM yoi_catalog.worker_tombstones WHERE worker_id=$1)
+        FROM yoi_catalog.worker_removal_operations WHERE worker_id=$1",
+            &[&old_id],
+        )
+        .await
+        .unwrap();
+    let operation: String = pending.get(0);
+    assert_eq!(pending.get::<_, String>(1), "executing");
+    assert!(pending.get::<_, Option<String>>(2).is_none());
+    assert_eq!((pending.get::<_, i64>(3), pending.get::<_, i64>(4)), (0, 0));
+    assert_eq!(
+        f.observe_launch(&f.db, FIRST).await.unwrap()["state"],
+        "created"
+    );
+    assert_eq!(f.singleton_owner(&f.db).await.2, 1);
+    body_at(
+        reply(f.create_worker(&singleton_create("blocked-successor"))).await,
+        StatusCode::CONFLICT,
+    );
+
+    // Restart the Server; recover the saved operation via a newly verified plan.
+    // Do not replay the unknown destructive request. With an operation ID the
+    // existing cleanup route performs Runtime receipt reconciliation only.
+    server.shutdown().unwrap();
+    f.db.batch_execute(
+        "DROP TRIGGER fixture_decline_removal_commit ON yoi_catalog.worker_removal_operations;
+         DROP FUNCTION yoi_catalog.fixture_decline_removal_commit();",
+    )
+    .await
+    .unwrap();
+    let restarted = f.serve();
+    ready(&restarted, &f.http).await;
+    let retained = f.cleanup_plan().await;
+    let candidate = retained
+        .workers
+        .iter()
+        .find(|c| c.worker_id == old_id)
+        .unwrap();
+    assert_eq!(
+        candidate.removal_operation_id.as_deref(),
+        Some(operation.as_str())
+    );
+    let reconciled = body_at(
+        reply(f.execute_cleanup(&cleanup_selection(&retained, old_id, false))).await,
+        StatusCode::OK,
+    );
+    assert_eq!(
+        reconciled["results"][0]["status"], "deleted",
+        "{reconciled}"
+    );
+    body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
+    let committed =
+        f.db.query_one(
+            "SELECT o.state,o.completion_fingerprint,a.archive_id,t.archive_id,e.event_kind
+         FROM yoi_catalog.worker_removal_operations o
+         JOIN yoi_catalog.worker_session_archives a USING (operation_id)
+         JOIN yoi_catalog.worker_tombstones t USING (operation_id)
+         JOIN yoi_catalog.worker_retention_audit_events e USING (operation_id)
+         WHERE o.operation_id=$1 AND o.worker_id=$2",
+            &[&operation, &old_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed.get::<_, String>(0), "succeeded");
+    assert!(committed.get::<_, Option<String>>(1).is_some());
+    assert_eq!(committed.get::<_, String>(2), committed.get::<_, String>(3));
+    assert_eq!(committed.get::<_, String>(4), "worker_removed");
+    assert_eq!(
+        f.observe_launch(&f.db, FIRST).await.unwrap()["state"],
+        "removed"
+    );
+    restarted.shutdown().unwrap();
+    f.finish().await;
+}

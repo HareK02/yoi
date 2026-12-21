@@ -98,3 +98,97 @@ CREATE TABLE core_worker_launch_bindings (
     FOREIGN KEY (workspace_id, grant_id)
         REFERENCES core_worker_execution_grants(workspace_id, grant_id)
 );
+
+-- Ordinary account cleanup only. A retained executing operation is receipt-only:
+-- neither a process restart nor an unknown Runtime result admits another dispatch.
+CREATE TABLE worker_removal_operations (
+    operation_id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL UNIQUE,
+    input_fingerprint TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    worker_updated_at TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    session_disposition TEXT NOT NULL CHECK (session_disposition IN ('archive', 'purge')),
+    metadata_disposition TEXT NOT NULL CHECK (metadata_disposition IN ('tombstone', 'purge')),
+    archive_retention_kind TEXT NOT NULL CHECK (archive_retention_kind IN ('forever', 'for_seconds')),
+    archive_retention_seconds BIGINT,
+    diagnostics_disposition TEXT NOT NULL CHECK (diagnostics_disposition IN ('retain', 'purge')),
+    diagnostics_retention_seconds BIGINT,
+    archive_id TEXT UNIQUE,
+    blockers_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('executing', 'succeeded')),
+    reason TEXT NOT NULL,
+    failure_category TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    runtime_binding_id TEXT NOT NULL CHECK (length(runtime_binding_id) > 0),
+    worker_observation_fingerprint TEXT NOT NULL CHECK (length(worker_observation_fingerprint) = 64),
+    completion_fingerprint TEXT CHECK (length(completion_fingerprint) = 64),
+    UNIQUE (workspace_id, runtime_id, worker_id),
+    FOREIGN KEY (workspace_id, runtime_id, worker_id)
+        REFERENCES core_worker_launch_bindings(workspace_id, runtime_id, worker_id),
+    FOREIGN KEY (workspace_id, policy_id, policy_digest)
+        REFERENCES workspace_worker_retention_policy_snapshots(workspace_id, policy_id, policy_digest),
+    CHECK ((state = 'succeeded') = (completion_fingerprint IS NOT NULL)),
+    CHECK (blockers_json::jsonb = '[]'::jsonb AND failure_category IS NULL),
+    CHECK ((session_disposition = 'archive') = (archive_id IS NOT NULL)),
+    CHECK ((archive_retention_kind = 'forever' AND archive_retention_seconds IS NULL)
+        OR (archive_retention_kind = 'for_seconds' AND archive_retention_seconds > 0
+            AND archive_retention_seconds IS NOT NULL)),
+    CHECK ((diagnostics_disposition = 'purge' AND diagnostics_retention_seconds IS NULL)
+        OR (diagnostics_disposition = 'retain' AND diagnostics_retention_seconds > 0
+            AND diagnostics_retention_seconds IS NOT NULL))
+);
+
+CREATE TABLE worker_retention_audit_events (
+    event_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES worker_removal_operations(operation_id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    event_kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE worker_session_archives (
+    archive_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    checksum_sha256 TEXT NOT NULL,
+    content_bytes BIGINT NOT NULL CHECK (content_bytes >= 0),
+    policy_id TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE REFERENCES worker_removal_operations(operation_id),
+    committed_at TEXT NOT NULL,
+    expires_at TEXT
+);
+
+CREATE TABLE worker_diagnostics_archives (
+    operation_id TEXT PRIMARY KEY REFERENCES worker_removal_operations(operation_id),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    committed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE worker_tombstones (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    profile TEXT,
+    worker_created_at TEXT NOT NULL,
+    removed_at TEXT NOT NULL,
+    archive_id TEXT REFERENCES worker_session_archives(archive_id),
+    policy_id TEXT NOT NULL,
+    policy_digest TEXT NOT NULL,
+    operation_id TEXT NOT NULL UNIQUE REFERENCES worker_removal_operations(operation_id),
+    PRIMARY KEY (workspace_id, runtime_id, worker_id)
+);

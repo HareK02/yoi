@@ -11,11 +11,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use worker_runtime::identity::RuntimeWorkerRef;
+use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
 use worker_runtime::retention::{
     DiagnosticsDisposition, RuntimeWorkerAggregateDiagnostic, SessionDisposition,
     WorkerRetentionExecutionRequest, WorkerRetentionExecutionResult, WorkerRetentionInventory,
-    WorkerRetentionInventorySnapshot,
+    WorkerRetentionInventorySnapshot, WorkerSessionArchiveManifest,
 };
 
 pub const CONSERVATIVE_POLICY_ID: &str = "workspace-default-conservative";
@@ -280,6 +280,112 @@ impl WorkerRemovalPlan {
     pub(crate) fn is_retired_subject_archive(&self) -> bool {
         self.policy_id == RETIRED_SUBJECT_ARCHIVE_POLICY_ID
     }
+
+    fn runtime_worker_id(&self) -> Result<WorkerId, WorkerRetentionError> {
+        self.worker.worker_id.parse().map_err(|_| {
+            WorkerRetentionError::Invalid("Worker id must be a canonical UUIDv7".into())
+        })
+    }
+
+    /// Freeze the ordinary Runtime request from an admitted plan and its source
+    /// identity. Recovery of a retained Subject request uses that request instead.
+    pub(crate) fn freeze_runtime_request(
+        &self,
+        source_created_at: String,
+        effective_profile: Option<String>,
+    ) -> Result<WorkerRetentionExecutionRequest, WorkerRetentionError> {
+        Ok(self.runtime_request_for(
+            self.runtime_worker_id()?,
+            source_created_at,
+            effective_profile,
+        ))
+    }
+
+    fn runtime_request_for(
+        &self,
+        worker_id: WorkerId,
+        source_created_at: String,
+        effective_profile: Option<String>,
+    ) -> WorkerRetentionExecutionRequest {
+        WorkerRetentionExecutionRequest {
+            operation_id: self.operation_id.clone(),
+            input_fingerprint: self.input_fingerprint.clone(),
+            archive_id: self.archive_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            source_runtime_id: self.worker.runtime_id.clone(),
+            worker_id,
+            source_created_at,
+            removed_at: self.created_at.clone(),
+            effective_profile,
+            retention_class: None,
+            policy_id: self.policy_id.clone(),
+            session_disposition: self.session_disposition,
+            diagnostics_disposition: self.diagnostics_disposition,
+        }
+    }
+
+    /// Bind a Runtime result before checking a new completion or replaying an
+    /// already committed result. The caller loads the exact operation by key.
+    pub(crate) fn check_runtime_result_binding(
+        &self,
+        workspace_id: &str,
+        input_fingerprint: &str,
+        result: &WorkerRetentionExecutionResult,
+    ) -> crate::Result<()> {
+        if self.workspace_id != workspace_id {
+            return Err(StoreError::InvalidInput("cross-workspace".into()));
+        }
+        if self.input_fingerprint != input_fingerprint
+            || result.input_fingerprint != input_fingerprint
+            || result.operation_id != self.operation_id
+        {
+            return Err(StoreError::InvalidInput(format!(
+                "fingerprint:{}",
+                self.operation_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check terminal source evidence on a bound result, not store authority.
+    /// An accompanying archive manifest must also be checked before commit.
+    pub(crate) fn check_runtime_source_removed(
+        &self,
+        result: &WorkerRetentionExecutionResult,
+    ) -> crate::Result<()> {
+        if result.worker_id.to_string() != self.worker.worker_id
+            || result.session_disposition != self.session_disposition
+            || result.diagnostics_disposition != self.diagnostics_disposition
+        {
+            return Err(StoreError::InvalidInput(
+                "Runtime retention result does not match removal plan".into(),
+            ));
+        }
+        if !result.source_removed {
+            return Err(StoreError::InvalidInput(
+                "Runtime source was not removed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check an accompanying Runtime archive manifest against the retained plan.
+    pub(crate) fn check_runtime_archive_manifest(
+        &self,
+        archive: &WorkerSessionArchiveManifest,
+    ) -> crate::Result<()> {
+        if self.archive_id.as_deref() != Some(archive.archive_id.as_str())
+            || archive.workspace_id != self.workspace_id
+            || archive.source_runtime_id != self.worker.runtime_id
+            || archive.source_worker_id.to_string() != self.worker.worker_id
+            || archive.policy_id != self.policy_id
+            || archive.operation_id != self.operation_id
+            || archive.input_fingerprint != self.input_fingerprint
+        {
+            return Err(StoreError::InvalidInput("archive manifest mismatch".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,9 +594,8 @@ impl SqliteWorkspaceStore {
             if first_job_cleanup_child && !blockers.is_empty() {
                 return Err(StoreError::InvalidInput(format!("blocked:{}", serde_json::to_string(&blockers).map_err(|error| StoreError::Store(error.to_string()))?)));
             }
-            let fp=fingerprint(req,&worker.updated_at,inv,&policy,&blockers)?;
-            let plan_id=stable("wrp",&fp); let operation_id=stable("wro",&fp);
-            let archive_id=(policy.session_disposition==SessionDisposition::Archive).then(||stable("wra",&fp));
+            let WorkerRemovalPlanIdentity { plan_id, operation_id, input_fingerprint: fp, archive_id } =
+                WorkerRemovalPlanIdentity::derive(req, &worker.updated_at, inv, &policy, &blockers)?;
             let state=if blockers.is_empty(){WorkerRemovalPlanState::Planned}else{WorkerRemovalPlanState::Blocked};
             tx.execute("INSERT OR IGNORE INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,blockers_json,state,reason,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?20)",params![operation_id,plan_id,fp,req.workspace_id,req.worker.runtime_id,req.worker.worker_id,worker.updated_at,policy.policy_id,policy.policy_digest,sess(policy.session_disposition),meta(policy.metadata_disposition),archive_kind(policy.archive_retention),archive_seconds(policy.archive_retention),diag(policy.diagnostics_disposition),policy.diagnostics_retention_seconds,archive_id,serde_json::to_string(&blockers).map_err(|e|StoreError::InvalidInput(e.to_string()))?,state_s(state),req.reason,now])?;
             let plan=load_plan(&tx,&plan_id)?.ok_or_else(||StoreError::InvalidInput("plan missing".into()))?;
@@ -574,33 +679,12 @@ impl SqliteWorkspaceStore {
                 plan_id: plan.plan_id.clone(),
                 reason: "Worker disappeared after execution fence".to_string(),
             })?;
-        let worker_id = plan
-            .worker
-            .worker_id
-            .parse::<worker_runtime::identity::WorkerId>()
-            .map_err(|_| {
-                WorkerRetentionError::Invalid("Worker id must be a canonical UUIDv7".to_string())
-            })?;
-        let removed_at = plan.created_at.clone();
+        let runtime_request = plan.freeze_runtime_request(worker.created_at, worker.profile)?;
         self.with_conn(|conn| require_current_subject_deletion_plan(conn, &plan))
             .map_err(map_error)?;
         let prior_failure_category = plan.failure_category.clone();
         Ok(PreparedWorkerRemoval {
-            runtime_request: WorkerRetentionExecutionRequest {
-                operation_id: plan.operation_id.clone(),
-                input_fingerprint: plan.input_fingerprint.clone(),
-                archive_id: plan.archive_id.clone(),
-                workspace_id: plan.workspace_id.clone(),
-                source_runtime_id: plan.worker.runtime_id.clone(),
-                worker_id: worker_id,
-                source_created_at: worker.created_at,
-                removed_at,
-                effective_profile: worker.profile,
-                retention_class: None,
-                policy_id: plan.policy_id.clone(),
-                session_disposition: plan.session_disposition,
-                diagnostics_disposition: plan.diagnostics_disposition,
-            },
+            runtime_request,
             plan,
             prior_failure_category,
         })
@@ -673,13 +757,7 @@ impl SqliteWorkspaceStore {
                 plan,
             }));
         }
-        let worker_id = plan
-            .worker
-            .worker_id
-            .parse::<worker_runtime::identity::WorkerId>()
-            .map_err(|_| {
-                WorkerRetentionError::Invalid("Worker id must be a canonical UUIDv7".to_string())
-            })?;
+        let worker_id = plan.runtime_worker_id()?;
         let (source_created_at, effective_profile) =
             if plan.state == WorkerRemovalPlanState::Succeeded {
                 // The registry row is gone, but an exact replay still needs the
@@ -699,21 +777,11 @@ impl SqliteWorkspaceStore {
                 (worker.created_at, worker.profile)
             };
         Ok(Some(PreparedWorkerRemoval {
-            runtime_request: WorkerRetentionExecutionRequest {
-                operation_id: plan.operation_id.clone(),
-                input_fingerprint: plan.input_fingerprint.clone(),
-                archive_id: plan.archive_id.clone(),
-                workspace_id: plan.workspace_id.clone(),
-                source_runtime_id: plan.worker.runtime_id.clone(),
-                worker_id: worker_id,
+            runtime_request: plan.runtime_request_for(
+                worker_id,
                 source_created_at,
-                removed_at: plan.created_at.clone(),
                 effective_profile,
-                retention_class: None,
-                policy_id: plan.policy_id.clone(),
-                session_disposition: plan.session_disposition,
-                diagnostics_disposition: plan.diagnostics_disposition,
-            },
+            ),
             plan,
             prior_failure_category,
         }))
@@ -887,8 +955,7 @@ impl SqliteWorkspaceStore {
         self.with_conn_mut(|conn|{
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut plan=load_plan_op(&tx,operation_id)?.ok_or_else(||StoreError::InvalidInput("operation missing".into()))?;
-            if plan.workspace_id!=workspace_id{return Err(StoreError::InvalidInput("cross-workspace".into()));}
-            if plan.input_fingerprint!=fp||result.input_fingerprint!=fp||result.operation_id!=operation_id{return Err(StoreError::InvalidInput(format!("fingerprint:{operation_id}")));}
+            plan.check_runtime_result_binding(workspace_id, fp, result)?;
             require_current_subject_deletion_plan(&tx, &plan)?;
             if plan.state==WorkerRemovalPlanState::Succeeded{
                 // Repair projection fences left by the pre-atomic implementation and
@@ -915,13 +982,7 @@ impl SqliteWorkspaceStore {
                 return Err(stale_error(&plan, "plan is not committable through this retention boundary"));
             }
             let journal_pinned = journal_removal_is_pinned(&tx, &plan.operation_id)?;
-            if result.worker_id.to_string() != plan.worker.worker_id
-                || result.session_disposition != plan.session_disposition
-                || result.diagnostics_disposition != plan.diagnostics_disposition
-            {
-                return Err(StoreError::InvalidInput("Runtime retention result does not match removal plan".into()));
-            }
-            if !result.source_removed{return Err(StoreError::InvalidInput("Runtime source was not removed".into()));}
+            plan.check_runtime_source_removed(result)?;
             if let Some(ack) = erasure {
                 let proof = ack.domain_proof();
                 if proof.workspace_id != workspace_id || proof.worker != plan.worker
@@ -943,7 +1004,7 @@ impl SqliteWorkspaceStore {
             if worker.retention_state=="pinned" { return Err(StoreError::InvalidInput(format!("stale:{}:hold added",plan.plan_id))); }
             let now=Utc::now().to_rfc3339();
             if let Some(a)=&result.archive{
-                if plan.archive_id.as_deref()!=Some(&a.archive_id)||a.workspace_id!=workspace_id||a.source_runtime_id!=plan.worker.runtime_id||a.source_worker_id.to_string()!=plan.worker.worker_id||a.policy_id!=plan.policy_id||a.operation_id!=operation_id||a.input_fingerprint!=fp{return Err(StoreError::InvalidInput("archive manifest mismatch".into()));}
+                plan.check_runtime_archive_manifest(a)?;
                 if erasure.is_none() {
                 let expires_at=match plan.archive_retention { ArchiveRetention::Forever=>None, ArchiveRetention::ForSeconds{seconds}=>{let seconds=i64::try_from(seconds).map_err(|_|StoreError::InvalidInput("archive retention deadline overflow".into()))?;Some((Utc::now()+chrono::Duration::seconds(seconds)).to_rfc3339())} };
                 tx.execute("INSERT OR IGNORE INTO worker_session_archives(archive_id,workspace_id,runtime_id,worker_id,session_id,checksum_sha256,content_bytes,policy_id,policy_digest,operation_id,committed_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![a.archive_id,workspace_id,plan.worker.runtime_id,plan.worker.worker_id,a.source_session_id,a.content_checksum_sha256,a.content_bytes,plan.policy_id,plan.policy_digest,operation_id,now,expires_at])?;
@@ -1517,6 +1578,35 @@ fn mark_stale(
 fn stale_error(plan: &WorkerRemovalPlan, reason: &str) -> StoreError {
     StoreError::InvalidInput(format!("stale:{}:{reason}", plan.plan_id))
 }
+/// Stable identifiers for a resolved removal input, without reading or admitting
+/// a plan. Backends supply the observed Worker version, policy and blockers.
+pub(crate) struct WorkerRemovalPlanIdentity {
+    pub(crate) plan_id: String,
+    pub(crate) operation_id: String,
+    pub(crate) input_fingerprint: String,
+    pub(crate) archive_id: Option<String>,
+}
+
+impl WorkerRemovalPlanIdentity {
+    pub(crate) fn derive(
+        request: &WorkerRemovalPlanRequest,
+        worker_updated_at: &str,
+        inventory: &WorkerRetentionInventory,
+        policy: &WorkerRetentionPolicy,
+        blockers: &[WorkerRemovalBlocker],
+    ) -> crate::Result<Self> {
+        let input_fingerprint =
+            fingerprint(request, worker_updated_at, inventory, policy, blockers)?;
+        Ok(Self {
+            plan_id: stable("wrp", &input_fingerprint),
+            operation_id: stable("wro", &input_fingerprint),
+            archive_id: (policy.session_disposition == SessionDisposition::Archive)
+                .then(|| stable("wra", &input_fingerprint)),
+            input_fingerprint,
+        })
+    }
+}
+
 fn fingerprint(
     r: &WorkerRemovalPlanRequest,
     worker_updated_at: &str,
@@ -2762,6 +2852,17 @@ mod tests {
         let b = s.plan_worker_removal(&req(), &inv()).unwrap();
         assert_eq!(a.plan_id, b.plan_id);
         assert_eq!(a.worker_updated_at, "2026-08-24T00:00:00Z");
+        // Exact ordinary-plan identifiers must survive storage refactors.
+        assert_eq!(
+            a.input_fingerprint,
+            "499b4ca8cc8c71ac03d82148d8ec104d4027b224d6cf487bb8ba34f7e8657c8f"
+        );
+        assert_eq!(a.plan_id, "wrp_ec0d569f286c619b34f141f42336c400");
+        assert_eq!(a.operation_id, "wro_ec0d569f286c619b34f141f42336c400");
+        assert_eq!(
+            a.archive_id.as_deref(),
+            Some("wra_ec0d569f286c619b34f141f42336c400")
+        );
         s.with_conn(|c| {
             c.execute(
                 "UPDATE worker_registry SET retention_state='pinned' WHERE workspace_id='w'",
@@ -2890,6 +2991,13 @@ mod tests {
             .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
             .unwrap();
         assert_eq!(retry.runtime_request, prepared.runtime_request);
+        let recovered = s
+            .recover_worker_removal_execution("w", &plan.worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.runtime_request, prepared.runtime_request);
+        assert_eq!(recovered.runtime_request.removed_at, plan.created_at);
+        assert_eq!(recovered.runtime_request.source_created_at, "created");
     }
 
     #[test]
@@ -3856,6 +3964,12 @@ mod tests {
                 .commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result)
                 .is_err()
         );
+        result.worker_id = worker_id();
+        result.source_removed = false;
+        assert!(matches!(
+            store.commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result),
+            Err(WorkerRetentionError::Store(StoreError::InvalidInput(message))) if message == "Runtime source was not removed"
+        ));
         let count: i64 = store.with_conn(|conn| conn.query_row(
             "SELECT COUNT(*) FROM worker_registry WHERE workspace_id='w' AND runtime_id='r' AND worker_id=?1",
             [worker_id().to_string()],

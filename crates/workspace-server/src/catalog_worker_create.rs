@@ -1,7 +1,10 @@
 //! Isolated PostgreSQL storage adapter for ordinary account Worker creation.
 
 use super::*;
-use crate::worker_source::PostgresCatalog;
+use crate::{
+    hosts::WorkspaceWorkerRuntime, retention::WorkerRemovalPlanRequest,
+    worker_source::PostgresCatalog,
+};
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
@@ -18,10 +21,17 @@ pub(super) struct PostgresWorkerCreate {
 
 impl PostgresWorkerCreate {
     pub(super) fn router(self, routes: WorkspaceCatalogRoutes) -> Router {
-        server_api::server_api_axum::workspace_worker_create(Arc::new(
-            ServerApiContractService::PostgresWorkerCreate(Arc::new(self)),
-        ))
-        .route_layer(middleware::from_fn_with_state(routes, account_context))
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(Arc::new(
+            self,
+        )));
+        server_api::server_api_axum::workspace_worker_create(service.clone())
+            .merge(server_api::server_api_axum::runtime_cleanup_plan(
+                service.clone(),
+            ))
+            .merge(server_api::server_api_axum::runtime_cleanup_execute(
+                service,
+            ))
+            .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
     pub(super) fn new(
@@ -151,7 +161,6 @@ impl PostgresWorkerCreate {
                     &grant,
                     &bundle,
                     request.singleton_key.as_deref(),
-                    None,
                 )
                 .await?
         };
@@ -256,6 +265,301 @@ impl PostgresWorkerCreate {
                 Err(error)
             }
         }
+    }
+}
+
+// This catalog exposes the existing account cleanup routes only for completed
+// account-root launches in the isolated Runtime. No signed WorkerRemove,
+// Workdir cleanup, Subject handoff or force history discard is admitted here.
+struct AccountCleanup<'a> {
+    lifecycle: &'a PostgresWorkerCreate,
+    account: &'a str,
+    headers: HeaderMap,
+    source: protocol::AuthenticatedInputSource,
+}
+
+impl PostgresWorkerCreate {
+    fn account_cleanup<'a>(
+        &'a self,
+        context: &'a server_api::ServerRequestContext,
+        workspace: &str,
+        runtime: &str,
+    ) -> ApiResult<AccountCleanup<'a>> {
+        if workspace != self.binding.workspace_id || runtime != self.binding.runtime_id {
+            return Err(Error::WorkspacePermissionDenied(
+                "Worker cleanup requires the selected Workspace Runtime".into(),
+            )
+            .into());
+        }
+        let actor = context
+            .actor
+            .as_ref()
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        let headers = contract_request_headers(context)
+            .map_err(|_| Error::InvalidInput("invalid cleanup request context".into()))?;
+        Ok(AccountCleanup {
+            lifecycle: self,
+            account: &actor.account_id,
+            headers,
+            source: authenticated_browser_input_source(actor),
+        })
+    }
+
+    pub(super) async fn cleanup_plan(
+        &self,
+        context: &server_api::ServerRequestContext,
+        workspace: &str,
+        runtime: &str,
+    ) -> ApiResult<RuntimeCleanupPlanResponse> {
+        let cleanup = self.account_cleanup(context, workspace, runtime)?;
+        cleanup.authorize().await?;
+        let plan = cleanup.plan().await?;
+        cleanup.authorize().await?;
+        Ok(plan)
+    }
+
+    pub(super) async fn cleanup_execute(
+        &self,
+        context: &server_api::ServerRequestContext,
+        workspace: &str,
+        runtime: &str,
+        request: ExecuteRuntimeCleanupRequest,
+    ) -> ApiResult<server_api::RuntimeCleanupExecutionResponse> {
+        let cleanup = self.account_cleanup(context, workspace, runtime)?;
+        let origin = WorkerOperationContext::Browser {
+            headers: cleanup.headers.clone(),
+            source: cleanup.source.clone(),
+        };
+        runtime_cleanup::execute_with(
+            runtime,
+            &request,
+            &origin,
+            || cleanup.authorize(),
+            || cleanup.plan(),
+            &cleanup,
+            |cleanup, candidate, worker, discard, item| {
+                Box::pin(cleanup.remove_worker(candidate, worker, discard, item))
+            },
+            |_, _, _| {
+                Box::pin(async {
+                    Err(Error::InvalidInput(
+                        "Workdir cleanup is not connected to this catalog".into(),
+                    )
+                    .into())
+                })
+            },
+        )
+        .await
+    }
+}
+
+impl AccountCleanup<'_> {
+    async fn authorize(&self) -> ApiResult<()> {
+        let bearer = crate::auth::parse_bearer(&self.headers);
+        // Like account-root creation here, accept only account bearer credentials;
+        // never turn a cookie or signed source into a mutation permission.
+        if bearer.is_none()
+            || !self
+                .lifecycle
+                .store
+                .resolve_request_actor(bearer, None)
+                .await?
+                .is_some_and(|actor| actor.account_id == self.account)
+        {
+            return Err(Error::WorkspacePermissionDenied(
+                "Worker cleanup Account credentials changed or were revoked".into(),
+            )
+            .into());
+        }
+        let binding = &self.lifecycle.binding;
+        self.lifecycle
+            .store
+            .authorize_account_cleanup(
+                &binding.workspace_id,
+                self.account,
+                &binding.runtime_id,
+                &binding.binding_id,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn plan(&self) -> ApiResult<RuntimeCleanupPlanResponse> {
+        let binding = &self.lifecycle.binding;
+        let records = self
+            .lifecycle
+            .store
+            .account_cleanup_workers(
+                &binding.workspace_id,
+                self.account,
+                &binding.runtime_id,
+                &binding.binding_id,
+            )
+            .await?;
+        let runtime = self.lifecycle.runtime.clone();
+        let observed = if records.is_empty() {
+            None
+        } else {
+            Some(
+                tokio::task::spawn_blocking(move || runtime.list_workers(500))
+                    .await
+                    .map_err(|_| Error::DbExecutorUnavailable)?,
+            )
+        };
+        let mut workers = Vec::with_capacity(records.len());
+        for (record, removal_operation_id) in records {
+            let current = observed.as_ref().and_then(|view| {
+                view.items.iter().find(|worker| {
+                    worker.worker == record.worker
+                        && worker.workspace.workspace_id.as_deref()
+                            == Some(binding.workspace_id.as_str())
+                })
+            });
+            let mut candidate = cleanup_worker_candidate(
+                &record,
+                current.is_some_and(|worker| worker.state == "running"),
+                removal_operation_id,
+                Default::default(),
+            );
+            if candidate.removal_operation_id.is_none()
+                && current.is_none()
+                && candidate.blocking_reason.is_none()
+            {
+                candidate.blocking_reason = Some("Worker Runtime observation unavailable".into());
+            }
+            workers.push(candidate);
+        }
+        workers.sort_by(|a, b| a.target_id.cmp(&b.target_id));
+        let diagnostics = observed
+            .into_iter()
+            .flat_map(|view| view.diagnostics)
+            .take(16)
+            .map(Into::into)
+            .collect();
+        Ok(RuntimeCleanupPlanResponse {
+            workspace_id: binding.workspace_id.clone(),
+            runtime_id: binding.runtime_id.clone(),
+            generated_at: now_registry_timestamp(),
+            digest: cleanup_plan_digest(&workers, &[])?,
+            workers,
+            workdirs: Vec::new(),
+            diagnostics,
+        })
+    }
+
+    async fn remove_worker(
+        &self,
+        candidate: &CleanupWorkerCandidate,
+        worker: &RuntimeWorkerRef,
+        discard_unrecorded: bool,
+        item: &mut server_api::RuntimeCleanupExecutionResult,
+    ) -> ApiResult<()> {
+        use protocol::control_failure::RuntimeControlCause as Cause;
+        let control_error = |cause| Error::RuntimeControlFailed {
+            runtime_id: candidate.runtime_id.clone(),
+            cause,
+        };
+        if discard_unrecorded {
+            return Err(Error::InvalidInput(
+                "Unrecorded history discard is not connected to this catalog".into(),
+            )
+            .into());
+        }
+        let binding = &self.lifecycle.binding;
+        let request = WorkerRemovalPlanRequest {
+            workspace_id: binding.workspace_id.clone(),
+            worker: worker.clone(),
+            journal_erasure: None,
+            reason: format!("Browser cleanup: {}", candidate.reason),
+        };
+        let inventory = if candidate.removal_operation_id.is_none() {
+            let runtime = self.lifecycle.runtime.clone();
+            let request = request.clone();
+            Some(
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let target = &request.worker;
+                    let detail = runtime
+                        .worker(&target.worker_id)
+                        .into_worker(&target.runtime_id, &target.worker_id)
+                        .and_then(|worker| {
+                            validated_removal_worker(&request.workspace_id, target, worker)
+                        })
+                        .map_err(RuntimeRegistryError::into_error)?;
+                    let cause = if !detail.state.eq_ignore_ascii_case("stopped") {
+                        Some(Cause::RemovalNotStopped)
+                    } else if detail.pinned || !detail.workdir_attachments.is_empty() {
+                        Some(Cause::RemovalBlocked)
+                    } else {
+                        None
+                    };
+                    if let Some(cause) = cause {
+                        return Err(Error::RuntimeControlFailed {
+                            runtime_id: target.runtime_id.clone(),
+                            cause,
+                        });
+                    }
+                    runtime
+                        .worker_retention_inventory(&target.worker_id)
+                        .map_err(|_| Error::RuntimeControlFailed {
+                            runtime_id: target.runtime_id.clone(),
+                            cause: Cause::ResultUnavailable,
+                        })
+                })
+                .await
+                .map_err(|_| Error::DbExecutorUnavailable)??,
+            )
+        } else {
+            None
+        };
+        if inventory.is_some() {
+            if let Some(sessions) = self.lifecycle.runtime.workdir_session_recovery() {
+                // This adapter cannot detach managed Workdirs. A fresh removal
+                // requires no attachments (above) and no surviving owner sessions.
+                sessions
+                    .close_owned(&worker.runtime_id, &worker.worker_id, None)
+                    .await
+                    .map_err(|_| control_error(Cause::RemovalBlocked))?;
+            }
+        }
+        self.authorize().await?;
+        let (prepared, dispatch) = self
+            .lifecycle
+            .store
+            .admit_account_worker_removal(
+                self.account,
+                &binding.binding_id,
+                &request,
+                inventory.as_ref(),
+                candidate.removal_operation_id.as_deref(),
+            )
+            .await?;
+        let runtime = self.lifecycle.runtime.clone();
+        let input = prepared.runtime_request.clone();
+        let receipt = tokio::task::spawn_blocking(move || {
+            if dispatch {
+                runtime.execute_worker_retention(input).ok()
+            } else {
+                runtime
+                    .reconcile_completed_worker_retention(input)
+                    .ok()
+                    .flatten()
+            }
+        })
+        .await
+        .map_err(|_| control_error(Cause::RemovalHeld))?;
+        let Some(receipt) = receipt else {
+            // An absent receipt is not evidence of no effect; only a read-only
+            // reconciliation against the retained input can resolve this state.
+            return Err(control_error(Cause::RemovalHeld).into());
+        };
+        self.lifecycle.store.complete_account_worker_removal(self.account, &binding.binding_id, &prepared, &receipt)
+            .await.map_err(|error| {
+                tracing::warn!(operation_id=%prepared.plan.operation_id, %error, "Worker retention completion unconfirmed");
+                cleanup_api_error(&candidate.runtime_id, runtime_cleanup::WORKER_COMMIT_UNCONFIRMED,
+                    runtime_cleanup::WORKER_COMMIT_MESSAGE)
+            })?;
+        runtime_cleanup::worker_result(item, None);
+        Ok(())
     }
 }
 

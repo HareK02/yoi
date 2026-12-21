@@ -3549,45 +3549,10 @@ impl WorkerRemovalService {
                 .await;
         }
 
-        let worker = match runtime.worker(target).and_then(|worker| {
-            use protocol::control_failure::RuntimeControlCause as C;
-            let cause = if &worker.worker != target
-                || worker.workspace.workspace_id.as_deref() != Some(self.workspace_id.as_str())
-            {
-                C::InvalidResponse
-            } else if worker.state == "execution_unavailable" {
-                C::ExecutionUnavailable
-            } else {
-                use protocol::WorkerLifecycleState::{Active, NotStarted, Stopped};
-                use protocol::subscription::SubscriptionWorkerAvailability::Observed;
-                // Restore and recovery may still report the last settled status.
-                // Only an observed inactive lifecycle can authorize preparation.
-                let stopped = worker.state.eq_ignore_ascii_case("stopped");
-                match (worker.lifecycle, stopped) {
-                    (Some(Stopped | NotStarted), true)
-                        if worker.observation
-                            != runtime_api::WorkerObservationState::Unavailable
-                            || worker.worker_state.is_some() =>
-                    {
-                        C::InvalidResponse
-                    }
-                    (Some(Active), true) | (Some(Stopped | NotStarted), false) => {
-                        C::InvalidResponse
-                    }
-                    (Some(Active), false) | (Some(Stopped | NotStarted), true)
-                        if worker.availability == Observed =>
-                    {
-                        return Ok(worker);
-                    }
-                    _ => C::ExecutionUnavailable,
-                }
-            };
-            Err(RuntimeRegistryError::RuntimeControlFailed {
-                runtime_id: target.runtime_id.clone(),
-                cause,
-                diagnostics: vec![],
-            })
-        }) {
+        let worker = match runtime
+            .worker(target)
+            .and_then(|worker| validated_removal_worker(&self.workspace_id, target, worker))
+        {
             Ok(worker) => worker,
             Err(error) => {
                 use protocol::control_failure::{RemovalLookup, RuntimeControlCause as C};
@@ -13360,10 +13325,18 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn runtime_cleanup_plan(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         runtime_id: String,
     ) -> std::result::Result<server_api::RuntimeCleanupPlanResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(lifecycle) = self {
+            return lifecycle
+                .cleanup_plan(&_context, &workspace_id, &runtime_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let Json(response) = scoped_runtime_cleanup_plan(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimePath {
@@ -13386,6 +13359,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RuntimeCleanupExecutionResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(lifecycle) = self {
+            return lifecycle
+                .cleanup_execute(&context, &workspace_id, &runtime_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         validate_workspace_scope(&api, &workspace_id)
@@ -31305,6 +31285,86 @@ fn cleanup_workdir_decision(
     (action, blocking_reason)
 }
 
+fn validated_removal_worker(
+    workspace_id: &str,
+    target: &RuntimeWorkerRef,
+    worker: crate::hosts::InternalWorkerSummary,
+) -> std::result::Result<crate::hosts::InternalWorkerSummary, RuntimeRegistryError> {
+    use protocol::control_failure::RuntimeControlCause as C;
+    let cause = if &worker.worker != target
+        || worker.workspace.workspace_id.as_deref() != Some(workspace_id)
+    {
+        C::InvalidResponse
+    } else if worker.state == "execution_unavailable" {
+        C::ExecutionUnavailable
+    } else {
+        use protocol::WorkerLifecycleState::{Active, NotStarted, Stopped};
+        use protocol::subscription::SubscriptionWorkerAvailability::Observed;
+        // Restore and recovery may still report the last settled status.
+        // Only an observed inactive lifecycle can authorize preparation.
+        let stopped = worker.state.eq_ignore_ascii_case("stopped");
+        match (worker.lifecycle, stopped) {
+            (Some(Stopped | NotStarted), true)
+                if worker.observation != runtime_api::WorkerObservationState::Unavailable
+                    || worker.worker_state.is_some() =>
+            {
+                C::InvalidResponse
+            }
+            (Some(Active), true) | (Some(Stopped | NotStarted), false) => C::InvalidResponse,
+            (Some(Active), false) | (Some(Stopped | NotStarted), true)
+                if worker.availability == Observed =>
+            {
+                return Ok(worker);
+            }
+            _ => C::ExecutionUnavailable,
+        }
+    };
+    Err(RuntimeRegistryError::RuntimeControlFailed {
+        runtime_id: target.runtime_id.clone(),
+        cause,
+        diagnostics: vec![],
+    })
+}
+
+fn cleanup_worker_candidate(
+    record: &crate::store::WorkerRegistryRecord,
+    is_running: bool,
+    removal_operation_id: Option<String>,
+    linked_workdir_ids: Vec<String>,
+) -> CleanupWorkerCandidate {
+    let pinned = record.retention_state == "pinned";
+    let blocking_reason = if pinned {
+        Some("worker is pinned".to_string())
+    } else if is_running {
+        Some("worker is running".to_string())
+    } else {
+        None
+    };
+    CleanupWorkerCandidate {
+        target_id: format!(
+            "worker:{}:{}",
+            encode_path_segment(record.worker.runtime_id.as_str()),
+            encode_path_segment(&record.worker.worker_id)
+        ),
+        action: CleanupTargetKind::WorkerDelete,
+        worker_id: record.worker.worker_id.clone(),
+        runtime_worker_id: record.worker.worker_id.clone(),
+        runtime_id: record.worker.runtime_id.clone(),
+        removal_operation_id,
+        reason: if blocking_reason.is_some() {
+            "Worker cannot be deleted until blocking conditions are cleared".to_string()
+        } else {
+            "Stopped or missing Worker can be manually deleted".to_string()
+        },
+        blocking_reason,
+        pinned,
+        retention_state: record.retention_state.clone(),
+        linked_workdir_ids,
+        running_linked: is_running,
+        estimated_reclaim_bytes: None,
+    }
+}
+
 fn build_runtime_cleanup_plan(
     api: &WorkspaceApi,
     runtime_id: &str,
@@ -31366,42 +31426,17 @@ fn build_runtime_cleanup_plan(
             .store
             .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
         let is_running = live_running_worker_ids.contains(&record.worker);
-        let pinned = record.retention_state == "pinned";
-        let blocking_reason = if pinned {
-            Some("worker is pinned".to_string())
-        } else if is_running {
-            Some("worker is running".to_string())
-        } else {
-            None
-        };
         let removal_operation_id = api
             .store
             .recover_worker_removal_plan(&api.config.workspace_id, &record.worker)
             .map_err(|error| Error::Store(error.to_string()))?
             .map(|plan| plan.operation_id);
-        worker_candidates.push(CleanupWorkerCandidate {
-            target_id: format!(
-                "worker:{}:{}",
-                encode_path_segment(record.worker.runtime_id.as_str()),
-                encode_path_segment(&record.worker.worker_id)
-            ),
-            action: CleanupTargetKind::WorkerDelete,
-            worker_id: record.worker.worker_id.clone(),
-            runtime_worker_id: record.worker.worker_id.clone(),
-            runtime_id: record.worker.runtime_id.clone(),
+        worker_candidates.push(cleanup_worker_candidate(
+            record,
+            is_running,
             removal_operation_id,
-            reason: if blocking_reason.is_some() {
-                "Worker cannot be deleted until blocking conditions are cleared".to_string()
-            } else {
-                "Stopped or missing Worker can be manually deleted".to_string()
-            },
-            blocking_reason,
-            pinned,
-            retention_state: record.retention_state.clone(),
-            linked_workdir_ids: links.iter().map(|link| link.workdir_id.clone()).collect(),
-            running_linked: is_running,
-            estimated_reclaim_bytes: None,
-        });
+            links.iter().map(|link| link.workdir_id.clone()).collect(),
+        ));
     }
 
     let mut workdir_candidates = Vec::new();
