@@ -27,8 +27,10 @@ use chrono::Utc;
 use tokio_postgres::{Row, Transaction, types::FromSql};
 
 use super::{
-    catalog::PostgresCatalog, managed_workdirs::require_managed_workdir_admission_for_removal,
-    unavailable, workdir::lock_workdir,
+    catalog::PostgresCatalog,
+    managed_workdirs::require_managed_workdir_admission_for_removal,
+    unavailable,
+    workdir::{lock_workdir, require_access, require_selected_runtime_on},
 };
 use crate::{
     Error,
@@ -56,7 +58,16 @@ const ATTEMPT_CAS: &str = "workspace_id=$1 AND operation_id=$2 AND request_finge
     AND attempt_owner_pid IS NOT DISTINCT FROM $5
     AND attempt_owner_start_marker IS NOT DISTINCT FROM $6";
 
-type RecoveryExpectation<'a> = (Option<WorkdirRemovalAttemptOwner>, Option<&'a str>);
+#[derive(Clone, Copy)]
+enum RemovalClaim<'a> {
+    Request {
+        account: &'a str,
+    },
+    Recovery {
+        expected_owner: Option<WorkdirRemovalAttemptOwner>,
+        expected_attempt_id: Option<&'a str>,
+    },
+}
 
 impl PostgresCatalog {
     pub(crate) async fn get_workdir_removal_operation(
@@ -135,6 +146,8 @@ impl PostgresCatalog {
 
     pub(crate) async fn reserve_workdir_removal_operation(
         &self,
+        account: &str,
+        binding: &crate::store::WorkspaceRuntimeBinding,
         intent: &WorkdirRemovalIntent,
     ) -> Result<WorkdirRemovalOperation> {
         validate_intent(intent)?;
@@ -143,7 +156,14 @@ impl PostgresCatalog {
                 let workspace = intent.workspace_id.as_str();
                 let workdir = intent.working_directory_id.as_str();
                 let operation_id = intent.operation_id.as_str();
+                // Do not pin membership while waiting for the Workdir. The
+                // post-lock check serializes reservation with authority changes.
                 lock_workdir(tx, workspace, workdir).await?;
+                require_access(tx, workspace, account).await?;
+                if binding.workspace_id != workspace || binding.runtime_id != intent.runtime_id {
+                    return Err(Error::UnknownRuntime(intent.runtime_id.clone()));
+                }
+                require_selected_runtime_on(tx, binding).await?;
                 if let Some(existing) = load_operation(tx, workspace, operation_id).await? {
                     return check_replay(intent, existing);
                 }
@@ -189,6 +209,7 @@ impl PostgresCatalog {
 
     pub(crate) async fn begin_workdir_removal_attempt(
         &self,
+        account: &str,
         workspace: &str,
         operation_id: &str,
         request_fingerprint: &str,
@@ -199,7 +220,7 @@ impl PostgresCatalog {
             operation_id,
             request_fingerprint,
             owner,
-            None,
+            RemovalClaim::Request { account },
         )
         .await
     }
@@ -218,7 +239,10 @@ impl PostgresCatalog {
             operation_id,
             request_fingerprint,
             owner,
-            Some((expected_prior_owner, expected_attempt_id)),
+            RemovalClaim::Recovery {
+                expected_owner: expected_prior_owner,
+                expected_attempt_id,
+            },
         )
         .await
     }
@@ -229,25 +253,35 @@ impl PostgresCatalog {
         operation_id: &str,
         request_fingerprint: &str,
         owner: WorkdirRemovalAttemptOwner,
-        recovery: Option<RecoveryExpectation<'_>>,
+        claim: RemovalClaim<'_>,
     ) -> Result<WorkdirRemovalOperation> {
         self.pool()
             .transact(async |tx| {
                 let current =
                     locked_operation(tx, workspace, operation_id, request_fingerprint).await?;
+                if let RemovalClaim::Request { account } = claim {
+                    require_access(tx, workspace, account).await?;
+                }
                 if current.state != WorkdirRemovalOperationState::Pending {
                     return Ok(current);
                 }
-                if let Some((expected_owner, expected_attempt_id)) = recovery {
-                    if current.attempt_owner != expected_owner
-                        || current.attempt_id.as_deref() != expected_attempt_id
-                    {
-                        return Err(orphan_proof_changed(operation_id));
+                match claim {
+                    RemovalClaim::Recovery {
+                        expected_owner,
+                        expected_attempt_id,
+                    } => {
+                        if current.attempt_owner != expected_owner
+                            || current.attempt_id.as_deref() != expected_attempt_id
+                        {
+                            return Err(orphan_proof_changed(operation_id));
+                        }
                     }
-                } else if current.attempt_id.is_some() {
-                    return Err(Error::WorkdirAttachmentConflict(format!(
-                        "Workdir removal operation `{operation_id}` already has an active attempt"
-                    )));
+                    RemovalClaim::Request { .. } if current.attempt_id.is_some() => {
+                        return Err(Error::WorkdirAttachmentConflict(format!(
+                            "Workdir removal operation `{operation_id}` already has an active attempt"
+                        )));
+                    }
+                    RemovalClaim::Request { .. } => {}
                 }
                 require_managed_workdir_admission_for_removal(
                     tx,
@@ -283,7 +317,7 @@ impl PostgresCatalog {
                     .await
                     .map_err(unavailable)?
                     .ok_or_else(|| {
-                        if recovery.is_some() {
+                        if matches!(claim, RemovalClaim::Recovery { .. }) {
                             orphan_proof_changed(operation_id)
                         } else {
                             attempt_changed(operation_id)
@@ -296,18 +330,14 @@ impl PostgresCatalog {
 
     pub(crate) async fn workdir_removal_guards(
         &self,
+        account: &str,
         operation: &WorkdirRemovalOperation,
     ) -> Result<Vec<WorkdirRemovalGuard>> {
         self.pool()
             .transact(async |tx| {
                 let workspace = operation.workspace_id.as_str();
                 let workdir = operation.working_directory_id.as_str();
-                lock_workdir(tx, workspace, workdir).await?;
-                let record = load_repository_workdir(tx, workspace, workdir)
-                    .await?
-                    .ok_or_else(|| unknown_workdir(workdir))?;
-                require_operation_materialization(operation, &record)?;
-                require_repository(tx, workspace, &operation.repository_id).await?;
+                require_account_removal_attempt(tx, account, operation).await?;
                 let row = tx
                     .query_one(
                         "SELECT
@@ -349,6 +379,27 @@ impl PostgresCatalog {
                     }
                 }
                 Ok(guards)
+            })
+            .await
+    }
+
+    /// The successful transaction is dispatch admission, not evidence of a
+    /// provider effect. Do not hold database locks over Runtime I/O.
+    pub(crate) async fn authorize_workdir_removal_dispatch(
+        &self,
+        account: &str,
+        binding: &crate::store::WorkspaceRuntimeBinding,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<()> {
+        self.pool()
+            .transact(async |tx| {
+                require_account_removal_attempt(tx, account, operation).await?;
+                if binding.workspace_id != operation.workspace_id
+                    || binding.runtime_id != operation.runtime_id
+                {
+                    return Err(Error::UnknownRuntime(operation.runtime_id.clone()));
+                }
+                require_selected_runtime_on(tx, binding).await
             })
             .await
     }
@@ -693,6 +744,33 @@ async fn locked_operation(
     let observed = require_operation(tx, workspace, operation_id, fingerprint).await?;
     lock_workdir(tx, workspace, &observed.working_directory_id).await?;
     require_operation(tx, workspace, operation_id, fingerprint).await
+}
+
+async fn require_account_removal_attempt(
+    tx: &Transaction<'_>,
+    account: &str,
+    operation: &WorkdirRemovalOperation,
+) -> Result<()> {
+    let workspace = operation.workspace_id.as_str();
+    let operation_id = operation.operation_id.as_str();
+    // Use the persisted Workdir to take the resource lock before checking
+    // current membership. Audit actor and attempt ownership are not membership.
+    let current =
+        locked_operation(tx, workspace, operation_id, &operation.request_fingerprint).await?;
+    require_access(tx, workspace, account).await?;
+    if current.state != WorkdirRemovalOperationState::Pending
+        || current.attempt_id.is_none()
+        || current.attempt_owner.is_none()
+        || &current != operation
+    {
+        return Err(attempt_changed(operation_id));
+    }
+    let workdir = current.working_directory_id.as_str();
+    let record = load_repository_workdir(tx, workspace, workdir)
+        .await?
+        .ok_or_else(|| unknown_workdir(workdir))?;
+    require_operation_materialization(&current, &record)?;
+    require_repository(tx, workspace, &current.repository_id).await
 }
 
 fn check_replay(

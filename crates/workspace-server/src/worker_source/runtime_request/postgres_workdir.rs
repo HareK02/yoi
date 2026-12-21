@@ -146,7 +146,41 @@ pub(super) async fn require_access(
     Ok(())
 }
 
+/// Admit only the currently selected provider generation, not just its name.
+pub(super) async fn require_selected_runtime_on(
+    tx: &Transaction<'_>,
+    expected: &crate::store::WorkspaceRuntimeBinding,
+) -> Result<()> {
+    let current = tx.query_opt(
+        "SELECT workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+                binding_id,authentication_mode,created_at,updated_at,revoked_at
+         FROM workspace_runtime_bindings b
+         WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                           WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)
+         FOR SHARE OF b",
+        &[&expected.workspace_id, &expected.runtime_id],
+    ).await.map_err(unavailable)?.map(super::binding::read_binding).transpose()?;
+    if current.as_ref() != Some(expected) {
+        return Err(Error::UnknownRuntime(expected.runtime_id.clone()));
+    }
+    Ok(())
+}
+
 impl PostgresCatalog {
+    pub(crate) async fn require_selected_workdir_runtime(
+        &self,
+        account: &str,
+        binding: &crate::store::WorkspaceRuntimeBinding,
+    ) -> Result<()> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, &binding.workspace_id, account).await?;
+                require_selected_runtime_on(tx, binding).await
+            })
+            .await
+    }
+
     pub(crate) async fn workdir_repository_by_key(
         &self,
         workspace: &str,
@@ -273,7 +307,11 @@ impl PostgresCatalog {
                         "Workdir materialization changed".into(),
                     ));
                 }
-                super::workdir_create::require_no_pending_removal(tx, workspace, id).await?;
+                if &current != expected
+                    || super::workdir_create::has_pending_removal(tx, workspace, id).await?
+                {
+                    return Ok(());
+                }
                 upsert_registry_on(tx, observation).await
             })
             .await

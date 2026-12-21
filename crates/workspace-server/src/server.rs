@@ -15280,7 +15280,9 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, Some(&runtime_id))?;
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
                 pg.list(Some(&runtime_id)).await
             }
             .await;
@@ -15319,7 +15321,9 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, Some(&runtime_id))?;
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
                 create_repository_workdir(
                     WorkdirCreation::Postgres(&pg),
                     &workspace_id,
@@ -15366,7 +15370,9 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, Some(&runtime_id))?;
+                let pg = service
+                    .workdirs(_context, &workspace_id, Some(&runtime_id))
+                    .await?;
                 pg.detail(&working_directory_id, Some(&runtime_id)).await
             }
             .await;
@@ -15408,7 +15414,9 @@ impl server_api::ServerApi for ServerApiContractService {
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
                 let source_actor = contract_workdir_removal_source_actor(&context)?;
-                let pg = service.workdirs(context, &workspace_id, Some(&runtime_id))?;
+                let pg = service
+                    .workdirs(context, &workspace_id, Some(&runtime_id))
+                    .await?;
                 pg.cleanup(
                     working_directory_id,
                     Some(runtime_id),
@@ -16184,7 +16192,7 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None)?;
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
                 pg.list(None).await
             }
             .await;
@@ -16219,7 +16227,7 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None)?;
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
                 create_repository_workdir(
                     WorkdirCreation::Postgres(&pg),
                     &workspace_id,
@@ -16262,7 +16270,7 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None)?;
+                let pg = service.workdirs(_context, &workspace_id, None).await?;
                 pg.detail(&working_directory_id, None).await
             }
             .await;
@@ -16317,7 +16325,7 @@ impl server_api::ServerApi for ServerApiContractService {
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
                 let source_actor = contract_workdir_removal_source_actor(&context)?;
-                let pg = service.workdirs(context, &workspace_id, None)?;
+                let pg = service.workdirs(context, &workspace_id, None).await?;
                 pg.cleanup(working_directory_id, None, source_actor, request)
                     .await
             }
@@ -30978,6 +30986,9 @@ fn run_workdir_removal_on(
         );
     }
 
+    // Recheck current request authority after the provider read and before
+    // dispatch. Recovery never enters this path or starts a new deletion.
+    store.authorize_workdir_removal_dispatch(&operation)?;
     let deleted = provider.cleanup_workdir(&operation.runtime_id, &operation.working_directory_id);
     let deleted = match deleted {
         Ok(deleted) => deleted,
@@ -38140,12 +38151,7 @@ fn reconcile_runtime_workdir_observations(
             continue;
         }
         observed.insert(status.summary.working_directory_id.clone());
-        if status.summary.status == WorkingDirectoryStatusKind::NotFound {
-            persist_workdir_not_found(api, existing)?;
-            continue;
-        }
-        let mut record = workdir_record_from_summary(api, runtime_id, &status.summary);
-        preserve_workdir_identity_for_corrupted_summary(&mut record, Some(&existing));
+        let record = project_runtime_workdir_observation(existing, Some(&status.summary), &[]);
         api.store.upsert_workdir_registry(&record)?;
     }
     Ok(observed)
@@ -38160,42 +38166,20 @@ fn sync_runtime_workdir_observations(
         .list_working_directories(runtime_id)
         .map_err(|err| err.into_error())?;
     let observed = reconcile_runtime_workdir_observations(api, runtime_id, &response.items)?;
-    for mut record in api
+    for record in api
         .store
-        .list_workdir_registry(&api.config.workspace_id, 500)?
+        .list_workdir_registry(&api.config.workspace_id, WORKDIR_OBSERVATION_LIMIT)?
         .into_iter()
         .filter(|record| {
             record.source.runtime_id() == Some(runtime_id) && !observed.contains(&record.workdir_id)
         })
     {
-        match api
+        let result = api
             .runtime
-            .working_directory(runtime_id, record.workdir_id.as_str())
-        {
-            Ok(result) => {
-                if let Some(status) = result.working_directory {
-                    if status.summary.status == WorkingDirectoryStatusKind::NotFound {
-                        persist_workdir_not_found(api, record)?;
-                    } else {
-                        let mut updated =
-                            workdir_record_from_summary(api, runtime_id, &status.summary);
-                        preserve_workdir_identity_for_corrupted_summary(
-                            &mut updated,
-                            Some(&record),
-                        );
-                        api.store.upsert_workdir_registry(&updated)?;
-                    }
-                } else {
-                    persist_workdir_runtime_miss(api, record, result.diagnostics.as_slice())?;
-                }
-            }
-            Err(_) => {
-                record.materialization_status = "unknown".to_string();
-                record.cleanliness = "unknown".to_string();
-                record.updated_at = now_registry_timestamp();
-                api.store.upsert_workdir_registry(&record)?;
-            }
-        }
+            .working_directory(runtime_id, &record.workdir_id)
+            .ok();
+        let record = project_runtime_workdir_lookup(record, result.as_ref());
+        api.store.upsert_workdir_registry(&record)?;
     }
     Ok(response.diagnostics)
 }
@@ -38221,34 +38205,76 @@ fn workdir_status_from_runtime_miss(diagnostics: &[RuntimeDiagnostic]) -> &'stat
     }
 }
 
-fn persist_workdir_not_found(
-    api: &WorkspaceApi,
+const WORKDIR_OBSERVATION_LIMIT: usize = 500;
+
+fn project_runtime_workdir_lookup(
+    record: WorkdirRegistryRecord,
+    result: Option<&crate::hosts::RuntimeWorkingDirectoryResult>,
+) -> WorkdirRegistryRecord {
+    project_runtime_workdir_observation(
+        record,
+        result.and_then(|r| r.working_directory.as_ref().map(|s| &s.summary)),
+        result.map_or(&[], |r| r.diagnostics.as_slice()),
+    )
+}
+
+fn project_runtime_workdir_observation(
+    record: WorkdirRegistryRecord,
+    summary: Option<&worker_runtime::catalog::WorkingDirectorySummary>,
+    diagnostics: &[RuntimeDiagnostic],
+) -> WorkdirRegistryRecord {
+    if let Some(summary) =
+        summary.filter(|summary| summary.working_directory_id == record.workdir_id)
+        && summary.status != WorkingDirectoryStatusKind::NotFound
+        && let Some(runtime_id) = record.source.runtime_id()
+    {
+        let mut updated =
+            repository_workdir_record_from_observation(&record.workspace_id, runtime_id, summary);
+        preserve_workdir_identity_for_corrupted_summary(&mut updated, Some(&record));
+        return updated;
+    }
+    let not_found = summary.is_some_and(|summary| {
+        summary.working_directory_id == record.workdir_id
+            && summary.status == WorkingDirectoryStatusKind::NotFound
+    }) || summary.is_none() && workdir_runtime_miss_is_not_found(diagnostics);
+    project_runtime_workdir_miss(record, not_found)
+}
+
+fn project_runtime_workdir_miss(
     mut record: WorkdirRegistryRecord,
-) -> ApiResult<()> {
-    record.materialization_status = "not_found".to_string();
-    record.cleanliness = "unknown".to_string();
-    record.observed_at_epoch_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs());
+    not_found: bool,
+) -> WorkdirRegistryRecord {
+    record.materialization_status = if not_found { "not_found" } else { "unknown" }.into();
+    record.cleanliness = "unknown".into();
+    if not_found {
+        record.observed_at_epoch_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+    }
     record.updated_at = now_registry_timestamp();
-    api.store.upsert_workdir_registry(&record)?;
+    record
+}
+
+#[cfg(test)]
+fn persist_workdir_not_found(api: &WorkspaceApi, record: WorkdirRegistryRecord) -> ApiResult<()> {
+    api.store
+        .upsert_workdir_registry(&project_runtime_workdir_miss(record, true))?;
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_workdir_runtime_miss(
     api: &WorkspaceApi,
-    mut record: WorkdirRegistryRecord,
+    record: WorkdirRegistryRecord,
     diagnostics: &[RuntimeDiagnostic],
 ) -> ApiResult<()> {
-    if workdir_runtime_miss_is_not_found(diagnostics) {
-        persist_workdir_not_found(api, record)?;
-    } else {
-        record.materialization_status = "unknown".to_string();
-        record.cleanliness = "unknown".to_string();
-        record.updated_at = now_registry_timestamp();
-        api.store.upsert_workdir_registry(&record)?;
-    }
+    api.store
+        .upsert_workdir_registry(&project_runtime_workdir_observation(
+            record,
+            None,
+            diagnostics,
+        ))?;
     Ok(())
 }
 

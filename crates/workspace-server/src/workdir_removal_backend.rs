@@ -8,6 +8,7 @@ pub(super) enum WorkdirRemovalStorage<'a> {
     Postgres {
         store: &'a crate::worker_source::PostgresCatalog,
         account: Option<&'a str>,
+        binding: &'a WorkspaceRuntimeBinding,
         executor: &'a tokio::runtime::Handle,
     },
 }
@@ -37,17 +38,53 @@ impl WorkdirRemovalStorage<'_> {
             workdir: &str,
         ) -> Option<WorkdirRemovalOperation>
     );
-    removal_op!(
-        reserve_workdir_removal_operation(intent: &WorkdirRemovalIntent) -> WorkdirRemovalOperation
-    );
-    removal_op!(
-        begin_workdir_removal_attempt(
-            workspace: &str,
-            operation: &str,
-            fingerprint: &str,
-            owner: WorkdirRemovalAttemptOwner,
-        ) -> WorkdirRemovalOperation
-    );
+    pub(super) fn reserve_workdir_removal_operation(
+        &self,
+        intent: &WorkdirRemovalIntent,
+    ) -> Result<WorkdirRemovalOperation> {
+        match self {
+            Self::Sqlite(store) => store.reserve_workdir_removal_operation(intent),
+            #[cfg(unix)]
+            Self::Postgres {
+                store,
+                account,
+                binding,
+                executor,
+            } => executor.block_on(store.reserve_workdir_removal_operation(
+                require_request_account(*account)?,
+                binding,
+                intent,
+            )),
+        }
+    }
+
+    pub(super) fn begin_workdir_removal_attempt(
+        &self,
+        workspace: &str,
+        operation: &str,
+        fingerprint: &str,
+        owner: WorkdirRemovalAttemptOwner,
+    ) -> Result<WorkdirRemovalOperation> {
+        match self {
+            Self::Sqlite(store) => {
+                store.begin_workdir_removal_attempt(workspace, operation, fingerprint, owner)
+            }
+            #[cfg(unix)]
+            Self::Postgres {
+                store,
+                account,
+                executor,
+                ..
+            } => executor.block_on(store.begin_workdir_removal_attempt(
+                require_request_account(*account)?,
+                workspace,
+                operation,
+                fingerprint,
+                owner,
+            )),
+        }
+    }
+
     removal_op!(
         reclaim_workdir_removal_attempt_for_recovery(
             workspace: &str,
@@ -58,9 +95,44 @@ impl WorkdirRemovalStorage<'_> {
             attempt: Option<&str>,
         ) -> WorkdirRemovalOperation
     );
-    removal_op!(
-        workdir_removal_guards(operation: &WorkdirRemovalOperation) -> Vec<WorkdirRemovalGuard>
-    );
+    pub(super) fn workdir_removal_guards(
+        &self,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<Vec<WorkdirRemovalGuard>> {
+        match self {
+            Self::Sqlite(store) => store.workdir_removal_guards(operation),
+            #[cfg(unix)]
+            Self::Postgres {
+                store,
+                account,
+                executor,
+                ..
+            } => executor.block_on(
+                store.workdir_removal_guards(require_request_account(*account)?, operation),
+            ),
+        }
+    }
+
+    /// Call only on the fresh-attempt path, immediately before provider cleanup.
+    pub(super) fn authorize_workdir_removal_dispatch(
+        &self,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<()> {
+        match self {
+            Self::Sqlite(_) => Ok(()),
+            #[cfg(unix)]
+            Self::Postgres {
+                store,
+                account,
+                binding,
+                executor,
+            } => executor.block_on(store.authorize_workdir_removal_dispatch(
+                require_request_account(*account)?,
+                binding,
+                operation,
+            )),
+        }
+    }
     removal_op!(
         complete_workdir_removal_retained(
             operation: &WorkdirRemovalOperation,
@@ -98,6 +170,7 @@ impl WorkdirRemovalStorage<'_> {
                 store,
                 executor,
                 account,
+                ..
             } => match account {
                 Some(account) => {
                     executor.block_on(store.get_repository_workdir(workspace, account, id))
@@ -106,6 +179,15 @@ impl WorkdirRemovalStorage<'_> {
             },
         }
     }
+}
+
+#[cfg(unix)]
+fn require_request_account(account: Option<&str>) -> Result<&str> {
+    account.ok_or_else(|| {
+        Error::WorkspacePermissionDenied(
+            "An authenticated account is required for Workdir removal".into(),
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -123,6 +205,7 @@ impl workdir_creation_backend::PgWorkdirs {
             let store = WorkdirRemovalStorage::Postgres {
                 store: &self.store,
                 account: Some(&self.account),
+                binding: &self.binding,
                 executor: &executor,
             };
             let lock = lock_workdir_removal(&self.removal_locks, &id)?;
@@ -186,6 +269,7 @@ pub(super) async fn recover_postgres_workdir_removals(
         let storage = WorkdirRemovalStorage::Postgres {
             store: &store,
             account: None,
+            binding: &binding,
             executor: &executor,
         };
         recover_workdir_removals_on(&locks, &binding.workspace_id, operations, |operation| {

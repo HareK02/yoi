@@ -144,11 +144,18 @@ impl PostgresCatalog {
     pub(crate) async fn reserve_workdir_create(
         &self,
         account: &str,
+        binding: &crate::store::WorkspaceRuntimeBinding,
         record: &WorkdirCreateOperationRecord,
     ) -> Result<WorkdirCreateOperationRecord> {
         self.pool()
             .transact(async |tx| {
                 require_access(tx, &record.workspace_id, account).await?;
+                if binding.workspace_id != record.workspace_id
+                    || binding.runtime_id != record.resolved_runtime_id
+                {
+                    return Err(Error::UnknownRuntime(record.resolved_runtime_id.clone()));
+                }
+                super::workdir::require_selected_runtime_on(tx, binding).await?;
                 Ok(reserve_create(tx, record).await?.0)
             })
             .await
@@ -157,6 +164,7 @@ impl PostgresCatalog {
     pub(crate) async fn retry_workdir_create(
         &self,
         account: &str,
+        binding: &crate::store::WorkspaceRuntimeBinding,
         record: &WorkdirCreateOperationRecord,
         updated_at: &str,
     ) -> Result<WorkdirCreateOperationRecord> {
@@ -164,6 +172,10 @@ impl PostgresCatalog {
         let op = record.operation_id.as_str();
         self.pool().transact(async |tx| {
             require_access(tx, workspace, account).await?;
+            if binding.workspace_id != workspace || binding.runtime_id != record.resolved_runtime_id {
+                return Err(Error::UnknownRuntime(record.resolved_runtime_id.clone()));
+            }
+            super::workdir::require_selected_runtime_on(tx, binding).await?;
             lock_workdir(tx, workspace, &record.working_directory_id).await?;
             let saved = check_create_reservation_identity(load_create(tx, workspace, op).await?, record)?;
             if saved.state != "failed" {
@@ -265,13 +277,20 @@ impl PostgresCatalog {
     }
 }
 
+pub(super) async fn has_pending_removal(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<bool> {
+    tx.query_one("SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2 AND state='pending')", &[&workspace, &workdir]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+}
+
 pub(super) async fn require_no_pending_removal(
     tx: &Transaction<'_>,
     workspace: &str,
     workdir: &str,
 ) -> Result<()> {
-    let pending: bool = tx.query_one("SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE workspace_id=$1 AND workdir_id=$2 AND state='pending')", &[&workspace, &workdir]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
-    if pending {
+    if has_pending_removal(tx, workspace, workdir).await? {
         return Err(Error::WorkdirAttachmentConflict(format!(
             "Workdir {workdir} has a pending durable removal operation"
         )));

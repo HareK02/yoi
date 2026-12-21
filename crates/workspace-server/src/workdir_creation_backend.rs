@@ -103,7 +103,12 @@ impl WorkdirCreation<'_> {
             #[cfg(unix)]
             Self::Postgres(pg) => Ok(pg
                 .store
-                .retry_workdir_create(&pg.account, reserved, &now_registry_timestamp())
+                .retry_workdir_create(
+                    &pg.account,
+                    &pg.binding,
+                    reserved,
+                    &now_registry_timestamp(),
+                )
                 .await?),
         }
     }
@@ -382,13 +387,14 @@ impl PgWorkdirs {
     }
 
     pub(super) fn require_scope(&self, workspace: &str, runtime: Option<&str>) -> ApiResult<()> {
-        if workspace != self.binding.workspace_id
-            || runtime.is_some_and(|r| r != self.binding.runtime_id)
-        {
+        if workspace != self.binding.workspace_id {
             return Err(Error::WorkspacePermissionDenied(
                 "Workdir route requires the selected Workspace Runtime".into(),
             )
             .into());
+        }
+        if let Some(runtime) = runtime.filter(|r| *r != self.binding.runtime_id) {
+            return Err(Error::UnknownRuntime(runtime.to_owned()).into());
         }
         Ok(())
     }
@@ -446,7 +452,7 @@ impl PgWorkdirs {
                     &provider_request,
                 )?;
                 self.store
-                    .reserve_workdir_create(&self.account, &intent)
+                    .reserve_workdir_create(&self.account, &self.binding, &intent)
                     .await?
             }
         };
@@ -493,12 +499,13 @@ impl PgWorkdirs {
             .into());
         }
         let result = self.observe(id.to_owned()).await?;
-        if let Some(status) = result.working_directory {
-            let mut observed =
-                repository_workdir_record_from_observation(workspace, runtime, &status.summary);
-            preserve_workdir_identity_for_corrupted_summary(&mut observed, Some(&record));
+        let observed = project_runtime_workdir_lookup(record.clone(), Some(&result));
+        self.store
+            .refresh_repository_workdir(&self.account, &record, &observed)
+            .await?;
+        if expected_runtime.is_some() {
             self.store
-                .refresh_repository_workdir(&self.account, &record, &observed)
+                .require_selected_workdir_runtime(&self.account, &self.binding)
                 .await?;
         }
         Ok(BrowserWorkingDirectoryDetailResponse {
@@ -522,25 +529,47 @@ impl PgWorkdirs {
             Ok::<_, Error>(runtime.list_working_directories())
         })
         .await?;
+        let mut observed_ids = std::collections::BTreeSet::new();
         for status in result.items {
-            let mut observed = repository_workdir_record_from_observation(
-                workspace,
-                &self.binding.runtime_id,
-                &status.summary,
-            );
+            let id = &status.summary.working_directory_id;
             if let Some(existing) = self
                 .store
-                .get_repository_workdir(workspace, &self.account, &observed.workdir_id)
+                .get_repository_workdir(workspace, &self.account, id)
                 .await?
             {
                 if existing.source.runtime_id() != Some(self.binding.runtime_id.as_str()) {
                     continue;
                 }
-                preserve_workdir_identity_for_corrupted_summary(&mut observed, Some(&existing));
+                observed_ids.insert(id.clone());
+                let observed = project_runtime_workdir_observation(
+                    existing.clone(),
+                    Some(&status.summary),
+                    &[],
+                );
                 self.store
                     .refresh_repository_workdir(&self.account, &existing, &observed)
                     .await?;
             }
+        }
+        // An omitted listing entry is not evidence of absence. Match SQLite's
+        // bounded detail checks and retain the distinction between absence and
+        // unavailable observations for existing registrations.
+        for entry in self
+            .store
+            .list_repository_workdirs(workspace, &self.account, WORKDIR_OBSERVATION_LIMIT as i64)
+            .await?
+        {
+            let existing = entry.record;
+            if existing.source.runtime_id() != Some(self.binding.runtime_id.as_str())
+                || observed_ids.contains(&existing.workdir_id)
+            {
+                continue;
+            }
+            let detail = self.observe(existing.workdir_id.clone()).await?;
+            let observed = project_runtime_workdir_lookup(existing.clone(), Some(&detail));
+            self.store
+                .refresh_repository_workdir(&self.account, &existing, &observed)
+                .await?;
         }
         let items = self
             .store
@@ -557,6 +586,11 @@ impl PgWorkdirs {
                 .map(WorkdirInventoryDiagnostic::Runtime)
                 .collect(),
         );
+        if expected_runtime.is_some() {
+            self.store
+                .require_selected_workdir_runtime(&self.account, &self.binding)
+                .await?;
+        }
         Ok(BrowserWorkingDirectoryListResponse {
             workspace_id: workspace.to_owned(),
             items,

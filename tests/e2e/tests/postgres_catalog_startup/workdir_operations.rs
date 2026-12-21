@@ -1466,3 +1466,128 @@ async fn product_postgres_worker_compensation_releases_startup_workdir_after_con
     server.shutdown().unwrap();
     fixture.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_runtime_workdir_routes_require_current_binding() {
+    let (fixture, _model, workdirs, base) = workdir_tool_fixture().await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    let route = format!("{base}/runtimes/{RUNTIME_ID}/working-directories");
+    let item = format!("{route}/{id}");
+    let token = fixture_owner(&fixture);
+    response_json(
+        fixture.http.get(&item).bearer_auth(token),
+        StatusCode::OK,
+        "active binding",
+    )
+    .await;
+
+    // A revoked fixture binding must not serve inventory or start new operations.
+    assert_eq!(
+        fixture
+            .db
+            .execute(
+                "UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='fixture-revoked'
+         WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL",
+                &[&fixture.workspace, &RUNTIME_ID],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let counts = async || {
+        let row = fixture
+            .db
+            .query_one(
+                "SELECT (SELECT count(*) FROM yoi_catalog.workdir_create_operations),
+                    (SELECT count(*) FROM yoi_catalog.workdir_removal_operations)",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    };
+    let before = counts().await;
+    for request in [
+        fixture.http.get(&route),
+        fixture.http.get(&item),
+        fixture
+            .http
+            .post(&route)
+            .json(&WorkingDirectoryCreateRequest {
+                runtime_id: Some(RUNTIME_ID.into()),
+                repository_key: REPOSITORY.into(),
+                display_name: Some(LABEL.into()),
+                selector: Some(SELECTOR.into()),
+                operation_id: Some("revoked-binding-create".into()),
+            }),
+        fixture
+            .http
+            .delete(&item)
+            .json(&WorkingDirectoryRemovalRequest {
+                operation_id: "revoked-binding-cleanup".into(),
+                reason: "Verify current Runtime binding".into(),
+            }),
+    ] {
+        response_json(
+            request.bearer_auth(token),
+            StatusCode::NOT_FOUND,
+            "revoked Runtime route",
+        )
+        .await;
+    }
+    assert_eq!(counts().await, before);
+    assert!(workdirs.join(&id).join("checkout").join(MARKER).is_file());
+    response_json(
+        fixture
+            .http
+            .get(format!("{base}/working-directories"))
+            .bearer_auth(token),
+        StatusCode::OK,
+        "Workspace inventory is not scoped to the retired route",
+    )
+    .await;
+    server.shutdown().unwrap();
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_workdir_inventory_reconciles_unobserved_registration() {
+    let (fixture, _model, workdirs, base) = workdir_tool_fixture().await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    // Simulate loss of the entire isolated Runtime-side materialization, not
+    // an attempted Backend deletion or a replay of a lifecycle operation.
+    let quarantine = fixture.product.fixture.root().join("quarantined-fixture");
+    fs::rename(workdirs.join(&id), &quarantine).unwrap();
+    let result = response_json(
+        fixture
+            .http
+            .get(format!("{base}/working-directories"))
+            .bearer_auth(fixture_owner(&fixture)),
+        StatusCode::OK,
+        "read inventory after loss of local fixture materialization",
+    )
+    .await;
+    let item = &result["items"][0];
+    assert_eq!(item["working_directory_id"], id);
+    assert_eq!(item["status"], "not_found", "{item}");
+    let row = fixture
+        .db
+        .query_one(
+            "SELECT materialization_status,cleanliness FROM yoi_catalog.workdir_registry
+         WHERE workspace_id=$1 AND workdir_id=$2",
+            &[&fixture.workspace, &id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, &str>(0), row.get::<_, &str>(1)),
+        ("not_found", "unknown")
+    );
+    assert!(quarantine.join("checkout").join(MARKER).is_file());
+    server.shutdown().unwrap();
+    fixture.finish().await;
+}

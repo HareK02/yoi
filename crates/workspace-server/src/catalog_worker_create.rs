@@ -67,7 +67,7 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
-    pub(super) fn workdirs(
+    pub(super) async fn workdirs(
         &self,
         context: server_api::ServerRequestContext,
         workspace: &str,
@@ -89,6 +89,11 @@ impl PostgresWorkerCreate {
             removal_locks: self.workdir_removal_locks.clone(),
         };
         project.require_scope(workspace, runtime)?;
+        if runtime.is_some() {
+            self.store
+                .require_selected_workdir_runtime(&project.account, &project.binding)
+                .await?;
+        }
         Ok(project)
     }
 
