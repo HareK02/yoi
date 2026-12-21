@@ -61,7 +61,7 @@ pub(crate) type BeforeWorkdirRelease =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> + Send + Sync>;
 pub(crate) type AfterWorkdirAttach = Arc<dyn Fn() + Send + Sync>;
 
-const DELETE_DESCRIPTION: &str = "Request removal of one persistent Workdir by id through durable Backend Workspace authority. The input includes only the Workdir id and a bounded reason. The result reports removed, retained, or attention_required without exposing operation-table or provider internals.";
+const DELETE_DESCRIPTION: &str = "Request removal of one persistent Workdir by id through durable Backend Workspace authority. Set discard_partial only when the user explicitly requests discarding the managed partial checkout despite unverified cleanliness. The result reports removed, retained, or attention_required without exposing operation-table or provider internals.";
 
 #[derive(Clone)]
 pub struct ManageWorkdirFeature {
@@ -546,6 +546,7 @@ impl WorkspaceHttpWorkdirBackend {
                 serde_json::to_string(&WorkdirRemovalRequest {
                     operation_id,
                     reason: reason.to_string(),
+                    discard_partial: input.discard_partial,
                 })
                 .map_err(decode_error)?,
             ),
@@ -1065,7 +1066,8 @@ fn delete_schema() -> serde_json::Value {
         "required": ["working_directory_id", "reason"],
         "properties": {
             "working_directory_id": {"type": "string", "minLength": 1},
-            "reason": {"type": "string", "minLength": 1, "maxLength": 500}
+            "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+            "discard_partial": {"type": "boolean", "default": false, "description": "Explicitly discard a managed partial checkout when its cleanliness cannot be verified. Does not override dirty or in-use protection."}
         }
     })
 }
@@ -1129,6 +1131,8 @@ struct WorkdirSessionAttachmentResponse {
 struct WorkdirDeleteInput {
     working_directory_id: String,
     reason: String,
+    #[serde(default)]
+    discard_partial: bool,
 }
 
 #[cfg(test)]
@@ -1302,6 +1306,48 @@ mod tests {
         assert!(delete_schema()["properties"].get("operation_id").is_none());
     }
 
+    #[tokio::test]
+    async fn workdir_delete_forwards_only_the_typed_opt_in() {
+        let client = Arc::new(RecordingWorkspaceClient::new(
+            (0..2)
+                .map(|_| {
+                    response(json!({
+                        "working_directory_id": "wd-partial",
+                        "disposition": "attention_required",
+                        "retryable": true,
+                    }))
+                })
+                .collect(),
+        ));
+        let tool = WorkspaceHttpWorkdirTool {
+            backend: backend_with_local_opener(client.clone()),
+            operation: WorkdirOperation::Delete,
+        };
+        for (id, opt_in) in [("delete-default", false), ("delete-opt-in", true)] {
+            let mut input = json!({
+                "working_directory_id": "wd-partial",
+                "reason": "discard_partial=true",
+            });
+            if opt_in {
+                input["discard_partial"] = json!(true);
+            }
+            tool.execute(
+                &input.to_string(),
+                ToolExecutionContext::new(id, "batch", 0),
+            )
+            .await
+            .unwrap();
+        }
+        let requests = client.requests();
+        assert_eq!(requests.len(), 2);
+        let body = |idx: usize| {
+            serde_json::from_str::<serde_json::Value>(requests[idx].body.as_deref().unwrap())
+                .unwrap()
+        };
+        assert!(body(0).get("discard_partial").is_none());
+        assert_eq!(body(1)["discard_partial"], true);
+    }
+
     #[test]
     fn ordinary_workdir_delete_reports_safe_cause_and_new_request_guidance() {
         let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
@@ -1316,6 +1362,7 @@ mod tests {
                 WorkdirDeleteInput {
                     working_directory_id: "wd-retry".into(),
                     reason: "remove unused Workdir".into(),
+                    discard_partial: false,
                 },
                 "delete-call-1".to_string(),
             )
@@ -1559,6 +1606,7 @@ mod tests {
                 WorkdirDeleteInput {
                     working_directory_id: "wd-created".to_string(),
                     reason: "remove stale Workdir".to_string(),
+                    discard_partial: false,
                 },
                 "delete-call-1".to_string(),
             )
@@ -2118,6 +2166,7 @@ mod tests {
                     WorkdirDeleteInput {
                         working_directory_id: "wd".into(),
                         reason: "remove unused".into(),
+                        discard_partial: false,
                     },
                     "delete-intent".into(),
                 )

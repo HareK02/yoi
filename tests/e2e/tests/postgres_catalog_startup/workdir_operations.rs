@@ -347,6 +347,7 @@ async fn product_postgres_workdir_materializes_and_rechecks_authority_across_res
                 .json(&WorkingDirectoryRemovalRequest {
                     operation_id: REMOVE_OP.into(),
                     reason: "Clean up the unclaimed private Git checkout".into(),
+                    discard_partial: false,
                 }),
             StatusCode::OK,
             "remove unclaimed Workdir",
@@ -763,6 +764,7 @@ async fn product_postgres_workdir_has_one_startup_occupant() {
                 .json(&WorkingDirectoryRemovalRequest {
                     operation_id: "remove-occupied-workdir".into(),
                     reason: "Verify that a live attachment protects this test checkout".into(),
+                    discard_partial: false,
                 }),
             StatusCode::OK,
             "do not delete occupied Workdir",
@@ -825,6 +827,7 @@ async fn product_postgres_workdir_reconciles_failed_removal_commit_without_resen
         .json(&WorkingDirectoryRemovalRequest {
             operation_id: REMOVE_OP.into(),
             reason: "Exercise the isolated completion fault".into(),
+            discard_partial: false,
         })
         .send()
         .await
@@ -1273,6 +1276,7 @@ async fn request_fixture_removal(
                 .json(&WorkingDirectoryRemovalRequest {
                     operation_id: operation.into(),
                     reason: "Verify occupancy of the isolated Worker checkout".into(),
+                    discard_partial: false,
                 }),
             StatusCode::OK,
             "request removal of Worker checkout",
@@ -1797,6 +1801,7 @@ async fn product_postgres_runtime_workdir_routes_require_current_binding() {
             .json(&WorkingDirectoryRemovalRequest {
                 operation_id: "revoked-binding-cleanup".into(),
                 reason: "Verify current Runtime binding".into(),
+                discard_partial: false,
             }),
     ] {
         response_json(
@@ -1938,6 +1943,7 @@ async fn assert_workdir_refusal_is_terminal(after_claim: bool) {
             .json(&WorkingDirectoryRemovalRequest {
                 operation_id: "fixture-refused-cleanup".into(),
                 reason: "Verify a definite pre-dispatch refusal".into(),
+                discard_partial: false,
             }),
         StatusCode::FORBIDDEN,
         "preserve original refusal",
@@ -1995,6 +2001,7 @@ async fn assert_workdir_refusal_is_terminal(after_claim: bool) {
             .json(&WorkingDirectoryRemovalRequest {
                 operation_id: "fixture-owner-cleanup".into(),
                 reason: "Independent authorized cleanup".into(),
+                discard_partial: false,
             }),
         StatusCode::OK,
         "failed attempt does not pin a later operation",

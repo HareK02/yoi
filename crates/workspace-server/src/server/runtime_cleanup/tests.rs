@@ -383,6 +383,7 @@ impl WorkdirRemovalRuntimeProvider for CommitRace<'_> {
         &self,
         _: &str,
         id: &str,
+        _discard_partial: bool,
     ) -> std::result::Result<crate::hosts::RuntimeWorkingDirectoryResult, RuntimeRegistryError>
     {
         // Provider confirms deletion of the original materialization. Metadata
