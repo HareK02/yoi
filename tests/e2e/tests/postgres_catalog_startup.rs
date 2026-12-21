@@ -1901,6 +1901,30 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
         .await;
         assert_eq!(archived["items"], json!([]));
     }
+    // Removing the NUL would match both a title and an initial post. Neither
+    // route should sanitize the literal, treat it as empty, or fail the read.
+    let nul_query = "Ä\0%_";
+    for route in [&browse, &rich] {
+        let no_match = workspace_json(
+            http.post(route)
+                .bearer_auth(member_token)
+                .json(&json!({"limit":1,"query":nul_query})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(no_match["items"], json!([]));
+        assert_eq!(no_match["page"]["returned"], 0);
+        assert_eq!(no_match["page"]["has_more"], false);
+        assert_eq!(no_match["page"]["next_cursor"], Value::Null);
+    }
+    workspace_json(
+        http.post(&rich)
+            .bearer_auth(member_token)
+            .json(&json!({"cursor":cursor(&first_rich),"query":nul_query})),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
     // Evidence is deliberately evaluated after bounded candidate selection. A
     // page with no evidence matches is not necessarily the end of the scan.
     let mut after = None;
@@ -1982,11 +2006,35 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
         StatusCode::SERVICE_UNAVAILABLE,
     )
     .await;
+    workspace_json(
+        http.post(&rich)
+            .bearer_auth(member_token)
+            .json(&json!({"query":nul_query})),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
     db.batch_execute(
         "ALTER TABLE yoi_catalog.fixture_members_unavailable RENAME TO workspace_members",
     )
     .await
     .unwrap();
+    // An impossible literal must not turn a failed candidate query into an
+    // empty success when authority is available but the Ticket table isn't.
+    db.batch_execute("ALTER TABLE yoi_catalog.typed_tickets RENAME TO fixture_tickets_unavailable")
+        .await
+        .unwrap();
+    for query in ["Ä%_", nul_query] {
+        workspace_json(
+            http.post(&rich)
+                .bearer_auth(member_token)
+                .json(&json!({"query":query})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    }
+    db.batch_execute("ALTER TABLE yoi_catalog.fixture_tickets_unavailable RENAME TO typed_tickets")
+        .await
+        .unwrap();
     let removed = workspace_json(
         http.delete(format!("{url}/api/w/{a}/members/{member_account}")).bearer_auth(owner_token)
             .json(&json!({"operation_key":"collection-revoke","expected_membership_key":membership_key})),
@@ -1999,6 +2047,8 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
             .json(&json!({"cursor":cursor(&first_browse),"query":"Ä%_"})),
         http.post(&rich)
             .json(&json!({"cursor":cursor(&first_rich),"query":"Ä%_"})),
+        http.post(&rich)
+            .json(&json!({"cursor":cursor(&first_rich),"query":nul_query})),
     ] {
         let denied = workspace_json(request.bearer_auth(member_token), StatusCode::FORBIDDEN).await;
         assert!(denied.get("items").is_none());

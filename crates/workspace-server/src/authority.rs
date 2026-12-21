@@ -923,7 +923,17 @@ pub(crate) fn ticket_query_candidate_sql(
             predicates.push(format!("{not}EXISTS (SELECT 1 FROM typed_ticket_tags l JOIN workspace_tags tag ON tag.workspace_id=l.workspace_id AND tag.tag_id=l.tag_id WHERE l.workspace_id=t.workspace_id AND l.ticket_id=t.ticket_id AND l.tag_id IN ({ids}) AND {active_tag})"));
         }
     }
-    let text_rank = if let Some(text) = query.query.as_ref().filter(|text| !text.is_empty()) {
+    let text_rank = if matches!(dialect, TicketQueryDialect::Postgres { .. })
+        && query
+            .query
+            .as_deref()
+            .is_some_and(|text| text.contains('\0'))
+    {
+        // No PostgreSQL text can contain NUL. Use an impossible predicate
+        // instead of binding the literal or skipping the catalog query.
+        predicates.push("FALSE".into());
+        "3".into() // no candidate can be ranked
+    } else if let Some(text) = query.query.as_ref().filter(|text| !text.is_empty()) {
         let needle = bind(Text(text.to_lowercase()));
         let title = dialect.contains("t.title", &needle);
         let body = dialect.contains("e.body", &needle);
