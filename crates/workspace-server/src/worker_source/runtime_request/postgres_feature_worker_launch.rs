@@ -52,18 +52,27 @@ pub(super) async fn allocation_for_operation(
     )
 }
 
-/// Look up the exact operation by the full caller fingerprint. Only returns
-/// the alias's portion of the saved launch; the caller must still recheck
-/// reservation identity, resolved Feature initialization, and current authority.
-pub(super) async fn saved_feature_worker_profile_for_operation(
+/// A public operation aliases frozen evidence, not a new grant or an allow.
+#[derive(Debug)]
+pub(super) struct SavedFeatureWorkerLaunch {
+    pub(super) profile: BoundFeatureWorkerProfile,
+    pub(super) initialization: FeatureInitializations,
+}
+
+/// Read the exact alias and original resolution from one statement snapshot,
+/// including when a second public operation reused the same singleton. A
+/// caller must still recheck identity and current authority under admission.
+pub(super) async fn saved_feature_worker_launch(
     tx: &Transaction<'_>,
     workspace: &str,
     operation: &str,
     caller_fingerprint: &str,
-) -> Result<Option<BoundFeatureWorkerProfile>> {
+) -> Result<Option<SavedFeatureWorkerLaunch>> {
     let Some(row) = tx
         .query_opt(
-            "SELECT b.allocation_key,b.caller_fingerprint,b.profile,b.config_bundle_json,r.state
+            "SELECT r.runtime_id,r.worker_id,r.state,r.request_fingerprint,r.create_fingerprint,
+                    r.initialization_binding,r.feature_initialization_json,r.subjektiv_memory_language,
+                    b.allocation_key,b.caller_fingerprint,b.profile,b.config_bundle_json
              FROM worker_create_operation_bindings b
              LEFT JOIN worker_create_reservations r
                ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
@@ -75,24 +84,32 @@ pub(super) async fn saved_feature_worker_profile_for_operation(
     else {
         return Ok(None);
     };
-    let saved_caller: &str = row.try_get(1).map_err(unavailable)?;
+    let saved_caller: &str = row.try_get(9).map_err(unavailable)?;
     if saved_caller != caller_fingerprint {
         return Err(Error::RepositoryConflict(
             "creation operation reused with different full input".into(),
         ));
     }
-    let state: Option<&str> = row.try_get(4).map_err(unavailable)?;
-    let state = state
-        .ok_or_else(|| Error::Store("saved Feature launch has no create reservation".into()))?;
-    require_non_removed(state)?;
-    decode_profile(
+    let state: Option<&str> = row.try_get(2).map_err(unavailable)?;
+    if state.is_none() {
+        return Err(Error::Store(
+            "saved Feature launch has no create reservation".into(),
+        ));
+    }
+    // As in SQLite, deny an unbound initialization before returning any
+    // frozen Profile evidence for replay.
+    let initialization = decode_initialization(workspace, &row, false)?;
+    let profile = decode_profile(
         workspace,
-        row.try_get(0).map_err(unavailable)?,
-        row.try_get(2).map_err(unavailable)?,
-        row.try_get(3).map_err(unavailable)?,
+        row.try_get(8).map_err(unavailable)?,
+        row.try_get(10).map_err(unavailable)?,
+        row.try_get(11).map_err(unavailable)?,
         "saved Feature launch Profile",
-    )
-    .map(Some)
+    )?;
+    Ok(Some(SavedFeatureWorkerLaunch {
+        profile,
+        initialization,
+    }))
 }
 
 /// Read the frozen Profile for the exact Worker, not proof that it is the
@@ -148,7 +165,7 @@ pub(super) async fn saved_worker_feature_initialization(
         .await
         .map_err(unavailable)?;
     saved
-        .map(|row| decode_initialization(workspace, row, false))
+        .map(|row| decode_initialization(workspace, &row, false))
         .transpose()
 }
 
@@ -166,13 +183,13 @@ pub(super) async fn worker_feature_initializations(
         &[&workspace, &worker.runtime_id, &worker.worker_id],
     ).await.map_err(unavailable)?;
     saved
-        .map(|row| decode_initialization(workspace, row, true))
+        .map(|row| decode_initialization(workspace, &row, true))
         .transpose()
 }
 
 fn decode_initialization(
     workspace: &str,
-    row: Row,
+    row: &Row,
     retained: bool,
 ) -> Result<FeatureInitializations> {
     if !retained {
@@ -360,7 +377,7 @@ mod tests {
     use super::*;
     use worker_runtime::config_bundle::{ConfigBundleMetadata, ConfigBundleProvenance};
 
-    fn frozen_bundle() -> ConfigBundle {
+    pub(super) fn frozen_bundle() -> ConfigBundle {
         let mut bundle = ConfigBundle {
             metadata: ConfigBundleMetadata {
                 id: "frozen-profile".into(),

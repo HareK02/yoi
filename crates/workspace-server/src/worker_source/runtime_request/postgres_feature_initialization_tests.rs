@@ -84,6 +84,55 @@ async fn existing_initialization_binding_has_sqlite_replay_and_retention_semanti
         &[&workspace, &allocation, &worker.worker_id, &runtime, &reservation.create_fingerprint,
           &request, &binding, &raw, &language],
     ).await.unwrap();
+    let operation = "original";
+    let alias = "reuse-original";
+    let profile = "builtin:async-chat";
+    let bundle = super::tests::frozen_bundle();
+    pg_store
+        .pool()
+        .transact(async |tx| {
+            bind_feature_worker_operation(
+                tx,
+                workspace,
+                operation,
+                "full-input",
+                allocation,
+                profile,
+                &bundle,
+            )
+            .await?;
+            bind_feature_worker_operation(
+                tx,
+                workspace,
+                alias,
+                "alias-input",
+                allocation,
+                profile,
+                &bundle,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let replay = async |operation, caller| {
+        pg_store
+            .pool()
+            .transact(async |tx| {
+                saved_feature_worker_launch(tx, workspace, operation, caller).await
+            })
+            .await
+    };
+    for (operation, caller) in [(operation, "full-input"), (alias, "alias-input")] {
+        let saved = replay(operation, caller).await.unwrap().unwrap();
+        assert_eq!(saved.profile.allocation_key, allocation);
+        assert_eq!(saved.profile.profile, profile);
+        assert_eq!(saved.profile.bundle, bundle);
+        assert_eq!(saved.initialization, data);
+    }
+    assert!(
+        matches!(replay(alias, "full-input").await, Err(Error::RepositoryConflict(ref reason)) if reason.contains("different full input"))
+    );
+    assert!(replay("absent", "full-input").await.unwrap().is_none());
     let read = async |allocation| {
         pg_store
             .pool()
@@ -137,6 +186,10 @@ async fn existing_initialization_binding_has_sqlite_replay_and_retention_semanti
         assert!(matches!(new, Error::RepositoryConflict(ref reason) if reason.contains(label)));
         assert_eq!(old.to_string(), new.to_string());
         assert_eq!(
+            replay(alias, "alias-input").await.unwrap_err().to_string(),
+            new.to_string()
+        );
+        assert_eq!(
             old_store
                 .worker_feature_initializations(workspace, &worker)
                 .map_err(|e| e.to_string()),
@@ -170,6 +223,9 @@ async fn existing_initialization_binding_has_sqlite_replay_and_retention_semanti
     );
     assert!(
         matches!(old_store.saved_worker_feature_initialization(workspace, allocation), Err(Error::RepositoryConflict(ref reason)) if reason.contains("terminally removed"))
+    );
+    assert!(
+        matches!(replay(alias, "alias-input").await, Err(Error::RepositoryConflict(ref reason)) if reason.contains("terminally removed"))
     );
     assert_eq!(origin(&worker).await.unwrap(), Some(data.clone()));
     assert_eq!(
