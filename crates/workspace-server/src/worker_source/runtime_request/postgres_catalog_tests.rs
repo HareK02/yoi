@@ -120,7 +120,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
 
     observer
         .client
-        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 4")
+        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 5")
         .await
         .unwrap();
     assert!(matches!(
@@ -137,7 +137,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        4
+        5
     );
     fixture.stop();
 }
@@ -230,7 +230,7 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn catalog_migrates_only_matching_v1_identity_and_rolls_back_failed_ddl() {
+async fn catalog_refuses_retired_v1_without_modifying_it() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -270,23 +270,19 @@ async fn catalog_migrates_only_matching_v1_identity_and_rolls_back_failed_ddl() 
         (row.get::<_, i32>(0), row.get::<_, bool>(1))
     };
     assert_eq!(version_and_new_table().await, (1, false));
-    db.batch_execute("CREATE TABLE workspace_resource_key_counters (fixture_blocker BOOL)")
-        .await
-        .unwrap();
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    let open = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    assert!(matches!(open.await, Err(Error::Config(_))));
     assert_eq!(version_and_new_table().await, (1, false));
-    db.batch_execute("DROP TABLE workspace_resource_key_counters")
+    assert_eq!(
+        db.query_one(
+            "SELECT display_name FROM workspaces WHERE workspace_id='v1-workspace'",
+            &[]
+        )
         .await
-        .unwrap();
-
-    let (first, second) = tokio::join!(open(), open());
-    let first = first.unwrap();
-    second.unwrap();
-    assert_eq!(version_and_new_table().await, (3, true));
-    let workspaces = first.list_visible_workspaces("owner", 10).await.unwrap();
-    assert_eq!(workspaces.len(), 1);
-    assert_eq!(workspaces[0].workspace_id, "v1-workspace");
+        .unwrap()
+        .get::<_, String>(0),
+        "V1"
+    );
     fixture.stop();
 }
 
@@ -775,7 +771,7 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
     assert_eq!(observe().await, (2, false, 1));
     db.batch_execute("DROP TABLE workspace_tags").await.unwrap();
     let catalog = open().await.unwrap();
-    assert_eq!(observe().await, (3, true, 1));
+    assert_eq!(observe().await, (4, true, 1));
     assert_eq!(
         catalog.list_workspaces().await.unwrap()[0].display_name,
         "Retained Workspace"

@@ -45,7 +45,7 @@ pub(crate) mod subjektiv_worker_initialization;
 pub(crate) mod ticket_conversation;
 #[path = "ticket_conversation_delivery.rs"]
 mod ticket_conversation_delivery;
-mod ticket_post_edit;
+pub(crate) mod ticket_post_edit;
 mod ticket_related_workers;
 mod ticket_user_mentions;
 mod user_notifications;
@@ -14562,35 +14562,16 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        let meta = updated.meta;
-        Ok(server_api::TicketCaseResponse {
-            binding: context
-                .runtime_source
-                .is_some()
-                .then(|| server_api::TicketCaseBinding {
-                    ticket,
-                    operation_key,
-                    id: meta.id.clone(),
-                    resource_key: meta.resource_key.clone(),
-                }),
-            summary: ticket::TicketSummary {
-                id: meta.id,
-                resource_key: meta.resource_key,
-                slug: meta.slug,
-                title: meta.title,
-                status: meta.status,
-                kind: meta.kind,
-                priority: meta.priority,
-                labels: meta.labels,
-                tags: updated.tags,
-                readiness: meta.readiness,
-                workflow_state: meta.workflow_state,
-                workflow_state_explicit: meta.workflow_state_explicit,
-                queued_by: meta.queued_by,
-                queued_at: meta.queued_at,
-                updated_at: meta.updated_at,
-            },
-        })
+        let binding = context
+            .runtime_source
+            .is_some()
+            .then(|| server_api::TicketCaseBinding {
+                ticket,
+                operation_key,
+                id: updated.meta.id.clone(),
+                resource_key: updated.meta.resource_key.clone(),
+            });
+        Ok(ticket_case_response(updated, binding))
     }
 
     async fn workspace_ticket_tag_list(
@@ -18043,12 +18024,34 @@ fn browser_ticket_detail(api: &WorkspaceApi, ticket_id: &str) -> ApiResult<Json<
     Ok(Json(detail))
 }
 
-async fn scoped_edit_ticket_item(
-    State(api): State<WorkspaceApi>,
-    context: &server_api::ServerRequestContext,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-    Json(request): Json<server_api::BrowserEditTicketRequest>,
-) -> ApiResult<Json<TicketDetail>> {
+fn ticket_case_response(
+    updated: ticket::Ticket,
+    binding: Option<server_api::TicketCaseBinding>,
+) -> server_api::TicketCaseResponse {
+    let meta = updated.meta;
+    server_api::TicketCaseResponse {
+        binding,
+        summary: ticket::TicketSummary {
+            id: meta.id,
+            resource_key: meta.resource_key,
+            slug: meta.slug,
+            title: meta.title,
+            status: meta.status,
+            kind: meta.kind,
+            priority: meta.priority,
+            labels: meta.labels,
+            tags: updated.tags,
+            readiness: meta.readiness,
+            workflow_state: meta.workflow_state,
+            workflow_state_explicit: meta.workflow_state_explicit,
+            queued_by: meta.queued_by,
+            queued_at: meta.queued_at,
+            updated_at: meta.updated_at,
+        },
+    }
+}
+
+fn browser_item_edit(request: server_api::BrowserEditTicketRequest) -> ApiResult<TicketItemEdit> {
     let targets = request.target.map(|target| match target {
         server_api::BrowserTicketTargetEdit::Set { targets } => TicketTargetsEdit::Set {
             targets: targets
@@ -18076,6 +18079,22 @@ async fn scoped_edit_ticket_item(
             ));
         }
     };
+    Ok(TicketItemEdit {
+        title: request.title,
+        body: request.body.map(MarkdownText::new),
+        body_replacement,
+        targets,
+        author: request.author,
+    })
+}
+
+async fn scoped_edit_ticket_item(
+    State(api): State<WorkspaceApi>,
+    context: &server_api::ServerRequestContext,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::BrowserEditTicketRequest>,
+) -> ApiResult<Json<TicketDetail>> {
+    let edit = browser_item_edit(request)?;
     execute_ticket_rest_operation_with_context(
         &api,
         &path.workspace_id,
@@ -18083,13 +18102,7 @@ async fn scoped_edit_ticket_item(
         Some(context),
         TicketBackendOperation::EditItem {
             id: TicketIdOrSlug::Query(path.id.clone()),
-            edit: TicketItemEdit {
-                title: request.title,
-                body: request.body.map(MarkdownText::new),
-                body_replacement,
-                targets,
-                author: request.author,
-            },
+            edit,
         },
     )
     .await?;
@@ -18133,6 +18146,14 @@ async fn scoped_append_ticket_event(
 
 const TICKET_EDITABLE_POST_BODY_LIMIT: usize = 1024 * 1024;
 
+pub(crate) fn check_ticket_post_body_size(body: &str, message: &'static str) -> Result<()> {
+    if body.len() > TICKET_EDITABLE_POST_BODY_LIMIT {
+        Err(Error::TicketPostTooLarge(message))
+    } else {
+        Ok(())
+    }
+}
+
 fn authenticated_ticket_post_author(
     context: &server_api::ServerRequestContext,
     source: Option<&WorkerMutationSource>,
@@ -18146,7 +18167,7 @@ fn authenticated_ticket_post_author(
     ticket_user_author(actor)
 }
 
-fn ticket_user_author(actor: &RequestActor) -> Result<String> {
+pub(crate) fn ticket_user_author(actor: &RequestActor) -> Result<String> {
     let identity = serde_json::to_string(&(&actor.account_id, &actor.user_id))
         .map_err(|error| Error::Config(format!("failed to encode post actor: {error}")))?;
     Ok(format!("workspace-user:{identity}"))
@@ -18173,12 +18194,10 @@ async fn scoped_get_ticket_post(
                 .enumerate()
                 .find(|(_, post)| post.event_ref == event_ref)
                 .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(event_ref)))?;
-            if post.body.as_str().len() > TICKET_EDITABLE_POST_BODY_LIMIT {
-                return Err(settings_bad_request(
-                    "ticket_post_too_large",
-                    "Ticket post exceeds the full-post read limit",
-                ));
-            }
+            check_ticket_post_body_size(
+                post.body.as_str(),
+                "Ticket post exceeds the full-post read limit",
+            )?;
             let mut detail = crate::authority::ticket_event_detail(sequence, post);
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
@@ -18214,12 +18233,7 @@ async fn scoped_edit_ticket_post(
 ) -> ApiResult<Json<TicketDetail>> {
     let headers =
         contract_request_headers(&context).map_err(|error| Error::Config(error.message))?;
-    if request.body.len() > TICKET_EDITABLE_POST_BODY_LIMIT {
-        return Err(settings_bad_request(
-            "ticket_post_too_large",
-            "Ticket post exceeds the edit limit",
-        ));
-    }
+    check_ticket_post_body_size(&request.body, "Ticket post exceeds the edit limit")?;
     api.host_executors
         .host()?
         .run(move || {
@@ -39382,6 +39396,15 @@ impl From<Error> for server_api::RuntimeManagementApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        match error {
+            Error::TicketPostTooLarge(message) => {
+                return settings_bad_request("ticket_post_too_large", message);
+            }
+            Error::TicketPostPreimageUnavailable => {
+                return ticket_post_edit::preimage_unavailable();
+            }
+            _ => {}
+        }
         let diagnostics = match &error {
             Error::RepositoryLookup(cause) => vec![RuntimeDiagnostic {
                 command: None,

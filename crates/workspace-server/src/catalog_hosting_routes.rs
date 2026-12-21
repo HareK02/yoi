@@ -243,7 +243,9 @@ impl WorkspaceCatalogRoutes {
 impl WorkspaceCatalogRoutes {
     pub(super) fn postgres_ticket_routes(&self) -> Router {
         use server_api::server_api_operations::{
-            TicketBrowse, TicketCreateRecord, TicketGet, TicketList, TicketQuery, TicketShow,
+            TicketBrowse, TicketCaseUpdate, TicketConversationComment, TicketCreateRecord,
+            TicketEventAppend, TicketGet, TicketList, TicketPostGet, TicketQuery,
+            TicketRecordItemEdit, TicketRecordPostEdit, TicketShow,
         };
         Router::new()
             .route(TicketList::METADATA.path, axum::routing::get(list_tickets))
@@ -259,7 +261,34 @@ impl WorkspaceCatalogRoutes {
                 TicketCreateRecord::METADATA.path,
                 axum::routing::post(create_ticket),
             )
-            .route(TicketGet::METADATA.path, axum::routing::get(get_ticket))
+            .route(
+                TicketGet::METADATA.path,
+                axum::routing::get(get_ticket).patch(edit_ticket),
+            )
+            .route(
+                TicketRecordItemEdit::METADATA.path,
+                axum::routing::patch(edit_record_item),
+            )
+            .route(
+                TicketRecordPostEdit::METADATA.path,
+                axum::routing::patch(edit_record_post),
+            )
+            .route(
+                TicketPostGet::METADATA.path,
+                axum::routing::get(get_post).patch(edit_post),
+            )
+            .route(
+                TicketConversationComment::METADATA.path,
+                axum::routing::post(post_comment),
+            )
+            .route(
+                TicketEventAppend::METADATA.path,
+                axum::routing::post(append_event),
+            )
+            .route(
+                TicketCaseUpdate::METADATA.path,
+                axum::routing::post(update_case),
+            )
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
@@ -368,7 +397,7 @@ async fn catalog_actor_for_request(
         .actor(headers)
         .await
         .map_err(|error| Box::new(server_error_response(error)))?;
-    if *method == Method::POST
+    if !method.is_safe()
         && actor
             .as_ref()
             .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
@@ -458,6 +487,182 @@ async fn ticket_detail(
         Ok(detail) => api_macros::axum::json_response(StatusCode::OK, detail),
         Err(error) => catalog_error_response(contract_error(error)),
     }
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+struct TicketPostPath {
+    workspace_id: String,
+    id: String,
+    event_ref: String,
+}
+
+#[cfg(unix)]
+async fn edit_ticket(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::BrowserEditTicketRequest>,
+) -> Response {
+    let edit = match browser_item_edit(request) {
+        Ok(edit) => edit,
+        Err(error) => return catalog_error_response(error.into_repository_api_error()),
+    };
+    postgres_ticket_page(routes, async |store| {
+        store
+            .edit_ticket_detail(&path.workspace_id, &actor, &path.id, edit)
+            .await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn edit_record_item(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::EditTicketRecordItemRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .edit_ticket_item(&path.workspace_id, &actor, &path.id, request.0)
+            .await
+            .map(server_api::TicketRecord)
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn edit_record_post(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::EditTicketPostRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .edit_ticket_post(&path.workspace_id, &actor, &path.id, request.0)
+            .await
+            .map(server_api::TicketPostSnapshots)
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn get_post(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<TicketPostPath>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .read_ticket_post(&path.workspace_id, &actor, &path.id, &path.event_ref)
+            .await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn edit_post(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<TicketPostPath>,
+    Json(request): Json<server_api::TicketPostEditRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .edit_ticket_post_detail(
+                &path.workspace_id,
+                &actor,
+                &path.id,
+                &path.event_ref,
+                request,
+            )
+            .await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn post_comment(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::TicketConversationCommentRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .post_ticket_comment(
+                &path.workspace_id,
+                &actor,
+                &path.id,
+                ticket::TicketConversationComment {
+                    operation_key: request.operation_key,
+                    body: MarkdownText::new(request.body),
+                    mentions: request.mentions,
+                    reply_to: request.reply_to,
+                    author: None,
+                },
+            )
+            .await
+            .map(|(receipt, _)| server_api::TicketConversationCommentResponse(receipt))
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn append_event(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::BrowserAppendTicketEventRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        if !matches!(request.role, server_api::BrowserTicketThreadRole::Comment) {
+            return Err(Error::InvalidInput(
+                "Only ordinary comment events are supported on this PostgreSQL catalog".into(),
+            ));
+        }
+        store
+            .add_ticket_comment(
+                &path.workspace_id,
+                &actor,
+                &path.id,
+                NewTicketEvent::new(TicketEventKind::Comment, request.body),
+            )
+            .await
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn update_case(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath((workspace, reference)): AxumPath<(String, String)>,
+    Json(request): Json<server_api::TicketCaseUpdateRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        let updated = store
+            .update_ticket_case(
+                &workspace,
+                &actor,
+                &reference,
+                ticket::TicketCaseUpdate {
+                    expected_content_digest: request.expected_content_digest,
+                    expected_state: request.expected_state,
+                    expected_closure_operation_key: request.expected_closure_operation_key,
+                    operation_key: request.operation_key,
+                    action: request.action,
+                    explanation: request.explanation,
+                    references: request.references,
+                    author: None,
+                },
+            )
+            .await?;
+        Ok(ticket_case_response(updated, None))
+    })
+    .await
 }
 
 #[cfg(unix)]

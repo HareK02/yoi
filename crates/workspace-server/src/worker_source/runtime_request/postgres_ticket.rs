@@ -29,6 +29,144 @@ mod query;
 #[path = "postgres_ticket_read.rs"]
 mod read;
 
+#[path = "postgres_ticket_case.rs"]
+mod case;
+#[path = "postgres_ticket_comment.rs"]
+mod comment;
+#[path = "postgres_ticket_edit.rs"]
+mod edit;
+
+#[derive(Clone, Copy)]
+enum AmbiguousReference {
+    ReportConflict,
+    HideAsNotFound,
+}
+
+async fn resolve_ticket_id(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+    ambiguity: AmbiguousReference,
+) -> Result<String> {
+    let not_found = || TicketError::NotFound(reference.into());
+    if reference.contains('\0') {
+        return Err(not_found().into());
+    }
+    // Ordinary aliases take precedence over migrated Objective resource keys.
+    let report = matches!(ambiguity, AmbiguousReference::ReportConflict);
+    let matches = tx
+        .query(
+            "WITH ordinary AS (
+             SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=$2 OR slug=$2)
+             UNION SELECT resource_id FROM workspace_resource_keys
+                 WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=$2
+             LIMIT CASE WHEN $3::bool THEN NULL ELSE 2 END
+         ), candidates AS (
+             SELECT ticket_id FROM ordinary
+             UNION ALL SELECT ticket_id FROM ticket_objective_origins
+                WHERE workspace_id=$1 AND resource_key=$2 AND NOT EXISTS (SELECT 1 FROM ordinary)
+         )
+         SELECT ticket_id FROM candidates ORDER BY ticket_id",
+            &[&workspace, &reference, &report],
+        )
+        .await
+        .map_err(unavailable)?;
+    match matches.as_slice() {
+        [one] => one.try_get(0).map_err(unavailable),
+        [] => Err(not_found().into()),
+        _ if report => Err(TicketError::Ambiguous {
+            query: reference.into(),
+            matches: matches
+                .iter()
+                .map(|row| row.try_get::<_, String>(0).map(Into::into))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(unavailable)?,
+        }
+        .into()),
+        _ => Err(not_found().into()),
+    }
+}
+
+async fn lock_ticket_row(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+    ambiguity: AmbiguousReference,
+) -> Result<tokio_postgres::Row> {
+    let id = resolve_ticket_id(tx, workspace, reference, ambiguity).await?;
+    let row = tx
+        .query_opt(
+            "SELECT ticket_id,workflow_state,title FROM typed_tickets
+         WHERE workspace_id=$1 AND ticket_id=$2 FOR NO KEY UPDATE",
+            &[&workspace, &id],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| TicketError::NotFound(reference.into()))?;
+    // READ COMMITTED may have waited on the row. Re-check the alias in a
+    // fresh statement before any write; the row lock alone does not lock aliases.
+    if resolve_ticket_id(tx, workspace, reference, ambiguity).await? != id {
+        return Err(TicketError::Conflict("Ticket reference changed during update".into()).into());
+    }
+    Ok(row)
+}
+
+#[derive(Clone, Copy)]
+enum TicketWritePreimage<'a> {
+    Item,
+    Scoped,
+    RecordPost { event_ref: &'a str },
+}
+
+async fn lock_ticket(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+    preimage: TicketWritePreimage<'_>,
+) -> Result<read::TicketCore> {
+    let ambiguity = match preimage {
+        TicketWritePreimage::Item => AmbiguousReference::ReportConflict,
+        TicketWritePreimage::Scoped | TicketWritePreimage::RecordPost { .. } => {
+            AmbiguousReference::HideAsNotFound
+        }
+    };
+    let missing = |error| match (preimage, error) {
+        (
+            TicketWritePreimage::RecordPost { event_ref },
+            Error::Ticket(TicketError::NotFound(_)),
+        ) => TicketError::NotFound(event_ref.into()).into(),
+        (_, error) => error,
+    };
+    let id: String = lock_ticket_row(tx, workspace, reference, ambiguity)
+        .await
+        .map_err(missing)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    // The alias was checked after acquiring the fence. The transaction now
+    // works on that ID. Only this read can establish preimage-unavailable.
+    read::load_core_by_id(tx, workspace, &id)
+        .await
+        .map_err(|error| match (preimage, error) {
+            (
+                TicketWritePreimage::RecordPost { event_ref },
+                Error::Ticket(TicketError::NotFound(_)),
+            ) => TicketError::NotFound(event_ref.into()).into(),
+            (TicketWritePreimage::RecordPost { .. }, _) => Error::TicketPostPreimageUnavailable,
+            (_, error) => error,
+        })
+}
+
+// Conversation receipts look across all events in a Workspace. Order their
+// observation against even the Ticket-local case writers without serializing
+// different keys or imposing new Workspace-wide uniqueness on case receipts.
+async fn lock_operation_key(tx: &Transaction<'_>, workspace: &str, key: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,$2::text)::text, 4850181373283756372))",
+        &[&workspace, &key],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}
+
 const RECORD_AUTHORITY: &str = "workspace-postgres";
 
 async fn resolve_parent_filter(
@@ -37,28 +175,8 @@ async fn resolve_parent_filter(
     parent: &mut Option<ticket::TicketParentFilter>,
 ) -> Result<()> {
     if let Some(ticket::TicketParentFilter::Parent { ticket }) = parent {
-        if ticket.contains('\0') {
-            return Err(TicketError::NotFound(ticket.clone()).into());
-        }
-        let row = tx
-            .query_opt(
-                "WITH ordinary AS (
-                     SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=$2 OR slug=$2)
-                     UNION SELECT resource_id FROM workspace_resource_keys
-                         WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=$2
-                     LIMIT 2
-                 ), candidates AS (
-                     SELECT ticket_id FROM ordinary
-                     UNION ALL SELECT ticket_id FROM ticket_objective_origins
-                        WHERE workspace_id=$1 AND resource_key=$2 AND NOT EXISTS (SELECT 1 FROM ordinary)
-                 )
-                 SELECT ticket_id FROM candidates WHERE (SELECT count(*) FROM candidates)=1",
-                &[&workspace, ticket],
-            )
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| TicketError::NotFound(ticket.clone()))?;
-        *ticket = row.try_get(0).map_err(unavailable)?;
+        *ticket =
+            resolve_ticket_id(tx, workspace, ticket, AmbiguousReference::HideAsNotFound).await?;
     }
     Ok(())
 }

@@ -1342,6 +1342,31 @@ struct TicketBodyReplacementOutcome {
 }
 
 impl TicketItemEdit {
+    pub fn validate(&self) -> Result<()> {
+        let edit = self;
+        edit.validate_body_edit_request()?;
+        if !edit.has_changes() {
+            return Err(TicketError::Conflict(
+                "TicketEditItem requires at least one of title, body, body_replacement, or targets"
+                    .to_string(),
+            ));
+        }
+        if let Some(title) = edit.title.as_ref() {
+            validate_required_event_value("title", title)?;
+        }
+        if let Some(author) = edit.author.as_deref() {
+            validate_required_event_value("author", author)?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_body(&self, current: &str) -> Result<Option<MarkdownText>> {
+        match &self.body_replacement {
+            Some(replacement) => Ok(Some(replacement.apply(current)?.body)),
+            None => Ok(self.body.clone()),
+        }
+    }
+
     fn validate_body_edit_request(&self) -> Result<()> {
         if self.body.is_some() && self.body_replacement.is_some() {
             return Err(TicketError::Conflict(
@@ -3427,25 +3452,10 @@ impl TicketBackend for SqliteTicketBackend {
         edit: TicketItemEdit,
     ) -> Result<(Ticket, Ticket)> {
         self.with_write(|conn| {
-            edit.validate_body_edit_request()?;
-            if !edit.has_changes() {
-                return Err(TicketError::Conflict(
-                    "TicketEditItem requires at least one of title, body, body_replacement, or targets"
-                        .to_string(),
-                ));
-            }
-            if let Some(title) = edit.title.as_ref() {
-                validate_required_event_value("title", title)?;
-            }
-            if let Some(author) = edit.author.as_deref() {
-                validate_required_event_value("author", author)?;
-            }
+            edit.validate()?;
             let ticket_id = self.resolve_ticket_id(conn, id)?;
             let previous = self.load_ticket(conn, &ticket_id)?;
-            let mut updated_body = edit.body.clone();
-            if let Some(replacement) = edit.body_replacement.as_ref() {
-                updated_body = Some(replacement.apply(previous.document.body.as_str())?.body);
-            }
+            let updated_body = edit.apply_body(previous.document.body.as_str())?;
             let targets = edit.targets.as_ref().map(|targets| match targets {
                 TicketTargetsEdit::Set { targets } => targets.as_slice(),
                 TicketTargetsEdit::Clear => &[],
@@ -3589,42 +3599,11 @@ impl TicketBackend for SqliteTicketBackend {
     }
 
     fn update_case(&self, ticket: &str, request: TicketCaseUpdate) -> Result<Ticket> {
-        validate_case_text("operation_key", &request.operation_key)?;
-        validate_case_text("expected_content_digest", &request.expected_content_digest)?;
-        validate_case_text("explanation", &request.explanation)?;
-        if let Some(key) = &request.expected_closure_operation_key {
-            validate_case_text("expected_closure_operation_key", key)?;
-        }
-        if let Some(author) = &request.author {
-            validate_case_text("author", author)?;
-        }
-        for reference in &request.references {
-            validate_case_text("reference_kind", &reference.kind)?;
-            validate_case_text("reference_target", &reference.target)?;
-        }
-        if let TicketCaseAction::Close {
-            reason: TicketClosureReason::Other(reason),
-        }
-        | TicketCaseAction::CorrectClosure {
-            reason: TicketClosureReason::Other(reason),
-        } = &request.action
-        {
-            validate_case_text("custom closure reason", reason)?;
-            if reason.len() > 1024 {
-                return Err(TicketError::Conflict(
-                    "custom closure reason exceeds 1024 UTF-8 bytes".into(),
-                ));
-            }
-        }
+        request.validate()?;
         self.with_write(|conn| {
             let ticket_id = self.resolve_ticket_id(conn, ticket.into())?;
             let previous = self.load_ticket(conn, &ticket_id)?;
-            // Preserve the v1 fingerprint layout (including the reserved null slot)
-            // for ordinary case operation retries across the schema upgrade.
-            let attributes = &self.event_attributes;
-            let source = [attributes.get("source_runtime_id"), attributes.get("source_worker_id"), attributes.get("source_actor_role"), None];
-            let fingerprint_input = serde_json::to_vec(&("ticket.case-update.v1", &ticket_id, &request, source)).map_err(sqlite_err)?;
-            let fingerprint = Sha256::digest(fingerprint_input).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let fingerprint = request.fingerprint(&ticket_id, &self.event_attributes)?;
             let receipt = conn.query_row("SELECT request_fingerprint FROM typed_ticket_case_history WHERE workspace_id = ?1 AND ticket_id = ?2 AND operation_key = ?3", params![self.workspace_id, ticket_id, request.operation_key], |row| row.get::<_, String>(0)).optional().map_err(sqlite_err)?;
             if let Some(receipt) = receipt {
                 return if receipt == fingerprint { Ok(previous) } else { Err(TicketError::OperationFingerprintMismatch { operation_key: request.operation_key.clone() }) };
@@ -3633,16 +3612,7 @@ impl TicketBackend for SqliteTicketBackend {
             if previous.events.iter().any(|event| event.attributes.get("operation_key") == Some(&request.operation_key)) {
                 return Err(TicketError::OperationFingerprintMismatch { operation_key: request.operation_key.clone() });
             }
-            let actual = ticket_content_digest(&previous);
-            if actual != request.expected_content_digest { return Err(TicketError::StaleContent { expected: request.expected_content_digest.clone(), actual }); }
-            if previous.meta.workflow_state != request.expected_state { return Err(TicketError::StaleWorkflowState { expected: request.expected_state.to_string(), actual: previous.meta.workflow_state.to_string() }); }
-            if previous.closure_operation_key != request.expected_closure_operation_key { return Err(TicketError::StaleClosureOperationKey { expected: request.expected_closure_operation_key.clone(), actual: previous.closure_operation_key }); }
-            let state = match &request.action {
-                TicketCaseAction::Close { .. } if previous.meta.workflow_state == TicketState::Open => TicketState::Closed,
-                TicketCaseAction::Reopen if previous.meta.workflow_state == TicketState::Closed => TicketState::Open,
-                TicketCaseAction::CorrectClosure { .. } if previous.meta.workflow_state == TicketState::Closed && previous.current_closure.is_some() => TicketState::Closed,
-                _ => return Err(TicketError::Conflict("Close requires open; Reopen and CorrectClosure require closed with a current judgment".into())),
-            };
+            let state = request.validate_transition(&previous)?;
             let at = now_utc();
             let entry = TicketCaseHistoryEntry { operation_key: request.operation_key.clone(), previous_closure_operation_key: request.expected_closure_operation_key.clone(), action: request.action.clone(), explanation: request.explanation.clone(), references: request.references.clone(), author: request.author.clone().unwrap_or_else(default_author), at: at.clone() };
             self.insert_case_history(conn, &ticket_id, &entry, &fingerprint)?;
@@ -4203,6 +4173,92 @@ fn validate_event_attr(key: &str, value: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+impl TicketCaseUpdate {
+    /// Validate the persisted decision input before taking a write lock.
+    pub fn validate(&self) -> Result<()> {
+        let request = self;
+        validate_case_text("operation_key", &request.operation_key)?;
+        validate_case_text("expected_content_digest", &request.expected_content_digest)?;
+        validate_case_text("explanation", &request.explanation)?;
+        if let Some(key) = &request.expected_closure_operation_key {
+            validate_case_text("expected_closure_operation_key", key)?;
+        }
+        if let Some(author) = &request.author {
+            validate_case_text("author", author)?;
+        }
+        for reference in &request.references {
+            validate_case_text("reference_kind", &reference.kind)?;
+            validate_case_text("reference_target", &reference.target)?;
+        }
+        if let TicketCaseAction::Close {
+            reason: TicketClosureReason::Other(reason),
+        }
+        | TicketCaseAction::CorrectClosure {
+            reason: TicketClosureReason::Other(reason),
+        } = &request.action
+        {
+            validate_case_text("custom closure reason", reason)?;
+            if reason.len() > 1024 {
+                return Err(TicketError::Conflict(
+                    "custom closure reason exceeds 1024 UTF-8 bytes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserve the v1 receipt layout, including its reserved null slot.
+    pub fn fingerprint(
+        &self,
+        ticket_id: &str,
+        attributes: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        let source = [
+            attributes.get("source_runtime_id"),
+            attributes.get("source_worker_id"),
+            attributes.get("source_actor_role"),
+            None,
+        ];
+        let input = serde_json::to_vec(&("ticket.case-update.v1", ticket_id, self, source))
+            .map_err(sqlite_err)?;
+        Ok(Sha256::digest(input)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    }
+
+    /// Evaluate CAS and action rules after checking for an exact receipt replay.
+    pub fn validate_transition(&self, previous: &Ticket) -> Result<TicketState> {
+        let request = self;
+        let actual = ticket_content_digest(previous);
+        if actual != request.expected_content_digest {
+            return Err(TicketError::StaleContent {
+                expected: request.expected_content_digest.clone(),
+                actual,
+            });
+        }
+        if previous.meta.workflow_state != request.expected_state {
+            return Err(TicketError::StaleWorkflowState {
+                expected: request.expected_state.to_string(),
+                actual: previous.meta.workflow_state.to_string(),
+            });
+        }
+        if previous.closure_operation_key != request.expected_closure_operation_key {
+            return Err(TicketError::StaleClosureOperationKey {
+                expected: request.expected_closure_operation_key.clone(),
+                actual: previous.closure_operation_key.clone(),
+            });
+        }
+        let state = match &request.action {
+                TicketCaseAction::Close { .. } if previous.meta.workflow_state == TicketState::Open => TicketState::Closed,
+                TicketCaseAction::Reopen if previous.meta.workflow_state == TicketState::Closed => TicketState::Open,
+                TicketCaseAction::CorrectClosure { .. } if previous.meta.workflow_state == TicketState::Closed && previous.current_closure.is_some() => TicketState::Closed,
+                _ => return Err(TicketError::Conflict("Close requires open; Reopen and CorrectClosure require closed with a current judgment".into())),
+            };
+        Ok(state)
+    }
 }
 
 fn validate_case_text(label: &str, value: &str) -> Result<()> {
