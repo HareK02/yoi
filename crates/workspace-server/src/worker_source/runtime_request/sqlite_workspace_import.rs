@@ -110,7 +110,7 @@ const TABLES: &[Table] = &[
     table!(workspace_worker_retention_policies: workspace_id Text, policy_id Text, policy_digest Text, updated_at Text),
     // Retained authority facts, not a registration, grant, or Runtime startup.
     table!(workspace_runtime_bindings: workspace_id Text, runtime_id Text, display_name Text, base_url Text, public_key Text, public_key_fingerprint Text, binding_id Text, authentication_mode Text, created_at Text, updated_at Text, revoked_at Text),
-    table!(legacy_workspace_runtime_bindings, Source::WorkspaceIdentityBindings; workspace_id Text, runtime_id Text),
+    table!(legacy_workspace_runtime_bindings, Source::WorkspaceIdentityBindings; workspace_id Text, runtime_id Text, reauthorized Bool),
     table!(workspace_runtime_binding_audit: workspace_id Text, runtime_id Text, actor_account_id Text, action Text, old_fingerprint Text, new_fingerprint Text, binding_id Text, at Text),
     // No join or expiry filter: a consumed proof can outlive the binding.
     table!(worker_mutation_source_proof_jtis: workspace_id Text, runtime_id Text, jti Text, expires_at Int, consumed_at Text),
@@ -193,7 +193,7 @@ impl Table {
     }
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
-        let extra = match self.source {
+        let sql = match self.source {
             Source::Table(name) => {
                 let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
                 let actual = shape
@@ -207,15 +207,17 @@ impl Table {
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
                 }
-                name
+                format!("SELECT {} FROM main.{name}", self.column_list())
             }
-            Source::WorkspaceIdentityBindings => {
-                "workspace_runtime_bindings WHERE authentication_mode='workspace_identity'"
-            }
+            // The old schema has no reauthorization state. Every imported
+            // marker, including a revoked binding, must start quarantined.
+            // Compare the explicit FALSE on both sides of the commit.
+            Source::WorkspaceIdentityBindings =>
+                "SELECT workspace_id,runtime_id,0 AS reauthorized FROM main.workspace_runtime_bindings
+                 WHERE authentication_mode='workspace_identity'".into(),
             Source::Empty => return Ok(Vec::new()),
         };
-        let mut statement =
-            conn.prepare(&format!("SELECT {} FROM main.{extra}", self.column_list(),))?;
+        let mut statement = conn.prepare(&sql)?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
         while let Some(row) = query.next()? {

@@ -264,6 +264,14 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
             "legacy_workspace_runtime_bindings",
         ),
         (
+            "UPDATE yoi_catalog.legacy_workspace_runtime_bindings SET reauthorized=TRUE WHERE runtime_id='external'",
+            "legacy_workspace_runtime_bindings",
+        ),
+        (
+            "UPDATE yoi_catalog.legacy_workspace_runtime_bindings SET reauthorized=TRUE WHERE runtime_id='revoked'",
+            "legacy_workspace_runtime_bindings",
+        ),
+        (
             "UPDATE yoi_catalog.legacy_core_worker_launch_bindings SET config_bundle_json=trim(config_bundle_json)||' ' WHERE operation_id='lost'",
             "legacy_core_worker_launch_bindings",
         ),
@@ -301,6 +309,29 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
     PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    for runtime in ["external", "revoked"] {
+        let update = "UPDATE yoi_catalog.legacy_workspace_runtime_bindings SET reauthorized=$1 WHERE runtime_id=$2";
+        assert_eq!(
+            observer.execute(update, &[&true, &runtime]).await.unwrap(),
+            1
+        );
+        let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("comparison mismatch in legacy_workspace_runtime_bindings"),
+            "{error}"
+        );
+        assert_eq!(
+            observer.execute(update, &[&false, &runtime]).await.unwrap(),
+            1
+        );
+    }
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();

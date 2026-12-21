@@ -77,9 +77,12 @@ async fn reconnect_imported_runtime(
         .into());
     }
     let endpoint = validate_runtime_connection_request(&request).await?;
-    if endpoint.scheme() != "http" || endpoint.port_or_known_default() == Some(0) {
+    // Isolated startup matches the stored origin against an explicit socket
+    // address. Url normalizes even an explicit :80 away, so do not consume the
+    // one-time replacement with an origin that startup cannot select.
+    if endpoint.scheme() != "http" || endpoint.port().is_none_or(|port| port == 0) {
         return Err(Error::InvalidInput(
-            "The isolated catalog requires a loopback HTTP Runtime origin".into(),
+            "The isolated catalog requires a loopback HTTP Runtime origin with a nonzero, non-default port".into(),
         )
         .into());
     }
