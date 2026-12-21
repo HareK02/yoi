@@ -173,6 +173,21 @@ pub(super) async fn bind_verified_placement(
 }
 
 impl PostgresCatalog {
+    /// A detached Server cannot honor an established Drive placement. Do not
+    /// silently start without it, or open the configured host directories.
+    pub(crate) async fn require_no_drive_placement(&self) -> Result<()> {
+        let placement = self
+            .pool()
+            .transact(async |tx| read_placement(tx).await)
+            .await?;
+        if placement.is_some() {
+            return Err(Error::Config(
+                "Drive placement requires a supported Host startup".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "postgres-catalog-validation")]
     pub async fn bind_drive_storage(
         &mut self,
