@@ -7,11 +7,23 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[path = "postgres_catalog_startup/drive_audit.rs"]
+mod drive_audit;
+
+#[path = "postgres_catalog_startup/drive_content.rs"]
+mod drive_content;
+#[path = "postgres_catalog_startup/subject_body_start.rs"]
+mod subject_body_start;
+#[path = "postgres_catalog_startup/subject_policy_view.rs"]
+mod subject_policy_view;
+
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
 #[path = "postgres_catalog_startup/ticket_classification_signed.rs"]
 mod ticket_classification_signed;
+#[path = "postgres_catalog_startup/ticket_classification_subject.rs"]
+mod ticket_classification_subject;
 
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
@@ -34,7 +46,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 11;
+const CURRENT_CATALOG_VERSION: i32 = 12;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
@@ -103,6 +115,15 @@ impl Product {
         ]);
         fs::write(&path, document.to_string()).unwrap();
         path
+    }
+
+    fn set_drive_root(config: &Path, root: &Path) {
+        let mut config_doc: toml::Table = fs::read_to_string(config).unwrap().parse().unwrap();
+        config_doc.insert(
+            "drive_data_root".into(),
+            toml::Value::String(root.to_str().unwrap().into()),
+        );
+        fs::write(config, config_doc.to_string()).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> ProductCliProcess {
@@ -720,12 +741,12 @@ async fn product_refuses_retired_v8_without_modification() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v9_workdir_and_worker_removal_admission() {
-    product_preserves_prior_catalog(9).await;
+async fn product_preserves_v11_drive_subject_and_installs_ticket_receipts() {
+    product_preserves_prior_catalog(11).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v10_workdir_and_worker_removal_admission() {
+async fn product_preserves_v10_retirement_and_workdir() {
     product_preserves_prior_catalog(10).await;
 }
 
@@ -846,8 +867,15 @@ async fn product_preserves_prior_catalog(version: i32) {
             VALUES ('old-w','retained-workdir','repository','retained-runtime','retained-repo','present','unknown','1','2');").await.unwrap();
     }
     if version >= 10 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql"))
-            .await.unwrap();
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
+    }
+    if version == 11 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"),
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"),
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"),
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+        )).await.unwrap();
     }
     let snapshot_workdir = async || {
         db.query_one(
@@ -940,7 +968,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         version >= 6
     );
     assert_eq!(snapshot_admin().await, before);
-    if version < 9 {
+    if version < 10 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -971,19 +999,29 @@ async fn product_preserves_prior_catalog(version: i32) {
         product.finish();
         return;
     }
+    // The retained Drive/Subject schema is applied unchanged on the v11 seed.
+    // An incompatible pre-existing receipt table must roll back the upgrade.
+    db.batch_execute("CREATE TABLE typed_ticket_parent_operations (injected_fault BOOL)")
+        .await
+        .unwrap();
+    product.refused(product.serve(&config, false), "DB executor unavailable");
+    assert_eq!(catalog_version(&db).await, version);
+    let row = db
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.workspace_drive_grants') IS NOT NULL,
+        to_regclass('yoi_catalog.typed_ticket_tag_operations') IS NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, bool>(0), version == 11);
+    assert!(row.get::<_, bool>(1));
+    db.batch_execute("DROP TABLE typed_ticket_parent_operations")
+        .await
+        .unwrap();
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-    assert!(
-        db.query_one(
-            "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
-        AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL",
-            &[]
-        )
-        .await
-        .unwrap()
-        .get::<_, bool>(0)
-    );
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
     if let Some(expected) = retained_workdir {
@@ -1810,6 +1848,10 @@ mod recovery;
 mod workspace_import;
 
 #[cfg(feature = "fixture-support")]
+#[path = "postgres_catalog_startup/workdir_import.rs"]
+mod workdir_import;
+
+#[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/database_recovery.rs"]
 mod database_recovery;
 
@@ -2201,6 +2243,5 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
 #[path = "postgres_catalog_startup/worker_retention.rs"]
 mod worker_retention;
 
-#[cfg(feature = "fixture-support")]
 #[path = "postgres_catalog_startup/legacy_retirement_import.rs"]
 mod legacy_retirement_import;

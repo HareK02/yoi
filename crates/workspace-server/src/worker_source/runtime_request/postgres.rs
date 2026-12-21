@@ -1,8 +1,8 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
 //! `ControlPlaneStore` or a source of authenticated principals. Each mounted
 //! consumer checks the current binding in its effect transaction. The signed
-//! Ticket classification and link routes require a current account Worker
-//! grant. Subject/delegated Ticket authority is not resolved here.
+//! Ticket classification and link routes share the live Worker and Subject
+//! authority resolver with the other signed catalog operations.
 
 #[path = "postgres_activation.rs"]
 mod activation;
@@ -10,14 +10,39 @@ mod activation;
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
+#[path = "postgres_drive.rs"]
+mod drive;
+#[path = "postgres_drive_grants.rs"]
+mod drive_grants;
+#[path = "postgres_feature_worker_launch.rs"]
+mod feature_worker_launch;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_managed_workdirs.rs"]
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_subject_body.rs"]
+mod subject_body;
+#[path = "postgres_subject_core_grant.rs"]
+mod subject_core_grant;
+#[path = "postgres_subject_policy.rs"]
+mod subject_policy;
+pub(crate) use subject_body::SubjectBodyStartAdmission;
+#[path = "postgres_subject_lifecycle.rs"]
+mod subject_lifecycle;
+#[path = "postgres_subject_plugin_read.rs"]
+mod subject_plugin_read;
+#[path = "postgres_subject_resident.rs"]
+mod subject_resident;
+#[path = "postgres_subject_session.rs"]
+mod subject_session;
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[path = "postgres_subject_session_tests.rs"]
+mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+pub(crate) use ticket_store::classification_authorization_pair;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]
@@ -28,7 +53,9 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
-pub(crate) use worker_lifecycle::AccountWorkerFinalization;
+pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
+#[path = "postgres_worker_observation.rs"]
+mod worker_observation;
 #[path = "postgres_worker_removal.rs"]
 mod worker_removal;
 #[path = "postgres_worker_retention.rs"]
@@ -183,6 +210,33 @@ impl PgPool {
             pool: self,
             deadline,
         })
+    }
+
+    /// Retain catalog admission until a local native effect settles. The
+    /// admission queries have the normal finite budget. No business write is
+    /// sent on this connection; drop retires it and releases the locks.
+    async fn retain_admission(
+        &self,
+        admit: impl AsyncFnOnce(&Client) -> Result<()>,
+    ) -> Result<Lease<'_>> {
+        let lease = self.lease().await?;
+        let client = &lease.session.client;
+        timeout_at(lease.deadline, async {
+            client
+                .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await
+                .map_err(unavailable)?;
+            admit(client).await?;
+            // The synchronous native owner, not an HTTP waiter or an idle
+            // timer, must keep the reservation through commit or rollback.
+            client
+                .batch_execute("SET LOCAL idle_in_transaction_session_timeout=0")
+                .await
+                .map_err(unavailable)
+        })
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)??;
+        Ok(lease)
     }
 
     async fn write(&self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<u64> {

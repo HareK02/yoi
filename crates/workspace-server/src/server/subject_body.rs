@@ -181,7 +181,7 @@ pub(super) async fn get(
         .await
 }
 
-fn validate_request_id(id: &str) -> ApiResult<()> {
+pub(super) fn validate_request_id(id: &str) -> ApiResult<()> {
     if id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
         return Err(Error::InvalidInput(
             "request_id must contain 1..128 bytes without control characters".into(),
@@ -199,6 +199,24 @@ fn operation_id(account: &str, workspace: &str, subject: &str, request: &str) ->
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("subject-body-start:{digest}")
+}
+
+pub(super) fn create_operation(
+    account: &str,
+    workspace: &str,
+    subject: &str,
+    request: &SubjectBodyStartRequest,
+) -> ApiResult<WorkerControlOperation> {
+    let bytes = serde_json::to_vec(&(account, workspace, subject, request))
+        .map_err(|error| Error::InvalidInput(error.to_string()))?;
+    let fingerprint = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(WorkerControlOperation {
+        operation_id: operation_id(account, workspace, subject, &request.request_id),
+        input_fingerprint: format!("sha256:{fingerprint}"),
+    })
 }
 
 fn failure_diagnostics(code: &str, error: ApiError) -> Vec<server_api::Diagnostic> {
@@ -512,7 +530,8 @@ pub(super) async fn start(
     let create_subject = subject.clone();
     let create_workspace = workspace.clone();
     let request_id = request.request_id.clone();
-    let operation = operation_id(&account, &workspace, &subject, &request_id);
+    let control_operation = create_operation(&account, &workspace, &subject, &request)?;
+    let operation = control_operation.operation_id.clone();
     let check_operation = operation.clone();
     let result = run_host_workflow(api.host_executors.host()?, async move {
         let subject_record = require_subject(&create_api, &create_subject)?;
@@ -553,12 +572,6 @@ pub(super) async fn start(
                     })?
             }
         };
-        let input = serde_json::to_vec(&(&account, &create_workspace, &create_subject, &request))
-            .map_err(|error| Error::InvalidInput(error.to_string()))?;
-        let fingerprint = Sha256::digest(input)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
         create_workspace_worker_authenticated_on_host(
             create_api,
             contract_request_headers(&create_context)
@@ -579,10 +592,7 @@ pub(super) async fn start(
                     assignment: None,
                 },
             },
-            Some(WorkerControlOperation {
-                operation_id: operation,
-                input_fingerprint: format!("sha256:{fingerprint}"),
-            }),
+            Some(control_operation),
             Some(&create_context),
         )
         .await

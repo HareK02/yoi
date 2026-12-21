@@ -22,6 +22,9 @@ mod backend_job_receipt;
 mod backend_job_recovery;
 mod backend_recording_job;
 #[cfg(unix)]
+#[path = "catalog_subject_body.rs"]
+mod catalog_subject_body;
+#[cfg(unix)]
 #[path = "catalog_workdir_worker.rs"]
 pub(crate) mod catalog_workdir_worker;
 #[cfg(unix)]
@@ -55,7 +58,7 @@ mod provider_source_environment;
 mod provider_source_policy;
 mod review_status;
 mod service_authority;
-mod session_registration;
+pub(crate) mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
@@ -72,7 +75,7 @@ pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
 mod subjektiv_job;
-mod subjektiv_journal;
+pub(crate) mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
 mod workdir_authorization;
@@ -2395,6 +2398,8 @@ enum ServerApiContractService {
     Workspace(WorkspaceApi),
     #[cfg(unix)]
     PostgresWorkerCreate(Arc<catalog_worker_create::PostgresWorkerCreate>),
+    #[cfg(unix)]
+    PostgresSubjectBody(Arc<catalog_subject_body::PostgresSubjectBody>),
 }
 
 impl ServerApiContractService {
@@ -2406,7 +2411,9 @@ impl ServerApiContractService {
             },
             Self::Workspace(api) => ServerAuthApi::from(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => return Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                return Err(Self::unavailable_contract());
+            }
         })
     }
 
@@ -2426,7 +2433,9 @@ impl ServerApiContractService {
         match self {
             Self::Server(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                Err(Self::unavailable_contract())
+            }
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2440,7 +2449,9 @@ impl ServerApiContractService {
         match self {
             Self::Workspace(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                Err(Self::unavailable_contract())
+            }
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -11472,6 +11483,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         subject_id: String,
     ) -> std::result::Result<server_api::SubjectBodyResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresSubjectBody(body) = self {
+            return body
+                .get(context, workspace_id, subject_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         subject_body::get(
             self.workspace_api()?.clone(),
             context,
@@ -11490,6 +11508,20 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::SubjectBodyStartRequest,
     ) -> std::result::Result<server_api::SubjectBodyMutationResponse, server_api::SubjectBodyApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresSubjectBody(body) = self {
+            return body
+                .start(
+                    context,
+                    workspace_id.clone(),
+                    subject_id.clone(),
+                    request.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    subject_body::api_error(error, workspace_id, subject_id, request.request_id)
+                });
+        }
         subject_body::start(
             self.workspace_api()?.clone(),
             context,
@@ -12439,8 +12471,16 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn workspace_worker_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
     ) -> std::result::Result<server_api::WorkerListResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(creation) = self {
+            return creation
+                .list_workspace_workers(_context, &workspace_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let Json(response) = scoped_list_workers(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -15775,9 +15815,14 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::DriveGrantCreateRequest,
     ) -> std::result::Result<server_api::DriveGrantResponse, server_api::DriveHttpApiError> {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::create_grant(api, &context, &workspace_id, request)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantCreate))
+        drive_grants::create_grant(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            request,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantCreate))
     }
     async fn drive_grant_revoke(
         &self,
@@ -15786,9 +15831,14 @@ impl server_api::ServerApi for ServerApiContractService {
         grant_id: String,
     ) -> std::result::Result<server_api::DriveGrantResponse, server_api::DriveHttpApiError> {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::revoke_grant(api, &context, &workspace_id, &grant_id)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantRevoke))
+        drive_grants::revoke_grant(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            &grant_id,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantRevoke))
     }
     async fn drive_grant_list(
         &self,
@@ -15798,9 +15848,14 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<server_api::DriveGrantListResponse, server_api::DriveHttpApiError>
     {
         let api = self.workspace_api().map_err(|_| drive::failure(404))?;
-        drive_grants::list_grants(api, &context, &workspace_id, query)
-            .await
-            .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantList))
+        drive_grants::list_grants(
+            drive_grants::AuditBackend::Sqlite(api),
+            &context,
+            &workspace_id,
+            query,
+        )
+        .await
+        .map_err(|error| drive::http_error(error, server_api::DriveHttpOperation::GrantList))
     }
 
     async fn current_worker_workspace_config_get(
@@ -16191,11 +16246,9 @@ impl server_api::ServerApi for ServerApiContractService {
     > {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
-            let result = async {
-                let pg = service.workdirs(_context, &workspace_id, None).await?;
-                pg.list(None).await
-            }
-            .await;
+            let result = service
+                .list_workspace_workdirs(_context, &workspace_id)
+                .await;
             return result.map_err(|e| {
                 e.into_workdir_management_api_error(
                     workdir::management_failure::WorkdirManagementOperation::List,
@@ -23596,14 +23649,22 @@ fn subjektiv_session_attribution_with_judgment(
             ),
         ));
     }
+    subject_session_attribution(scope.subject_id, scope.worker, session_id)
+}
+
+pub(crate) fn subject_session_attribution(
+    subject: String,
+    worker: RuntimeWorkerRef,
+    session_id: &str,
+) -> ApiResult<crate::subjektiv::SubjectSessionAttribution> {
     let session_id = session_id.trim();
     if session_id.is_empty() || session_id.chars().any(char::is_control) {
         return Err(Error::InvalidInput("committed session_id is invalid".to_string()).into());
     }
     crate::subjektiv::SubjectSessionAttribution::new(
-        scope.subject_id,
-        scope.worker.runtime_id,
-        scope.worker.worker_id,
+        subject,
+        worker.runtime_id,
+        worker.worker_id,
         session_id,
     )
     .map_err(|error| Error::InvalidInput(error.to_string()).into())
@@ -23638,7 +23699,16 @@ fn require_existing_subjektiv_session_attribution_with_judgment(
         session_id,
         judgment,
     )?;
-    let existing = open_subjektiv_store(api)?
+    let store = open_subjektiv_store(api)?;
+    read_exact_subject_session_attribution(&store, &expected, judgment)
+}
+
+pub(crate) fn read_exact_subject_session_attribution(
+    store: &subjektiv::SubjektivStore,
+    expected: &subjektiv::SubjectSessionAttribution,
+    judgment: session_registration::Judgment,
+) -> ApiResult<subjektiv::SubjectSessionAttribution> {
+    let existing = store
         .session_attribution(&expected.session_id)
         .map_err(subjektiv_store_error)?
         .ok_or_else(|| {
@@ -25810,7 +25880,7 @@ async fn scoped_subjektiv_memory_backend(
         .await
 }
 
-fn subjektiv_store_error(error: crate::subjektiv::SubjektivError) -> Error {
+pub(crate) fn subjektiv_store_error(error: crate::subjektiv::SubjektivError) -> Error {
     match error {
         crate::subjektiv::SubjektivError::AuthorizationDenied(_) => {
             Error::WorkspacePermissionDenied(error.to_string())
@@ -27290,6 +27360,40 @@ async fn known_worker_details(
         .await
 }
 
+/// The existing signed spawn identity, shared by both persistence adapters.
+pub(super) fn worker_control_creation_operation(
+    controller: &RuntimeWorkerRef,
+    request: &CreateWorkspaceWorkerRequest,
+) -> ApiResult<(String, WorkerControlOperation)> {
+    let operation_id = request
+        .control_operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Error::InvalidInput("control_operation_id is required".to_string()))?
+        .to_string();
+    let fingerprint_input = serde_json::to_vec(&serde_json::json!({
+        "controller": &controller,
+        "request": &request,
+    }))
+    .map_err(|error| Error::InvalidInput(format!("invalid Worker spawn input: {error}")))?;
+    let input_fingerprint = format!(
+        "sha256:{}",
+        Sha256::digest(&fingerprint_input)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let scoped = scoped_worker_control_operation_id(controller, &operation_id);
+    Ok((
+        operation_id,
+        WorkerControlOperation {
+            operation_id: scoped,
+            input_fingerprint,
+        },
+    ))
+}
+
 fn scoped_worker_control_operation_id(controller: &RuntimeWorkerRef, operation_id: &str) -> String {
     format!(
         "worker-control:{}:{}:{operation_id}",
@@ -27338,30 +27442,9 @@ async fn spawn_known_worker_authenticated_on_host(
     validate_workspace_scope(&api, &path.workspace_id)?;
     let source = authenticate_worker_mutation_source(&api, &path.workspace_id, &headers)?;
     let relation = "spawned";
-    let operation_id = request
-        .control_operation_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::InvalidInput("control_operation_id is required".to_string()))?
-        .to_string();
     let controller = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
-    let fingerprint_input = serde_json::to_vec(&serde_json::json!({
-        "controller": &controller,
-        "request": &request,
-    }))
-    .map_err(|error| Error::InvalidInput(format!("invalid Worker spawn input: {error}")))?;
-    let input_fingerprint = format!(
-        "sha256:{}",
-        Sha256::digest(&fingerprint_input)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
-    let resolved_control_operation = Some(WorkerControlOperation {
-        operation_id: scoped_worker_control_operation_id(&controller, &operation_id),
-        input_fingerprint,
-    });
+    let (operation_id, operation) = worker_control_creation_operation(&controller, &request)?;
+    let resolved_control_operation = Some(operation);
     let response = create_workspace_worker_authenticated_on_host(
         api.clone(),
         headers,
@@ -37918,7 +38001,7 @@ fn worker_summary_from_registry(record: &WorkerRegistryRecord) -> InternalWorker
     }
 }
 
-fn worker_summary_from_projection(
+pub(crate) fn worker_summary_from_projection(
     projection: &crate::store::WorkerRegistryProjectionRecord,
 ) -> Option<InternalWorkerSummary> {
     let observation = projection.observation.as_ref()?;
@@ -39470,7 +39553,7 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiError>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
 fn workspace_id_mismatch_error() -> ApiError {
     let message = "workspace id does not match this Workspace backend".to_string();
@@ -39490,7 +39573,7 @@ fn workspace_id_mismatch_error() -> ApiError {
 }
 
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     error: Error,
     diagnostics: Vec<RuntimeDiagnostic>,
     session_registration_cause: Option<protocol::session_failure::SessionRegistrationCause>,
@@ -73035,11 +73118,24 @@ impl From<subjektiv::api::OperationError> for ApiError {
 }
 
 #[cfg(unix)]
+pub(crate) use drive_grants::WRITE_CAPABILITY_OPERATIONS as DRIVE_WRITE_OPERATIONS;
+
+#[cfg(unix)]
 pub(crate) fn account_grant_allows_operation(
     workspace: &str,
     state: crate::config_source::WorkspaceConfigState,
     grant: &server_api::authorization::CoreWorkerExecutionGrant,
     operation: &str,
+) -> Result<bool> {
+    account_grant_allows_operations(workspace, state, grant, &[operation])
+}
+
+#[cfg(unix)]
+pub(crate) fn account_grant_allows_operations(
+    workspace: &str,
+    state: crate::config_source::WorkspaceConfigState,
+    grant: &server_api::authorization::CoreWorkerExecutionGrant,
+    operations: &[&str],
 ) -> Result<bool> {
     let schema = builtin_workspace_config_schema_registry().compose()?;
     crate::config_source::validate_current_evaluation(&state, schema)?;
@@ -73061,12 +73157,22 @@ pub(crate) fn account_grant_allows_operation(
         registry.host(),
         &crate::policy_config::source(&evaluation)?,
     )?;
-    subject_authorization::key_allowed_with_host(
-        workspace,
-        &registry,
-        &host,
-        operation,
-        Some(&grant.effective_assignment()),
-    )
-    .map_err(|error| error.error)
+    let assignment = grant.effective_assignment();
+    for operation in operations {
+        let key =
+            feature_permissions::PermissionKey::parse(*operation).map_err(Error::InvalidInput)?;
+        if !grant.bounds_operation(&key)
+            || !subject_authorization::key_allowed_with_host(
+                workspace,
+                &registry,
+                &host,
+                operation,
+                Some(&assignment),
+            )
+            .map_err(|error| error.error)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

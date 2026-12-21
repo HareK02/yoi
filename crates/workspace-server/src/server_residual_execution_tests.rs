@@ -1063,7 +1063,7 @@ async fn drive_and_config_preflight_keep_live_authority_owned_and_report_overloa
             ),
             "grant" => api_macros::HttpError::status_code(
                 &drive_grants::create_grant(
-                    api,
+                    drive_grants::AuditBackend::Sqlite(api),
                     context,
                     WORKSPACE,
                     server_api::DriveGrantCreateRequest {

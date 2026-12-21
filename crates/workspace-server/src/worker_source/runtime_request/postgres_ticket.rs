@@ -412,6 +412,7 @@ mod tests;
 
 #[path = "postgres_ticket_classification.rs"]
 mod classification;
+pub(crate) use classification::classification_authorization_pair;
 #[path = "postgres_ticket_links.rs"]
 mod links;
 #[path = "postgres_ticket_tags.rs"]

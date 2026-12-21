@@ -4,10 +4,6 @@
 use super::*;
 use rusqlite::OptionalExtension;
 use server_api::authorization::CurrentSubjectPolicy as CanonicalPolicy;
-use server_api::subject_policy::{
-    SubjectPermissionPolicyMutation, SubjectPermissionPolicyMutationResponse,
-};
-use std::collections::HashMap;
 
 impl WorkerAuthorityView {
     pub(super) fn continuous_subject_policies(
@@ -48,53 +44,11 @@ impl WorkerAuthorityView {
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })?;
-        let mut changes = HashMap::new();
-        for (request, response) in records {
-            let request: SubjectPermissionPolicyMutation = serde_json::from_str(&request)
-                .map_err(|_| denied("invalid Subject policy continuity request"))?;
-            let response: SubjectPermissionPolicyMutationResponse = serde_json::from_str(&response)
-                .map_err(|_| denied("invalid Subject policy continuity response"))?;
-            let change_id = response
-                .change_id
-                .ok_or_else(|| denied("missing Subject policy change identity"))?;
-            // Receipts retain request reference order; the current-policy store
-            // groups Set references before Namespace references. Compare the
-            // same storage projection, not those incidental wire orderings.
-            let policy = response.policy.map(|policy| {
-                crate::policy_config::AdoptedSubjectPolicy::from_current(subject_id, &policy)
-                    .current()
-            });
-            if changes
-                .insert(change_id, (request.expected_change_id, policy))
-                .is_some()
-            {
-                return Err(denied("ambiguous Subject policy continuity history"));
-            }
-        }
-        let mut policies = vec![current];
-        loop {
-            let policy = policies.last().expect("current policy is present");
-            // Removing entries both bounds traversal by the retained history and
-            // rejects cycles. Do not order opaque change IDs or use timestamps.
-            let (previous, saved) = changes
-                .remove(&policy.change_id)
-                .ok_or_else(|| denied("Subject policy continuity history is incomplete"))?;
-            if saved.as_ref() != Some(policy) {
-                return Err(denied("Subject policy continuity evidence does not match"));
-            }
-            let previous = previous
-                .ok_or_else(|| denied("Subject policy continuity does not reach issuance"))?;
-            if previous == source_change_id {
-                return Ok(policies);
-            }
-            let prior = changes
-                .get(&previous)
-                .and_then(|(_, policy)| policy.as_ref())
-                .filter(|policy| policy.change_id == previous)
-                .ok_or_else(|| {
-                    denied("Subject policy was removed or continuity history is missing")
-                })?;
-            policies.push(prior.clone());
-        }
+        Ok(crate::subject_policy::continuous_policies(
+            subject_id,
+            source_change_id,
+            current,
+            records,
+        )?)
     }
 }

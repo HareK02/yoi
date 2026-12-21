@@ -9,7 +9,10 @@ use server_api::server_api_operations::{
     TicketTagsSet, WorkspaceTicketTagList, WorkspaceTicketTagMutate,
 };
 
-pub(super) fn routes() -> Router<WorkspaceCatalogRoutes> {
+pub(in crate::server) fn postgres_ticket_classification_router(
+    routes: WorkspaceCatalogRoutes,
+    listen: std::net::SocketAddr,
+) -> Router {
     use axum::routing::{get, post, put};
     Router::new()
         .route(WorkspaceTicketTagList::METADATA.path, get(list_tags))
@@ -26,6 +29,56 @@ pub(super) fn routes() -> Router<WorkspaceCatalogRoutes> {
             TicketRelationRemove::METADATA.path,
             axum::routing::delete(remove_relation),
         )
+        .route_layer(middleware::from_fn_with_state(
+            (routes.clone(), format!("http://{listen}")),
+            authenticate,
+        ))
+        .with_state(routes)
+}
+
+async fn authenticate(
+    State((routes, audience)): State<(WorkspaceCatalogRoutes, String)>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = &routes else {
+        return server_error_response(Error::Config(
+            "PostgreSQL Ticket router has no PostgreSQL store".into(),
+        ));
+    };
+    let headers = request.headers();
+    let actor = if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        match super::worker_read::verify_worker_source(
+            store,
+            &audience,
+            &workspace_id,
+            &mut request,
+            "Ticket classification and links require a verified Runtime Worker",
+        )
+        .await
+        {
+            Ok(source) => TicketClassificationActor::Worker(source),
+            Err(rejection) => return rejection,
+        }
+    } else {
+        match catalog_actor_for_request(&routes, headers, request.method()).await {
+            Ok(Some(actor)) => TicketClassificationActor::Account(actor),
+            Ok(None) => {
+                return repository_api_rejection(
+                    request.uri().path(),
+                    StatusCode::UNAUTHORIZED,
+                    "authentication required",
+                );
+            }
+            Err(rejection) => return *rejection,
+        }
+    };
+    request.extensions_mut().insert(actor);
+    next.run(request).await
 }
 
 async fn list_tags(

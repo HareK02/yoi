@@ -199,6 +199,172 @@ fn cleanup_selection(plan: &RuntimeCleanupPlanResponse, worker_id: &str, pinned:
     })
 }
 
+async fn observe_cleanup_authority(db: &PgClient, workspace: &str, worker: &str) -> Value {
+    let row = db
+        .query_one(
+            "SELECT jsonb_build_object('caller',b.caller_account_id,'grant',g.grant_json,
+                 'reservation',s.state,'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
+                 'removal',o.state)::text
+             FROM yoi_catalog.core_worker_launch_bindings b
+             JOIN yoi_catalog.worker_create_reservations s
+               ON s.workspace_id=b.workspace_id AND s.allocation_key=b.operation_id
+               AND (s.runtime_id,s.worker_id)=(b.runtime_id,b.worker_id)
+             JOIN yoi_catalog.core_worker_execution_grants g
+               ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
+               AND (g.creation_operation_id,g.runtime_id,g.worker_id)=(b.operation_id,b.runtime_id,b.worker_id)
+             LEFT JOIN yoi_catalog.worker_registry r
+               ON (r.workspace_id,r.runtime_id,r.worker_id)=(b.workspace_id,b.runtime_id,b.worker_id)
+             LEFT JOIN yoi_catalog.worker_removal_operations o
+               ON (o.workspace_id,o.runtime_id,o.worker_id)=(b.workspace_id,b.runtime_id,b.worker_id)
+             WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.worker_id=$3",
+            &[&workspace, &RUNTIME_ID, &worker],
+        )
+        .await
+        .unwrap();
+    serde_json::from_str(row.get(0)).unwrap()
+}
+
+impl IsolatedWorkerRuntime {
+    /// Run inside the Body Start fixture after the real, signed assignment spawn.
+    pub(crate) async fn assert_account_retirement_preserves_delegated_child(
+        &self,
+        db: &PgClient,
+        http: &Client,
+        backend: &str,
+        workspace: &str,
+        token: &str,
+        child: &str,
+    ) {
+        let capture = observe_cleanup_authority(db, workspace, child).await;
+        let child_grant: Value = serde_json::from_str(capture["grant"].as_str().unwrap()).unwrap();
+        assert_eq!(child_grant["source"]["kind"], "delegation");
+        assert!(capture["caller"].is_null());
+        assert_eq!(capture["registered"], true);
+        assert_eq!(capture["reservation"], "created");
+        assert_eq!(capture["revoked"], 0);
+        assert!(capture["removal"].is_null());
+        let child_ref = self
+            .runtime
+            .list_workers()
+            .unwrap()
+            .into_iter()
+            .find(|worker| worker.worker_id.to_string() == child)
+            .unwrap()
+            .worker_ref;
+        let child_lifecycle = self.runtime.worker_detail(&child_ref).unwrap().lifecycle;
+
+        let created: BrowserCreateWorkerResponse = serde_json::from_value(body_at(
+            reply(
+                http.post(format!("{backend}/api/w/{workspace}/workers"))
+                    .bearer_auth(token)
+                    .json(&account_create_payload(
+                        "account-retirement-with-delegated-child",
+                    )),
+            )
+            .await,
+            StatusCode::OK,
+        ))
+        .unwrap();
+        let account = created.worker_id.as_str();
+        assert_eq!(created.runtime_id, RUNTIME_ID);
+        assert_eq!(created.workspace_id, workspace);
+        assert_ne!(account, child);
+        let account_ref = self
+            .runtime
+            .list_workers()
+            .unwrap()
+            .into_iter()
+            .find(|worker| worker.worker_id.to_string() == account)
+            .unwrap()
+            .worker_ref;
+        let runtime = self.runtime.clone();
+        let stop_ref = account_ref.clone();
+        tokio::time::timeout(
+            WAIT,
+            tokio::task::spawn_blocking(move || {
+                let ack = runtime.stop_worker(&stop_ref, None).unwrap();
+                assert_eq!(ack.lifecycle, WorkerLifecycleState::Stopped);
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let runtime_url = format!("{backend}/api/w/{workspace}/runtimes/{RUNTIME_ID}");
+        let get_plan = || {
+            http.get(format!("{runtime_url}/cleanup-plan"))
+                .bearer_auth(token)
+        };
+        let plan: RuntimeCleanupPlanResponse =
+            serde_json::from_value(body_at(reply(get_plan()).await, StatusCode::OK)).unwrap();
+        assert_eq!(plan.workers.len(), 1, "{plan:?}");
+        let selection = cleanup_selection(&plan, account, false);
+
+        // Neither the absence of an account ID nor a `delegation` tag proves
+        // exclusion. Corrupt only the grant payload, then restore the exact
+        // preimage before executing the valid mixed plan.
+        let store_child_grant = |encoded: String| async move {
+            assert_eq!(
+                db.execute(
+                    "UPDATE yoi_catalog.core_worker_execution_grants SET grant_json=$4
+                     WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+                    &[&workspace, &RUNTIME_ID, &child, &encoded],
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        };
+        let mut missing_source = child_grant.clone();
+        missing_source.as_object_mut().unwrap().remove("source");
+        let mut missing_ceiling = child_grant.clone();
+        missing_ceiling["issuance_ceiling"] = Value::Null;
+        let mut missing_account_issuer = child_grant;
+        missing_account_issuer["source"] =
+            json!({"kind":"account", "account_id":"unattributed-account"});
+        for invalid_grant in [missing_source, missing_ceiling, missing_account_issuer] {
+            store_child_grant(invalid_grant.to_string()).await;
+            body_at(reply(get_plan()).await, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        store_child_grant(capture["grant"].as_str().unwrap().to_owned()).await;
+        let execution: RuntimeCleanupExecutionResponse = serde_json::from_value(body_at(
+            reply(
+                http.post(format!("{runtime_url}/cleanup-executions"))
+                    .bearer_auth(token)
+                    .json(&selection),
+            )
+            .await,
+            StatusCode::OK,
+        ))
+        .unwrap();
+        let [result] = execution.results.as_slice() else {
+            panic!("{execution:?}");
+        };
+        assert_eq!(
+            result.target_id,
+            selection["worker_target_ids"][0].as_str().unwrap()
+        );
+        assert_eq!(result.status, "deleted", "{execution:?}");
+        assert!(matches!(
+            self.runtime.worker_detail(&account_ref),
+            Err(RuntimeError::WorkerNotFound { .. })
+        ));
+        let removed = observe_cleanup_authority(db, workspace, account).await;
+        assert_eq!(removed["reservation"], "removed");
+        assert_eq!(removed["registered"], false);
+        assert_eq!(removed["revoked"], 1);
+        assert_eq!(removed["removal"], "succeeded");
+        assert_eq!(
+            observe_cleanup_authority(db, workspace, child).await,
+            capture
+        );
+        assert_eq!(
+            self.runtime.worker_detail(&child_ref).unwrap().lifecycle,
+            child_lifecycle
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     let f = WorkerProduct::start(true).await;
@@ -736,4 +902,245 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
     );
     restarted.shutdown().unwrap();
     f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_worker_drive_respects_issued_ceiling_retirement_and_restart() {
+    let local = ProcessFixture::new("worker-drive-storage").unwrap();
+    let root = local.root().canonicalize().unwrap();
+    let f = WorkerProduct::start_with_drive(true, Some(&root)).await;
+    let server = f.serve();
+    assert_eq!(ready(&server, &f.http).await, f.backend);
+    let mut payload = singleton_create(FIRST);
+    payload["authorization"]["assignment"]["grants"] = json!([
+        {"kind":"namespace","value":{"namespace":"ticket","keys":["ticket.relation.read"]}},
+        {"kind":"namespace","value":{"namespace":"drive","keys":["drive.root","drive.create_text","drive.read_text","drive.request_status"]}}
+    ]);
+    let created = body_at(reply(f.create_worker(&payload)).await, StatusCode::OK);
+    let worker = created["worker_id"].as_str().unwrap();
+    assert!(
+        f.runtime
+            .list_workers()
+            .unwrap()
+            .iter()
+            .any(|w| w.worker_id.to_string() == worker)
+    );
+    f.assert_parent(worker).await;
+    let drive = format!("/api/w/{}/drive", f.workspace);
+    let signed = |worker: &str, method: reqwest::Method, suffix: &str, body: Vec<u8>| {
+        let path = format!("{drive}/{suffix}");
+        let proof = RuntimeRequestSourceSigner::from_identity(&f.runtime_key)
+            .issue(
+                &f.backend,
+                &f.workspace,
+                Some(worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                method.as_str(),
+                &path,
+                &body,
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap();
+        f.http
+            .request(method, format!("{}{path}", f.backend))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+            .header("content-type", "application/json")
+            .body(body)
+    };
+    use worker::feature::builtin::drive::backend::{DriveBackend, DriveError};
+    use worker_runtime::worker_source::RuntimeOwnedWorkspaceClient;
+    let client = |id: &str| {
+        DriveBackend::new(std::sync::Arc::new(
+            RuntimeOwnedWorkspaceClient::new(&f.workspace, &f.backend, RUNTIME_ID, id)
+                .with_runtime_request_source(&f.runtime_key, &f.backend),
+        ))
+    };
+    // Use the actual Drive client, including its signed /authorization/check
+    // preflight; a direct HTTP mutation alone would miss that dependency.
+    let backend = client(worker);
+    let worker_root = backend.root().await.unwrap().entry;
+    let mutate = |worker: &str, operation: Value| {
+        signed(
+            worker,
+            reqwest::Method::POST,
+            "mutate",
+            serde_json::to_vec(&operation).unwrap(),
+        )
+    };
+    let create = |id: &str| {
+        json!({"request_id":id,"mutation":{
+            "operation":"create_text","parent":worker_root,"name":format!("{id}.txt"),"content_type":"text/plain","text":"issued authority"
+        }})
+    };
+    let saved = backend
+        .mutate(serde_json::from_value(create("by-worker")).unwrap())
+        .await
+        .unwrap();
+    let text = backend
+        .read(&saved.entry.as_ref().unwrap().entry, 64)
+        .await
+        .unwrap();
+    assert_eq!(text.text, "issued authority");
+    let saved = serde_json::to_value(saved).unwrap();
+    let entry = &saved["entry"]["entry"];
+    body_at(
+        reply(mutate(
+            worker,
+            json!({"request_id":"no-delete","mutation":{
+                "operation":"delete","id":entry,"expected_mutation_id":"by-worker"
+            }}),
+        ))
+        .await,
+        StatusCode::FORBIDDEN,
+    );
+    let second = body_at(
+        reply(f.create_worker(&account_create_payload("without-drive"))).await,
+        StatusCode::OK,
+    );
+    let without = second["worker_id"].as_str().unwrap();
+    assert!(matches!(
+        client(without).root().await,
+        Err(DriveError::Authorization { denied: true, .. })
+    ));
+    body_at(
+        reply(signed(without, reqwest::Method::GET, "root", vec![]).bearer_auth(f.owner_token()))
+            .await,
+        StatusCode::FORBIDDEN,
+    );
+    server.shutdown().unwrap();
+    let restarted = f.serve();
+    assert_eq!(ready(&restarted, &f.http).await, f.backend);
+    let receipt = body_at(
+        reply(signed(
+            worker,
+            reqwest::Method::GET,
+            "requests/by-worker",
+            vec![],
+        ))
+        .await,
+        StatusCode::OK,
+    );
+    assert_eq!(receipt["response"], saved);
+
+    // Keep a separate live Worker for the trust revocation contrast: a
+    // retired Worker would deny the use even with an active Runtime binding.
+    payload["singleton_key"] = Value::Null;
+    payload["control_operation_id"] = json!("with-drive-not-retired");
+    let live = body_at(reply(f.create_worker(&payload)).await, StatusCode::OK);
+    let live = live["worker_id"].as_str().unwrap();
+    let revoke = || {
+        f.http
+            .delete(f.runtime_url("trust-key"))
+            .bearer_auth(f.owner_token())
+            .json(&json!({"expected_binding_id":"create-generation-1"}))
+    };
+
+    f.stop_worker_for_cleanup(worker).await;
+    let attempt = cleanup_selection(&f.cleanup_plan().await, worker, false);
+    let storage = root.join("server/feature-storage");
+    let lease = fs::File::open(
+        storage
+            .join(".lifecycle")
+            .join(format!("{}.lock", f.workspace)),
+    )
+    .unwrap();
+    let local_db = rusqlite::Connection::open(
+        storage
+            .join(&f.workspace)
+            .join("features/workspace-drive.sqlite"),
+    )
+    .unwrap();
+    // Hold the native writer with an independent connection. Observe that the
+    // actual signed HTTP write is pending with the scope lease, rather than
+    // manufacturing a Drive caller's lease in the test.
+    local_db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let in_flight = tokio::spawn(mutate(live, create("while-trust-active")).send());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match lease.try_lock() {
+                Ok(()) => lease.unlock().unwrap(),
+                Err(fs::TryLockError::WouldBlock) if !in_flight.is_finished() => break,
+                Err(error) => panic!("Drive lifecycle lease: {error}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("signed Drive mutation reached the lifecycle lease");
+    let ((status, body), revoked) =
+        tokio::join!(reply(f.execute_cleanup(&attempt)), reply(revoke()));
+    if status.is_success() {
+        assert_ne!(body["results"][0]["status"], "deleted", "{body}");
+    }
+    assert!(
+        f.runtime
+            .list_workers()
+            .unwrap()
+            .iter()
+            .any(|w| w.worker_id.to_string() == worker)
+    );
+    body_at(revoked, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!in_flight.is_finished());
+    assert_eq!(
+        local_db
+            .query_row(
+                "SELECT count(*) FROM drive_receipts WHERE request_id='while-trust-active'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(f.db.query_one("SELECT count(*) FROM yoi_catalog.worker_removal_operations WHERE workspace_id=$1 AND worker_id=$2", &[&f.workspace,&worker]).await.unwrap().get::<_, i64>(0), 0);
+    local_db.execute_batch("ROLLBACK").unwrap();
+    let published = in_flight.await.unwrap().unwrap();
+    assert_eq!(
+        published.status(),
+        StatusCode::OK,
+        "{}",
+        published.text().await.unwrap()
+    );
+    drop(local_db);
+    let plan = cleanup_selection(&f.cleanup_plan().await, worker, false);
+    let removed = body_at(reply(f.execute_cleanup(&plan)).await, StatusCode::OK);
+    assert_eq!(removed["results"][0]["status"], "deleted", "{removed}");
+    body_at(
+        reply(mutate(worker, create("after-retirement"))).await,
+        StatusCode::FORBIDDEN,
+    );
+    body_at(reply(revoke()).await, StatusCode::OK);
+    body_at(
+        reply(mutate(live, create("after-trust-revoke"))).await,
+        StatusCode::UNAUTHORIZED,
+    );
+    for id in ["after-retirement", "after-trust-revoke"] {
+        let refused = body_at(
+            reply(
+                f.http
+                    .get(format!("{}{drive}/requests/{id}", f.backend))
+                    .bearer_auth(f.owner_token()),
+            )
+            .await,
+            StatusCode::OK,
+        );
+        assert_eq!(refused["state"], "uncommitted");
+    }
+    let node = entry["node_id"].as_str().unwrap();
+    let retained = body_at(
+        reply(
+            f.http
+                .get(format!(
+                    "{}{drive}/read-text?entry_workspace_id={}&id={node}",
+                    f.backend, f.workspace
+                ))
+                .bearer_auth(f.owner_token()),
+        )
+        .await,
+        StatusCode::OK,
+    );
+    assert_eq!(retained["text"], "issued authority");
+    restarted.shutdown().unwrap();
+    f.finish().await;
+    local.cleanup().unwrap();
 }

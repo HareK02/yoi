@@ -7804,6 +7804,7 @@ dependencies = [
  "webauthn-rs-proto",
  "wiremock",
  "workdir",
+ "worker",
  "worker-runtime",
  "yoi-workspace-server",
 ]

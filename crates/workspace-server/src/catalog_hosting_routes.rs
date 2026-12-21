@@ -1,8 +1,14 @@
 //! Catalog HTTP boundaries common to normal startup and the migration slice.
 
 use super::*;
+#[cfg(unix)]
+use crate::hosts::WorkspaceWorkerRuntime;
 use api_macros::Operation;
 use server_api::server_api_operations::{Health, HostingAccess};
+
+#[cfg(unix)]
+#[path = "catalog_drive_routes.rs"]
+mod drive_routes;
 
 #[cfg(unix)]
 #[path = "catalog_membership_routes.rs"]
@@ -19,12 +25,14 @@ pub(super) use runtime_config::postgres_runtime_config_router;
 #[cfg(unix)]
 #[path = "catalog_ticket_classification_routes.rs"]
 mod ticket_classification;
+#[cfg(unix)]
+pub(super) use ticket_classification::postgres_ticket_classification_router;
 
 #[cfg(unix)]
-#[path = "catalog_worker_ticket_route.rs"]
-mod worker_ticket;
+#[path = "catalog_worker_read_routes.rs"]
+mod worker_read;
 #[cfg(unix)]
-pub(super) use worker_ticket::postgres_worker_ticket_router;
+pub(super) use worker_read::postgres_worker_read_router;
 
 #[cfg(unix)]
 #[path = "catalog_workdir_authorization.rs"]
@@ -130,6 +138,25 @@ pub(super) enum WorkspaceCatalogRoutes {
 }
 
 impl WorkspaceCatalogRoutes {
+    #[cfg(unix)]
+    pub(super) fn postgres_subject_policy_routes(
+        &self,
+        native: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+    ) -> Router {
+        Router::new()
+            .route(
+                server_api::server_api_operations::SubjektivSubjectPolicyGet::METADATA.path,
+                get(postgres_subject_policy_view).put(move |state, actor, path, headers, input| {
+                    postgres_subject_policy_set(state, actor, path, headers, input, native.clone())
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_catalog,
+            ))
+            .with_state(self.clone())
+    }
+
     fn store(&self) -> CatalogStore {
         match self {
             Self::Current(api) => CatalogStore::Current(api.store.clone()),
@@ -725,7 +752,7 @@ async fn query_tickets(
 #[cfg(unix)]
 async fn postgres_ticket_page<T: serde::Serialize>(
     routes: WorkspaceCatalogRoutes,
-    read: impl AsyncFnOnce(&crate::worker_source::PostgresCatalog) -> Result<T>,
+    read: impl AsyncFnOnce(&Arc<crate::worker_source::PostgresCatalog>) -> Result<T>,
 ) -> Response {
     let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
         return server_error_response(Error::Config(
@@ -736,4 +763,94 @@ async fn postgres_ticket_page<T: serde::Serialize>(
         Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
         Err(error) => catalog_error_response(contract_error(error)),
     }
+}
+
+#[cfg(unix)]
+async fn postgres_subject_policy_view(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, subject)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(actor) = postgres_subject_policy_actor(actor, &headers) else {
+        return postgres_subject_policy_actor_denied();
+    };
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        unreachable!()
+    };
+    match store.subject_policy_view(workspace, subject, actor).await {
+        Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
+        Err(error) => catalog_error_response(contract_error(error)),
+    }
+}
+
+#[cfg(unix)]
+fn postgres_subject_policy_actor_denied() -> Response {
+    catalog_error_response(contract_error(Error::WorkspacePermissionDenied(
+        "Subject permission administration requires an authenticated non-Worker actor".into(),
+    )))
+}
+
+#[cfg(unix)]
+fn postgres_subject_policy_actor(
+    actor: Option<RequestActor>,
+    headers: &HeaderMap,
+) -> std::result::Result<RequestActor, ()> {
+    // A signed or ambiguous Worker request is not an administration actor.
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return Err(());
+    }
+    actor.ok_or(())
+}
+
+#[cfg(unix)]
+async fn postgres_subject_policy_set(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, subject)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<server_api::SubjectPermissionPolicyMutation>,
+    native: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+) -> Response {
+    let Ok(actor) = postgres_subject_policy_actor(actor, &headers) else {
+        return postgres_subject_policy_actor_denied();
+    };
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        unreachable!()
+    };
+    let (receipt, changed) = match store
+        .set_subject_policy(&workspace, &subject, actor, input)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return catalog_error_response(contract_error(error)),
+    };
+    if changed
+        && let Some(native) = native.filter(|native| native.binding.workspace_id == workspace)
+    {
+        match store
+            .subject_policy_interruption_targets(&workspace, &subject)
+            .await
+        {
+            Ok(targets) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (runtime_id, worker_id) in targets {
+                        if runtime_id == native.binding.runtime_id {
+                            let _ = native.runtime.cancel_worker(&worker_id, WorkerLifecycleRequest {
+                                stop_intent: None,
+                                reason: Some("Subject permission assignment changed; new operations are fenced".into()),
+                            });
+                        }
+                    }
+                }).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "permissions committed; interruption targets unavailable")
+            }
+        }
+    }
+    api_macros::axum::json_response(StatusCode::OK, receipt)
 }

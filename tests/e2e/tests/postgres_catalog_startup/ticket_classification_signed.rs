@@ -138,6 +138,13 @@ impl Fixture {
             )
             .await
             .unwrap();
+        self.db.execute(
+            "INSERT INTO yoi_catalog.worker_create_reservations
+             (workspace_id,runtime_id,worker_id,allocation_key,request_fingerprint,create_fingerprint,
+              state,created_at,updated_at)
+             VALUES ($1,$2,$3,$4,'request','create','created','1','1')",
+            &[&self.workspace, &self.runtime.identity_id, &worker_id, &grant.creation_operation_id],
+        ).await.unwrap();
         self.db
             .execute(
                 "INSERT INTO yoi_catalog.core_worker_execution_grants
@@ -635,7 +642,7 @@ async fn product_signed_ticket_classification_and_links_use_current_postgres_aut
     )
     .await
     .unwrap();
-    // Current registrations deliberately have no creation reservations.
+    // The adopted core authority requires matching allocation provenance.
     let full = f.registered_worker(FULL).await;
     let limited = f.registered_worker(LIMITED).await;
     tags(&f, &full, &limited, &child).await;

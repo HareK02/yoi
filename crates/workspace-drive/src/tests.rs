@@ -518,3 +518,25 @@ fn short_range_after_matching_size_is_a_storage_mismatch_for_read_and_search() {
     );
     assert_eq!(d.search("persisted", true, None, 10).unwrap().nodes, [file]);
 }
+
+#[test]
+fn authority_loss_before_publication_rolls_back_entry_and_receipt() {
+    let t = tempfile::tempdir().unwrap();
+    let drive = fixture(&t);
+    let root = drive.root().unwrap();
+    let check = drive.with_publication_check(|| {
+        Err(Error::Storage(
+            feature_storage::FeatureStorageError::operation("authority disconnected"),
+        ))
+    });
+    assert!(matches!(
+        check.mutate("cut", "actor", create(root.id, "file")),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(
+        drive.request_status("cut").unwrap(),
+        RequestStatus::Uncommitted
+    );
+    assert!(drive.list(root.id, None, 10).unwrap().nodes.is_empty());
+    assert_eq!(drive.collect(None, 10).unwrap().removed, 1);
+}

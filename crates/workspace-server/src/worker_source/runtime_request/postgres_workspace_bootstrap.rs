@@ -455,7 +455,7 @@ async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 }
 
 pub(super) async fn read_config(
-    tx: &Transaction<'_>,
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
 ) -> Result<WorkspaceConfigState> {
     let row = tx.query_opt(
@@ -534,6 +534,20 @@ impl PostgresCatalog {
 }
 
 impl PostgresCatalog {
+    pub(crate) async fn read_subject_worker_launch_config(
+        self: &std::sync::Arc<Self>,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    ) -> Result<(String, WorkspaceConfigState)> {
+        self.require_subject_create_authority(workspace, source)
+            .await?;
+        self.pool().transact(async |tx| {
+            let row = tx.query_opt("SELECT created_at FROM workspaces WHERE workspace_id=$1 AND state='active' FOR SHARE", &[&workspace]).await.map_err(unavailable)?
+                .ok_or_else(|| Error::WorkspacePermissionDenied("Active Workspace required".into()))?;
+            Ok((row.try_get(0).map_err(unavailable)?, read_config(tx, workspace).await?))
+        }).await
+    }
+
     pub(crate) async fn read_account_worker_launch_config(
         &self,
         workspace: &str,

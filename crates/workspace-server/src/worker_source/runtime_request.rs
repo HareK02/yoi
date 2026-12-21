@@ -552,7 +552,7 @@ impl PostgresCatalog {
         .await
     }
 
-    pub(crate) async fn verify_ticket_worker_source(
+    pub(crate) async fn verify_workspace_worker_source(
         &self,
         audience: &str,
         proof: &str,
@@ -633,12 +633,16 @@ impl PostgresCatalog {
     reason = "not selectable until the shared catalog is ported"
 )]
 mod postgres;
-#[cfg(unix)]
-pub(crate) use postgres::AccountWorkerFinalization;
 #[cfg(all(unix, not(feature = "postgres-catalog-validation")))]
 pub(crate) use postgres::catalog::PostgresCatalog;
 #[cfg(all(unix, feature = "postgres-catalog-validation"))]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
+#[cfg(unix)]
+pub(crate) use postgres::classification_authorization_pair;
+#[cfg(unix)]
+pub(crate) use postgres::{
+    AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+};
 
 #[cfg(all(test, unix))]
 mod postgres_tests;

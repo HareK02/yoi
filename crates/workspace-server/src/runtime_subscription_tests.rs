@@ -770,8 +770,8 @@ fn method_reply_for_detached_requester_never_reaches_another_or_rejoined_client(
     let upstream = SubscriptionId::new("shared-upstream").unwrap();
     let lease = SubscriptionRequestId::new("lease").unwrap();
     let request = SubscriptionRequestId::new("opaque-request").unwrap();
-    let (first, mut first_rx) = mpsc::channel(4);
-    let (second, mut second_rx) = mpsc::channel(4);
+    let (first, mut first_rx) = downstream_channel(false);
+    let (second, mut second_rx) = downstream_channel(false);
     let mut entry = SelectorState::new();
     entry.upstream_id = Some(upstream.clone());
     entry.lease = Some(lease.clone());

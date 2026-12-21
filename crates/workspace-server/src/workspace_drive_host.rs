@@ -33,7 +33,7 @@ pub(crate) fn drive_blob_root(data_root: &Path, workspace_id: &str) -> Result<Pa
 
 // Reject redirected Host-managed ancestors before opening or deleting storage.
 // These directories are server-owned, not writable by Drive API clients.
-fn reject_symlink_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {

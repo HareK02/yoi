@@ -21,27 +21,14 @@ pub(super) fn evidence_fingerprint(
         &worker.worker_id,
     )?;
     let language: Option<String> = conn.query_row("SELECT subjektiv_memory_language FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",params![workspace,worker.runtime_id,worker.worker_id],|r|r.get(0))?;
-    let mut digest = Sha256::new();
-    digest.update(b"workspace-worker-evidence-v1\0");
-    for part in [
+    Ok(feature_initialization::CreateEvidence {
         workspace,
-        &worker.runtime_id,
-        &worker.worker_id,
+        worker,
         request,
         create,
         initialization,
-        language.as_deref().unwrap_or(""),
-        plan.as_ref().map(|p| p.fingerprint.as_str()).unwrap_or(""),
-    ] {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part.as_bytes());
+        memory_language: language.as_deref(),
+        plugin_plan: plan.as_ref().map(|p| p.fingerprint.as_str()),
     }
-    Ok(format!(
-        "sha256:{}",
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    ))
+    .fingerprint())
 }

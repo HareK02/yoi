@@ -223,6 +223,15 @@ pub fn plugin_plan_load(
         params![workspace, plan_id],
         |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?)),
     ).optional()?;
+    decode_stored_plugin_plan(workspace, plan_id, row)
+}
+
+/// Decode a persisted row without querying mutable Plugin or configuration state.
+pub(crate) fn decode_stored_plugin_plan(
+    workspace: &str,
+    plan_id: &str,
+    row: Option<(String, String, String)>,
+) -> Result<StoredPluginPlan> {
     let Some((fingerprint, json, state)) = row else {
         return not_found();
     };
