@@ -16,6 +16,8 @@ const REMOVE: &str = "recovery-member-remove";
 const READD: &str = "recovery-member-readd";
 const TITLE: &str = "Committed before PostgreSQL outage";
 const BODY: &str = "Retain this confirmed Ticket and closure";
+const RETENTION: &str = "workspace_worker_retention_policies";
+const RETENTION_PINS: &str = "workspace_worker_retention_policy_snapshots";
 const OUTBOX: &str = "typed_ticket_service_outbox_sequence_seq";
 
 struct Snapshot {
@@ -29,6 +31,15 @@ impl Snapshot {
             .iter()
             .map(|row| serde_json::from_str(row).unwrap())
             .collect()
+    }
+
+    fn next_ticket(&self, workspace: &str) -> i64 {
+        self.rows("workspace_resource_key_counters")
+            .iter()
+            .find(|row| row["workspace_id"] == workspace && row["resource_kind"] == "ticket")
+            .unwrap()["next_sequence"]
+            .as_i64()
+            .unwrap()
     }
 }
 
@@ -199,6 +210,18 @@ async fn run() {
     let ticket_id = confirmed["id"].as_str().unwrap();
     let closure_key = format!("create-closed:{ticket_id}");
 
+    // PG v5 normally creates a retention policy and a pinned snapshot for a
+    // new Workspace. Check these nonempty PG-native rows too, without making
+    // any claim about importing unsupported legacy SQLite policy rows.
+    let new_workspace = workspace_json(
+        http.post(format!("{}{WORKSPACES}", first.url))
+            .bearer_auth(owner)
+            .json(&json!({"operation_key":"pg-recovery-retention", "display_name":"PG-native retention control"})),
+        StatusCode::CREATED,
+    ).await;
+    let new_workspace = &new_workspace["workspace"];
+    let new_workspace_id = new_workspace["workspace_id"].as_str().unwrap();
+
     // The sole caller has drained every request including authorizations.
     // Leave the Server up, but submit no further requests before the DB fault.
     let start = Instant::now();
@@ -213,11 +236,21 @@ async fn run() {
         committed.rows("typed_ticket_case_history")[0]["operation_key"],
         closure_key
     );
-    assert_eq!(
-        committed.rows("workspace_resource_key_counters")[0]["next_sequence"],
-        6
-    );
+    assert_eq!(committed.next_ticket(CONTROL_WS), 6);
+    assert_eq!(committed.next_ticket(new_workspace_id), 1);
     assert_eq!(committed.sequences[OUTBOX], (11, true));
+    let policies = committed.rows(RETENTION);
+    let current_policy = policies
+        .iter()
+        .find(|row| row["workspace_id"] == new_workspace_id)
+        .unwrap();
+    let pins = committed.rows(RETENTION_PINS);
+    let pinned = pins
+        .iter()
+        .find(|row| row["workspace_id"] == new_workspace_id)
+        .unwrap();
+    assert_eq!(current_policy["policy_id"], pinned["policy_id"]);
+    assert_eq!(current_policy["policy_digest"], pinned["policy_digest"]);
     let current = source.backup();
     stamp(
         "committed separate read + backup after accepted writes",
@@ -262,6 +295,8 @@ async fn run() {
         "typed_ticket_case_history",
         "typed_ticket_service_outbox",
         "workspace_resource_key_counters",
+        RETENTION,
+        RETENTION_PINS,
     ] {
         assert!(
             stale_state.tables[table] != committed.tables[table],
@@ -305,6 +340,14 @@ async fn run() {
     assert_eq!(view["closure_history"][0]["operation_key"], closure_key);
     workspace_import::check_scoped_reads(&http, &resumed.url, owner, &member, &outsider).await;
 
+    let workspaces = workspace_json(
+        http.get(format!("{}{WORKSPACES}", resumed.url))
+            .bearer_auth(owner),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(workspaces.as_array().unwrap().contains(new_workspace));
+
     let mut receipt = removed;
     receipt["replayed"] = json!(true);
     assert_eq!(
@@ -340,10 +383,8 @@ async fn run() {
     .await;
     assert_eq!(next["resource_key"], "T-6");
     let resulting = observe(&restored_pg).await;
-    assert_eq!(
-        resulting.rows("workspace_resource_key_counters")[0]["next_sequence"],
-        7
-    );
+    assert_eq!(resulting.next_ticket(CONTROL_WS), 7);
+    assert_eq!(resulting.next_ticket(new_workspace_id), 1);
     assert_eq!(resulting.sequences[OUTBOX], (12, true));
     let outbox = resulting.rows("typed_ticket_service_outbox");
     assert_eq!(outbox.len(), 3);
