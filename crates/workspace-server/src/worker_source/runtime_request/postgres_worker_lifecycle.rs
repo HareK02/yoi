@@ -51,6 +51,99 @@ pub(super) async fn lock_worker_authority(
 }
 
 impl PostgresCatalog {
+    /// Read completed legacy evidence only. ``None`` means the operation is not
+    /// a legacy one, never that its previous execution is unknown or resumable.
+    pub(crate) async fn read_legacy_worker_creation(
+        &self,
+        workspace: &str,
+        issuer: &str,
+        operation: &str,
+        fingerprint: &str,
+        runtime: &str,
+        requested_singleton: Option<&str>,
+    ) -> Result<Option<(WorkerRegistryRecord, String, Option<String>)>> {
+        self.pool().transact(async |tx| {
+            let row = tx.query_opt(
+                "SELECT l.caller_fingerprint,l.worker_id,l.runtime_id,l.config_bundle_json
+                   FROM legacy_core_worker_launch_bindings l
+                  WHERE l.workspace_id=$1 AND l.operation_id=$2",
+                &[&workspace, &operation],
+            ).await.map_err(unavailable)?;
+            let Some(row) = row else { return Ok(None) };
+            require_launch_member(tx, workspace, issuer).await?;
+            let worker_id: &str = row.try_get(1).map_err(unavailable)?;
+            let saved_runtime: &str = row.try_get(2).map_err(unavailable)?;
+            lock_worker_authority(tx, workspace, worker_id).await?;
+            let evidence = tx.query_opt(
+                "SELECT g.grant_id,g.grant_json,g.revoked,s.state,s.singleton_key,
+                        r.display_name,r.profile,r.retention_state,r.transcript_ref,r.session_ref,
+                        r.summary_ref,r.diagnostics_ref,r.created_at,r.updated_at,k.resource_key,
+                        s.request_fingerprint
+                   FROM worker_create_reservations s
+                   JOIN core_worker_execution_grants g ON g.workspace_id=s.workspace_id
+                        AND g.creation_operation_id=s.allocation_key
+                        AND g.runtime_id=s.runtime_id AND g.worker_id=s.worker_id
+              LEFT JOIN worker_registry r ON r.workspace_id=s.workspace_id
+                        AND r.runtime_id=s.runtime_id AND r.worker_id=s.worker_id
+              LEFT JOIN workspace_resource_keys k ON k.workspace_id=s.workspace_id
+                        AND k.resource_kind='worker' AND k.resource_id=$5
+                  WHERE s.workspace_id=$1 AND s.allocation_key=$2 AND s.runtime_id=$3 AND s.worker_id=$4
+                    AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
+                    AND (s.singleton_key IS NULL OR EXISTS (
+                         SELECT 1 FROM worker_singleton_owners o WHERE o.workspace_id=s.workspace_id
+                         AND o.singleton_key=s.singleton_key AND o.runtime_id=s.runtime_id
+                         AND o.worker_id=s.worker_id AND o.generation=s.singleton_generation))
+              FOR SHARE OF s,g",
+                &[&workspace, &operation, &saved_runtime, &worker_id,
+                  &crate::store::worker_resource_id(&RuntimeWorkerRef::new(saved_runtime, worker_id))],
+            ).await.map_err(unavailable)?.ok_or_else(launch_denied)?;
+            let grant: CoreWorkerExecutionGrant = decode_launch(evidence.try_get(1).map_err(unavailable)?)?;
+            let bundle: ConfigBundle = decode_launch(row.try_get(3).map_err(unavailable)?)?;
+            let grant_id: &str = evidence.try_get(0).map_err(unavailable)?;
+            if check_account_grant(&grant, issuer).is_err()
+                || grant.workspace_id != workspace || grant.creation_operation_id != operation
+                || grant.worker_id != worker_id || grant.runtime_id != saved_runtime
+                || grant.grant_id != grant_id || !bundle_matches_grant(&bundle, &grant)
+                || evidence.try_get::<_, i32>(2).map_err(unavailable)? != 0
+            {
+                return Err(launch_denied());
+            }
+            if row.try_get::<_, &str>(0).map_err(unavailable)? != fingerprint || saved_runtime != runtime {
+                return Err(conflict("Worker creation operation already bound to different input"));
+            }
+            // A reserved row can already have a registry entry and a public key.
+            // They are not completion evidence and cannot enable dispatch.
+            if evidence.try_get::<_, &str>(3).map_err(unavailable)? != "created" {
+                return Err(conflict("Legacy Worker operation is not confirmed created; history cannot be resumed"));
+            }
+            let singleton: Option<String> = evidence.try_get(4).map_err(unavailable)?;
+            if evidence.try_get::<_, Option<&str>>(15).map_err(unavailable)? != Some(fingerprint)
+                || singleton.as_deref() != requested_singleton
+            {
+                return Err(conflict("Worker creation operation already bound to different input"));
+            }
+            let key: String = evidence.try_get::<_, Option<String>>(14).map_err(unavailable)?
+                .ok_or_else(|| conflict("Legacy Worker operation has no retained resource key"))?;
+            let record = WorkerRegistryRecord {
+                workspace_id: workspace.into(),
+                worker: RuntimeWorkerRef::new(saved_runtime, worker_id),
+                display_name: evidence.try_get::<_, Option<String>>(5).map_err(unavailable)?
+                    .ok_or_else(|| conflict("Legacy Worker operation has no retained registration"))?,
+                profile: evidence.try_get(6).map_err(unavailable)?,
+                retention_state: evidence.try_get(7).map_err(unavailable)?,
+                transcript_ref: evidence.try_get(8).map_err(unavailable)?,
+                session_ref: evidence.try_get(9).map_err(unavailable)?,
+                summary_ref: evidence.try_get(10).map_err(unavailable)?,
+                diagnostics_ref: evidence.try_get(11).map_err(unavailable)?,
+                created_at: evidence.try_get(12).map_err(unavailable)?,
+                updated_at: evidence.try_get(13).map_err(unavailable)?,
+            };
+            Ok(Some((record, key, singleton)))
+        }).await
+    }
+}
+
+impl PostgresCatalog {
     /// The trusted launch caller has authenticated the issuer, resolved the
     /// assignment and Profile bundle, and frozen the Worker ID and fingerprints.
     /// `creation_operation_id` is also the allocation key, as for SQLite core
@@ -244,7 +337,9 @@ impl PostgresCatalog {
             let matched = tx.execute(
                 "UPDATE worker_create_reservations
                  SET state='removed',updated_at=CASE WHEN state='removed' THEN updated_at ELSE $5 END
-                 WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND create_fingerprint=$4",
+                 WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND create_fingerprint=$4
+                   AND NOT EXISTS (SELECT 1 FROM legacy_core_worker_launch_bindings l
+                       WHERE l.workspace_id=$1 AND l.runtime_id=$2 AND l.worker_id=$3)",
                 &[&workspace, &worker.runtime_id, &worker.worker_id, &create_fingerprint, &now_rfc3339()],
             ).await.map_err(unavailable)?;
             if matched != 1 {
@@ -433,6 +528,8 @@ async fn require_current_create(
             "SELECT 1 FROM worker_create_reservations s
          WHERE s.workspace_id=$1 AND s.runtime_id=$2 AND s.worker_id=$3 AND s.create_fingerprint=$4
            AND s.state IN ('reserved','created')
+           AND NOT EXISTS (SELECT 1 FROM legacy_core_worker_launch_bindings l
+               WHERE l.workspace_id=s.workspace_id AND l.operation_id=s.allocation_key)
            AND (s.singleton_key IS NULL OR EXISTS (
                SELECT 1 FROM worker_singleton_owners o WHERE o.workspace_id=s.workspace_id
                AND o.singleton_key=s.singleton_key AND o.runtime_id=s.runtime_id
@@ -829,6 +926,8 @@ async fn require_launch_binding(
     tx.query_opt(
         "SELECT 1 FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2
            AND binding_id=$3 AND revoked_at IS NULL AND authentication_mode='workspace_identity'
+           AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+               WHERE l.workspace_id=$1 AND l.runtime_id=$2)
          FOR SHARE",
         &[&workspace, &runtime, &binding_id],
     )

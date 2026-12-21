@@ -12,11 +12,15 @@ use server_api::authorization::{
 };
 use server_api::launch_policy::WorkerCreationAuthorization;
 
+pub(super) struct VerifiedWorkerRuntime {
+    pub(super) binding: WorkspaceRuntimeBinding,
+    pub(super) runtime: RemoteWorkerRuntime,
+    pub(super) base_url: String,
+}
+
 pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
-    binding: WorkspaceRuntimeBinding,
-    runtime: RemoteWorkerRuntime,
-    base_url: String,
+    native: Option<VerifiedWorkerRuntime>,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -35,17 +39,10 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
-    pub(super) fn new(
-        store: Arc<PostgresCatalog>,
-        binding: WorkspaceRuntimeBinding,
-        runtime: RemoteWorkerRuntime,
-        base_url: String,
-    ) -> Self {
+    pub(super) fn new(store: Arc<PostgresCatalog>, native: Option<VerifiedWorkerRuntime>) -> Self {
         Self {
             store,
-            binding,
-            runtime,
-            base_url,
+            native,
             prompt_cache: Default::default(),
         }
     }
@@ -59,7 +56,63 @@ impl PostgresWorkerCreate {
         let Some(actor) = context.actor else {
             return Err(auth_error("auth_required", "current authentication required").into());
         };
-        if workspace != self.binding.workspace_id || request.runtime_id != self.binding.runtime_id {
+        let account = actor.account_id;
+        let operation = core_worker_creation::account_creation_operation(&account, &request)?;
+        let fingerprint = &operation.input_fingerprint;
+        if let Some((record, key, singleton_key)) = self
+            .store
+            .read_legacy_worker_creation(
+                &workspace,
+                &account,
+                &operation.operation_id,
+                fingerprint,
+                &request.runtime_id,
+                request.singleton_key.as_deref(),
+            )
+            .await?
+        {
+            // Only ordinary account launches are imported. Feature-owned requests
+            // may resolve their own singleton and are not ordinary create evidence.
+            if !request.feature_connections.is_empty() {
+                return Err(Error::InvalidInput(
+                    "Feature-backed Worker creation is not connected to this catalog".into(),
+                )
+                .into());
+            }
+            validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
+            // This compatibility read proves saved registration, not a Runtime lookup.
+            let mut worker = worker_summary_from_registry(&record);
+            worker.singleton_key = singleton_key;
+            worker.state = "unavailable".to_string();
+            worker.last_seen_at = None;
+            worker.implementation.display_hint = "Worker observation unavailable".to_string();
+            worker.diagnostics = vec![RuntimeDiagnostic {
+                command: None,
+                session: None,
+                workdir: None,
+                control: None,
+                startup: None,
+                code: "worker_observation_unavailable".to_string(),
+                severity: HostDiagnosticSeverity::Info,
+                message:
+                    "This response uses the saved Backend registry; the Runtime was not queried."
+                        .to_string(),
+            }];
+            return Ok(browser_created_worker_response(
+                &workspace,
+                &key,
+                worker,
+                Vec::new(),
+            ));
+        }
+        let native = self.native.as_ref().ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "Worker creation requires the selected Workspace Runtime".into(),
+            )
+        })?;
+        if workspace != native.binding.workspace_id
+            || request.runtime_id != native.binding.runtime_id
+        {
             return Err(Error::WorkspacePermissionDenied(
                 "Worker creation requires the selected Workspace Runtime".into(),
             )
@@ -78,9 +131,6 @@ impl PostgresWorkerCreate {
             return Err(Error::InvalidInput("this catalog supports only Worker creation without initial input, Workdir attachments or Feature connections".into()).into());
         }
         validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
-        let account = actor.account_id;
-        let operation = core_worker_creation::account_creation_operation(&account, &request)?;
-        let fingerprint = &operation.input_fingerprint;
         let (launch, dispatch) = if let Some(saved) = self
             .store
             .load_account_worker_launch(&workspace, &account, &operation.operation_id, fingerprint)
@@ -155,7 +205,7 @@ impl PostgresWorkerCreate {
             self.store
                 .reserve_account_worker_launch(
                     &account,
-                    &self.binding.binding_id,
+                    &native.binding.binding_id,
                     fingerprint,
                     fingerprint,
                     fingerprint,
@@ -165,7 +215,7 @@ impl PostgresWorkerCreate {
                 )
                 .await?
         };
-        if launch.binding_id != self.binding.binding_id
+        if launch.binding_id != native.binding.binding_id
             || launch.grant.runtime_id != request.runtime_id
         {
             return Err(Error::RepositoryConflict(
@@ -184,7 +234,7 @@ impl PostgresWorkerCreate {
             spawn_request(&request, &operation, &launch.grant, &launch.bundle)?;
         spawn.resolved_workspace_api = Some(WorkspaceApiRef {
             workspace_id: workspace.clone(),
-            base_url: self.base_url.clone(),
+            base_url: native.base_url.clone(),
         });
         let save_failure = async |encoded: &str| {
             self.store
@@ -201,7 +251,7 @@ impl PostgresWorkerCreate {
                 create_fingerprint: launch.reservation.create_fingerprint.clone(),
                 plugin_execution: None,
             };
-            let result = self.runtime.spawn_remote_worker(create, spawn).await;
+            let result = native.runtime.spawn_remote_worker(create, spawn).await;
             match result.worker {
                 Some(worker)
                     if result.state == InternalWorkerOperationState::Accepted
@@ -243,7 +293,7 @@ impl PostgresWorkerCreate {
             {
                 return Err(pending_error());
             }
-            let runtime = self.runtime.clone();
+            let runtime = native.runtime.clone();
             let worker_id = expected.worker_id.clone();
             let lookup = tokio::task::spawn_blocking(move || runtime.worker(&worker_id))
                 .await
@@ -280,7 +330,7 @@ impl PostgresWorkerCreate {
                 &account,
                 &operation.operation_id,
                 fingerprint,
-                &self.binding.binding_id,
+                &native.binding.binding_id,
                 &record,
                 |key| browser_created_worker_response(&workspace, key, worker, diagnostics),
             )
@@ -327,6 +377,7 @@ fn observed_reservation_finalize_failure(
 // Workdir cleanup, Subject handoff or force history discard is admitted here.
 struct AccountCleanup<'a> {
     lifecycle: &'a PostgresWorkerCreate,
+    native: &'a VerifiedWorkerRuntime,
     account: &'a str,
     headers: HeaderMap,
     source: protocol::AuthenticatedInputSource,
@@ -339,7 +390,12 @@ impl PostgresWorkerCreate {
         workspace: &str,
         runtime: &str,
     ) -> ApiResult<AccountCleanup<'a>> {
-        if workspace != self.binding.workspace_id || runtime != self.binding.runtime_id {
+        let native = self.native.as_ref().ok_or_else(|| {
+            Error::WorkspacePermissionDenied(
+                "Worker cleanup requires the selected Workspace Runtime".into(),
+            )
+        })?;
+        if workspace != native.binding.workspace_id || runtime != native.binding.runtime_id {
             return Err(Error::WorkspacePermissionDenied(
                 "Worker cleanup requires the selected Workspace Runtime".into(),
             )
@@ -353,6 +409,7 @@ impl PostgresWorkerCreate {
             .map_err(|_| Error::InvalidInput("invalid cleanup request context".into()))?;
         Ok(AccountCleanup {
             lifecycle: self,
+            native,
             account: &actor.account_id,
             headers,
             source: authenticated_browser_input_source(actor),
@@ -425,7 +482,7 @@ impl AccountCleanup<'_> {
             )
             .into());
         }
-        let binding = &self.lifecycle.binding;
+        let binding = &self.native.binding;
         self.lifecycle
             .store
             .authorize_account_cleanup(
@@ -439,7 +496,7 @@ impl AccountCleanup<'_> {
     }
 
     async fn plan(&self) -> ApiResult<RuntimeCleanupPlanResponse> {
-        let binding = &self.lifecycle.binding;
+        let binding = &self.native.binding;
         let records = self
             .lifecycle
             .store
@@ -450,7 +507,7 @@ impl AccountCleanup<'_> {
                 &binding.binding_id,
             )
             .await?;
-        let runtime = self.lifecycle.runtime.clone();
+        let runtime = self.native.runtime.clone();
         let observed = if records.is_empty() {
             None
         } else {
@@ -519,7 +576,7 @@ impl AccountCleanup<'_> {
             )
             .into());
         }
-        let binding = &self.lifecycle.binding;
+        let binding = &self.native.binding;
         let request = WorkerRemovalPlanRequest {
             workspace_id: binding.workspace_id.clone(),
             worker: worker.clone(),
@@ -527,7 +584,7 @@ impl AccountCleanup<'_> {
             reason: format!("Browser cleanup: {}", candidate.reason),
         };
         let inventory = if candidate.removal_operation_id.is_none() {
-            let runtime = self.lifecycle.runtime.clone();
+            let runtime = self.native.runtime.clone();
             let request = request.clone();
             Some(
                 tokio::task::spawn_blocking(move || -> Result<_> {
@@ -566,7 +623,7 @@ impl AccountCleanup<'_> {
             None
         };
         if inventory.is_some() {
-            if let Some(sessions) = self.lifecycle.runtime.workdir_session_recovery() {
+            if let Some(sessions) = self.native.runtime.workdir_session_recovery() {
                 // This adapter cannot detach managed Workdirs. A fresh removal
                 // requires no attachments (above) and no surviving owner sessions.
                 sessions
@@ -587,7 +644,7 @@ impl AccountCleanup<'_> {
                 candidate.removal_operation_id.as_deref(),
             )
             .await?;
-        let runtime = self.lifecycle.runtime.clone();
+        let runtime = self.native.runtime.clone();
         let input = prepared.runtime_request.clone();
         let receipt = tokio::task::spawn_blocking(move || {
             if dispatch {

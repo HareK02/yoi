@@ -379,7 +379,163 @@ impl agen::llm_client::client::LlmClient for NoInitialModel {
     }
 }
 
-const RUNTIME_ID: &str = "catalog-worker-create-runtime";
+pub(super) const RUNTIME_ID: &str = "catalog-worker-create-runtime";
+
+// No public Runtime enrollment route in this isolated catalog. The fixture
+// provisions only current peer trust; startup and all authenticated requests
+// still traverse the real Server and Runtime authorization paths.
+pub(super) struct IsolatedWorkerRuntime {
+    pub(super) runtime: worker_runtime::Runtime,
+    pub(super) runtime_key: RuntimeIdentityMaterial,
+    runtime_task:
+        tokio::task::JoinHandle<Result<(), worker_runtime::http_server::RuntimeHttpServerError>>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    runtime_root: tempfile::TempDir,
+    endpoint: std::net::SocketAddr,
+    runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
+}
+
+impl IsolatedWorkerRuntime {
+    pub(super) async fn start(
+        db: &tokio_postgres::Client,
+        workspace: &str,
+        backend: &str,
+        filesystem_runtime: bool,
+    ) -> Self {
+        use std::sync::Arc;
+        use worker_runtime::http_server::{
+            WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
+        };
+        use worker_runtime::worker_backend::{
+            ProfileRuntimeWorkerFactory, WorkerRuntimeExecutionBackend,
+        };
+        use worker_runtime::workspace_issuer::{
+            InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+            WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+        };
+        use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
+
+        let issuer = db
+            .query_one(
+                "SELECT key_id,public_key,public_key_fingerprint
+         FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
+                &[&workspace],
+            )
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let verifier = WorkspaceCapabilityVerifier::new(
+            vec![WorkspaceIssuerTrustRecord {
+                workspace_id: workspace.to_owned(),
+                backend_url: backend.to_owned(),
+                key_id: issuer.get(0),
+                algorithm: "ed25519".into(),
+                public_key: issuer.get(1),
+                public_key_fingerprint: issuer.get(2),
+                trust_id: uuid::Uuid::now_v7().to_string(),
+                state: WorkspaceIssuerTrustState::Active,
+                registered_at_unix: now,
+                updated_at_unix: now,
+            }],
+            Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+        )
+        .unwrap();
+        let runtime_id = RUNTIME_ID;
+        let runtime_key = RuntimeIdentityMaterial::generate(runtime_id).unwrap();
+        let runtime_root = tempfile::tempdir().unwrap();
+        let client = RuntimeWorkspaceRequestClient::new(workspace, backend, runtime_id)
+            .with_runtime_request_source(&runtime_key, backend);
+        let factory = ProfileRuntimeWorkerFactory::new(runtime_root.path().join("profiles"))
+            .with_runtime_store_dir(runtime_root.path())
+            .with_remote_worker_mutation_identity(runtime_key.clone())
+            .with_workspace_request_client(client)
+            .with_spawn_model_client_factory(|| Box::new(NoInitialModel));
+        let execution = WorkerRuntimeExecutionBackend::new(factory).unwrap();
+        let runtime = if filesystem_runtime {
+            // The ordinary remote retention routes require a physical Runtime store.
+            worker_runtime::Runtime::with_fs_store_and_execution_backend(
+                worker_runtime::FsRuntimeStoreOptions::new(runtime_root.path())
+                    .with_runtime_id(runtime_id),
+                Arc::new(execution),
+            )
+        } else {
+            worker_runtime::Runtime::with_execution_backend(Default::default(), Arc::new(execution))
+        }
+        .unwrap();
+        runtime.bind_runtime_identity(runtime_id).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let runtime_auth = WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: runtime_id.into(),
+        };
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
+            runtime.clone(),
+            listener,
+            None,
+            runtime_auth.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let binding_url = format!("http://{endpoint}");
+        let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
+            &runtime_key.public_key,
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Create fixture',$3,$4,$5,'create-generation-1',
+                 'workspace_identity','1','1')",
+            &[
+                &workspace,
+                &runtime_id,
+                &binding_url,
+                &runtime_key.public_key,
+                &fingerprint,
+            ],
+        )
+        .await
+        .unwrap();
+        Self {
+            runtime,
+            runtime_key,
+            runtime_task,
+            shutdown,
+            runtime_root,
+            endpoint,
+            runtime_auth,
+        }
+    }
+
+    pub(super) fn configure(&self, config: &Path) {
+        let base = fs::read_to_string(config).unwrap();
+        fs::write(
+            config,
+            format!(
+                "{base}\nisolated_runtime = {:?}\n",
+                self.endpoint.to_string()
+            ),
+        )
+        .unwrap();
+    }
+
+    pub(super) async fn finish(self) {
+        self.shutdown.send(()).unwrap();
+        tokio::time::timeout(WAIT, self.runtime_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || self.runtime.stop_runtime())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
 
 struct WorkerProduct {
     pg: PgFixture,
@@ -395,12 +551,12 @@ struct WorkerProduct {
     parent: Value,
     runtime: worker_runtime::Runtime,
     runtime_key: RuntimeIdentityMaterial,
-    runtime_endpoint: std::net::SocketAddr,
-    runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
     runtime_task:
         tokio::task::JoinHandle<Result<(), worker_runtime::http_server::RuntimeHttpServerError>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _runtime_root: tempfile::TempDir,
+    runtime_endpoint: std::net::SocketAddr,
+    runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
 }
 
 impl WorkerProduct {
@@ -409,19 +565,6 @@ impl WorkerProduct {
     }
 
     async fn start_with_drive(filesystem_runtime: bool, drive_root: Option<&Path>) -> Self {
-        use std::sync::Arc;
-        use worker_runtime::http_server::{
-            WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
-        };
-        use worker_runtime::worker_backend::{
-            ProfileRuntimeWorkerFactory, WorkerRuntimeExecutionBackend,
-        };
-        use worker_runtime::workspace_issuer::{
-            InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
-            WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
-        };
-        use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
-
         let pg = PgFixture::start().await;
         let pg_config = pg.config();
         let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -483,98 +626,19 @@ impl WorkerProduct {
         )
         .await
         .unwrap();
-        let issuer = db
-            .query_one(
-                "SELECT key_id,public_key,public_key_fingerprint
-         FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
-                &[&workspace],
-            )
-            .await
-            .unwrap();
-        let now = chrono::Utc::now().timestamp();
-        let verifier = WorkspaceCapabilityVerifier::new(
-            vec![WorkspaceIssuerTrustRecord {
-                workspace_id: workspace.clone(),
-                backend_url: backend.clone(),
-                key_id: issuer.get(0),
-                algorithm: "ed25519".into(),
-                public_key: issuer.get(1),
-                public_key_fingerprint: issuer.get(2),
-                trust_id: uuid::Uuid::now_v7().to_string(),
-                state: WorkspaceIssuerTrustState::Active,
-                registered_at_unix: now,
-                updated_at_unix: now,
-            }],
-            Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
-        )
-        .unwrap();
-        let runtime_id = RUNTIME_ID;
-        let runtime_key = RuntimeIdentityMaterial::generate(runtime_id).unwrap();
-        let runtime_root = tempfile::tempdir().unwrap();
-        let client = RuntimeWorkspaceRequestClient::new(&workspace, &backend, runtime_id)
-            .with_runtime_request_source(&runtime_key, &backend);
-        let factory = ProfileRuntimeWorkerFactory::new(runtime_root.path().join("profiles"))
-            .with_runtime_store_dir(runtime_root.path())
-            .with_remote_worker_mutation_identity(runtime_key.clone())
-            .with_workspace_request_client(client)
-            .with_spawn_model_client_factory(|| Box::new(NoInitialModel));
-        let execution = WorkerRuntimeExecutionBackend::new(factory).unwrap();
-        let runtime = if filesystem_runtime {
-            // The ordinary remote retention routes require a physical Runtime store.
-            worker_runtime::Runtime::with_fs_store_and_execution_backend(
-                worker_runtime::FsRuntimeStoreOptions::new(runtime_root.path())
-                    .with_runtime_id(runtime_id),
-                Arc::new(execution),
-            )
-        } else {
-            worker_runtime::Runtime::with_execution_backend(Default::default(), Arc::new(execution))
-        }
-        .unwrap();
-        runtime.bind_runtime_identity(runtime_id).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let runtime_auth = WorkspaceRuntimeHttpAuth {
-            verifier,
-            runtime_id: runtime_id.into(),
-        };
-        let (shutdown, stopped) = tokio::sync::oneshot::channel();
-        let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
-            runtime.clone(),
-            listener,
-            None,
-            runtime_auth.clone(),
-            async {
-                let _ = stopped.await;
-            },
-        ));
-        let binding_url = format!("http://{endpoint}");
-        let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
-            &runtime_key.public_key,
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO yoi_catalog.workspace_runtime_bindings
-         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
-          binding_id,authentication_mode,created_at,updated_at)
-         VALUES ($1,$2,'Create fixture',$3,$4,$5,'create-generation-1',
-                 'workspace_identity','1','1')",
-            &[
-                &workspace,
-                &runtime_id,
-                &binding_url,
-                &runtime_key.public_key,
-                &fingerprint,
-            ],
-        )
-        .await
-        .unwrap();
+        let runtime_fixture =
+            IsolatedWorkerRuntime::start(&db, &workspace, &backend, filesystem_runtime).await;
         bootstrap.shutdown().unwrap();
-        let base = fs::read_to_string(&config).unwrap();
-        fs::write(
-            &config,
-            format!("{base}\nisolated_runtime = {:?}\n", endpoint.to_string()),
-        )
-        .unwrap();
+        runtime_fixture.configure(&config);
+        let IsolatedWorkerRuntime {
+            runtime,
+            runtime_key,
+            runtime_task,
+            shutdown,
+            runtime_root,
+            endpoint,
+            runtime_auth,
+        } = runtime_fixture;
         Self {
             pg,
             db,
@@ -651,7 +715,7 @@ impl WorkerProduct {
     }
 }
 
-fn account_create_payload(operation: &str) -> Value {
+pub(super) fn account_create_payload(operation: &str) -> Value {
     json!({
         "runtime_id":RUNTIME_ID,"display_name":operation,"profile":"builtin:coder",
         "control_operation_id":operation,"workdir_attachments":[],"initial_submit":[],"feature_connections":[],

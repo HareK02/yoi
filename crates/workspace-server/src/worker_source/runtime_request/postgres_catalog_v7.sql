@@ -1,45 +1,83 @@
--- Historical grants are audit only. Drive nodes, operation receipts and blobs
--- still belong to the workspace-drive feature store, not the shared catalog.
-CREATE TABLE workspace_drive_grants (
-    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
-    grant_id BIGINT PRIMARY KEY,
+-- Imported SQLite facts only. The legacy binding has no captured Runtime
+-- binding generation, caller account column, grant ID column or completion.
+-- Do not migrate these rows into the native launch writer's table.
+ALTER TABLE worker_create_reservations ADD CONSTRAINT worker_reservation_launch_identity
+    UNIQUE (workspace_id, allocation_key, runtime_id, worker_id);
+ALTER TABLE worker_create_reservations ADD CONSTRAINT worker_reservation_runtime_worker
+    UNIQUE (workspace_id, runtime_id, worker_id);
+ALTER TABLE core_worker_execution_grants ADD CONSTRAINT core_worker_grant_launch_identity
+    UNIQUE (workspace_id, creation_operation_id, runtime_id, worker_id);
+
+CREATE TABLE legacy_core_worker_launch_bindings (
+    workspace_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    caller_fingerprint TEXT NOT NULL CHECK (length(caller_fingerprint) > 0),
     runtime_id TEXT NOT NULL,
     worker_id TEXT NOT NULL,
-    access TEXT NOT NULL CHECK (access IN ('read_only', 'read_write')),
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-    created_by TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    revoked_by TEXT,
-    revoked_at TEXT,
-    CHECK((NOT revoked AND revoked_by IS NULL AND revoked_at IS NULL)
-       OR (revoked AND revoked_by IS NOT NULL AND revoked_at IS NOT NULL))
+    config_bundle_json TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, operation_id),
+    UNIQUE (workspace_id, runtime_id, worker_id),
+    FOREIGN KEY (workspace_id, operation_id, runtime_id, worker_id)
+        REFERENCES worker_create_reservations (workspace_id, allocation_key, runtime_id, worker_id),
+    FOREIGN KEY (workspace_id, operation_id, runtime_id, worker_id)
+        REFERENCES core_worker_execution_grants (workspace_id, creation_operation_id, runtime_id, worker_id)
 );
-CREATE UNIQUE INDEX workspace_drive_grants_active_worker
-    ON workspace_drive_grants(workspace_id, runtime_id, worker_id) WHERE NOT revoked;
 
--- Preserve historic rows across Worker removal, without making them usable
--- during a later lifetime of the same Runtime/Worker identity.
-CREATE FUNCTION revoke_drive_grants_on_worker_removal() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE yoi_catalog.workspace_drive_grants
-    SET revoked = TRUE, revoked_by = 'server:worker-removal',
-        revoked_at = to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-    WHERE workspace_id = OLD.workspace_id AND runtime_id = OLD.runtime_id
-      AND worker_id = OLD.worker_id AND NOT revoked;
-    RETURN OLD;
-END;
-$$;
-CREATE TRIGGER workspace_drive_grants_worker_deleted
-    BEFORE DELETE ON worker_registry FOR EACH ROW
-    EXECUTE FUNCTION revoke_drive_grants_on_worker_removal();
+-- This is provenance, not a second binding or a change to the original key,
+-- timestamps, or revocation state. A marked binding is not native authority.
+CREATE TABLE legacy_workspace_runtime_bindings (
+    workspace_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, runtime_id),
+    FOREIGN KEY (workspace_id, runtime_id)
+        REFERENCES workspace_runtime_bindings (workspace_id, runtime_id) ON DELETE RESTRICT
+);
 
--- The attached SQLite writer lock was common to file effects and authority
--- writers. With separate stores, validation servers must agree on the physical
--- owner of the existing file lock. This carries no imported data, path, policy,
--- or opening mode. The audit table above has no dependency on this row.
-CREATE TABLE drive_storage_placement (
-    singleton BOOL PRIMARY KEY CHECK (singleton),
-    data_directory TEXT NOT NULL,
-    feature_directory TEXT NOT NULL
+-- Retained control records, including revoked records and the exact JSON.
+-- No registry FK: a continuation can outlive its original endpoint.
+CREATE TABLE worker_control_grants (
+    grant_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    controller_runtime_id TEXT NOT NULL,
+    controller_worker_id TEXT NOT NULL,
+    subject_runtime_id TEXT NOT NULL,
+    subject_worker_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    permissions_json TEXT NOT NULL CHECK (json_typeof(permissions_json::json) = 'array'),
+    operation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    continuation_key TEXT,
+    continuation_side TEXT,
+    continuation_connection_json TEXT,
+    PRIMARY KEY (workspace_id, grant_id),
+    UNIQUE (workspace_id, controller_runtime_id, controller_worker_id, operation_id),
+    CHECK (
+        (continuation_key IS NULL AND continuation_side IS NULL AND continuation_connection_json IS NULL)
+        OR (continuation_key IS NOT NULL AND continuation_side IS NOT NULL
+            AND continuation_side IN ('controller', 'recipient')
+            AND continuation_connection_json IS NOT NULL
+            AND json_typeof(continuation_connection_json::json) IS NOT NULL)
+    )
+);
+
+-- Preserve the explicit NULL selection. The Plugin plan catalog is not part
+-- of this import; a non-NULL plan must fail rather than become no selection.
+CREATE TABLE worker_plugin_launches (
+    workspace_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    plan_id TEXT CHECK (plan_id IS NULL),
+    PRIMARY KEY (workspace_id, worker_id),
+    FOREIGN KEY (workspace_id, runtime_id, worker_id)
+        REFERENCES worker_create_reservations (workspace_id, runtime_id, worker_id) ON DELETE CASCADE
+);
+
+-- A tombstone can outlive a registry row and its allocated W-key.
+CREATE TABLE worker_registry_projection_removals (
+    workspace_id TEXT NOT NULL,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, runtime_id, worker_id)
 );

@@ -39,8 +39,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 7;
-const UNKNOWN_CATALOG_VERSION: i32 = 8;
+const CURRENT_CATALOG_VERSION: i32 = 8;
+const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -729,13 +729,13 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v4_without_modification() {
-    product_preserves_prior_catalog(4).await;
+async fn product_refuses_retired_v5_without_modification() {
+    product_preserves_prior_catalog(5).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v5_current_retention_and_pinned_snapshot() {
-    product_preserves_prior_catalog(5).await;
+async fn product_preserves_v7_current_retention_and_pinned_snapshot() {
+    product_preserves_prior_catalog(7).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -814,11 +814,19 @@ async fn product_preserves_prior_catalog(version: i32) {
         .await
         .unwrap();
     }
-    if version == 6 {
+    if version >= 6 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v6.sql"))
             .await.unwrap();
         db.batch_execute("INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
             VALUES ('old-w','runtime','worker','Retained Worker','normal','1','1');").await.unwrap();
+    }
+    if version >= 7 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v7.sql"))
+            .await.unwrap();
+        db.execute(
+            "INSERT INTO worker_registry_projection_removals VALUES ('old-w','legacy-runtime','retired-worker')",
+            &[],
+        ).await.unwrap();
     }
     let snapshot_retention = async || {
         db.query_one("SELECT jsonb_build_array(
@@ -871,13 +879,13 @@ async fn product_preserves_prior_catalog(version: i32) {
         db.query_one("SELECT to_jsonb(w)::text FROM worker_registry w WHERE workspace_id='old-w' AND worker_id='worker'", &[])
             .await.unwrap().get::<_, String>(0)
     };
-    let worker_before = if version == 6 {
+    let worker_before = if version >= 6 {
         Some(retained_worker().await)
     } else {
         None
     };
     assert_eq!(snapshot_admin().await, before);
-    if version == 4 {
+    if version == 5 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -902,23 +910,25 @@ async fn product_preserves_prior_catalog(version: i32) {
         product.finish();
         return;
     }
-    if version == 5 {
-        // A late failure must not install the preceding Worker schema either.
+    if version == 6 {
+        // Refuse a late v8 failure without publishing legacy evidence tables.
         db.batch_execute("CREATE TABLE workspace_drive_grants (injected_fault BOOL)")
             .await
             .unwrap();
         product.refused(product.serve(&config, false), "DB executor unavailable");
-        assert_eq!(catalog_version(&db).await, version);
-        assert_eq!(snapshot_admin().await, before);
-        assert!(
-            db.query_one(
-                "SELECT to_regclass('yoi_catalog.worker_registry') IS NULL",
-                &[]
+        let row = db
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.legacy_core_worker_launch_bindings') IS NULL,
+                to_regclass('yoi_catalog.subject_permission_operations') IS NULL,
+                (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
+                &[],
             )
             .await
-            .unwrap()
-            .get::<_, bool>(0)
-        );
+            .unwrap();
+        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, &str>(2), "old v3 body");
+        assert_eq!(catalog_version(&db).await, version);
+        assert_eq!(snapshot_admin().await, before);
         db.batch_execute("DROP TABLE workspace_drive_grants")
             .await
             .unwrap();
@@ -928,6 +938,16 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
+    let legacy_removal_count = db
+        .query_one(
+            "SELECT count(*) FROM worker_registry_projection_removals
+         WHERE workspace_id='old-w' AND runtime_id='legacy-runtime' AND worker_id='retired-worker'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(legacy_removal_count, i64::from(version == 7));
     if let Some(expected) = worker_before {
         assert_eq!(retained_worker().await, expected);
     }

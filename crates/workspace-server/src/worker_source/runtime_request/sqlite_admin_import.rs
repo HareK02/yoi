@@ -1,4 +1,4 @@
-//! Offline synthetic rehearsal: current SQLite 157 -> PostgreSQL catalog v7.
+//! Offline synthetic rehearsal: current SQLite 157 -> PostgreSQL catalog v8.
 //! No product CLI/HTTP entry point and no admission decision for real cutover.
 
 use std::{fs, path::Path, time::Duration};
@@ -27,7 +27,7 @@ impl PostgresCatalog {
 }
 
 const SQLITE_VERSION: i64 = 157;
-const PG_VERSION: i32 = 7;
+const PG_VERSION: i32 = 8;
 
 const ACCOUNTS: Table<6> = Table {
     name: "accounts",

@@ -177,9 +177,9 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
-                let create_router = creation
-                    .map(|create| create.router(workspace_routes.clone()))
-                    .unwrap_or_default();
+                let create_router =
+                    catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation)
+                        .router(workspace_routes.clone());
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(create_router)
@@ -240,7 +240,7 @@ async fn verify_isolated_runtime(
     materials: &Arc<dyn WorkspaceSigningMaterialStore>,
     listen: std::net::SocketAddr,
     mut source: RemoteRuntimeConfig,
-) -> Result<catalog_worker_create::PostgresWorkerCreate> {
+) -> Result<catalog_worker_create::VerifiedWorkerRuntime> {
     let workspace = source.workspace_id.clone().ok_or_else(|| {
         Error::Config("PostgreSQL Runtime source has no Workspace binding".into())
     })?;
@@ -273,10 +273,9 @@ async fn verify_isolated_runtime(
             "PostgreSQL Runtime startup identity mismatch".into(),
         ));
     }
-    Ok(catalog_worker_create::PostgresWorkerCreate::new(
-        store.clone(),
+    Ok(catalog_worker_create::VerifiedWorkerRuntime {
         binding,
         runtime,
-        backend_url,
-    ))
+        base_url: backend_url,
+    })
 }

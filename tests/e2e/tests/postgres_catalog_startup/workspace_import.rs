@@ -1,5 +1,8 @@
 //! Import a standalone Backup of a Workspace created by the SQLite product.
-//! Only the sequential loopback caller and the owned Server can write the source.
+//! Only the sequential loopback caller and the owned Server can write the live source.
+
+#[path = "legacy_worker_fixture.rs"]
+pub(super) mod legacy_worker_fixture;
 
 use std::{fs, time::Instant};
 
@@ -207,13 +210,32 @@ pub(super) async fn stop_and_archive(
     legacy: &Legacy,
     http: &Client,
 ) -> ArchivedWorkspace {
-    stop_and_archive_source(product, legacy, http, None).await
+    archive_workspace(product, legacy, http, None, None).await
 }
 
 pub(super) async fn stop_and_archive_source(
     product: &Product,
     legacy: &Legacy,
     http: &Client,
+    keep_drive_source: Option<bool>,
+) -> ArchivedWorkspace {
+    archive_workspace(product, legacy, http, None, keep_drive_source).await
+}
+
+pub(super) async fn stop_and_archive_with_workers(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
+) -> ArchivedWorkspace {
+    archive_workspace(product, legacy, http, worker_fixture, None).await
+}
+
+async fn archive_workspace(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
     keep_drive_source: Option<bool>,
 ) -> ArchivedWorkspace {
     let start = Instant::now();
@@ -323,10 +345,22 @@ pub(super) async fn stop_and_archive_source(
     assert_search(http, &collection, &member.token, "T-1", &open).await;
     assert_denied_reads(http, &collection, "T-1", &outsider.token).await;
     stamp("SQLite product setup and baseline reads", start);
+    let workers = if let Some(fixture) = worker_fixture {
+        Some(
+            fixture
+                .populate(http, &old.url, id, token, &member.token)
+                .await,
+        )
+    } else {
+        None
+    };
 
     let outage_started = Instant::now();
     old.fence(false).await;
     let policies = set_fixture_policies(&source, id);
+    if let Some(workers) = &workers {
+        workers.save_grant_fixture(&source, id, owner["user"]["account_id"].as_str().unwrap());
+    }
     // Retain an existing consumed record in the imported and recovered
     // catalog. This synthetic row does not exercise proof authentication.
     {
@@ -357,7 +391,6 @@ pub(super) async fn stop_and_archive_source(
         assert_eq!(mode, "delete");
     }
     // Read the untouched Backup on its own connection before parking the source.
-    stamp("legacy Backup and archive preflight", start);
     let archived = checked_sqlite(&archive);
     let embedded: i64 = archived
         .query_row(
@@ -382,8 +415,14 @@ pub(super) async fn stop_and_archive_source(
                 (SELECT seq+1 FROM sqlite_sequence WHERE name='typed_ticket_service_outbox')",
         [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).unwrap();
-    assert_eq!((worker_next, worker_keys, ticket_next), (1, 0, 3));
+    assert_eq!(ticket_next, 3);
+    if let Some(workers) = workers {
+        workers.verify_archive(&archived, id, worker_next, worker_keys);
+    } else {
+        assert_eq!((worker_next, worker_keys), (1, 0));
+    }
     drop(archived);
+    stamp("legacy Backup and archive preflight", start);
     let server_root = source.parent().unwrap();
     let drive_root = server_root.parent().unwrap().canonicalize().unwrap();
     if keep_drive_source.is_none() {
@@ -614,6 +653,26 @@ async fn rehearse() {
     )
     .await;
     assert_eq!(created["resource_key"], "T-3");
+    check_next_allocations(&pg, &source, &created, 1, 0).await;
+    stamp(
+        "product restart, scoped reads, membership replay and next allocations",
+        start,
+    );
+    restarted.fence(false).await;
+    assert!(!legacy.fixture.root().join("source-data").exists());
+    assert_eq!(source.archive_digest(), digest);
+    cluster.stop();
+    product.finish();
+    legacy.fixture.cleanup().unwrap();
+}
+
+async fn check_next_allocations(
+    pg: &Config,
+    source: &ArchivedWorkspace,
+    created: &Value,
+    worker_next: i64,
+    worker_keys: i64,
+) {
     let (observer, connection) = pg.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let row = observer.query_one("SELECT (SELECT sequence FROM yoi_catalog.typed_ticket_service_outbox WHERE ticket_id=$1),
@@ -628,20 +687,10 @@ async fn rehearse() {
             row.get::<_, i64>(2),
             row.get::<_, i64>(3)
         ),
-        (source.outbox_next, 4, 1, 0)
+        (source.outbox_next, 4, worker_next, worker_keys)
     );
     drop(observer);
     driver.await.unwrap().unwrap();
-    stamp(
-        "product restart, scoped reads, membership replay and next allocations",
-        start,
-    );
-    restarted.fence(false).await;
-    assert!(!legacy.fixture.root().join("source-data").exists());
-    assert_eq!(source.archive_digest(), digest);
-    cluster.stop();
-    product.finish();
-    legacy.fixture.cleanup().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

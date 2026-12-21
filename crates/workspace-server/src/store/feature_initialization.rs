@@ -42,6 +42,23 @@ pub(super) fn read_saved(
     read_saved_with_retention(conn, workspace, allocation, false)
 }
 
+/// Offline imports may only expose a completed create as readable when its
+/// original, still-bound initialization is readable by the SQLite store.
+#[cfg(all(
+    unix,
+    feature = "test-support",
+    feature = "postgres-catalog-validation"
+))]
+pub(crate) fn validate_imported_worker_initialization(
+    conn: &Connection,
+    workspace: &str,
+    allocation: &str,
+) -> Result<()> {
+    read_saved(conn, workspace, allocation)?
+        .map(|_| ())
+        .ok_or_else(|| Error::Store("saved launch has no create reservation".into()))
+}
+
 fn read_saved_with_retention(
     conn: &Connection,
     workspace: &str,

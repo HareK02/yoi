@@ -82,8 +82,13 @@ pub(super) async fn current_account_grant(
         "SELECT 1 FROM workspaces w JOIN workspace_runtime_bindings b USING (workspace_id)
          WHERE w.workspace_id=$1 AND w.state='active' AND b.runtime_id=$2
            AND b.binding_id=$3 AND b.revoked_at IS NULL
-           AND b.authentication_mode='workspace_identity' FOR SHARE OF w, b",
-        &[&workspace, &runtime, &binding],
+           AND b.authentication_mode='workspace_identity'
+           AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+               WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)
+           AND NOT EXISTS (SELECT 1 FROM legacy_core_worker_launch_bindings l
+               WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND l.worker_id=$4)
+         FOR SHARE OF w, b",
+        &[&workspace, &runtime, &binding, &worker],
     )
     .await
     .map_err(unavailable)?
