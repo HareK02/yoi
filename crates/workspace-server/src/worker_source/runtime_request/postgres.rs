@@ -16,6 +16,8 @@ mod hosting_access;
 mod membership;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+#[path = "postgres_worker_retention.rs"]
+mod worker_retention;
 #[path = "postgres_workspace_bootstrap.rs"]
 mod workspace_bootstrap;
 

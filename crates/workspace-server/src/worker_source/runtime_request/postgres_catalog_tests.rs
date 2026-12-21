@@ -16,7 +16,7 @@ use crate::{
 };
 
 const CATALOG_ID: Uuid = Uuid::from_u128(1);
-const BOOTSTRAP_TABLES: [&str; 10] = [
+const BOOTSTRAP_TABLES: [&str; 12] = [
     "workspaces",
     "repositories",
     "workspace_create_operations",
@@ -27,6 +27,8 @@ const BOOTSTRAP_TABLES: [&str; 10] = [
     "workspace_config_trees",
     "workspace_config_entries",
     "workspace_config_tree_history",
+    "workspace_worker_retention_policies",
+    "workspace_worker_retention_policy_snapshots",
 ];
 
 fn endpoint(config: &Config, catalog_id: Uuid) -> CatalogEndpoint<'_> {
@@ -120,7 +122,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
 
     observer
         .client
-        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 5")
+        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 6")
         .await
         .unwrap();
     assert!(matches!(
@@ -137,7 +139,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        6
     );
     fixture.stop();
 }
@@ -230,7 +232,7 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn catalog_refuses_retired_v1_without_modifying_it() {
+async fn catalog_refuses_retired_v2_without_modifying_it() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -245,15 +247,18 @@ async fn catalog_refuses_retired_v1_without_modifying_it() {
     db.batch_execute(include_str!("postgres_catalog_v1.sql"))
         .await
         .unwrap();
+    db.batch_execute(include_str!("postgres_catalog_v2.sql"))
+        .await
+        .unwrap();
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 2)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
-         INSERT INTO workspaces VALUES ('v1-workspace', 'V1', 'active', '1', '1', 'owner');",
+         INSERT INTO workspaces VALUES ('v2-workspace', 'V2', 'active', '1', '1', 'owner');",
     )
     .await
     .unwrap();
@@ -264,24 +269,24 @@ async fn catalog_refuses_retired_v1_without_modifying_it() {
     ));
     let version_and_new_table = async || {
         let row = db.query_one(
-            "SELECT schema_version, to_regclass('yoi_catalog.repositories') IS NOT NULL FROM catalog_identity",
+            "SELECT schema_version, to_regclass('yoi_catalog.typed_tickets') IS NOT NULL FROM catalog_identity",
             &[],
         ).await.unwrap();
         (row.get::<_, i32>(0), row.get::<_, bool>(1))
     };
-    assert_eq!(version_and_new_table().await, (1, false));
+    assert_eq!(version_and_new_table().await, (2, false));
     let open = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     assert!(matches!(open.await, Err(Error::Config(_))));
-    assert_eq!(version_and_new_table().await, (1, false));
+    assert_eq!(version_and_new_table().await, (2, false));
     assert_eq!(
         db.query_one(
-            "SELECT display_name FROM workspaces WHERE workspace_id='v1-workspace'",
+            "SELECT display_name FROM workspaces WHERE workspace_id='v2-workspace'",
             &[]
         )
         .await
         .unwrap()
         .get::<_, String>(0),
-        "V1"
+        "V2"
     );
     fixture.stop();
 }
@@ -716,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure() {
+async fn v3_upgrade_keeps_workspace_and_rolls_back_both_steps_on_late_ddl_failure() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -731,20 +736,21 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
         PROOF_SCHEMA,
         include_str!("postgres_catalog_v1.sql"),
         include_str!("postgres_catalog_v2.sql"),
+        include_str!("postgres_catalog_v3.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 2)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 3)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
     db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner','user','v2-owner','Owner','1','1');
+        "INSERT INTO accounts VALUES ('owner','user','v3-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
          INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',1);
-         CREATE TABLE workspace_tags (fixture_blocker BOOL);",
+         CREATE TABLE workspace_worker_retention_policies (fixture_blocker BOOL);",
     )
     .await
     .unwrap();
@@ -753,7 +759,8 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
         let row = db
             .query_one(
                 "SELECT schema_version,
-                    to_regclass('yoi_catalog.typed_ticket_events') IS NOT NULL,
+                    to_regclass('yoi_catalog.typed_ticket_content_changes') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
                     (SELECT next_sequence FROM workspace_resource_key_counters
                      WHERE workspace_id='existing' AND resource_kind='ticket')
              FROM catalog_identity",
@@ -764,14 +771,17 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
         (
             row.get::<_, i32>(0),
             row.get::<_, bool>(1),
-            row.get::<_, i64>(2),
+            row.get::<_, bool>(2),
+            row.get::<_, i64>(3),
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (2, false, 1));
-    db.batch_execute("DROP TABLE workspace_tags").await.unwrap();
+    assert_eq!(observe().await, (3, false, false, 1));
+    db.batch_execute("DROP TABLE workspace_worker_retention_policies")
+        .await
+        .unwrap();
     let catalog = open().await.unwrap();
-    assert_eq!(observe().await, (4, true, 1));
+    assert_eq!(observe().await, (5, true, true, 1));
     assert_eq!(
         catalog.list_workspaces().await.unwrap()[0].display_name,
         "Retained Workspace"

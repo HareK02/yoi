@@ -275,6 +275,7 @@ async fn bootstrap(
     ).await.map_err(unavailable)? != 1 {
         return Err(Error::WorkspaceConfigConflict("Workspace identity already exists".into()));
     }
+    super::worker_retention::seed_initial_policies(tx, Some(&workspace.workspace_id)).await?;
     tx.execute(
         "INSERT INTO subjektiv_memory_settings (workspace_id, language, created_at, updated_at)
          VALUES ($1, 'English', $2, $3)",
