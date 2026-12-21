@@ -883,10 +883,11 @@ async fn account_worker_reservation_registration_replacement_and_revocation() {
 
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
-    let catalog =
+    let catalog = std::sync::Arc::new(
         PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
     db.batch_execute("SET search_path = yoi_catalog,pg_temp;

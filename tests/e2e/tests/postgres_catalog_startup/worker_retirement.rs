@@ -199,6 +199,167 @@ fn cleanup_selection(plan: &RuntimeCleanupPlanResponse, worker_id: &str, pinned:
     })
 }
 
+async fn observe_cleanup_authority(db: &PgClient, workspace: &str, worker: &str) -> Value {
+    let row = db
+        .query_one(
+            "SELECT jsonb_build_object('caller',b.caller_account_id,'grant',g.grant_json,
+                 'reservation',s.state,'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
+                 'removal',o.state)::text
+             FROM yoi_catalog.core_worker_launch_bindings b
+             JOIN yoi_catalog.worker_create_reservations s
+               ON s.workspace_id=b.workspace_id AND s.allocation_key=b.operation_id
+               AND (s.runtime_id,s.worker_id)=(b.runtime_id,b.worker_id)
+             JOIN yoi_catalog.core_worker_execution_grants g
+               ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
+               AND (g.creation_operation_id,g.runtime_id,g.worker_id)=(b.operation_id,b.runtime_id,b.worker_id)
+             LEFT JOIN yoi_catalog.worker_registry r
+               ON (r.workspace_id,r.runtime_id,r.worker_id)=(b.workspace_id,b.runtime_id,b.worker_id)
+             LEFT JOIN yoi_catalog.worker_removal_operations o
+               ON (o.workspace_id,o.runtime_id,o.worker_id)=(b.workspace_id,b.runtime_id,b.worker_id)
+             WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.worker_id=$3",
+            &[&workspace, &RUNTIME_ID, &worker],
+        )
+        .await
+        .unwrap();
+    serde_json::from_str(row.get(0)).unwrap()
+}
+
+impl IsolatedWorkerRuntime {
+    /// Run inside the Body Start fixture after the real, signed assignment spawn.
+    pub(crate) async fn assert_account_retirement_preserves_delegated_child(
+        &self,
+        db: &PgClient,
+        http: &Client,
+        backend: &str,
+        workspace: &str,
+        token: &str,
+        child: &str,
+    ) {
+        let capture = observe_cleanup_authority(db, workspace, child).await;
+        let child_grant: Value = serde_json::from_str(capture["grant"].as_str().unwrap()).unwrap();
+        assert_eq!(child_grant["source"]["kind"], "delegation");
+        assert!(capture["caller"].is_null());
+        assert_eq!(capture["registered"], true);
+        assert_eq!(capture["reservation"], "created");
+        assert_eq!(capture["revoked"], 0);
+        assert!(capture["removal"].is_null());
+        let child_ref = self
+            .runtime
+            .list_workers()
+            .unwrap()
+            .into_iter()
+            .find(|worker| worker.worker_id.to_string() == child)
+            .unwrap()
+            .worker_ref;
+        let child_lifecycle = self.runtime.worker_detail(&child_ref).unwrap().lifecycle;
+
+        let created: BrowserCreateWorkerResponse = serde_json::from_value(body_at(
+            reply(
+                http.post(format!("{backend}/api/w/{workspace}/workers"))
+                    .bearer_auth(token)
+                    .json(&account_create_payload("account-retirement-with-delegated-child")),
+            )
+            .await,
+            StatusCode::OK,
+        ))
+        .unwrap();
+        let account = created.worker_id.as_str();
+        assert_eq!(created.runtime_id, RUNTIME_ID);
+        assert_eq!(created.workspace_id, workspace);
+        assert_ne!(account, child);
+        let account_ref = self
+            .runtime
+            .list_workers()
+            .unwrap()
+            .into_iter()
+            .find(|worker| worker.worker_id.to_string() == account)
+            .unwrap()
+            .worker_ref;
+        let runtime = self.runtime.clone();
+        let stop_ref = account_ref.clone();
+        tokio::time::timeout(
+            WAIT,
+            tokio::task::spawn_blocking(move || {
+                let ack = runtime.stop_worker(&stop_ref, None).unwrap();
+                assert_eq!(ack.lifecycle, WorkerLifecycleState::Stopped);
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let runtime_url = format!("{backend}/api/w/{workspace}/runtimes/{RUNTIME_ID}");
+        let get_plan = || http.get(format!("{runtime_url}/cleanup-plan")).bearer_auth(token);
+        let plan: RuntimeCleanupPlanResponse =
+            serde_json::from_value(body_at(reply(get_plan()).await, StatusCode::OK)).unwrap();
+        assert_eq!(plan.workers.len(), 1, "{plan:?}");
+        let selection = cleanup_selection(&plan, account, false);
+
+        // Neither the absence of an account ID nor a `delegation` tag proves
+        // exclusion. Corrupt only the grant payload, then restore the exact
+        // preimage before executing the valid mixed plan.
+        let store_child_grant = |encoded: String| async move {
+            assert_eq!(
+                db.execute(
+                    "UPDATE yoi_catalog.core_worker_execution_grants SET grant_json=$4
+                     WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+                    &[&workspace, &RUNTIME_ID, &child, &encoded],
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        };
+        let mut missing_source = child_grant.clone();
+        missing_source.as_object_mut().unwrap().remove("source");
+        let mut missing_ceiling = child_grant.clone();
+        missing_ceiling["issuance_ceiling"] = Value::Null;
+        let mut missing_account_issuer = child_grant;
+        missing_account_issuer["source"] =
+            json!({"kind":"account", "account_id":"unattributed-account"});
+        for invalid_grant in [missing_source, missing_ceiling, missing_account_issuer] {
+            store_child_grant(invalid_grant.to_string()).await;
+            body_at(reply(get_plan()).await, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        store_child_grant(capture["grant"].as_str().unwrap().to_owned()).await;
+        let execution: RuntimeCleanupExecutionResponse = serde_json::from_value(body_at(
+            reply(
+                http.post(format!("{runtime_url}/cleanup-executions"))
+                    .bearer_auth(token)
+                    .json(&selection),
+            )
+            .await,
+            StatusCode::OK,
+        ))
+        .unwrap();
+        let [result] = execution.results.as_slice() else {
+            panic!("{execution:?}");
+        };
+        assert_eq!(
+            result.target_id,
+            selection["worker_target_ids"][0].as_str().unwrap()
+        );
+        assert_eq!(result.status, "deleted", "{execution:?}");
+        assert!(matches!(
+            self.runtime.worker_detail(&account_ref),
+            Err(RuntimeError::WorkerNotFound { .. })
+        ));
+        let removed = observe_cleanup_authority(db, workspace, account).await;
+        assert_eq!(removed["reservation"], "removed");
+        assert_eq!(removed["registered"], false);
+        assert_eq!(removed["revoked"], 1);
+        assert_eq!(removed["removal"], "succeeded");
+        assert_eq!(
+            observe_cleanup_authority(db, workspace, child).await,
+            capture
+        );
+        assert_eq!(
+            self.runtime.worker_detail(&child_ref).unwrap().lifecycle,
+            child_lifecycle
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     let f = WorkerProduct::start(true).await;

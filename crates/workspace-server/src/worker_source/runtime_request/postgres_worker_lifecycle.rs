@@ -444,7 +444,7 @@ impl PostgresCatalog {
     /// Owner-authorized revocation with the same receipt identity as SQLite.
     /// A removal does not manufacture an owner decision or its receipt.
     pub(crate) async fn revoke_core_worker_execution_grant(
-        &self,
+        self: &Arc<Self>,
         workspace: &str,
         account: &str,
         grant_id: &str,
@@ -459,10 +459,27 @@ impl PostgresCatalog {
                 "Invalid core grant revocation input".into(),
             ));
         }
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let grant_id = grant_id.to_owned();
+        let operation_key = operation_key.to_owned();
+        self.drive_authority_change(workspace.to_owned(), move |workspace| async move {
+            catalog
+                .revoke_core_grant_in_catalog(&workspace, &account, &grant_id, &operation_key)
+                .await
+        })
+        .await
+    }
+
+    async fn revoke_core_grant_in_catalog(
+        &self,
+        workspace: &str,
+        account: &str,
+        grant_id: &str,
+        operation_key: &str,
+    ) -> Result<()> {
         self.pool().transact(async |tx| {
-            // No product caller is mounted for this capability yet. Do not
-            // allow an unfenced store caller to revoke under a bound Drive.
-            super::drive::require_no_drive_placement(tx).await?;
+            self.require_drive_writer(tx).await?;
             if !workspace_access_in_transaction(tx, workspace, account).await?
                 || tx.query_opt("SELECT 1 FROM workspaces WHERE workspace_id=$1 AND owner_account_id=$2 AND state='active' FOR SHARE", &[&workspace, &account])
                     .await.map_err(unavailable)?.is_none() {
@@ -476,6 +493,8 @@ impl PostgresCatalog {
             if let Some(receipt) = receipt {
                 return match_revocation(&receipt, account, grant_id);
             }
+            // Drive's final authority read takes a share lock on this grant.
+            // It must wait if an unacknowledged PG COMMIT outlives the local fence.
             let changed = tx.execute(
                 "UPDATE core_worker_execution_grants SET revoked=1 WHERE workspace_id=$1 AND grant_id=$2",
                 &[&workspace, &grant_id],

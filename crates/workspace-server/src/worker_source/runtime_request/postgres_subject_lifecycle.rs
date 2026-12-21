@@ -396,6 +396,10 @@ impl PostgresCatalog {
             .await
     }
 
+    // Do not mount this writer for Drive-enabled Subject releases until it can
+    // order the pending intent against Drive publication. Taking the exclusive
+    // Workspace effect lease before waiting on the publication gate is unsafe:
+    // Session registration holds that gate while acquiring shared native leases.
     pub(crate) async fn reserve_subject_release(
         &self,
         workspace: &str,

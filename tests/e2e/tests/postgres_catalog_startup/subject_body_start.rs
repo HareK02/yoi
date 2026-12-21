@@ -401,6 +401,16 @@ async fn product_subject_body_and_delegated_drive_use_current_policy_across_rest
 
     let delegation = SubjectDelegation::new(&http, &backend, &runtime, &started);
     let child = delegation.spawn("initial delegation").await;
+    runtime
+        .assert_account_retirement_preserves_delegated_child(
+            &db,
+            &http,
+            &backend,
+            workspace,
+            token,
+            &child.worker_id,
+        )
+        .await;
     let control_history = || async {
         db.query(
             "SELECT relation,origin,operation_id,grant_id FROM yoi_catalog.worker_control_grants
