@@ -10,6 +10,16 @@
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[path = "postgres_catalog_startup/drive_audit.rs"]
+mod drive_audit;
+
+#[path = "postgres_catalog_startup/drive_content.rs"]
+mod drive_content;
+#[path = "postgres_catalog_startup/subject_body_start.rs"]
+mod subject_body_start;
+#[path = "postgres_catalog_startup/subject_policy_view.rs"]
+mod subject_policy_view;
+
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
@@ -36,7 +46,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 10;
+const CURRENT_CATALOG_VERSION: i32 = 11;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
     "PostgreSQL Runtime recovery is not available for pending removal operations";
@@ -130,6 +140,15 @@ impl Product {
         ]);
         fs::write(&path, document.to_string()).unwrap();
         path
+    }
+
+    fn set_drive_root(config: &Path, root: &Path) {
+        let mut config_doc: toml::Table = fs::read_to_string(config).unwrap().parse().unwrap();
+        config_doc.insert(
+            "drive_data_root".into(),
+            toml::Value::String(root.to_str().unwrap().into()),
+        );
+        fs::write(config, config_doc.to_string()).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> ProductCliProcess {
@@ -680,6 +699,44 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
     let first = product.serve(&config, true);
     ready(&first, &http).await;
     first.shutdown().unwrap();
+    if selector == CatalogSelector::Product {
+        let root = product.fixture.root().join("nonexistent-drive-root");
+        let drive_config = product.fixture.root().join("drive-config.toml");
+        let mut extra: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
+        extra.insert("drive_data_root".into(), root.to_str().unwrap().into());
+        fs::write(&drive_config, extra.to_string()).unwrap();
+        product.refused(
+            product.serve(&drive_config, false),
+            "drive_data_root requires the validation selector",
+        );
+        // A saved placement must not be silently ignored if the thin
+        // selector is pointed at a catalog that needs a Drive Host.
+        let feature = root.join("features");
+        let dirs = [root.to_str().unwrap(), feature.to_str().unwrap()];
+        db.execute(
+            "INSERT INTO yoi_catalog.drive_storage_placement VALUES(TRUE,$1,$2)",
+            &[&dirs[0], &dirs[1]],
+        )
+        .await
+        .unwrap();
+        product.refused(
+            product.serve(&config, false),
+            "Drive placement requires a supported Host startup",
+        );
+        let placement = db
+            .query_one(
+                "SELECT data_directory, feature_directory FROM yoi_catalog.drive_storage_placement",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(placement.get::<_, &str>(0), dirs[0]);
+        assert_eq!(placement.get::<_, &str>(1), dirs[1]);
+        assert!(!root.exists());
+        db.batch_execute("DELETE FROM yoi_catalog.drive_storage_placement")
+            .await
+            .unwrap();
+    }
     product.refused(product.serve(&config, true), "empty dedicated database");
     let wrong_id = product.config(
         "wrong-id.toml",
@@ -851,25 +908,19 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v7_without_modification() {
-    product_preserves_prior_catalog(7, CatalogSelector::Validation).await;
-}
-
-#[cfg(feature = "postgres-catalog-validation")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v8_launch_and_worker_removal_admission() {
+async fn product_refuses_retired_v8_without_modification() {
     product_preserves_prior_catalog(8, CatalogSelector::Validation).await;
-}
-
-#[cfg(feature = "postgres-catalog-validation")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v9_workdir_and_worker_removal_admission() {
-    product_preserves_prior_catalog(9, CatalogSelector::Validation).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_preserves_prior_catalog(9, CatalogSelector::Product).await;
+    product_preserves_prior_catalog(10, CatalogSelector::Product).await;
+}
+
+#[cfg(feature = "postgres-catalog-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_v10_retirement_and_workdir() {
+    product_preserves_prior_catalog(10, CatalogSelector::Validation).await;
 }
 
 async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector) {
@@ -978,7 +1029,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
            FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';")
             .await.unwrap();
     }
-    if version == 9 {
+    if version >= 9 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_workdir_schema.sql"))
             .await.unwrap();
         db.batch_execute("INSERT INTO repositories
@@ -987,6 +1038,9 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
             INSERT INTO workdir_registry
             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
             VALUES ('old-w','retained-workdir','repository','retained-runtime','retained-repo','present','unknown','1','2');").await.unwrap();
+    }
+    if version >= 10 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
     }
     let snapshot_workdir = async || {
         db.query_one(
@@ -997,7 +1051,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_workdir = if version == 9 {
+    let retained_workdir = if version >= 9 {
         Some(snapshot_workdir().await)
     } else {
         None
@@ -1079,7 +1133,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         version >= 6
     );
     assert_eq!(snapshot_admin().await, before);
-    if version < 8 {
+    if version < 9 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -2025,6 +2079,10 @@ mod recovery;
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/workspace_import.rs"]
 mod workspace_import;
+
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[path = "postgres_catalog_startup/workdir_import.rs"]
+mod workdir_import;
 
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/database_recovery.rs"]

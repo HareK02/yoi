@@ -2477,6 +2477,7 @@ pub trait ServerApi {
         browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
     async fn workspace_worker_list(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
     ) -> Result<WorkerListResponse, RepositoryApiError>;
 

@@ -156,10 +156,12 @@ pub(super) fn ticket_collection(url: &str, workspace_id: &str) -> String {
 
 pub(super) struct ArchivedWorkspace {
     pub(super) path: PathBuf,
+    pub(super) drive: Option<(Value, Value)>,
+    pub(super) drive_root: PathBuf,
     owner: Value,
     pub(super) member: OrdinaryUser,
     pub(super) grant_receipt: Value,
-    outsider: OrdinaryUser,
+    pub(super) outsider: OrdinaryUser,
     pub(super) id: String,
     open: Value,
     closed: Value,
@@ -208,7 +210,16 @@ pub(super) async fn stop_and_archive(
     legacy: &Legacy,
     http: &Client,
 ) -> ArchivedWorkspace {
-    stop_and_archive_with_workers(product, legacy, http, None).await
+    archive_workspace(product, legacy, http, None, None).await
+}
+
+pub(super) async fn stop_and_archive_source(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    keep_drive_source: Option<bool>,
+) -> ArchivedWorkspace {
+    archive_workspace(product, legacy, http, None, keep_drive_source).await
 }
 
 pub(super) async fn stop_and_archive_with_workers(
@@ -216,6 +227,16 @@ pub(super) async fn stop_and_archive_with_workers(
     legacy: &Legacy,
     http: &Client,
     worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
+) -> ArchivedWorkspace {
+    archive_workspace(product, legacy, http, worker_fixture, None).await
+}
+
+async fn archive_workspace(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
+    keep_drive_source: Option<bool>,
 ) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
@@ -252,6 +273,43 @@ pub(super) async fn stop_and_archive_with_workers(
     assert_eq!(membership["replayed"], false);
     assert_eq!(membership["present"], true);
 
+    let route = format!("{}/api/w/{id}/drive", old.url);
+    if keep_drive_source.is_some() {
+        workspace_json(
+            http.get(format!("{route}/root"))
+                .bearer_auth(&outsider.token),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert!(!home.join("yoi/drives").exists());
+    }
+    let drive = if keep_drive_source == Some(true) {
+        let root = workspace_json(
+            http.get(format!("{route}/root")).bearer_auth(&member.token),
+            StatusCode::OK,
+        )
+        .await;
+        let request = json!({"request_id":"legacy-drive-file","mutation":{
+            "operation":"create_text","parent":root["entry"],"name":"Legacy.txt","text":"prior bytes","content_type":"text/plain"
+        }});
+        let saved = workspace_json(
+            http.post(format!("{route}/mutate"))
+                .bearer_auth(&member.token)
+                .json(&request),
+            StatusCode::OK,
+        )
+        .await;
+        let receipt = workspace_json(
+            http.get(format!("{route}/requests/legacy-drive-file"))
+                .bearer_auth(token),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(receipt["response"], saved);
+        Some((saved, receipt))
+    } else {
+        None
+    };
     let collection = ticket_collection(&old.url, id);
     let first = create_ticket(http, &collection, &member.token, SEARCH, OPEN_BODY, "open").await;
     let second = create_ticket(
@@ -365,10 +423,16 @@ pub(super) async fn stop_and_archive_with_workers(
     }
     drop(archived);
     stamp("legacy Backup and archive preflight", start);
-    fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
-    assert!(!home.exists());
+    let server_root = source.parent().unwrap();
+    let drive_root = server_root.parent().unwrap().canonicalize().unwrap();
+    if keep_drive_source.is_none() {
+        fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
+        assert!(!home.exists());
+    }
     ArchivedWorkspace {
         path: archive,
+        drive,
+        drive_root,
         id: id.into(),
         owner,
         member,
@@ -380,6 +444,27 @@ pub(super) async fn stop_and_archive_with_workers(
         outbox_next,
         outage: outage_started,
     }
+}
+
+pub(super) fn park_shared_catalog(legacy: &Legacy, root: &Path) {
+    let server_root = root.join("server");
+    let source = server_root.join("server.db");
+    // Keep the same physical FeatureStorage and blobs; only park the stopped
+    // shared SQLite authority after the offline PostgreSQL verification.
+    let parked = legacy.fixture.root().join("parked-shared");
+    fs::create_dir(&parked).unwrap();
+    for name in [
+        "server.db",
+        "server.db-wal",
+        "server.db-shm",
+        "server.db-journal",
+    ] {
+        let from = server_root.join(name);
+        if from.exists() {
+            fs::rename(from, parked.join(name)).unwrap();
+        }
+    }
+    assert!(!source.exists());
 }
 
 pub(super) fn endpoint(pg: &Config) -> CatalogEndpoint<'_> {

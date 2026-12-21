@@ -5,6 +5,9 @@
 #[path = "worker_authority/create_faults.rs"]
 mod create_faults;
 
+#[path = "worker_authority/drive_observation.rs"]
+mod drive_observation;
+
 #[path = "worker_retirement.rs"]
 mod worker_retirement;
 
@@ -363,6 +366,130 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
     product.finish();
 }
 
+/// Stage only the existing reservation/lease, as it appears before Runtime
+/// accepts a launch. Exercise the real signed callback, not Worker creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_signed_subject_connection_requires_current_reserved_lease() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    db.batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+    let product = Product::new();
+    let config = product.config("subject-connection.toml", &pg_config, CATALOG_ID);
+    let server = product.serve(&config, true);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let audience = ready(&server, &http).await;
+    let owner = product.hosting_admin(&config, "subject-connection-owner");
+    let token = owner["access_token"].as_str().unwrap();
+    let saved = workspace_json(
+        http.post(format!("{audience}{WORKSPACES}"))
+            .bearer_auth(token)
+            .json(&json!({"operation_key":"subject-connection-ws","display_name":"Subject connection"})),
+        StatusCode::CREATED,
+    ).await;
+    let workspace = saved["workspace"]["workspace_id"].as_str().unwrap();
+    let runtime = RuntimeIdentityMaterial::generate("subject-connection-runtime").unwrap();
+    let worker = uuid::Uuid::now_v7().to_string();
+    let subject = "fixture-subject";
+    let key = yoi_workspace_server::subjektiv::subject_worker_singleton_key(subject).unwrap();
+    let path = format!("/api/w/{workspace}/subjektiv/worker-connection");
+    let url = format!("{audience}{path}");
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime);
+    let signed_get = || {
+        let proof = signer
+            .issue(
+                &audience,
+                workspace,
+                Some(&worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &path,
+                b"",
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap();
+        http.get(&url)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+    };
+    assert_status(
+        http.get(&url).bearer_auth(token),
+        StatusCode::FORBIDDEN,
+        "owner is not the Worker",
+    )
+    .await;
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Fixture','https://runtime.invalid',$3,'fixture-key','generation-1',
+                 'workspace_identity','1','1')",
+        &[&workspace, &runtime.identity_id, &runtime.public_key],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        signed_get(),
+        StatusCode::FORBIDDEN,
+        "a proof without a reservation is not a connection",
+    )
+    .await;
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_create_reservations
+         (workspace_id,runtime_id,worker_id,allocation_key,request_fingerprint,create_fingerprint,
+          state,created_at,updated_at,singleton_key,singleton_generation)
+         VALUES ($1,$2,$3,'manual:fixture','request','create','reserved','1','1',$4,1)",
+        &[&workspace, &runtime.identity_id, &worker, &key],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        signed_get(),
+        StatusCode::FORBIDDEN,
+        "a retained lease without current ownership is not a connection",
+    )
+    .await;
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_singleton_owners
+         (workspace_id,runtime_id,worker_id,singleton_key,generation,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,1,'1','1')",
+        &[&workspace, &runtime.identity_id, &worker, &key],
+    )
+    .await
+    .unwrap();
+    let body = workspace_json(signed_get(), StatusCode::OK).await;
+    assert_eq!(
+        body,
+        json!({"workspace_id":workspace,"subject_id":subject,"kind":"subject_body"})
+    );
+    assert_status(
+        signed_get()
+            .header("x-yoi-runtime-id", &runtime.identity_id)
+            .header("x-yoi-worker-id", "different"),
+        StatusCode::FORBIDDEN,
+        "headers cannot substitute another Worker",
+    )
+    .await;
+    db.execute(
+        "UPDATE yoi_catalog.worker_singleton_owners SET generation=2 WHERE workspace_id=$1 AND singleton_key=$2",
+        &[&workspace, &key],
+    ).await.unwrap();
+    assert_status(
+        signed_get(),
+        StatusCode::FORBIDDEN,
+        "a newer generation fences the old reservation",
+    )
+    .await;
+    server.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
 // The product Profile factory builds the real execution; no model calls are
 // expected or allowed in this ordinary create with no initial submit.
 struct NoInitialModel;
@@ -564,12 +691,20 @@ struct WorkerProduct {
 
 impl WorkerProduct {
     async fn start(filesystem_runtime: bool) -> Self {
+        Self::start_with_drive(filesystem_runtime, None).await
+    }
+
+    async fn start_with_drive(filesystem_runtime: bool, drive_root: Option<&Path>) -> Self {
         let pg = PgFixture::start().await;
         let pg_config = pg.config();
         let (db, connection) = pg_config.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
         let product = Product::new();
         let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+        if let Some(root) = drive_root {
+            fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+            Product::set_drive_root(&config, root);
+        }
         let http = Client::builder()
             .timeout(WAIT)
             .no_proxy()

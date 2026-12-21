@@ -2,6 +2,7 @@
 //! request authentication, cleanup-plan validation and verified Runtime I/O.
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::TryStreamExt as _;
 use serde::{Serialize, de::DeserializeOwned};
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
@@ -35,15 +36,16 @@ use crate::{
 
 const MAX_CLEANUP_WORKERS: usize = 500;
 
-// Only ordinary launches with a registered Worker, matching grant and
-// completed reservation enter this cohort. The retained SQLite launch and its
-// matching account grant identify a Worker, not the caller or a Runtime key.
-// Low-level reservations and orphan Runtime entries are not eligible.
+// A registered Worker, matching grant and completed reservation make up the
+// launch evidence. The retained SQLite launch and its matching Account grant
+// identify a Worker, not the caller or a Runtime key. Low-level reservations
+// and orphan Runtime entries are not eligible.
 const COHORT: &str = "SELECT r.workspace_id,r.runtime_id,r.worker_id,r.display_name,r.profile,
        r.retention_state,r.transcript_ref,r.session_ref,r.summary_ref,r.diagnostics_ref,
        r.created_at,r.updated_at,b.operation_id,g.grant_id,b.caller_account_id,
        g.grant_json,s.create_fingerprint,s.singleton_key,o.operation_id AS removal_operation,
-       b.legacy_launch, EXISTS (SELECT 1 FROM legacy_worker_removal_operations h
+       b.legacy_launch, (NOT b.legacy_launch AND b.caller_account_id IS NULL) AS unattributed_native,
+       EXISTS (SELECT 1 FROM legacy_worker_removal_operations h
            WHERE h.workspace_id=r.workspace_id AND h.runtime_id=r.runtime_id AND h.worker_id=r.worker_id
              AND h.state IN ('executing','failed','stale','succeeded')) AS legacy_removal_fence
   FROM worker_registry r
@@ -90,6 +92,25 @@ fn cleanup_cohort(lock_target: bool) -> String {
     )
 }
 
+fn bounded_account_cleanup_cohort() -> String {
+    // A NULL issuer on a native launch is not evidence of delegation. Keep
+    // those rows outside the Account size bound, but decode every one in the
+    // same snapshot before returning a plan. Legacy launches still count and
+    // must be validated as Account evidence, even though they lack an issuer.
+    format!(
+        "WITH launches AS NOT MATERIALIZED ({})
+         SELECT * FROM launches WHERE unattributed_native
+         UNION ALL
+         (SELECT * FROM launches WHERE NOT unattributed_native ORDER BY worker_id LIMIT $3)
+         ORDER BY worker_id",
+        cleanup_cohort(false)
+    )
+}
+
+fn invalid_launch() -> Error {
+    Error::Store("Invalid ordinary Worker launch evidence".into())
+}
+
 struct Launch {
     worker: WorkerRegistryRecord,
     operation: String,
@@ -101,17 +122,17 @@ struct Launch {
 }
 
 impl Launch {
-    fn read(row: &Row) -> Result<Self> {
+    /// A well-formed native delegation is outside Account cleanup. Anything
+    /// else in this cohort must meet the existing Account evidence contract.
+    fn read(row: &Row) -> Result<Option<Self>> {
         let worker = read_registry_record(row)?;
         let operation: String = get(row, "operation_id")?;
         let grant_id: String = get(row, "grant_id")?;
         let issuer: Option<String> = get(row, "caller_account_id")?;
-        let legacy_launch = get(row, "legacy_launch")?;
+        let legacy_launch: bool = get(row, "legacy_launch")?;
         let grant: CoreWorkerExecutionGrant = decode(get(row, "grant_json")?)?;
         let key: Option<&str> = get(row, "singleton_key")?;
-        if !matches!(&grant.source, CoreWorkerGrantSource::Account { account_id }
-            if legacy_launch || issuer.as_ref() == Some(account_id))
-            || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
+        if grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
             || grant.grant_id != grant_id
             || grant.creation_operation_id != operation
             || grant.workspace_id != worker.workspace_id
@@ -128,11 +149,17 @@ impl Launch {
                     || key.starts_with(crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX)
             })
         {
-            return Err(Error::Store(
-                "Invalid ordinary Worker launch evidence".into(),
-            ));
+            return Err(invalid_launch());
         }
-        Ok(Self {
+        match &grant.source {
+            CoreWorkerGrantSource::Account { account_id }
+                if legacy_launch || issuer.as_ref() == Some(account_id) => {}
+            CoreWorkerGrantSource::Delegation { .. } if !legacy_launch && issuer.is_none() => {
+                return Ok(None);
+            }
+            _ => return Err(invalid_launch()),
+        }
+        Ok(Some(Self {
             worker,
             operation,
             grant: grant_id,
@@ -140,7 +167,7 @@ impl Launch {
             removal_operation: get(row, "removal_operation")?,
             legacy_launch,
             legacy_removal_fence: get(row, "legacy_removal_fence")?,
-        })
+        }))
     }
 }
 
@@ -253,21 +280,34 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 require_member(tx, workspace, account).await?;
                 require_binding(tx, workspace, runtime, binding_id).await?;
+                let limit = (MAX_CLEANUP_WORKERS + 1) as i64;
+                let parameters: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+                    [&workspace, &runtime, &limit];
                 let rows = tx
-                    .query(
-                        &format!("{} ORDER BY r.worker_id LIMIT $3", cleanup_cohort(false)),
-                        &[&workspace, &runtime, &((MAX_CLEANUP_WORKERS + 1) as i64)],
-                    )
+                    .query_raw(&bounded_account_cleanup_cohort(), parameters)
                     .await
                     .map_err(unavailable)?;
-                if rows.len() > MAX_CLEANUP_WORKERS {
+                futures::pin_mut!(rows);
+                let mut account_rows = Vec::new();
+                while let Some(row) = rows.try_next().await.map_err(unavailable)? {
+                    if get::<bool>(&row, "unattributed_native")? {
+                        if Launch::read(&row)?.is_some() {
+                            return Err(invalid_launch());
+                        }
+                    } else {
+                        account_rows.push(row);
+                    }
+                }
+                if account_rows.len() > MAX_CLEANUP_WORKERS {
                     return Err(conflict(
                         "Worker cleanup cohort exceeds the supported plan size",
                     ));
                 }
-                rows.iter()
+                account_rows
+                    .iter()
                     .map(|row| {
-                        Launch::read(row).map(|launch| AccountCleanupWorker {
+                        let launch = Launch::read(row)?.ok_or_else(invalid_launch)?;
+                        Ok(AccountCleanupWorker {
                             record: launch.worker,
                             removal_operation: launch.removal_operation,
                             legacy_removal_fence: launch.legacy_removal_fence,
@@ -283,6 +323,34 @@ impl PostgresCatalog {
     /// None is an expectation of absence, not a wildcard. Fresh planning needs
     /// a positive Runtime inventory; retained execution does not use inventory.
     pub(crate) async fn admit_account_worker_removal(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        request: &WorkerRemovalPlanRequest,
+        inventory: Option<&WorkerRetentionInventory>,
+        expected_operation: Option<&str>,
+    ) -> Result<(PreparedWorkerRemoval, bool)> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let request = request.clone();
+        let inventory = inventory.cloned();
+        let expected_operation = expected_operation.map(str::to_owned);
+        self.drive_authority_change(request.workspace_id.clone(), move |_| async move {
+            catalog
+                .admit_removal(
+                    &account,
+                    &binding_id,
+                    &request,
+                    inventory.as_ref(),
+                    expected_operation.as_deref(),
+                )
+                .await
+        })
+        .await
+    }
+
+    async fn admit_removal(
         &self,
         account: &str,
         binding_id: &str,
@@ -298,6 +366,7 @@ impl PostgresCatalog {
             ));
         }
         self.pool().transact(async |tx| {
+            self.require_drive_writer(tx).await?;
             require_member(tx, workspace, account).await?;
             lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;
@@ -346,6 +415,26 @@ impl PostgresCatalog {
     /// The caller must have obtained a verified terminal result from the bound
     /// Runtime. This is an atomic commit or exact replay, not a Runtime probe.
     pub(crate) async fn complete_account_worker_removal(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        prepared: &PreparedWorkerRemoval,
+        result: &WorkerRetentionExecutionResult,
+    ) -> Result<()> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let prepared = prepared.clone();
+        let result = result.clone();
+        self.drive_authority_change(prepared.plan.workspace_id.clone(), move |_| async move {
+            catalog
+                .complete_removal(&account, &binding_id, &prepared, &result)
+                .await
+        })
+        .await
+    }
+
+    async fn complete_removal(
         &self,
         account: &str,
         binding_id: &str,
@@ -356,6 +445,7 @@ impl PostgresCatalog {
         let workspace = &plan.workspace_id;
         let worker = &plan.worker;
         self.pool().transact(async |tx| {
+            self.require_drive_writer(tx).await?;
             require_member(tx, workspace, account).await?;
             lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;
@@ -454,11 +544,11 @@ async fn load_launch(
             &[&workspace, &worker.runtime_id, &worker.worker_id],
         )
         .await
-        .map_err(unavailable)?
-        .ok_or_else(|| {
-            conflict("Worker is not a completed ordinary launch in the current Runtime binding")
-        })?;
-    Launch::read(&row)
+        .map_err(unavailable)?;
+    let launch = row.as_ref().map(Launch::read).transpose()?.flatten();
+    launch.ok_or_else(|| {
+        conflict("Worker is not a completed ordinary launch in the current Runtime binding")
+    })
 }
 
 async fn load_removal(

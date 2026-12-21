@@ -4,13 +4,13 @@ use super::*;
 use protocol::session_failure::{SessionPrincipal, SessionRegistrationCause};
 
 #[derive(Clone, Copy)]
-pub(super) enum Judgment {
+pub(crate) enum Judgment {
     Other,
     SessionRecord,
 }
 
 impl Judgment {
-    pub(super) fn error(self, error: Error, cause: SessionRegistrationCause) -> ApiError {
+    pub(crate) fn error(self, error: Error, cause: SessionRegistrationCause) -> ApiError {
         self.attach(error.into(), cause)
     }
 
@@ -21,7 +21,7 @@ impl Judgment {
         error
     }
 
-    pub(super) fn permission_rejection(
+    pub(crate) fn permission_rejection(
         self,
         error: ApiError,
         principal: SessionPrincipal,
@@ -33,7 +33,7 @@ impl Judgment {
         }
     }
 
-    pub(super) fn binding_rejection(self, error: ApiError) -> ApiError {
+    pub(crate) fn binding_rejection(self, error: ApiError) -> ApiError {
         if matches!(
             &error.error,
             Error::WorkspacePermissionDenied(_) | Error::SubjectBodySuperseded
@@ -99,7 +99,7 @@ pub(super) fn domain_error(error: crate::subjektiv::SubjektivError) -> ApiError 
     failure
 }
 
-pub(super) fn execution_error(error: ApiError) -> ApiError {
+pub(crate) fn execution_error(error: ApiError) -> ApiError {
     // This typed executor result means the accepted callback's outcome cannot
     // be established. It is not an authorization denial or proof of rollback.
     if matches!(&error.error, Error::DbOperationOutcomeUnknown) {

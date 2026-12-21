@@ -1,0 +1,485 @@
+//! Existing Drive HTTP and feature store on independent PG validation Server
+//! processes. A third connection only controls lock/fault timing and observes
+//! state; membership changes use the real product API.
+
+use super::*;
+use sha2::{Digest, Sha256};
+use tokio_postgres::Client as PgClient;
+
+pub(super) async fn wait_for_pg_lock(db: &PgClient, query: &str) -> i32 {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(row) = db.query_opt("SELECT pid FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE $1 LIMIT 1", &[&query]).await.unwrap() {
+                return row.get(0);
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.expect("product reached the expected PG authority lock")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, driver) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let (locker, lock_driver) = pg_config.connect(NoTls).await.unwrap();
+    let lock_driver = tokio::spawn(lock_driver);
+    let product = Product::new();
+    let config = product.config("drive.toml", &pg_config, CATALOG_ID);
+    let other_config = product.config("drive-second-process.toml", &pg_config, CATALOG_ID);
+    let drive_fixture = ProcessFixture::new("drive-local-storage").unwrap();
+    let drive_root = drive_fixture.root().canonicalize().unwrap();
+    let storage = drive_root.join("server/feature-storage");
+    fs::create_dir_all(&storage).unwrap();
+    Product::set_drive_root(&config, &drive_root);
+    Product::set_drive_root(&other_config, &drive_root);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let primary = product.serve(&config, true);
+    let url = ready(&primary, &http).await;
+    let secondary = product.serve(&other_config, false);
+    let other = ready(&secondary, &http).await;
+    let owner = product.hosting_admin(&config, "drive-file-owner");
+    let owner_token = owner["access_token"].as_str().unwrap();
+    let member = product.hosting_admin(&config, "drive-file-member");
+    let member_token = member["access_token"].as_str().unwrap();
+    let member_id = member["user"]["account_id"].as_str().unwrap();
+    let workspace = workspace_json(
+        http.post(format!("{url}{WORKSPACES}"))
+            .bearer_auth(owner_token)
+            .json(&json!({"operation_key":"drive-ws","display_name":"Drive files"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = workspace["workspace"]["workspace_id"].as_str().unwrap();
+    let scope = format!("/api/w/{workspace}");
+    let route = format!("{url}{scope}/drive");
+    workspace_json(
+        http.get(format!("{route}/root")).bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    workspace_json(http.post(format!("{url}{scope}/members")).bearer_auth(owner_token)
+        .json(&json!({"operation_key":"let-in","expected_membership_change_key":null,"account_handle":"drive-file-member"})), StatusCode::OK).await;
+    let root = workspace_json(
+        http.get(format!("{route}/root")).bearer_auth(member_token),
+        StatusCode::OK,
+    )
+    .await;
+    let root = &root["entry"];
+    let root_id = root["node_id"].as_str().unwrap();
+    workspace_json(
+        http.get(format!("{route}/root"))
+            .bearer_auth(owner_token)
+            .header("x-yoi-worker-id", "fixture"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let mutate = |token: &str, id: &str, mutation: Value| {
+        http.post(format!("{route}/mutate"))
+            .bearer_auth(token)
+            .json(&json!({"request_id":id,"mutation":mutation}))
+    };
+    let folder = |name: &str| json!({"operation":"create_folder","parent":root,"name":name});
+    let sub = workspace_json(
+        mutate(member_token, "folder", folder("Sub")),
+        StatusCode::OK,
+    )
+    .await;
+    let sub = &sub["entry"]["entry"];
+    let bytes = b"initial drive text";
+    let mut upload_url = reqwest::Url::parse(&format!("{route}/upload")).unwrap();
+    let sha256: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    upload_url.query_pairs_mut().extend_pairs([
+        ("operation", "create"),
+        ("request_id", "upload"),
+        ("entry_workspace_id", workspace),
+        ("parent_id", root_id),
+        ("name", "Original.txt"),
+        ("content_type", "text/plain"),
+        ("size", &bytes.len().to_string()),
+        ("sha256", &sha256),
+    ]);
+    let uploaded = workspace_json(
+        http.put(upload_url)
+            .bearer_auth(member_token)
+            .body(bytes.as_slice()),
+        StatusCode::OK,
+    )
+    .await;
+    let file = &uploaded["entry"]["entry"];
+    let id = file["node_id"].as_str().unwrap();
+    let observed = workspace_json(
+        http.get(format!(
+            "{route}/metadata?entry_workspace_id={workspace}&id={id}"
+        ))
+        .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(observed, uploaded["entry"]);
+    let download = http
+        .get(format!("{url}{}", observed["latest_url"].as_str().unwrap()))
+        .bearer_auth(owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(download.bytes().await.unwrap().as_ref(), bytes);
+    let search = workspace_json(
+        http.get(format!(
+            "{route}/search?include_text=true&query=initial%20drive"
+        ))
+        .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(search["entries"][0]["entry"], *file);
+    let change = |text: &str| json!({"operation":"update_text","id":file,"expected_mutation_id":"upload","content_type":"text/plain","text":text});
+    let first = mutate(member_token, "update-a", change("next a")).send();
+    let second = mutate(owner_token, "update-b", change("next b")).send();
+    let (first, second) = tokio::join!(first, second);
+    let (first, second) = (first.unwrap().status(), second.unwrap().status());
+    assert!(matches!(
+        (first, second),
+        (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+    ));
+    let winner = if first.is_success() {
+        "update-a"
+    } else {
+        "update-b"
+    };
+    let moved = workspace_json(
+        mutate(
+            owner_token,
+            "move",
+            json!({"operation":"relocate","id":file,
+        "expected_mutation_id":winner,"parent":sub,"name":"New.txt"}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(moved["entry"]["entry"], *file);
+    let nested = sub["node_id"].as_str().unwrap();
+    let listed = workspace_json(
+        http.get(format!(
+            "{route}/list?entry_workspace_id={workspace}&id={nested}"
+        ))
+        .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+
+    let scope_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(storage.join(".lifecycle").join(format!("{workspace}.lock")))
+        .unwrap();
+    let sqlite = rusqlite::Connection::open(
+        storage
+            .join(workspace)
+            .join("features/workspace-drive.sqlite"),
+    )
+    .unwrap();
+    sqlite.execute_batch("CREATE TRIGGER cannot_save_receipt BEFORE INSERT ON drive_receipts WHEN NEW.request_id='sqlite-fail'
+        BEGIN SELECT RAISE(ABORT,'fixture receipt failure'); END;").unwrap();
+    workspace_json(
+        mutate(owner_token, "sqlite-fail", folder("Not published")),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    let exists = |id: &str| {
+        sqlite
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM drive_receipts WHERE request_id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(!exists("sqlite-fail"));
+
+    let revoke = |operation_key: &'static str| {
+        http.delete(format!("{other}{scope}/members/{member_id}"))
+            .bearer_auth(owner_token)
+            .json(&json!({"operation_key":operation_key,"expected_membership_key":"let-in"}))
+    };
+    // Stop a real Drive request at the in-scope authority read. The other
+    // Server cannot revoke membership while that request owns the lease.
+    locker.batch_execute("BEGIN").await.unwrap();
+    locker
+        .query_one(
+            "SELECT 1 FROM yoi_catalog.accounts WHERE account_id=$1 FOR NO KEY UPDATE",
+            &[&member_id],
+        )
+        .await
+        .unwrap();
+    let interrupted =
+        tokio::spawn(mutate(member_token, "disconnect", folder("Do not publish")).send());
+    let pid = wait_for_pg_lock(&db, "SELECT account_id FROM accounts WHERE%FOR SHARE").await;
+    assert!(matches!(
+        scope_lock.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    workspace_json(revoke("blocked-by-drive"), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert!(db.query_one("SELECT EXISTS(SELECT 1 FROM yoi_catalog.workspace_members WHERE workspace_id=$1 AND account_id=$2)", &[&workspace, &member_id]).await.unwrap().get::<_, bool>(0));
+    // Losing the PG authority connection at this point must not publish.
+    assert!(
+        db.query_one("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(
+        interrupted.await.unwrap().unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(!exists("disconnect"));
+
+    // In the reverse order hold PG long enough to observe a real revoke that
+    // already acquired the exclusive local lease in another Server process.
+    locker.batch_execute("BEGIN").await.unwrap();
+    locker
+        .query_one(
+            "SELECT 1 FROM yoi_catalog.workspaces WHERE workspace_id=$1 FOR SHARE",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    let revoking = tokio::spawn(revoke("take-out").send());
+    wait_for_pg_lock(&db, "SELECT 1 FROM workspaces WHERE%FOR NO KEY UPDATE").await;
+    assert!(matches!(
+        scope_lock.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    let late_write =
+        tokio::spawn(mutate(member_token, "after-revoke", folder("Stale grant")).send());
+    locker.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(revoking.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        late_write.await.unwrap().unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!exists("after-revoke"));
+    workspace_json(
+        http.get(format!("{route}/requests/upload"))
+            .bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+
+    secondary.shutdown().unwrap();
+    primary.shutdown().unwrap();
+    let restarted = product.serve(&config, false);
+    let url = ready(&restarted, &http).await;
+    let route = format!("{url}{scope}/drive");
+    workspace_json(
+        http.get(format!("{route}/root")).bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let read = workspace_json(
+        http.get(format!(
+            "{route}/read-text?entry_workspace_id={workspace}&id={id}"
+        ))
+        .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        read["text"],
+        if winner == "update-a" {
+            "next a"
+        } else {
+            "next b"
+        }
+    );
+    assert_eq!(read["entry"], moved["entry"]);
+    let deleted = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(owner_token).json(&json!({
+        "request_id":"delete","mutation":{"operation":"delete","id":file,"expected_mutation_id":"move"}
+    })), StatusCode::OK).await;
+    assert!(deleted["entry"].is_null());
+    let receipt = workspace_json(
+        http.get(format!("{route}/requests/delete"))
+            .bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(receipt["response"], deleted);
+    workspace_json(
+        http.get(format!(
+            "{route}/metadata?entry_workspace_id={workspace}&id={id}"
+        ))
+        .bearer_auth(owner_token),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert!(product.sqlite_barrier.is_file());
+    restarted.shutdown().unwrap();
+    drop(sqlite);
+    drop(locker);
+    lock_driver.abort();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    drive_fixture.cleanup().unwrap();
+    product.finish();
+}
+
+#[cfg(feature = "fixture-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
+    assert_drive_cutover(true).await;
+}
+
+#[cfg(feature = "fixture-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
+    assert_drive_cutover(false).await;
+}
+
+#[cfg(feature = "fixture-support")]
+async fn assert_drive_cutover(preexisting_drive: bool) {
+    use super::{recovery::Legacy, workspace_import};
+    use yoi_workspace_server::worker_source::PostgresCatalog;
+
+    let product = Product::new();
+    let legacy = Legacy::new();
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let source = workspace_import::stop_and_archive_source(
+        &product,
+        &legacy,
+        &http,
+        Some(preexisting_drive),
+    )
+    .await;
+    let digest = source.archive_digest();
+    let endpoint = || workspace_import::endpoint(&pg_config);
+    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint())
+        .await
+        .unwrap();
+    let id = &source.id;
+    let config = product.config("drive-cutover.toml", &pg_config, CATALOG_ID);
+    let wrong = product.config("drive-wrong-root.toml", &pg_config, CATALOG_ID);
+    let unconfigured = product.config("drive-no-root.toml", &pg_config, CATALOG_ID);
+    let wrong_root = product.fixture.root().canonicalize().unwrap().join("wrong");
+    fs::create_dir_all(wrong_root.join("server/feature-storage")).unwrap();
+    Product::set_drive_root(&wrong, &wrong_root);
+    Product::set_drive_root(&config, &source.drive_root);
+    let refuses = |path: &Path| {
+        let failed = product
+            .serve(path, false)
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(!failed.status.success());
+    };
+    assert!(
+        PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
+            &source.path,
+            endpoint(),
+            &wrong_root,
+        )
+        .await
+        .is_err()
+    );
+    refuses(&wrong);
+    PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
+        &source.path,
+        endpoint(),
+        &source.drive_root,
+    )
+    .await
+    .unwrap();
+    refuses(&config); // Old authority is still at its original path.
+    workspace_import::park_shared_catalog(&legacy, &source.drive_root);
+    let mut file = source
+        .drive
+        .as_ref()
+        .map(|(saved, _)| saved["entry"]["entry"].clone());
+    let mut pg_receipt = None;
+    for restart in [false, true] {
+        refuses(&wrong);
+        assert!(!wrong_root.join("drives").exists());
+        assert_eq!(
+            fs::read_dir(wrong_root.join("server/feature-storage"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let server = product.serve(&config, false);
+        let url = ready(&server, &http).await;
+        let route = format!("{url}/api/w/{id}/drive");
+        let member = &source.member.token;
+        workspace_json(
+            http.get(format!("{route}/root"))
+                .bearer_auth(&source.outsider.token),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        if let Some((_, old_receipt)) = &source.drive {
+            let receipt = workspace_json(
+                http.get(format!("{route}/requests/legacy-drive-file"))
+                    .bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(&receipt, old_receipt);
+        } else if !restart {
+            assert!(!source.drive_root.join("drives").exists());
+            let root = workspace_json(
+                http.get(format!("{route}/root")).bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            let saved = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
+                "request_id":"first-use","mutation":{"operation":"create_text","parent":root["entry"],
+                "name":"First.txt","text":"prior bytes","content_type":"text/plain"}
+            })), StatusCode::OK).await;
+            file = Some(saved["entry"]["entry"].clone());
+        }
+        let file = file.as_ref().unwrap();
+        let node = file["node_id"].as_str().unwrap();
+        let read = workspace_json(
+            http.get(format!(
+                "{route}/read-text?entry_workspace_id={id}&id={node}"
+            ))
+            .bearer_auth(member),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(&read["entry"]["entry"], file);
+        if !restart {
+            assert_eq!(read["text"], "prior bytes");
+            let saved = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
+                "request_id":"update-after-cutover","mutation":{"operation":"update_text","id":file,
+                "expected_mutation_id":read["entry"]["last_mutation_id"],"text":"PG-authorized bytes","content_type":"text/plain"}
+            })), StatusCode::OK).await;
+            pg_receipt = Some(saved);
+        } else {
+            assert_eq!(read["text"], "PG-authorized bytes");
+            assert_eq!(read["entry"]["last_mutation_id"], "update-after-cutover");
+            let receipt = workspace_json(
+                http.get(format!("{route}/requests/update-after-cutover"))
+                    .bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(Some(&receipt["response"]), pg_receipt.as_ref());
+        }
+        assert!(!source.drive_root.join("server/server.db").exists());
+        assert!(product.sqlite_barrier.is_file());
+        server.shutdown().unwrap();
+    }
+    refuses(&unconfigured);
+    assert_eq!(source.archive_digest(), digest);
+    pg.stop();
+    legacy.fixture.cleanup().unwrap();
+    product.finish();
+}

@@ -37,6 +37,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 yoi-workspace-server.workspace = true
 server-api.workspace = true
 worker-runtime.workspace = true
+worker.workspace = true
 session-store.workspace = true
 config-source.workspace = true
 manifest.workspace = true

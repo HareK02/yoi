@@ -102,14 +102,7 @@ pub(super) fn read_bound(
     workspace: &str,
     create_fingerprint: &str,
 ) -> Result<FeatureInitializations> {
-    let saved = saved.ok_or_else(|| Error::RepositoryConflict(
-        "worker_create_legacy_initialization_missing: original resolved Feature connections are unavailable; preserve the allocation and reconcile with its owner before replay; no replacement grant was issued".into(),
-    ))?;
-    let initialization: FeatureInitializations = serde_json::from_str(saved)
-        .map_err(|_| Error::Store("saved Worker Feature initialization is invalid".into()))?;
-    let canonical = serde_json::to_string(&initialization).map_err(|_| {
-        Error::Store("saved Worker Feature initialization could not be encoded".into())
-    })?;
+    let (initialization, canonical) = decode_saved(saved)?;
     let expected = memory_retirement::evidence_fingerprint(
         conn,
         workspace,
@@ -119,13 +112,71 @@ pub(super) fn read_bound(
         &canonical,
     )?;
     let binding: Option<String> = conn.query_row("SELECT initialization_binding FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",params![workspace,worker.runtime_id,worker.worker_id],|r|r.get(0))?;
-    if binding.as_deref() != Some(expected.as_str()) {
+    require_binding(binding.as_deref(), &expected)?;
+    Ok(initialization)
+}
+
+/// Decode and canonicalize the saved envelope before comparing its binding.
+pub(crate) fn decode_saved(saved: Option<&str>) -> Result<(FeatureInitializations, String)> {
+    let saved = saved.ok_or_else(|| Error::RepositoryConflict(
+        "worker_create_legacy_initialization_missing: original resolved Feature connections are unavailable; preserve the allocation and reconcile with its owner before replay; no replacement grant was issued".into(),
+    ))?;
+    let initialization: FeatureInitializations = serde_json::from_str(saved)
+        .map_err(|_| Error::Store("saved Worker Feature initialization is invalid".into()))?;
+    let canonical = serde_json::to_string(&initialization).map_err(|_| {
+        Error::Store("saved Worker Feature initialization could not be encoded".into())
+    })?;
+    Ok((initialization, canonical))
+}
+
+pub(crate) fn require_binding(binding: Option<&str>, expected: &str) -> Result<()> {
+    if binding != Some(expected) {
         return Err(Error::RepositoryConflict(
             "saved Worker create fingerprint does not bind its resolved Feature initialization"
                 .into(),
         ));
     }
-    Ok(initialization)
+    Ok(())
+}
+
+/// Generic create evidence in the format already stored by SQLite. Both
+/// backends must compare all available components in the original order.
+pub(crate) struct CreateEvidence<'a> {
+    pub(crate) workspace: &'a str,
+    pub(crate) worker: &'a RuntimeWorkerRef,
+    pub(crate) request: &'a str,
+    pub(crate) create: &'a str,
+    pub(crate) initialization: &'a str,
+    pub(crate) memory_language: Option<&'a str>,
+    pub(crate) plugin_plan: Option<&'a str>,
+}
+
+impl CreateEvidence<'_> {
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"workspace-worker-evidence-v1\0");
+        for part in [
+            self.workspace,
+            &self.worker.runtime_id,
+            &self.worker.worker_id,
+            self.request,
+            self.create,
+            self.initialization,
+            self.memory_language.unwrap_or(""),
+            self.plugin_plan.unwrap_or(""),
+        ] {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        format!(
+            "sha256:{}",
+            digest
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
 }
 
 pub(super) fn require_same(

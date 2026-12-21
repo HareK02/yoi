@@ -15,8 +15,8 @@ use server_api::{
         OperationAuthorizationRequest, OperationAuthorizationResponse, PermissionResource,
     },
     server_api_operations::{
-        BoundOperationAuthorize, CurrentWorkerWorkdirAttach, CurrentWorkerWorkdirAttachmentList,
-        CurrentWorkerWorkdirDetach, CurrentWorkerWorkdirOperation, OperationAuthorize,
+        CurrentWorkerWorkdirAttach, CurrentWorkerWorkdirAttachmentList, CurrentWorkerWorkdirDetach,
+        CurrentWorkerWorkdirOperation,
     },
 };
 use workdir::{
@@ -37,14 +37,6 @@ pub(in crate::server) fn postgres_workdir_authorization_router(
     host: Arc<PostgresAttachmentHost>,
 ) -> Router {
     Router::new()
-        .route(
-            OperationAuthorize::METADATA.path,
-            axum::routing::post(authorize),
-        )
-        .route(
-            BoundOperationAuthorize::METADATA.path,
-            axum::routing::post(authorize_bound),
-        )
         .route(
             CurrentWorkerWorkdirAttachmentList::METADATA.path,
             axum::routing::get(list_attachments),
@@ -98,7 +90,7 @@ impl WorkdirAuthorizationRoute {
         // exact audience, Workspace, method, target and body digest and consumes JTI.
         let source = match self
             .store
-            .verify_ticket_worker_source(
+            .verify_workspace_worker_source(
                 &self.audience,
                 &proof,
                 workspace_id,
@@ -330,27 +322,12 @@ fn attachment_response(
     }
 }
 
-async fn authorize_bound(
-    State(route): State<WorkdirAuthorizationRoute>,
-    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
-    mut request: Request,
+pub(super) async fn authorize_workdir_bound(
+    store: &crate::worker_source::PostgresCatalog,
+    workspace_id: String,
+    source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    input: BoundOperationAuthorizationRequest,
 ) -> Response {
-    let target = signed_request_target(request.uri()).to_owned();
-    let source = match route.verify_worker(&workspace_id, &mut request).await {
-        Ok(source) => source,
-        Err(response) => return response,
-    };
-    let Json(input) =
-        match Json::<BoundOperationAuthorizationRequest>::from_request(request, &()).await {
-            Ok(input) => input,
-            Err(_) => {
-                return repository_api_rejection(
-                    &target,
-                    StatusCode::BAD_REQUEST,
-                    "invalid authorization request body",
-                );
-            }
-        };
     let BoundAuthorizationTarget::WorkdirAttachment {
         alias,
         expected_connection_id,
@@ -361,11 +338,10 @@ async fn authorize_bound(
     if input.operation != "workdir.detach" {
         return authority_error(denied());
     }
-    let connection_id = match route
-        .store
+    let connection_id = match store
         .authorize_account_workdir_detach(
             &workspace_id,
-            &source,
+            source,
             &alias,
             expected_connection_id.as_deref(),
         )
@@ -389,29 +365,14 @@ async fn authorize_bound(
     )
 }
 
-async fn authorize(
-    State(route): State<WorkdirAuthorizationRoute>,
-    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
-    mut request: Request,
+pub(super) async fn authorize_workdir_operation(
+    store: &crate::worker_source::PostgresCatalog,
+    workspace_id: &str,
+    source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    input: OperationAuthorizationRequest,
 ) -> Response {
-    let target = signed_request_target(request.uri()).to_owned();
-    let source = match route.verify_worker(&workspace_id, &mut request).await {
-        Ok(source) => source,
-        Err(response) => return response,
-    };
     let Some(worker_id) = source.worker_id.as_deref() else {
         return authority_error(denied());
-    };
-    let Json(input) = match Json::<OperationAuthorizationRequest>::from_request(request, &()).await
-    {
-        Ok(input) => input,
-        Err(_) => {
-            return repository_api_rejection(
-                &target,
-                StatusCode::BAD_REQUEST,
-                "invalid authorization request body",
-            );
-        }
     };
     if input.operation == "workdir.attachment.read" {
         let PermissionResource::WorkdirAttachment {
@@ -421,12 +382,11 @@ async fn authorize(
         else {
             return authority_error(denied());
         };
-        if target != &workspace_id || input.validate().is_err() {
+        if target != workspace_id || input.validate().is_err() {
             return authority_error(denied());
         }
-        return match route
-            .store
-            .authorize_account_workdir_attachment_read(&workspace_id, &source, connection_id)
+        return match store
+            .authorize_account_workdir_attachment_read(workspace_id, source, connection_id)
             .await
         {
             Ok(()) => api_macros::axum::json_response(
@@ -447,9 +407,8 @@ async fn authorize(
         {
             return authority_error(denied());
         }
-        return match route
-            .store
-            .authorize_account_workdir_attach(&workspace_id, &source)
+        return match store
+            .authorize_account_workdir_attach(workspace_id, source)
             .await
         {
             Ok(()) => api_macros::axum::json_response(
@@ -465,11 +424,10 @@ async fn authorize(
         Ok(access) => access,
         Err(error) => return authority_error(error),
     };
-    let result = route
-        .store
+    let result = store
         .with_current_account_workdir_authority(
-            &workspace_id,
-            &source,
+            workspace_id,
+            source,
             workdir_id,
             &input.operation,
             |grant, config, registry, link| {
@@ -490,7 +448,7 @@ async fn authorize(
                 {
                     return Err(denied());
                 }
-                if !account_grant_allows_operation(&workspace_id, config, &grant, &input.operation)? {
+                if !account_grant_allows_operation(workspace_id, config, &grant, &input.operation)? {
                     return Err(denied());
                 }
                 // The account grant grants a key, not a path prefix. Return only

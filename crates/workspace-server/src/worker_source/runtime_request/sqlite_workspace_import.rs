@@ -47,19 +47,49 @@ impl PostgresCatalog {
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        let expected = Snapshot::read(archive)?;
-        let id = endpoint.catalog_id.to_string();
-        let store = import_store(endpoint)?;
-        store
-            .0
-            .transact(async |tx| {
-                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                    .await
-                    .map_err(unavailable)?;
-                expected.reconcile(tx, &id).await
-            })
-            .await
+        verify_workspace_with_placement(archive, endpoint, None).await
     }
+
+    /// Reconcile the same offline archive and bind the existing Host's physical
+    /// lock root. Keep the original catalog stopped at its original path until
+    /// verification commits; park it before admitting any PG product requests.
+    /// This works even if the old Host never provisioned a Drive. This is
+    /// synthetic rehearsal support, not a cutover API; exclude all other writers.
+    pub async fn verify_synthetic_sqlite_workspace_with_drive(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+    ) -> Result<()> {
+        let placement =
+            super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
+        verify_workspace_with_placement(archive, endpoint, Some(placement)).await
+    }
+}
+
+async fn verify_workspace_with_placement(
+    archive: &Path,
+    endpoint: CatalogEndpoint<'_>,
+    placement: Option<super::super::drive::Placement>,
+) -> Result<()> {
+    let expected = Snapshot::read(archive)?;
+    let id = endpoint.catalog_id.to_string();
+    let store = import_store(endpoint)?;
+    store
+        .0
+        .transact(async |tx| {
+            let mode = if placement.is_some() {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            } else {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            };
+            tx.batch_execute(mode).await.map_err(unavailable)?;
+            expected.reconcile(tx, &id).await?;
+            if let Some(binding) = &placement {
+                super::super::drive::bind_verified_placement(tx, binding).await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
@@ -139,6 +169,12 @@ const TABLES: &[Table] = &[
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
+    table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
+    table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
+    table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text),
+    table!(worker_workdir_links: workspace_id Text, runtime_id Text, worker_id Text, workdir_id Text, alias Text, linked_at Text, unlinked_at Text, connection_id Text, capabilities Text),
+    table!(worker_workdir_attachment_reservations: workspace_id Text, workdir_id Text, reservation_id Text, reserved_at Text),
+    table!(managed_worker_workdir_operations: workspace_id Text, operation_id Text, source_namespace Text, request_json Text, runtime_request_json Text, state_json Text),
     table!(legacy_worker_registry_observations, Source::Table("worker_registry_observations"); workspace_id Text, runtime_id Text, worker_id Text, availability Text, worker_json Text, observed_at Text),
     table!(legacy_worker_removal_operations, Source::Table("worker_removal_operations"); operation_id Text, plan_id Text, input_fingerprint Text, workspace_id Text, runtime_id Text, worker_id Text, worker_updated_at Text, policy_id Text, policy_digest Text, session_disposition Text, metadata_disposition Text, archive_retention_kind Text, archive_retention_seconds Int, diagnostics_disposition Text, diagnostics_retention_seconds Int, archive_id Text, blockers_json Text, state Text, reason Text, failure_category Text, created_at Text, updated_at Text, journal_removal_json Text),
     table!(legacy_worker_retention_audit_events, Source::Table("worker_retention_audit_events"); event_id Text, operation_id Text, workspace_id Text, event_kind Text, detail Text, created_at Text),

@@ -721,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v8_catalog_upgrade_rolls_back_workdirs_when_retirement_schema_fails() {
+async fn v9_catalog_upgrade_rolls_back_retirement_when_drive_schema_fails() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -742,20 +742,21 @@ async fn v8_catalog_upgrade_rolls_back_workdirs_when_retirement_schema_fails() {
         include_str!("postgres_catalog_v6.sql"),
         include_str!("postgres_catalog_v7.sql"),
         include_str!("postgres_catalog_v8.sql"),
+        include_str!("postgres_workdir_schema.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 8)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 9)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v8-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v9-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
-        ALTER TABLE worker_removal_operations RENAME CONSTRAINT worker_removal_operations_workspace_id_runtime_id_worker_i_fkey TO fixture_blocker;").await.unwrap();
+        CREATE TABLE drive_storage_placement (fixture INT);").await.unwrap();
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     let observe = async || {
         let row = db
@@ -781,13 +782,13 @@ async fn v8_catalog_upgrade_rolls_back_workdirs_when_retirement_schema_fails() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (8, false, false, 11, 12345));
-    db.batch_execute("ALTER TABLE worker_removal_operations RENAME CONSTRAINT fixture_blocker TO worker_removal_operations_workspace_id_runtime_id_worker_i_fkey")
+    assert_eq!(observe().await, (9, true, false, 11, 12345));
+    db.batch_execute("DROP TABLE drive_storage_placement")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (10, true, true, 11, 12345));
+    assert_eq!(observe().await, (11, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -804,7 +805,7 @@ async fn v8_catalog_upgrade_rolls_back_workdirs_when_retirement_schema_fails() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v8_upgrade_preserves_notification_and_cursor() {
+async fn adopted_v9_upgrade_preserves_notification_and_cursor() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -825,11 +826,12 @@ async fn adopted_v8_upgrade_preserves_notification_and_cursor() {
         include_str!("postgres_catalog_v6.sql"),
         include_str!("postgres_catalog_v7.sql"),
         include_str!("postgres_catalog_v8.sql"),
+        include_str!("postgres_workdir_schema.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 8)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 9)",
         &[&CATALOG_ID.to_string()],
     )
     .await
@@ -837,12 +839,12 @@ async fn adopted_v8_upgrade_preserves_notification_and_cursor() {
     db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v8-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
-        VALUES ('existing','owner','ticket','v8-event','{}','1');").await.unwrap();
+        VALUES ('existing','owner','ticket','v9-event','{}','1');").await.unwrap();
     let snapshot = async || {
         db.query_one(
             "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c))::text
              FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
-             WHERE n.source_event_id='v8-event'",
+             WHERE n.source_event_id='v9-event'",
             &[],
         )
         .await
@@ -866,7 +868,7 @@ async fn adopted_v8_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (10, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (11, 0));
     fixture.stop();
 }
 
@@ -881,10 +883,11 @@ async fn account_worker_reservation_registration_replacement_and_revocation() {
 
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
-    let catalog =
+    let catalog = std::sync::Arc::new(
         PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
     db.batch_execute("SET search_path = yoi_catalog,pg_temp;
@@ -1017,6 +1020,384 @@ async fn account_worker_reservation_registration_replacement_and_revocation() {
     assert_eq!(
         (0..4).map(|idx| row.get::<_, i64>(idx)).collect::<Vec<_>>(),
         [0, 1, 2, 1]
+    );
+    fixture.stop();
+}
+
+async fn seed_v9_catalog(db: &impl GenericClient) {
+    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
+
+    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog,pg_temp;")
+        .await
+        .unwrap();
+    for schema in [
+        AUTHORITY_SCHEMA,
+        PROOF_SCHEMA,
+        include_str!("postgres_catalog_v1.sql"),
+        include_str!("postgres_catalog_v2.sql"),
+        include_str!("postgres_catalog_v3.sql"),
+        include_str!("postgres_catalog_v4.sql"),
+        include_str!("postgres_catalog_v5.sql"),
+        include_str!("postgres_catalog_v6.sql"),
+        include_str!("postgres_catalog_v7.sql"),
+        include_str!("postgres_catalog_v8.sql"),
+    ] {
+        db.batch_execute(schema).await.unwrap();
+    }
+    db.batch_execute(include_str!("postgres_workdir_schema.sql"))
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 9)",
+        &[&CATALOG_ID.to_string()],
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
+         INSERT INTO worker_registry
+             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ('existing','runtime','fixture-worker','Retained Worker','normal','1','1');",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn adopted_v9_upgrade_preserves_workdir_history_notification_and_cursor() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_v9_catalog(db).await;
+    db.batch_execute(
+        "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
+             VALUES ('existing','owner','ticket','v9-event','{}','1');
+         INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1','url','https://example.test/repo','fixture-fingerprint');
+         INSERT INTO workdir_registry
+             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
+             VALUES ('existing','fixture-workdir','repository','runtime','repo','present','clean','1','2');
+         INSERT INTO worker_workdir_links
+             (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
+             VALUES ('existing','runtime','fixture-worker','fixture-workdir','src','1','2','former-link','read_only');",
+    )
+    .await
+    .unwrap();
+    let snapshot = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c),to_jsonb(w),to_jsonb(l))::text
+             FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
+             JOIN workdir_registry w ON w.workspace_id=n.workspace_id
+             JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(w.workspace_id,w.workdir_id)
+             WHERE n.source_event_id='v9-event' AND w.workdir_id='fixture-workdir'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained = snapshot().await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    drop(open().await.unwrap());
+    let catalog = open().await.unwrap();
+    assert_eq!(
+        catalog.list_workspaces().await.unwrap()[0].workspace_id,
+        "existing"
+    );
+    assert_eq!(snapshot().await, retained);
+    let row = db
+        .query_one(
+            "SELECT schema_version,
+                    (SELECT count(*) FROM core_worker_launch_bindings),
+                    (SELECT count(*) FROM legacy_worker_registry_observations),
+                    (SELECT count(*) FROM worker_workdir_links WHERE unlinked_at IS NULL)
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 10);
+    assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn worker_observations_keep_last_sample_without_changing_authority() {
+    use protocol::subscription::{
+        SubscriptionEventPayload, SubscriptionSnapshot, SubscriptionWorkdirId, SubscriptionWorker,
+        SubscriptionWorkerAvailability::{Observed, Unavailable},
+        SubscriptionWorkerId, SubscriptionWorkerState, SubscriptionWorkerWorkdirAttachment,
+    };
+
+    use crate::{
+        runtime_subscription::{BrokerSubscriptionEvent, observation_fixture},
+        store::WorkspaceRuntimeBinding,
+    };
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let catalog =
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute(
+        "SET search_path = yoi_catalog,pg_temp;
+         INSERT INTO accounts VALUES
+             ('owner','user','fixture-owner','Owner','1','1'),
+             ('outsider','user','fixture-outsider','Outsider','1','1');
+         INSERT INTO workspaces VALUES ('worker-space','Workspace','active','1','1','owner');
+         INSERT INTO workspace_runtime_bindings VALUES
+             ('worker-space','runtime','Fixture','http://127.0.0.1:101','fixture-key',
+              'fixture-fingerprint','binding-1','workspace_identity','1','1',NULL);
+         INSERT INTO worker_registry
+             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+             VALUES ('worker-space','runtime','fixture-worker','Catalog Worker','normal','1','1');
+         INSERT INTO core_worker_execution_grants
+             (workspace_id,grant_id,creation_operation_id,runtime_id,worker_id,grant_json,revoked)
+             VALUES ('worker-space','fixture-grant','fixture-op','runtime','fixture-worker','{}',1);
+         INSERT INTO core_worker_grant_revocations VALUES
+             ('worker-space','fixture-revocation','owner','fixture-grant');",
+    )
+    .await
+    .unwrap();
+    let authority_rows = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(
+                 (SELECT jsonb_agg(to_jsonb(g) ORDER BY to_jsonb(g)) FROM core_worker_execution_grants g),
+                 (SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM core_worker_grant_revocations r),
+                 (SELECT count(*) FROM worker_workdir_links))::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let before = authority_rows().await;
+    let selected = async || {
+        let mut bindings = catalog.list_startup_bindings("worker-space").await.unwrap();
+        assert_eq!(bindings.len(), 1);
+        bindings.pop().unwrap()
+    };
+    let project = async |binding: &WorkspaceRuntimeBinding| {
+        let mut rows = catalog
+            .list_worker_observations("worker-space", "owner", Some(binding), 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap().observation
+    };
+    let stored = async || {
+        let row = db
+            .query_one(
+                "SELECT availability, worker_json, observed_at FROM legacy_worker_registry_observations",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+        )
+    };
+    let old = selected().await;
+    assert!(project(&old).await.is_none());
+    let sample = SubscriptionWorker {
+        restore_observation_token: Some("fixture-token".into()),
+        worker_id: SubscriptionWorkerId::new("fixture-worker").unwrap(),
+        runtime_id: None,
+        resource_key: None,
+        availability: Observed,
+        worker_state: None,
+        lifecycle: None,
+        state: SubscriptionWorkerState::Running,
+        has_running_internal_workers: false,
+        workspace_id: None,
+        display_name: Some("Last Runtime Worker".into()),
+        profile: None,
+        job: None,
+        workdir_attachments: vec![SubscriptionWorkerWorkdirAttachment {
+            alias: "src".into(),
+            repository_id: None,
+            repository_key: None,
+            working_directory_id: SubscriptionWorkdirId::new("fixture-workdir").unwrap(),
+        }],
+    };
+    let upsert = || BrokerSubscriptionEvent::Event {
+        payload: SubscriptionEventPayload::WorkerUpserted {
+            worker: sample.clone(),
+        },
+    };
+    let disconnect = || BrokerSubscriptionEvent::Disconnected {
+        message: "fixture disconnect".into(),
+    };
+    let mut delivery = observation_fixture::Fixture::new();
+    let (ready, status) = tokio::sync::watch::channel::<
+        Option<crate::runtime_subscription::ObservationFreshness>,
+    >(None);
+    let snapshot = |worker| BrokerSubscriptionEvent::Snapshot {
+        snapshot: SubscriptionSnapshot::Workers {
+            workers: vec![worker],
+        },
+        method_lease: None,
+    };
+    let current_summary = async || {
+        let lease = status.borrow().clone();
+        let selected = lease
+            .as_ref()
+            .filter(|lease| lease.is_current())
+            .map(|_| &old);
+        let rows = catalog
+            .list_worker_observations("worker-space", "owner", selected, 10)
+            .await
+            .unwrap();
+        crate::server::worker_summary_from_projection(&rows[0]).unwrap()
+    };
+    delivery.send(snapshot(sample.clone()));
+    let first = delivery.subscription.recv_observation().await;
+    assert!(first.is_some());
+    // A received complete snapshot does not enable reads before commit.
+    assert!(status.borrow().is_none());
+    catalog
+        .apply_worker_observation_delivery(&old, first, &ready)
+        .await
+        .unwrap();
+    let current = current_summary().await;
+    assert_eq!(current.state, "running");
+    assert_eq!(
+        current.restore_observation_token.as_deref(),
+        Some("fixture-token")
+    );
+
+    let before_gap = stored().await;
+    let mut stale_delta = sample.clone();
+    stale_delta.restore_observation_token = Some("buffered-stale-token".into());
+    delivery.fill_and_disconnect(BrokerSubscriptionEvent::Event {
+        payload: SubscriptionEventPayload::WorkerUpserted {
+            worker: stale_delta,
+        },
+    });
+    // Even before the writer drains/reacts, a lost delivery invalidates the
+    // previously committed lease. The exact saved observation hasn't changed.
+    assert!(!status.borrow().as_ref().unwrap().is_current());
+    assert_eq!(stored().await, before_gap);
+    let unavailable = current_summary().await;
+    assert_eq!(unavailable.state, "unavailable");
+    assert!(unavailable.worker_state.is_none());
+    assert!(unavailable.restore_observation_token.is_none());
+    let gap = delivery.subscription.recv_observation().await;
+    assert!(gap.is_none());
+    catalog
+        .apply_worker_observation_delivery(&old, gap, &ready)
+        .await
+        .unwrap();
+    assert_eq!(stored().await.1, before_gap.1);
+    assert_eq!(stored().await.0, "unavailable");
+
+    delivery.restart_offline();
+    use futures::FutureExt as _;
+    assert!(
+        delivery
+            .subscription
+            .recv_observation()
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(current_summary().await.state, "unavailable");
+    assert_eq!(stored().await.1, before_gap.1);
+
+    // The reconnect delivers a new full snapshot, not a replay of the abandoned queue.
+    delivery.send(snapshot(sample.clone()));
+    let recovered = delivery.subscription.recv_observation().await;
+    assert!(recovered.is_some());
+    assert_eq!(current_summary().await.state, "unavailable");
+    catalog
+        .apply_worker_observation_delivery(&old, recovered, &ready)
+        .await
+        .unwrap();
+    let current = current_summary().await;
+    assert_eq!(current.state, "running");
+    assert_eq!(
+        current.restore_observation_token.as_deref(),
+        Some("fixture-token")
+    );
+    let mut last_worker = sample.clone();
+    last_worker.runtime_id = Some(old.runtime_id.clone());
+    let first_observation = stored().await;
+    assert_eq!(first_observation.0, "observed");
+    assert_eq!(
+        first_observation.1,
+        serde_json::to_string(&last_worker).unwrap()
+    );
+    let current = project(&old).await.unwrap();
+    assert_eq!(current.availability, Observed);
+    assert_eq!(current.worker, last_worker);
+    assert_eq!(current.observed_at, first_observation.2);
+    assert_eq!(
+        authority_rows().await,
+        before,
+        "a current sample is not authority"
+    );
+    assert!(matches!(
+        catalog
+            .list_worker_observations("worker-space", "outsider", Some(&old), 10)
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+
+    // Change only the synthetic binding generation. Stale reads downgrade freshness
+    // without changing the stored sample; stale events cannot update it at all.
+    db.batch_execute("UPDATE workspace_runtime_bindings SET binding_id='binding-2'")
+        .await
+        .unwrap();
+    let mut historical = last_worker.clone();
+    historical.availability = Unavailable;
+    let stale = project(&old).await.unwrap();
+    assert_eq!(stale.availability, Unavailable);
+    assert_eq!(stale.worker, historical);
+    assert_eq!(stale.observed_at, first_observation.2);
+    assert!(matches!(
+        catalog.apply_worker_registry_observation_event(&old, disconnect()).await,
+        Err(Error::UnknownRuntime(runtime)) if runtime == old.runtime_id
+    ));
+    assert_eq!(stored().await, first_observation);
+
+    let new = selected().await;
+    catalog
+        .apply_worker_registry_observation_event(&new, upsert())
+        .await
+        .unwrap();
+    catalog
+        .apply_worker_registry_observation_event(&new, disconnect())
+        .await
+        .unwrap();
+    let last = stored().await;
+    assert_eq!(last.0, "unavailable");
+    assert_eq!(last.1, first_observation.1);
+    let disconnected = project(&new).await.unwrap();
+    assert_eq!(disconnected.availability, Unavailable);
+    assert_eq!(disconnected.worker, historical);
+    assert_eq!(disconnected.observed_at, last.2);
+    catalog
+        .apply_worker_registry_observation_event(&new, disconnect())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored().await,
+        last,
+        "repeated disconnect does not rewrite history"
+    );
+    assert_eq!(
+        authority_rows().await,
+        before,
+        "samples are not grants or links"
     );
     fixture.stop();
 }

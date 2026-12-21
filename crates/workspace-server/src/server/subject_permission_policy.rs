@@ -38,24 +38,9 @@ pub(super) async fn get(
                                 &subject_id,
                                 registry.host(),
                             )?;
-                        // These projections describe references, not effective grants:
-                        // exact legacy domain constraints remain in the response policy.
-                        let execution_resolution = host
-                            .resolve(policy.as_ref().map(|policy| &policy.execution))
-                            .projection()
-                            .clone();
-                        let delegation_resolution = host
-                            .resolve(policy.as_ref().map(|policy| &policy.delegation))
-                            .projection()
-                            .clone();
-                        Ok(SubjectPermissionPolicyResponse {
-                            change_id,
-                            policy,
-                            can_manage,
-                            catalog: host.catalog(),
-                            execution_resolution,
-                            delegation_resolution,
-                        })
+                        Ok(crate::subject_policy::view_response(
+                            change_id, policy, can_manage, &host,
+                        ))
                     })())
                 })
                 .map_err(subjektiv_store_error)?

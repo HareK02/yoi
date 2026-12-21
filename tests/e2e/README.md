@@ -142,7 +142,8 @@ cargo test -p yoi-e2e --features e2e --test panel --test rewind
 
 通常 PG 構成は loopback 限定。通常の権限で Workspace owner がローカルの Runtime 署名鍵を登録・失効し、登録済み Runtime の署名で Runtime Config を取得する。登録は鍵の信頼を設定するだけで、Server から Runtime への接続や Worker 作成を有効にしない。
 同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
-検証専用 Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
+検証専用の Runtime・Drive 設定やルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
+Drive 配置済みのカタログを通常の選択先にした場合は、配置を開いたり無視したりせず起動を拒否する。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
 
 PG 17 (`nix shell .#postgresql-test`) を PATH に置き、専用 checkout と出力で実行する。
@@ -235,3 +236,28 @@ YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
 4. 各バックアップを別の空の私有 PG へ `pg_restore --single-transaction --exit-on-error` で復元する。元と同じ ID・版でも、受付前の退避は認可の最終利用、処理済み受領票、ケース履歴、通知元、採番、PG 側で確定した保持設定と固定スナップショットを欠くため **停止維持**。復元側では Server を起動しない。現在の退避は、既知の確定状態と照合してから製品を起動し、資格情報を送る前に再照合する。製品経路で元の権限・データ・履歴、移行済み GRANT と新規 REMOVE の受領票を、再送フラグ以外は元の応答全体と比較する。次の Ticket 番号と outbox 採番、および旧 SQLite 由来の現行・固定保持版も確認する。初回認可応答までの時間には古い退避を却下した時間も含む。
 
 これは同じ配布・版の**論理バックアップから新規 PG への復旧予行**で、WAL/PITR・媒体損失・失われた JTI・署名素材の移送や、成否不明の要求を解決する手順ではない。受理・コミットの確定境界を証明できない場合、書き手が残る場合、復元や照合が不一致・失敗・時間超過の場合は受付を再開しない。健康応答・版一致だけで再開しない。古い SQLite を再開する経路や実運用の切替は対象外。合成環境の所要時間は実運用の停止許容時間ではない。
+
+## Repository Workdir の SQLite 退避からの変換 (T-1094 #27/#29/#30)
+
+PG v10 の既存スキーマに、旧 SQLite 157 の Repository Workdir 登録・作成/削除操作・
+Worker 接続・占有予約・管理接続操作を転記する。全6表の列と行を照合し、削除後に残る操作、
+解除済み接続、未確定の試行と所有者、作成時と現在の checkout を区別する。移行は外部操作の
+再実行でも認可でもない。外部/Workspace config grant、非空の作成用 credential candidate や
+その他の対応外共有データを含む退避は加工せず停止する。Runtime 側の checkout・
+Session は共有表の変換対象ではない。
+
+上記の隔離 `postgres_catalog_startup` の `workdir_import::`（`e2e,postgres-catalog-validation,fixture-support`）を
+使う。`YOI_RUNTIME_DIR` は新規の私有ディレクトリ、`YOI_E2E_SERVER_BIN` は候補製品を指定する。
+`YOI_E2E_LEGACY_WORKDIR_SERVER_BIN` に旧製品 binary を指定でき、省略時は候補製品の SQLite 経路を使う。
+実 Runtime とローカル Git は試験専用。旧製品停止と確認後に新しく Backup を作成し、隔離 PostgreSQL に
+転記・別接続で照合する。再起動後も Workspace の既存一覧は保存済みの情報を読み、信頼未確立の
+Runtime を使った詳細へのアクセスは許可しない。処理済み削除の登録を復活させず、結果の確定に
+失敗した削除を再送せず、試験中に旧 Runtime への通信が増えないことを確認する。
+
+通常の Worker 接続・解除と別 Worker の退役を行った同じ未加工退避では、Workdir と失効の記録に
+加え、退役の計画・完了・監査・アーカイブ受領票も別接続で照合する。観測は採用済み v10 の
+`legacy_worker_registry_observations` に一度だけ取り込み、移行時に現行の状態や権限にはしない。
+現行の選択済み Runtime からの観測だけが鮮度を更新し、観測不能でも最後の JSON を保持する。
+`sqlite_workspace_import::workdir_six_tables_preserve_saved_authority_boundaries` は別の合成試料で
+6表すべてを非空にし、接続 ID・取消済み grant・解放履歴・占有・未確定の管理操作を照合する。
+これらは実 Runtime の復元、実データの変換、または本番切替の証明ではない。

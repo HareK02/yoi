@@ -24,6 +24,7 @@ struct CatalogConfig {
     catalog_id: String,
     signing_material_dir: Option<PathBuf>,
     isolated_runtime: Option<SocketAddr>,
+    drive_data_root: Option<PathBuf>,
 }
 
 fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
@@ -35,6 +36,11 @@ fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
     if !selection.validation && config.isolated_runtime.is_some() {
         return Err(Error::Config(
             "isolated_runtime requires the validation selector".into(),
+        ));
+    }
+    if !selection.validation && config.drive_data_root.is_some() {
+        return Err(Error::Config(
+            "drive_data_root requires the validation selector".into(),
         ));
     }
     let catalog_id = Uuid::parse_str(&config.catalog_id).map_err(|_| {
@@ -131,6 +137,10 @@ pub(super) async fn select_for_serve(
     let catalog = open(&config, id, mode).await?;
     #[cfg(feature = "postgres-catalog-validation")]
     if selection.validation {
+        let mut catalog = catalog;
+        catalog
+            .bind_drive_storage(config.drive_data_root, initialize_empty)
+            .await?;
         return Ok((
             CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
             listener,
