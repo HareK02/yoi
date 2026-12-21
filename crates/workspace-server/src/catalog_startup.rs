@@ -177,6 +177,7 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
+                let runtime_detached = creation.is_none();
                 let body_router = super::catalog_subject_body::PostgresSubjectBody::new(
                     postgres.clone(),
                     creation.clone(),
@@ -212,7 +213,7 @@ impl CatalogLaunch {
                         .merge(workspace_routes.postgres_membership_routes())
                         .merge(workspace_routes.postgres_drive_routes(listen))
                         .merge(workspace_routes.postgres_subject_policy_routes(creation))
-                        .merge(workspace_routes.postgres_runtime_trust_routes())
+                        .merge(workspace_routes.postgres_runtime_trust_routes(runtime_detached))
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(super::catalog_hosting_routes::postgres_worker_read_router(
                             postgres.clone(),

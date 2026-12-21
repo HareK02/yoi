@@ -364,7 +364,7 @@ impl PostgresCatalog {
                    JOIN workspace_signing_identities i ON i.workspace_id=b.workspace_id AND i.state='active'
                   WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
-                      WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)",
+                      WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)",
                 &[&expected.workspace_id, &expected.runtime_id],
             ).await.map_err(unavailable)?;
             let Some(row) = row else { return Ok(None) };
@@ -381,6 +381,73 @@ impl PostgresCatalog {
                 updated_at: row.try_get(19).map_err(unavailable)?,
             };
             Ok((read_binding(row)? == *expected).then_some(identity))
+        }).await
+    }
+
+    /// Reconnect only a historical binding through the existing owner CAS.
+    /// The caller is the offline (no attached Runtime) product route; the
+    /// next startup still requires exact, explicit loopback configuration.
+    pub(crate) async fn replace_imported_runtime_key(
+        &self,
+        mut proposed: WorkspaceRuntimeBinding,
+        expected: &str,
+        actor: &RequestActor,
+        materials: &dyn crate::workspace_signing_identity::WorkspaceSigningMaterialStore,
+    ) -> Result<WorkspaceRuntimeBinding> {
+        normalize_workspace_runtime_binding_key(&mut proposed)?;
+        self.pool().transact(async move |tx| {
+            let workspace = proposed.workspace_id.as_str();
+            let runtime = proposed.runtime_id.as_str();
+            require_current_owner(tx, workspace, actor).await?;
+            // Serialize this cold-registration workflow across Workspaces: the
+            // isolated Server can start with at most one currently trusted source.
+            tx.query_one("SELECT 1 FROM catalog_identity WHERE singleton FOR UPDATE", &[])
+                .await.map_err(unavailable)?;
+            let existing = lock_binding(tx, workspace, runtime).await?
+                .ok_or_else(|| Error::RuntimeBindingNotFound { runtime_id: runtime.into() })?;
+            if existing.binding_id != expected {
+                return Err(generation_conflict(Some(expected), Some(&existing.binding_id)));
+            }
+            let quarantined = tx.query_opt("SELECT 1 FROM legacy_workspace_runtime_bindings
+                WHERE workspace_id=$1 AND runtime_id=$2 AND NOT reauthorized FOR UPDATE", &[&workspace, &runtime])
+                .await.map_err(unavailable)?.is_some();
+            if !quarantined || existing.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity
+                || proposed.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity
+                || existing.public_key_fingerprint == proposed.public_key_fingerprint
+            {
+                return Err(Error::RuntimeBindingConflict("A new key for the same quarantined Runtime registration is required".into()));
+            }
+            let already_connected: bool = tx.query_one("SELECT EXISTS(
+                SELECT 1 FROM workspace_runtime_bindings b JOIN workspaces w USING (workspace_id)
+                WHERE w.state='active' AND b.revoked_at IS NULL AND b.authentication_mode='workspace_identity'
+                AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+                  WHERE (l.workspace_id,l.runtime_id)=(b.workspace_id,b.runtime_id) AND NOT l.reauthorized))", &[])
+                .await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+            if already_connected {
+                return Err(Error::RuntimeBindingConflict("The isolated catalog supports one trusted Runtime source".into()));
+            }
+            let row = tx.query_opt("SELECT key_id,algorithm,public_key,public_key_fingerprint,private_material_ref,
+                state,created_at,provisioned_at,updated_at FROM workspace_signing_identities
+                WHERE workspace_id=$1 AND state='active' FOR SHARE", &[&workspace]).await.map_err(unavailable)?
+                .ok_or_else(|| Error::InvalidInput("An active Workspace signing identity is required before registering a Runtime".into()))?;
+            let identity = WorkspaceSigningIdentityRecord {
+                workspace_id: workspace.into(),
+                key_id: row.try_get(0).map_err(unavailable)?,
+                algorithm: row.try_get(1).map_err(unavailable)?,
+                public_key: row.try_get(2).map_err(unavailable)?,
+                public_key_fingerprint: row.try_get(3).map_err(unavailable)?,
+                private_material_ref: row.try_get(4).map_err(unavailable)?,
+                state: row.try_get(5).map_err(unavailable)?,
+                created_at: row.try_get(6).map_err(unavailable)?,
+                provisioned_at: row.try_get(7).map_err(unavailable)?,
+                updated_at: row.try_get(8).map_err(unavailable)?,
+            };
+            crate::workspace_signing_identity::validated_signing_key(materials, &identity)?;
+            let (_, binding) = update_key(tx, existing, proposed, Some(expected), &actor.account_id).await?;
+            tx.execute("UPDATE legacy_workspace_runtime_bindings SET reauthorized=TRUE
+                WHERE workspace_id=$1 AND runtime_id=$2 AND NOT reauthorized", &[&binding.workspace_id, &binding.runtime_id])
+                .await.map_err(unavailable)?;
+            Ok(binding)
         }).await
     }
 

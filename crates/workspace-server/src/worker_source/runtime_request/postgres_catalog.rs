@@ -30,7 +30,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 10;
+const VERSION: i32 = 11;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -40,6 +40,7 @@ const WORKER_AUTHORITY_SCHEMA: &str = include_str!("postgres_catalog_v6.sql");
 const LEGACY_WORKER_EVIDENCE_SCHEMA: &str = include_str!("postgres_catalog_v7.sql");
 const OPTIONAL_LAUNCH_BINDING_SCHEMA: &str = include_str!("postgres_catalog_v8.sql");
 const WORKDIR_SCHEMA: &str = include_str!("postgres_workdir_schema.sql");
+const LEGACY_WORKER_RETIREMENT_SCHEMA: &str = include_str!("postgres_catalog_v10.sql");
 const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
     include_str!("postgres_catalog_v11.sql"),
     "\n",
@@ -315,7 +316,7 @@ impl PostgresCatalog {
                  WHERE workspace_id = $1 AND revoked_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                        WHERE l.workspace_id=workspace_runtime_bindings.workspace_id
-                         AND l.runtime_id=workspace_runtime_bindings.runtime_id)
+                         AND l.runtime_id=workspace_runtime_bindings.runtime_id AND NOT l.reauthorized)
                  ORDER BY runtime_id COLLATE \"C\"",
                     &[&workspace],
                 )
@@ -374,11 +375,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        8 | 9 => (),
+        9 | 10 => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 8 {
-        tx.batch_execute(WORKDIR_SCHEMA)
+    if version == 9 {
+        tx.batch_execute(LEGACY_WORKER_RETIREMENT_SCHEMA)
             .await
             .map_err(unavailable)?;
     }
@@ -484,6 +485,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(WORKDIR_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LEGACY_WORKER_RETIREMENT_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)

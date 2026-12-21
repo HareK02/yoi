@@ -350,7 +350,7 @@ impl RuntimeProofStorage for PostgresProofStore {
             "SELECT public_key, binding_id FROM workspace_runtime_bindings b
              WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
-                   WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id)"
+                   WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)"
         } else {
             "SELECT public_key, binding_id FROM workspace_runtime_bindings
              WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL"

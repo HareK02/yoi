@@ -36,27 +36,59 @@ use crate::{
 const MAX_CLEANUP_WORKERS: usize = 500;
 
 // Only ordinary launches with a registered Worker, matching grant and
-// completed reservation enter this cohort. Low-level reservations, imports and orphan Runtime entries
-// are not eligible. A revoked execution grant is still launch history.
+// completed reservation enter this cohort. The retained SQLite launch and its
+// matching account grant identify a Worker, not the caller or a Runtime key.
+// Low-level reservations and orphan Runtime entries are not eligible.
 const COHORT: &str = "SELECT r.workspace_id,r.runtime_id,r.worker_id,r.display_name,r.profile,
        r.retention_state,r.transcript_ref,r.session_ref,r.summary_ref,r.diagnostics_ref,
-       r.created_at,r.updated_at,b.operation_id,b.grant_id,b.caller_account_id,
-       g.grant_json,s.create_fingerprint,s.singleton_key,o.operation_id AS removal_operation
+       r.created_at,r.updated_at,b.operation_id,g.grant_id,b.caller_account_id,
+       g.grant_json,s.create_fingerprint,s.singleton_key,o.operation_id AS removal_operation,
+       b.legacy_launch, EXISTS (SELECT 1 FROM legacy_worker_removal_operations h
+           WHERE h.workspace_id=r.workspace_id AND h.runtime_id=r.runtime_id AND h.worker_id=r.worker_id
+             AND h.state IN ('executing','failed','stale','succeeded')) AS legacy_removal_fence
   FROM worker_registry r
-  JOIN core_worker_launch_bindings b USING (workspace_id,runtime_id,worker_id)
+  JOIN (
+      SELECT workspace_id,runtime_id,worker_id,operation_id,grant_id,caller_account_id,FALSE AS legacy_launch
+        FROM native_cleanup_launches
+      UNION ALL
+      SELECT workspace_id,runtime_id,worker_id,operation_id,NULL,NULL,TRUE
+        FROM imported_cleanup_launches
+  ) b USING (workspace_id,runtime_id,worker_id)
   JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id AND s.allocation_key=b.operation_id
        AND s.runtime_id=b.runtime_id AND s.worker_id=b.worker_id
-  JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id AND g.grant_id=b.grant_id
+  JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id AND (b.legacy_launch OR g.grant_id=b.grant_id)
        AND g.creation_operation_id=b.operation_id AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
   LEFT JOIN worker_removal_operations o ON o.workspace_id=r.workspace_id AND o.runtime_id=r.runtime_id
        AND o.worker_id=r.worker_id AND o.state='executing'
  WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND s.state='created'
    AND s.create_fingerprint <> '' AND COALESCE(s.request_fingerprint,'') <> ''
+   AND NOT EXISTS (SELECT 1 FROM worker_registry_projection_removals p
+       WHERE (p.workspace_id,p.runtime_id,p.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id))
    AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
    AND (s.singleton_key IS NULL OR EXISTS (
        SELECT 1 FROM worker_singleton_owners l WHERE l.workspace_id=r.workspace_id
        AND l.singleton_key=s.singleton_key AND l.generation=s.singleton_generation
        AND l.runtime_id=r.runtime_id AND l.worker_id=r.worker_id))";
+
+fn cleanup_cohort(lock_target: bool) -> String {
+    // PostgreSQL cannot lock a UNION relation. For admission/completion, lock
+    // each matching base launch before combining the two sources, and lock
+    // the other authority rows in the enclosing SELECT as before.
+    let target = if lock_target {
+        "AND worker_id=$3 FOR UPDATE"
+    } else {
+        ""
+    };
+    format!(
+        "WITH native_cleanup_launches AS (
+            SELECT workspace_id,runtime_id,worker_id,operation_id,grant_id,caller_account_id
+              FROM core_worker_launch_bindings WHERE workspace_id=$1 AND runtime_id=$2 {target}
+        ), imported_cleanup_launches AS (
+            SELECT workspace_id,runtime_id,worker_id,operation_id
+              FROM legacy_core_worker_launch_bindings WHERE workspace_id=$1 AND runtime_id=$2 {target}
+        ) {COHORT}"
+    )
+}
 
 struct Launch {
     worker: WorkerRegistryRecord,
@@ -64,6 +96,8 @@ struct Launch {
     grant: String,
     create_fingerprint: String,
     removal_operation: Option<String>,
+    legacy_launch: bool,
+    legacy_removal_fence: bool,
 }
 
 impl Launch {
@@ -71,10 +105,12 @@ impl Launch {
         let worker = read_registry_record(row)?;
         let operation: String = get(row, "operation_id")?;
         let grant_id: String = get(row, "grant_id")?;
-        let issuer: String = get(row, "caller_account_id")?;
+        let issuer: Option<String> = get(row, "caller_account_id")?;
+        let legacy_launch = get(row, "legacy_launch")?;
         let grant: CoreWorkerExecutionGrant = decode(get(row, "grant_json")?)?;
         let key: Option<&str> = get(row, "singleton_key")?;
-        if !matches!(&grant.source, CoreWorkerGrantSource::Account { account_id } if account_id == &issuer)
+        if !matches!(&grant.source, CoreWorkerGrantSource::Account { account_id }
+            if legacy_launch || issuer.as_ref() == Some(account_id))
             || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
             || grant.grant_id != grant_id
             || grant.creation_operation_id != operation
@@ -102,8 +138,16 @@ impl Launch {
             grant: grant_id,
             create_fingerprint: get(row, "create_fingerprint")?,
             removal_operation: get(row, "removal_operation")?,
+            legacy_launch,
+            legacy_removal_fence: get(row, "legacy_removal_fence")?,
         })
     }
+}
+
+pub(crate) struct AccountCleanupWorker {
+    pub(crate) record: WorkerRegistryRecord,
+    pub(crate) removal_operation: Option<String>,
+    pub(crate) legacy_removal_fence: bool,
 }
 
 struct Removal {
@@ -204,14 +248,14 @@ impl PostgresCatalog {
         account: &str,
         runtime: &str,
         binding_id: &str,
-    ) -> Result<Vec<(WorkerRegistryRecord, Option<String>)>> {
+    ) -> Result<Vec<AccountCleanupWorker>> {
         self.pool()
             .transact(async |tx| {
                 require_member(tx, workspace, account).await?;
                 require_binding(tx, workspace, runtime, binding_id).await?;
                 let rows = tx
                     .query(
-                        &format!("{COHORT} ORDER BY r.worker_id LIMIT $3"),
+                        &format!("{} ORDER BY r.worker_id LIMIT $3", cleanup_cohort(false)),
                         &[&workspace, &runtime, &((MAX_CLEANUP_WORKERS + 1) as i64)],
                     )
                     .await
@@ -223,7 +267,11 @@ impl PostgresCatalog {
                 }
                 rows.iter()
                     .map(|row| {
-                        Launch::read(row).map(|launch| (launch.worker, launch.removal_operation))
+                        Launch::read(row).map(|launch| AccountCleanupWorker {
+                            record: launch.worker,
+                            removal_operation: launch.removal_operation,
+                            legacy_removal_fence: launch.legacy_removal_fence,
+                        })
                     })
                     .collect()
             })
@@ -284,6 +332,9 @@ impl PostgresCatalog {
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;
             let launch = load_launch(tx, workspace, worker).await?;
             require_unpinned(&launch.worker)?;
+            if launch.legacy_removal_fence {
+                return Err(conflict("Historical Worker removal may have had effects; a new removal is not allowed"));
+            }
             let saved = load_removal(tx, workspace, worker).await?;
             if let Some(saved) = saved {
                 if expected_operation != Some(saved.plan.operation_id.as_str()) || saved.binding != binding_id
@@ -308,13 +359,13 @@ impl PostgresCatalog {
                 "INSERT INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
                 worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
                 archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,blockers_json,state,
-                reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20)",
+                reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint,legacy_launch)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20,$21)",
                 &[&identity.operation_id,&identity.plan_id,&identity.input_fingerprint,&workspace,&worker.runtime_id,&worker.worker_id,
                   &launch.worker.updated_at,&policy.policy_id,&policy.policy_digest,&sess(policy.session_disposition),
                   &meta(policy.metadata_disposition),&archive_kind(policy.archive_retention),
                   &storage_seconds(archive_seconds(policy.archive_retention))?,&diag(policy.diagnostics_disposition),
-                  &storage_seconds(policy.diagnostics_retention_seconds)?,&identity.archive_id,&request.reason,&now,&binding_id,&observed],
+                  &storage_seconds(policy.diagnostics_retention_seconds)?,&identity.archive_id,&request.reason,&now,&binding_id,&observed,&launch.legacy_launch],
             ).await.map_err(unavailable)?;
             let saved = load_removal(tx, workspace, worker).await?.ok_or(Error::DbExecutorUnavailable)?;
             Ok((saved.prepare(&launch.worker)?, true))
@@ -392,6 +443,12 @@ impl PostgresCatalog {
                  AND worker_id=$3 AND grant_id=$4 AND creation_operation_id=$5",
                 &[&workspace,&worker.runtime_id,&worker.worker_id,&launch.grant,&launch.operation],
             ).await.map_err(unavailable)?)?;
+            if launch.legacy_launch {
+                // Preserve the legacy projection boundary too. No retained
+                // control or archive observation record grants live access.
+                tx.execute("INSERT INTO worker_registry_projection_removals(workspace_id,runtime_id,worker_id) VALUES($1,$2,$3)",
+                    &[&workspace,&worker.runtime_id,&worker.worker_id]).await.map_err(unavailable)?;
+            }
             require_one(tx.execute("UPDATE worker_removal_operations SET state='succeeded',failure_category=NULL,updated_at=$2,completion_fingerprint=$3
                 WHERE operation_id=$1 AND state='executing' AND completion_fingerprint IS NULL",
                 &[&plan.operation_id,&timestamp,&receipt],
@@ -416,10 +473,20 @@ async fn require_binding(
     runtime: &str,
     binding_id: &str,
 ) -> Result<()> {
-    tx.query_opt("SELECT 1 FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2
-        AND binding_id=$3 AND revoked_at IS NULL AND authentication_mode='workspace_identity' FOR SHARE",
-        &[&workspace, &runtime, &binding_id]).await.map_err(unavailable)?
-        .ok_or_else(|| Error::WorkspacePermissionDenied("Active Runtime binding required for Worker cleanup".into()))?;
+    tx.query_opt(
+        "SELECT 1 FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2
+        AND binding_id=$3 AND revoked_at IS NULL AND authentication_mode='workspace_identity'
+        AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
+          WHERE l.workspace_id=$1 AND l.runtime_id=$2 AND NOT l.reauthorized) FOR SHARE",
+        &[&workspace, &runtime, &binding_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| {
+        Error::WorkspacePermissionDenied(
+            "Active Runtime binding required for Worker cleanup".into(),
+        )
+    })?;
     Ok(())
 }
 
@@ -430,7 +497,10 @@ async fn load_launch(
 ) -> Result<Launch> {
     let row = tx
         .query_opt(
-            &format!("{COHORT} AND r.worker_id=$3 FOR UPDATE OF r,b,s,g"),
+            &format!(
+                "{} AND r.worker_id=$3 FOR UPDATE OF r,s,g",
+                cleanup_cohort(true)
+            ),
             &[&workspace, &worker.runtime_id, &worker.worker_id],
         )
         .await
