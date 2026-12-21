@@ -140,10 +140,10 @@ cargo test -p yoi-e2e --features e2e --test panel --test rewind
 空の専用 DB を別途用意した場合に限り、初回の `serve` で `--initialize-empty-catalog` を明示する。
 再開と `hosting-admin` は既設カタログのみ。明示選択しない場合の SQLite 設定は変わらず、PG エラー時に SQLite で補完しない。
 
-通常 PG 構成は loopback 限定。通常の権限で Workspace owner がローカルの Runtime 署名鍵を登録・失効し、登録済み Runtime の署名で Runtime Config を取得する。登録は鍵の信頼を設定するだけで、Server から Runtime への接続や Worker 作成を有効にしない。
+通常 PG 構成は loopback 限定。Workspace owner が正規ルートで登録した鍵による署名付き要求と、明示した `runtime_endpoint` による Runtime 接続を検証する。endpoint の設定だけでは登録を作らない。Worker/Workdir の継続・除去復旧では、不明な操作を再送しないことを確認する。
 同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
-検証専用の Runtime・Drive 設定やルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
-Drive 配置済みのカタログを通常の選択先にした場合は、配置を開いたり無視したりせず起動を拒否する。
+Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
+検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
 
 PG 17 (`nix shell .#postgresql-test`) を PATH に置き、専用 checkout と出力で実行する。

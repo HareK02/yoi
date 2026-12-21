@@ -14,7 +14,10 @@
 
 #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 use std::path::Path;
-#[cfg(feature = "postgres-catalog-validation")]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    feature = "postgres-catalog-validation"
+))]
 use std::path::PathBuf;
 use std::{
     collections::HashMap,
@@ -37,7 +40,7 @@ use workspace_drive::Drive;
 #[cfg(all(test, feature = "postgres-catalog-validation"))]
 use super::catalog::feature_storage_root;
 use super::{
-    catalog::{HostFeaturePlacement, PostgresCatalog},
+    catalog::{HostFeaturePlacement, OpenCatalog, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
     subject_core_grant::{delegated_key_allowed, delegated_origin_subject},
     subject_lifecycle::subject_release_pending,
@@ -146,7 +149,6 @@ pub(super) async fn require_no_drive_placement(tx: &tokio_postgres::Transaction<
 /// Reserve the placement only during explicit empty initialization or offline
 /// verification of the old Host catalog. Never infer it from the first caller
 /// or require a preexisting per-Workspace Drive to prove Host placement.
-#[cfg(feature = "postgres-catalog-validation")]
 pub(super) async fn bind_verified_placement(
     tx: &tokio_postgres::Transaction<'_>,
     binding: &Placement,
@@ -172,56 +174,57 @@ pub(super) async fn bind_verified_placement(
     }
 }
 
+pub(super) async fn check_startup_placement(
+    tx: &Transaction<'_>,
+    host: Option<&HostFeaturePlacement>,
+    mode: OpenCatalog,
+) -> Result<()> {
+    let expected = host.map(HostFeaturePlacement::binding);
+    match (mode, &expected) {
+        (OpenCatalog::InitializeEmpty, Some(binding)) => bind_verified_placement(tx, binding).await,
+        _ if read_placement(tx).await? == expected => Ok(()),
+        _ => Err(misplaced()),
+    }
+}
+
 impl PostgresCatalog {
-    /// A detached Server cannot honor an established Drive placement. Do not
-    /// silently start without it, or open the configured host directories.
-    pub(crate) async fn require_no_drive_placement(&self) -> Result<()> {
-        let placement = self
-            .pool()
-            .transact(async |tx| read_placement(tx).await)
-            .await?;
-        if placement.is_some() {
-            return Err(Error::Config(
-                "Drive placement requires a supported Host startup".into(),
-            ));
-        }
-        Ok(())
+    pub(crate) fn has_drive_storage(&self) -> bool {
+        self.drive.is_some()
     }
 
-    #[cfg(feature = "postgres-catalog-validation")]
+    #[cfg(all(test, feature = "postgres-catalog-validation"))]
     pub async fn bind_drive_storage(
         &mut self,
         root: Option<PathBuf>,
         initialize_empty: bool,
     ) -> Result<()> {
-        let previous = self
-            .pool()
-            .transact(async |tx| read_placement(tx).await)
-            .await?;
-        let Some(root) = root else {
-            return if previous.is_none() {
-                Ok(())
-            } else {
-                Err(misplaced())
-            };
+        let host = match root {
+            Some(root) => Some(
+                DbExecutor::shared()
+                    .run(move || {
+                        let host = HostFeaturePlacement::new(root)?;
+                        host.verify_directories()?;
+                        Ok::<_, Error>(Arc::new(host))
+                    })
+                    .await?,
+            ),
+            None => None,
         };
-        let host = DbExecutor::shared()
-            .run(move || {
-                let host = HostFeaturePlacement::new(root)?;
-                host.verify_directories()?;
-                Ok::<_, Error>(Arc::new(host))
-            })
+        let mode = if initialize_empty {
+            OpenCatalog::InitializeEmpty
+        } else {
+            OpenCatalog::Existing
+        };
+        self.pool()
+            .transact(async |tx| check_startup_placement(tx, host.as_deref(), mode).await)
             .await?;
-        let binding = host.binding();
-        if initialize_empty {
-            self.pool()
-                .transact(async |tx| bind_verified_placement(tx, &binding).await)
-                .await?;
-        } else if previous.as_ref() != Some(&binding) {
-            return Err(misplaced());
+        if let Some(host) = host {
+            self.attach_feature_storage(host);
         }
-        // In isolated validation this cutover binding is the only evidence of
-        // the Host feature root. The Subject provider does not use Drive paths.
+        Ok(())
+    }
+
+    pub(super) fn attach_feature_storage(&mut self, host: Arc<HostFeaturePlacement>) {
         self.native_subjects = Some(super::subject_policy::NativeSubjectPlacement::new(
             host.clone(),
         ));
@@ -229,7 +232,6 @@ impl PostgresCatalog {
             host,
             registration: OnceLock::new(),
         });
-        Ok(())
     }
 
     fn check_drive_effect(

@@ -6,7 +6,7 @@
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -105,7 +105,6 @@ pub(super) fn feature_storage_root(data_root: &Path) -> PathBuf {
 }
 
 impl HostFeaturePlacement {
-    #[cfg(feature = "postgres-catalog-validation")]
     pub(super) fn new(root: PathBuf) -> Result<Self> {
         if !root.is_absolute() || root.canonicalize()? != root {
             return Err(misplaced_feature_storage());
@@ -143,9 +142,28 @@ impl HostFeaturePlacement {
         }
     }
 
-    #[cfg(feature = "postgres-catalog-validation")]
     pub(super) fn binding(&self) -> (String, String) {
         (self.data_directory.clone(), self.feature_directory.clone())
+    }
+
+    fn require_empty_drive_storage(&self) -> Result<()> {
+        let blobs = self.root.join("drives");
+        reject_symlink_ancestors(&blobs)?;
+        for path in [feature_storage_root(&self.root), blobs] {
+            match std::fs::read_dir(path) {
+                Ok(mut items) => {
+                    if items.next().is_some() {
+                        return Err(Error::Config(
+                            "A new PostgreSQL catalog cannot adopt pre-existing Drive storage"
+                                .into(),
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
@@ -211,8 +229,46 @@ impl CatalogEndpoint<'_> {
     }
 }
 
+// Offline commands open only the catalog. A serving process must match the
+// configured physical feature root (including the absence of a binding).
+enum DriveStartup {
+    Offline,
+    Serve(Option<Arc<HostFeaturePlacement>>),
+}
+
 impl PostgresCatalog {
     pub async fn open(endpoint: CatalogEndpoint<'_>, mode: OpenCatalog) -> Result<Self> {
+        Self::open_with_drive(endpoint, mode, DriveStartup::Offline).await
+    }
+
+    pub async fn open_for_serve(
+        endpoint: CatalogEndpoint<'_>,
+        mode: OpenCatalog,
+        drive_root: Option<PathBuf>,
+    ) -> Result<Self> {
+        let host = match drive_root {
+            Some(root) => Some(
+                DbExecutor::shared()
+                    .run(move || {
+                        let host = HostFeaturePlacement::new(root)?;
+                        host.verify_directories()?;
+                        if matches!(mode, OpenCatalog::InitializeEmpty) {
+                            host.require_empty_drive_storage()?;
+                        }
+                        Ok::<_, Error>(Arc::new(host))
+                    })
+                    .await?,
+            ),
+            None => None,
+        };
+        Self::open_with_drive(endpoint, mode, DriveStartup::Serve(host)).await
+    }
+
+    async fn open_with_drive(
+        endpoint: CatalogEndpoint<'_>,
+        mode: OpenCatalog,
+        drive: DriveStartup,
+    ) -> Result<Self> {
         let config = endpoint.connection_config()?;
         let id = endpoint.catalog_id.to_string();
         let mut catalog = Self {
@@ -227,17 +283,26 @@ impl PostgresCatalog {
                     .await
                     .map_err(unavailable)?;
                 match mode {
-                    OpenCatalog::Existing => migrate_catalog(tx, &id).await,
-                    OpenCatalog::InitializeEmpty => initialize_catalog(tx, &id).await,
+                    OpenCatalog::Existing => migrate_catalog(tx, &id).await?,
+                    OpenCatalog::InitializeEmpty => initialize_catalog(tx, &id).await?,
                 }
+                if let DriveStartup::Serve(host) = &drive {
+                    // Bind an empty root in the initialization transaction;
+                    // reopening (including migration) can only verify it.
+                    super::drive::check_startup_placement(tx, host.as_deref(), mode).await?;
+                }
+                Ok(())
             })
             .await?;
         catalog.authority.0.catalog_identity = Some(id);
+        if let DriveStartup::Serve(Some(host)) = drive {
+            catalog.attach_feature_storage(host);
+        }
         Ok(catalog)
     }
 
-    pub(crate) fn with_local_runtime_config_only(mut self) -> Self {
-        self.authority.0.local_runtime_config_only = true;
+    pub(crate) fn with_local_runtime_bindings_only(mut self) -> Self {
+        self.authority.0.local_runtime_bindings_only = true;
         self
     }
 
@@ -334,8 +399,12 @@ impl PostgresCatalog {
             .await
     }
 
-    /// A detached product process cannot execute or resume Runtime effects.
-    pub(crate) async fn require_detached_startup_without_pending_recovery(&self) -> Result<()> {
+    /// Worker retirement has no safe startup dispatcher. Workdir recovery can
+    /// reconcile an orphan by observation, but cannot redispatch its effect.
+    pub(crate) async fn require_no_unsettled_runtime_recovery(
+        &self,
+        include_workdir: bool,
+    ) -> Result<()> {
         let (workdir, worker) = self.pool().transact(async |tx| {
             let row = tx.query_one(
                 "SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE state = 'pending'),
@@ -345,7 +414,7 @@ impl PostgresCatalog {
             ).await.map_err(unavailable)?;
             Ok((row.try_get::<_, bool>(0).map_err(unavailable)?, row.try_get::<_, bool>(1).map_err(unavailable)?))
         }).await.map_err(|_| Error::Config("PostgreSQL Runtime recovery lookup failed".into()))?;
-        if workdir || worker {
+        if worker || (include_workdir && workdir) {
             return Err(Error::Config(
                 "PostgreSQL Runtime recovery is not available for pending removal operations"
                     .into(),
