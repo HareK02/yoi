@@ -234,179 +234,48 @@ impl SqliteWorkspaceAuthority {
         Ok(())
     }
 
-    fn query_ticket_candidate_ids(
+    fn query_ticket_candidates(
         &self,
         query: &TicketQueryRequest,
-        sort: TicketQuerySort,
-        after: Option<&(String, String)>,
-        limit: usize,
-    ) -> Result<Vec<String>> {
-        let mut values = vec![SqlValue::Text(self.workspace_id.clone())];
-        let mut predicates = vec!["t.workspace_id=?1".to_string()];
-        let mut bind = |value: SqlValue| {
-            values.push(value);
-            format!("?{}", values.len())
-        };
-        if let Some(parent) = &query.parent {
-            match parent {
-                ticket::TicketParentFilter::None {} => predicates.push("NOT EXISTS (SELECT 1 FROM typed_ticket_parent_links p WHERE p.workspace_id=t.workspace_id AND p.ticket_id=t.ticket_id AND p.parent_ticket_id IS NOT NULL)".into()),
-                ticket::TicketParentFilter::Parent { ticket } => {
-                    let parent = bind(SqlValue::Text(ticket.clone()));
-                    predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_parent_links p WHERE p.workspace_id=t.workspace_id AND p.ticket_id=t.ticket_id AND p.parent_ticket_id={parent})"));
-                }
-            }
-        }
-        if !query.states.is_empty() {
-            let states = query
-                .states
-                .iter()
-                .map(|state| bind(SqlValue::Text(state.as_str().into())))
-                .collect::<Vec<_>>();
-            predicates.push(format!("t.workflow_state IN ({})", states.join(",")));
-        }
-        if let Some(reason) = &query.closure_reason {
-            let encoded =
-                serde_json::to_string(reason).map_err(|e| Error::InvalidInput(e.to_string()))?;
-            let value = bind(SqlValue::Text(encoded));
-            predicates.push(format!("t.workflow_state='closed' AND EXISTS (SELECT 1 FROM typed_ticket_case_metadata m JOIN typed_ticket_case_history h ON h.workspace_id=m.workspace_id AND h.ticket_id=m.ticket_id AND h.operation_key=m.closure_operation_key WHERE m.workspace_id=t.workspace_id AND m.ticket_id=t.ticket_id AND json_extract(h.judgment_json,'$.action.reason')=json_extract({value},'$'))"));
-        }
-        for id in &query.tag_ids {
-            let id = bind(SqlValue::Text(id.clone()));
-            predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_tags l JOIN workspace_tags tag ON tag.workspace_id=l.workspace_id AND tag.tag_id=l.tag_id WHERE l.workspace_id=t.workspace_id AND l.ticket_id=t.ticket_id AND l.tag_id={id} AND tag.deleted=0)"));
-        }
-        for (ids, negate) in [(&query.tag_ids_any, false), (&query.tag_ids_none, true)] {
-            if !ids.is_empty() {
-                let ids = ids
-                    .iter()
-                    .map(|id| bind(SqlValue::Text(id.clone())))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let not = if negate { "NOT " } else { "" };
-                predicates.push(format!("{not}EXISTS (SELECT 1 FROM typed_ticket_tags l JOIN workspace_tags tag ON tag.workspace_id=l.workspace_id AND tag.tag_id=l.tag_id WHERE l.workspace_id=t.workspace_id AND l.ticket_id=t.ticket_id AND l.tag_id IN ({ids}) AND tag.deleted=0)"));
-            }
-        }
-        if let Some(text) = query.query.as_deref().filter(|text| !text.is_empty()) {
-            let pattern = bind(SqlValue::Text(format!("%{}%", text.to_lowercase())));
-            predicates.push(format!(
-                "(lower(t.title) LIKE {p} OR lower((SELECT initial.body FROM typed_ticket_events initial WHERE initial.workspace_id=t.workspace_id AND initial.ticket_id=t.ticket_id AND initial.event_index=-1 AND initial.archived=0)) LIKE {p} OR EXISTS (
-                    SELECT 1 FROM typed_ticket_events e
-                    WHERE e.workspace_id=t.workspace_id AND e.ticket_id=t.ticket_id
-                      AND e.event_index >= 0 AND e.archived=0 AND lower(e.body) LIKE {p}) OR EXISTS (
-                    SELECT 1 FROM typed_ticket_case_history h WHERE h.workspace_id=t.workspace_id AND h.ticket_id=t.ticket_id
-                    AND lower(CAST(json_extract(h.judgment_json,'$.action.reason') AS TEXT)) LIKE {p}))",
-                p = pattern
-            ));
-        }
-        if let Some(value) = &query.updated_after {
-            let value = bind(SqlValue::Text(value.clone()));
-            predicates.push(format!("COALESCE(t.updated_at,'')>{value}"));
-        }
-        if let Some(value) = &query.updated_before {
-            let value = bind(SqlValue::Text(value.clone()));
-            predicates.push(format!("COALESCE(t.updated_at,'')<{value}"));
-        }
-        if query.related_ticket_id.is_some() || query.relation_kind.is_some() {
-            let related = query
-                .related_ticket_id
-                .as_ref()
-                .map(|value| bind(SqlValue::Text(value.clone())));
-            let kind = query
-                .relation_kind
-                .as_ref()
-                .map(|value| bind(SqlValue::Text(value.clone())));
-            let related = related
-                .map(|value| format!("AND ((r.ticket_id=t.ticket_id AND r.target={value}) OR (r.target=t.ticket_id AND r.ticket_id={value}))"))
-                .unwrap_or_else(|| {
-                    "AND (r.ticket_id=t.ticket_id OR r.target=t.ticket_id)".to_string()
-                });
-            let kind = kind
-                .map(|value| format!("AND r.kind={value}"))
-                .unwrap_or_default();
-            predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_relations r WHERE r.workspace_id=t.workspace_id {related} {kind})"));
-        }
-        let blocker = "EXISTS (SELECT 1 FROM typed_ticket_relations relation
-            JOIN typed_tickets blocker ON blocker.workspace_id=relation.workspace_id
-             AND blocker.ticket_id=CASE WHEN relation.ticket_id=t.ticket_id THEN relation.target ELSE relation.ticket_id END
-            WHERE relation.workspace_id=t.workspace_id
-              AND ((relation.ticket_id=t.ticket_id AND relation.kind='depends_on')
-                OR (relation.target=t.ticket_id AND relation.kind='blocks'))
-              AND blocker.workflow_state = 'open')";
-        if !query.event_kinds.is_empty() {
-            let event_kinds = query
-                .event_kinds
-                .iter()
-                .map(|kind| bind(SqlValue::Text(kind.clone())))
-                .collect::<Vec<_>>();
-            predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_events event WHERE event.workspace_id=t.workspace_id AND event.ticket_id=t.ticket_id AND event.event_index >= 0 AND event.archived=0 AND event.kind IN ({}))", event_kinds.join(",")));
-        }
-        // SQL only narrows immutable Ticket metadata. Review/evidence filters
-        // must use the same provider + complete linked-result projection as ShowTicket;
-        // a primary-MR/latest-request or implementation-report heuristic loses candidates.
-        for attention in &query.attention {
-            match attention.as_str() {
-                "blocked" => predicates.push(blocker.into()),
-                "unblocked" => predicates.push(format!("NOT {blocker}")),
-                _ => {} // live evidence is evaluated after observation
-            }
-        }
-        let rank_expression = match sort {
-            TicketQuerySort::Priority => "0".to_string(),
-            TicketQuerySort::Relevance => {
-                if let Some(text) = query.query.as_deref().filter(|text| !text.is_empty()) {
-                    let pattern = bind(SqlValue::Text(format!("%{}%", text.to_lowercase())));
-                    format!(
-                        "CASE WHEN lower(t.title) LIKE {pattern} THEN 0 WHEN lower((SELECT initial.body FROM typed_ticket_events initial WHERE initial.workspace_id=t.workspace_id AND initial.ticket_id=t.ticket_id AND initial.event_index=-1 AND initial.archived=0)) LIKE {pattern} THEN 1 WHEN EXISTS (SELECT 1 FROM typed_ticket_events event WHERE event.workspace_id=t.workspace_id AND event.ticket_id=t.ticket_id AND event.event_index >= 0 AND event.archived=0 AND lower(event.body) LIKE {pattern}) THEN 2 ELSE 3 END"
-                    )
-                } else {
-                    "3".to_string()
-                }
-            }
-            _ => "0".to_string(),
-        };
-        if let Some((key, id)) = after {
-            match sort {
-                TicketQuerySort::UpdatedDesc => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!("(COALESCE(t.updated_at,'')<{key} OR (COALESCE(t.updated_at,'')={key} AND t.ticket_id>{id}))"));
-                }
-                TicketQuerySort::CreatedDesc => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!("(COALESCE(t.created_at,'')<{key} OR (COALESCE(t.created_at,'')={key} AND t.ticket_id>{id}))"));
-                }
-                TicketQuerySort::Title => {
-                    let key = bind(SqlValue::Text(key.clone()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!(
-                        "(lower(t.title)>{key} OR (lower(t.title)={key} AND t.ticket_id>{id}))"
-                    ));
-                }
-                TicketQuerySort::Priority | TicketQuerySort::Relevance => {
-                    let (rank, updated_at) = key.split_once('|').unwrap_or(("9", ""));
-                    let rank = bind(SqlValue::Integer(rank.parse::<i64>().unwrap_or(9)));
-                    let updated_at = bind(SqlValue::Text(updated_at.to_string()));
-                    let id = bind(SqlValue::Text(id.clone()));
-                    predicates.push(format!("({rank_expression}>{rank} OR ({rank_expression}={rank} AND (COALESCE(t.updated_at,'')<{updated_at} OR (COALESCE(t.updated_at,'')={updated_at} AND t.ticket_id>{id}))))"));
-                }
-            }
-        }
-        let order = match sort {
-            TicketQuerySort::Title => "t.title COLLATE NOCASE ASC, t.ticket_id ASC".to_string(),
-            TicketQuerySort::CreatedDesc => "t.created_at DESC, t.ticket_id ASC".to_string(),
-            TicketQuerySort::UpdatedDesc => "t.updated_at DESC, t.ticket_id ASC".to_string(),
-            TicketQuerySort::Priority | TicketQuerySort::Relevance => {
-                format!("{rank_expression} ASC, t.updated_at DESC, t.ticket_id ASC")
-            }
-        };
-        let limit = bind(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-        let sql = format!(
-            "SELECT t.ticket_id FROM typed_tickets t WHERE {} ORDER BY {order} LIMIT {limit}",
-            predicates.join(" AND ")
-        );
+        page: &TicketQueryPage,
+    ) -> Result<Vec<TicketQueryCandidate>> {
+        let (sql, values) = ticket_query_candidate_sql(
+            &self.workspace_id,
+            query,
+            page,
+            TicketQueryDialect::Sqlite,
+        )?;
+        let values = values.into_iter().map(|value| match value {
+            TicketQueryParam::Text(text) => SqlValue::Text(text),
+            TicketQueryParam::Integer(number) => SqlValue::Integer(number),
+        });
         self.store.with_conn(|connection| {
+            if query.query.is_some() || matches!(page.sort, TicketQuerySort::Title) {
+                use rusqlite::functions::FunctionFlags;
+                // SQLite lower() only folds ASCII; the bounded scan needs the
+                // same Unicode folding as the matching fields and snippets.
+                connection.create_scalar_function(
+                    "ticket_query_lower",
+                    1,
+                    FunctionFlags::SQLITE_UTF8
+                        | FunctionFlags::SQLITE_DETERMINISTIC
+                        | FunctionFlags::SQLITE_INNOCUOUS,
+                    |ctx| {
+                        Ok(ctx
+                            .get::<Option<String>>(0)?
+                            .map(|text| text.to_lowercase()))
+                    },
+                )?;
+            }
             let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(params_from_iter(values.iter()), |row| row.get(0))?;
+            let rows = statement.query_map(params_from_iter(values), |row| {
+                Ok(TicketQueryCandidate::new(
+                    page.sort,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                ))
+            })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
     }
@@ -750,89 +619,23 @@ impl TicketAuthority for SqliteWorkspaceAuthority {
 
     fn query_tickets(&self, mut query: TicketQueryRequest) -> Result<TicketQueryResponse> {
         self.normalize_parent_filter(&mut query.parent)?;
-        validate_ticket_query(&query)?;
-        let limit = query.limit.unwrap_or(50).clamp(1, 100);
-        let sort = normalize_ticket_sort(query.sort.as_deref(), query.query.is_some())?;
-        let fingerprint = ticket_query_fingerprint(&query, sort);
-        let cursor = query
-            .cursor
-            .as_deref()
-            .map(|cursor| parse_bound_query_cursor(cursor, &fingerprint))
-            .transpose()?;
-        let candidate_limit = limit.saturating_add(1);
-        let candidate_ids =
-            self.query_ticket_candidate_ids(&query, sort, cursor.as_ref(), candidate_limit + 1)?;
-        let source_truncated = candidate_ids.len() > candidate_limit;
-        let mut items = Vec::new();
-        let mut last_scanned_cursor = None;
-        for ticket_id in candidate_ids.into_iter().take(candidate_limit) {
+        let mut page = TicketQueryPage::new(&query, None)?;
+        let candidates = self.query_ticket_candidates(&query, &page)?;
+        page.source_truncated = candidates.len() > page.source_limit();
+        for candidate in candidates.into_iter().take(page.source_limit()) {
             let authoritative = self
                 .ticket_backend
-                .show(TicketIdOrSlug::Id(ticket_id.clone()))?;
-            let summary = ticket_summary_from_ticket(&authoritative)?;
-            let authoritative_body = authoritative.document.body.clone();
-            let authoritative_events = authoritative.events.clone();
-            let authoritative_case_history = authoritative.case_history.clone();
+                .show(TicketIdOrSlug::Id(candidate.id.clone()))?;
+            let body = authoritative.document.body.clone();
+            let events = authoritative.events.clone();
             let detail = self.ticket_detail_from_ticket(
                 authoritative,
-                TicketShowRequest {
-                    event_limit: Some(TICKET_EVENT_LIMIT),
-                    event_cursor: None,
-                },
+                TicketShowRequest::default(),
                 &self.ticket_backend,
             )?;
-            let matches = ticket_matches_query(
-                &summary,
-                &detail,
-                authoritative_body.as_str(),
-                &authoritative_events,
-                &authoritative_case_history,
-                &query,
-            );
-            let item = ticket_query_item(
-                summary,
-                &detail,
-                authoritative_body.as_str(),
-                &authoritative_events,
-                &authoritative_case_history,
-                &query,
-            );
-            last_scanned_cursor = Some(make_ticket_cursor(&item, sort, &fingerprint));
-            if matches {
-                items.push(item);
-            }
+            page.scan(candidate, &query, &detail, body.as_str(), &events);
         }
-        sort_ticket_query_items(&mut items, sort);
-        if let Some(cursor) = cursor {
-            items.retain(|item| ticket_item_after_cursor(item, sort, &cursor));
-        }
-        let matches_truncated = items.len() > limit;
-        let has_more = matches_truncated || source_truncated;
-        items.truncate(limit);
-        // A bounded scan can contain no matches. Continue after the last scanned
-        // candidate rather than falsely reporting exhaustion or losing later matches.
-        let next_cursor = if matches_truncated {
-            items
-                .last()
-                .map(|item| make_ticket_cursor(item, sort, &fingerprint))
-        } else if source_truncated {
-            last_scanned_cursor
-        } else {
-            None
-        };
-        Ok(TicketQueryResponse {
-            page: QueryPage {
-                limit,
-                returned: items.len(),
-                has_more,
-                next_cursor,
-                sort: sort.to_string(),
-                source_limit: Some(candidate_limit),
-                source_truncated,
-            },
-            items,
-            record_authority: RECORD_SOURCE_WORKSPACE_SQLITE.to_string(),
-        })
+        Ok(page.finish(RECORD_SOURCE_WORKSPACE_SQLITE))
     }
 
     fn ticket(&self, id: &str) -> Result<TicketDetail> {
@@ -845,7 +648,7 @@ impl TicketAuthority for SqliteWorkspaceAuthority {
 }
 
 #[derive(Clone, Copy)]
-enum TicketQuerySort {
+pub(crate) enum TicketQuerySort {
     Relevance,
     UpdatedDesc,
     CreatedDesc,
@@ -863,6 +666,378 @@ impl std::fmt::Display for TicketQuerySort {
             Self::Title => "title",
         })
     }
+}
+
+/// Cursor position in the SQL candidate order, before evidence filters.
+pub(crate) struct TicketQueryCandidate {
+    pub(crate) id: String,
+    key: String,
+}
+
+impl TicketQueryCandidate {
+    pub(crate) fn new(sort: TicketQuerySort, id: String, key: String, rank: i64) -> Self {
+        let key = match sort {
+            TicketQuerySort::Priority | TicketQuerySort::Relevance => format!("{rank}|{key}"),
+            _ => key,
+        };
+        Self { id, key }
+    }
+}
+
+pub(crate) struct TicketQueryPage {
+    pub(crate) sort: TicketQuerySort,
+    limit: usize,
+    fingerprint: String,
+    after: Option<(String, String)>,
+    pub(crate) source_truncated: bool,
+    last_scanned: Option<TicketQueryCandidate>,
+    items: Vec<TicketQueryItem>,
+    last_returned: Option<String>,
+    matches_truncated: bool,
+}
+
+impl TicketQueryPage {
+    pub(crate) fn new(query: &TicketQueryRequest, workspace: Option<&str>) -> Result<Self> {
+        validate_ticket_query(query)?;
+        let limit = query.limit.unwrap_or(50).clamp(1, 100);
+        let sort = normalize_ticket_sort(query.sort.as_deref(), query.query.is_some())?;
+        let mut fingerprint = ticket_query_fingerprint(query, sort);
+        if let Some(workspace) = workspace {
+            fingerprint = format!("postgres:{workspace}\n{fingerprint}");
+        }
+        let after = query
+            .cursor
+            .as_deref()
+            .map(|cursor| parse_bound_query_cursor(cursor, &fingerprint))
+            .transpose()?;
+        Ok(Self {
+            sort,
+            limit,
+            fingerprint,
+            after,
+            source_truncated: false,
+            items: Vec::new(),
+            last_scanned: None,
+            last_returned: None,
+            matches_truncated: false,
+        })
+    }
+
+    pub(crate) fn source_limit(&self) -> usize {
+        self.limit + 1
+    }
+
+    fn cursor(&self, candidate: &TicketQueryCandidate) -> String {
+        make_bound_query_cursor(&self.fingerprint, &candidate.key, &candidate.id)
+    }
+
+    pub(crate) fn scan(
+        &mut self,
+        candidate: TicketQueryCandidate,
+        query: &TicketQueryRequest,
+        detail: &TicketDetail,
+        body: &str,
+        events: &[TicketEvent],
+    ) {
+        if ticket_matches_query(detail, body, events, query) {
+            if self.items.len() == self.limit {
+                self.matches_truncated = true;
+            } else {
+                self.last_returned = Some(self.cursor(&candidate));
+                self.items
+                    .push(ticket_query_item(detail, body, events, query));
+            }
+        }
+        self.last_scanned = Some(candidate);
+    }
+
+    pub(crate) fn finish(self, record_authority: &str) -> TicketQueryResponse {
+        // A bounded scan can contain no matches. Resume after the last scanned
+        // candidate unless the output limit left a match from this scan unread.
+        let next_cursor = if self.matches_truncated {
+            self.last_returned.clone()
+        } else if self.source_truncated {
+            self.last_scanned
+                .as_ref()
+                .map(|candidate| self.cursor(candidate))
+        } else {
+            None
+        };
+        TicketQueryResponse {
+            page: QueryPage {
+                limit: self.limit,
+                returned: self.items.len(),
+                has_more: next_cursor.is_some(),
+                next_cursor,
+                sort: self.sort.to_string(),
+                source_limit: Some(self.source_limit()),
+                source_truncated: self.source_truncated,
+            },
+            items: self.items,
+            record_authority: record_authority.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TicketQueryDialect {
+    Sqlite,
+    Postgres { worker_limit: i64 },
+}
+
+pub(crate) enum TicketQueryParam {
+    Text(String),
+    Integer(i64),
+}
+
+impl TicketQueryDialect {
+    fn is_false(self, column: &str) -> String {
+        match self {
+            Self::Sqlite => format!("{column}=0"),
+            Self::Postgres { .. } => format!("NOT {column}"),
+        }
+    }
+
+    fn closure_reason(self) -> &'static str {
+        match self {
+            Self::Sqlite => "json_extract(h.judgment_json,'$.action.reason')",
+            Self::Postgres { .. } => "(h.judgment_json::jsonb #> '{action,reason}')",
+        }
+    }
+
+    fn json_parameter(self, parameter: &str) -> String {
+        match self {
+            Self::Sqlite => format!("json_extract({parameter},'$')"),
+            Self::Postgres { .. } => format!("({parameter}::text::jsonb)"),
+        }
+    }
+
+    fn closure_reason_text(self) -> &'static str {
+        match self {
+            Self::Sqlite => {
+                "COALESCE('other ' || json_extract(h.judgment_json,'$.action.reason.other'), json_extract(h.judgment_json,'$.action.reason'))"
+            }
+            Self::Postgres { .. } => {
+                "COALESCE('other ' || (h.judgment_json::jsonb #>> '{action,reason,other}'), h.judgment_json::jsonb #>> '{action,reason}')"
+            }
+        }
+    }
+
+    fn binary(self, expression: &str) -> String {
+        match self {
+            Self::Sqlite => expression.into(),
+            Self::Postgres { .. } => format!("({expression}) COLLATE \"C\""),
+        }
+    }
+
+    fn lowercase(self, expression: &str) -> String {
+        match self {
+            Self::Sqlite => format!("ticket_query_lower({expression})"),
+            // Root Unicode lowercasing, followed by byte-order comparison of
+            // the result, independent of the database's default locale.
+            Self::Postgres { .. } => {
+                format!("lower(({expression}) COLLATE pg_catalog.\"unicode\")")
+            }
+        }
+    }
+
+    fn contains(self, expression: &str, needle: &str) -> String {
+        let lower = self.lowercase(expression);
+        match self {
+            Self::Sqlite => format!("instr({lower},{needle})>0"),
+            Self::Postgres { .. } => format!("strpos({},{needle})>0", self.binary(&lower)),
+        }
+    }
+}
+
+impl TicketQuerySort {
+    pub(crate) fn candidate_order(self) -> &'static str {
+        match self {
+            Self::Title => "sort_key ASC, ticket_id ASC",
+            Self::CreatedDesc | Self::UpdatedDesc => "sort_key DESC, ticket_id ASC",
+            Self::Priority | Self::Relevance => "sort_rank ASC, sort_key DESC, ticket_id ASC",
+        }
+    }
+}
+
+pub(crate) fn ticket_query_candidate_sql(
+    workspace: &str,
+    query: &TicketQueryRequest,
+    page: &TicketQueryPage,
+    dialect: TicketQueryDialect,
+) -> Result<(String, Vec<TicketQueryParam>)> {
+    use TicketQueryParam::{Integer, Text};
+    let mut values = vec![Text(workspace.into())];
+    let marker = match dialect {
+        TicketQueryDialect::Sqlite => '?',
+        TicketQueryDialect::Postgres { worker_limit } => {
+            // $2 caps hydration; $3 is reserved by the shared detail SQL.
+            values.extend([Integer(page.source_limit() as i64), Integer(worker_limit)]);
+            '$'
+        }
+    };
+    let mut bind = |value| {
+        values.push(value);
+        format!("{marker}{}", values.len())
+    };
+    let mut predicates = vec![format!("t.workspace_id={marker}1")];
+    let reason_expr = dialect.closure_reason();
+    let active_tag = dialect.is_false("tag.deleted");
+    let active_kind = dialect.is_false("event.archived");
+    let updated = dialect.binary("COALESCE(t.updated_at,'')");
+    if let Some(parent) = &query.parent {
+        match parent {
+            ticket::TicketParentFilter::None {} => predicates.push("NOT EXISTS (SELECT 1 FROM typed_ticket_parent_links p WHERE p.workspace_id=t.workspace_id AND p.ticket_id=t.ticket_id AND p.parent_ticket_id IS NOT NULL)".into()),
+            ticket::TicketParentFilter::Parent { ticket } => {
+                let parent = bind(Text(ticket.clone()));
+                predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_parent_links p WHERE p.workspace_id=t.workspace_id AND p.ticket_id=t.ticket_id AND p.parent_ticket_id={parent})"));
+            }
+        }
+    }
+    if !query.states.is_empty() {
+        let states = query
+            .states
+            .iter()
+            .map(|state| bind(Text(state.as_str().into())))
+            .collect::<Vec<_>>();
+        predicates.push(format!("t.workflow_state IN ({})", states.join(",")));
+    }
+    if let Some(reason) = &query.closure_reason {
+        let encoded =
+            serde_json::to_string(reason).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let value = dialect.json_parameter(&bind(Text(encoded)));
+        predicates.push(format!("t.workflow_state='closed' AND EXISTS (SELECT 1 FROM typed_ticket_case_metadata m JOIN typed_ticket_case_history h ON h.workspace_id=m.workspace_id AND h.ticket_id=m.ticket_id AND h.operation_key=m.closure_operation_key WHERE m.workspace_id=t.workspace_id AND m.ticket_id=t.ticket_id AND {reason_expr}={value})"));
+    }
+    for id in &query.tag_ids {
+        let id = bind(Text(id.clone()));
+        predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_tags l JOIN workspace_tags tag ON tag.workspace_id=l.workspace_id AND tag.tag_id=l.tag_id WHERE l.workspace_id=t.workspace_id AND l.ticket_id=t.ticket_id AND l.tag_id={id} AND {active_tag})"));
+    }
+    for (ids, negate) in [(&query.tag_ids_any, false), (&query.tag_ids_none, true)] {
+        if !ids.is_empty() {
+            let ids = ids
+                .iter()
+                .map(|id| bind(Text(id.clone())))
+                .collect::<Vec<_>>()
+                .join(",");
+            let not = if negate { "NOT " } else { "" };
+            predicates.push(format!("{not}EXISTS (SELECT 1 FROM typed_ticket_tags l JOIN workspace_tags tag ON tag.workspace_id=l.workspace_id AND tag.tag_id=l.tag_id WHERE l.workspace_id=t.workspace_id AND l.ticket_id=t.ticket_id AND l.tag_id IN ({ids}) AND {active_tag})"));
+        }
+    }
+    let text_rank = if let Some(text) = query.query.as_ref().filter(|text| !text.is_empty()) {
+        let needle = bind(Text(text.to_lowercase()));
+        let title = dialect.contains("t.title", &needle);
+        let body = dialect.contains("e.body", &needle);
+        let active = dialect.is_false("e.archived");
+        let initial = format!(
+            "EXISTS (SELECT 1 FROM typed_ticket_events e WHERE e.workspace_id=t.workspace_id AND e.ticket_id=t.ticket_id AND e.event_index=-1 AND {active} AND {body})"
+        );
+        let event = format!(
+            "EXISTS (SELECT 1 FROM typed_ticket_events e WHERE e.workspace_id=t.workspace_id AND e.ticket_id=t.ticket_id AND e.event_index>=0 AND {active} AND {body})"
+        );
+        let reason_text = dialect.contains(dialect.closure_reason_text(), &needle);
+        predicates.push(format!("({title} OR {initial} OR {event} OR EXISTS (SELECT 1 FROM typed_ticket_case_history h WHERE h.workspace_id=t.workspace_id AND h.ticket_id=t.ticket_id AND {reason_text}))"));
+        format!("CASE WHEN {title} THEN 0 WHEN {initial} THEN 1 WHEN {event} THEN 2 ELSE 3 END")
+    } else if query.query.is_some() {
+        "0".into() // the empty literal matches every title
+    } else {
+        "3".into()
+    };
+    if let Some(value) = &query.updated_after {
+        let value = bind(Text(value.clone()));
+        predicates.push(format!("{updated}>{value}"));
+    }
+    if let Some(value) = &query.updated_before {
+        let value = bind(Text(value.clone()));
+        predicates.push(format!("{updated}<{value}"));
+    }
+    if query.related_ticket_id.is_some() || query.relation_kind.is_some() {
+        let related = query
+            .related_ticket_id
+            .as_ref()
+            .map(|value| bind(Text(value.clone())));
+        let kind = query
+            .relation_kind
+            .as_ref()
+            .map(|value| bind(Text(value.clone())));
+        let related = related
+            .map(|value| format!("AND ((r.ticket_id=t.ticket_id AND r.target={value}) OR (r.target=t.ticket_id AND r.ticket_id={value}))"))
+            .unwrap_or_else(|| {
+                "AND (r.ticket_id=t.ticket_id OR r.target=t.ticket_id)".to_string()
+            });
+        let kind = kind
+            .map(|value| format!("AND r.kind={value}"))
+            .unwrap_or_default();
+        predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_relations r WHERE r.workspace_id=t.workspace_id {related} {kind})"));
+    }
+    let blocker = "EXISTS (SELECT 1 FROM typed_ticket_relations relation
+        JOIN typed_tickets blocker ON blocker.workspace_id=relation.workspace_id
+         AND blocker.ticket_id=CASE WHEN relation.ticket_id=t.ticket_id THEN relation.target ELSE relation.ticket_id END
+        WHERE relation.workspace_id=t.workspace_id
+          AND ((relation.ticket_id=t.ticket_id AND relation.kind='depends_on')
+            OR (relation.target=t.ticket_id AND relation.kind='blocks'))
+          AND blocker.workflow_state = 'open')";
+    if !query.event_kinds.is_empty() {
+        let event_kinds = query
+            .event_kinds
+            .iter()
+            .map(|kind| bind(Text(kind.clone())))
+            .collect::<Vec<_>>();
+        predicates.push(format!("EXISTS (SELECT 1 FROM typed_ticket_events event WHERE event.workspace_id=t.workspace_id AND event.ticket_id=t.ticket_id AND event.event_index >= 0 AND {active_kind} AND event.kind IN ({}))", event_kinds.join(",")));
+    }
+    // SQL only narrows immutable Ticket metadata. Review/evidence filters
+    // must use the same provider + complete linked-result projection as ShowTicket;
+    // a primary-MR/latest-request or implementation-report heuristic loses candidates.
+    for attention in &query.attention {
+        match attention.as_str() {
+            "blocked" => predicates.push(blocker.into()),
+            "unblocked" => predicates.push(format!("NOT {blocker}")),
+            _ => {} // live evidence is evaluated after observation
+        }
+    }
+
+    let key = match page.sort {
+        TicketQuerySort::Title => dialect.binary(&dialect.lowercase("t.title")),
+        TicketQuerySort::CreatedDesc => dialect.binary("COALESCE(t.created_at,'')"),
+        _ => updated,
+    };
+    let id = dialect.binary("t.ticket_id");
+    let rank = match page.sort {
+        TicketQuerySort::Relevance => text_rank,
+        // Today all cases project to background, independently of workflow state.
+        TicketQuerySort::Priority => "2".into(),
+        _ => "0".into(),
+    };
+    if let Some((cursor_key, cursor_id)) = &page.after {
+        let (cursor_rank, cursor_key) = match page.sort {
+            TicketQuerySort::Priority | TicketQuerySort::Relevance => {
+                let (rank, key) = cursor_key.split_once('|').unwrap_or(("9", ""));
+                (Some(rank.parse::<i64>().unwrap_or(9)), key)
+            }
+            _ => (None, cursor_key.as_str()),
+        };
+        let cursor_key = bind(Text(cursor_key.into()));
+        let cursor_id = bind(Text(cursor_id.clone()));
+        let op = if matches!(page.sort, TicketQuerySort::Title) {
+            ">"
+        } else {
+            "<"
+        };
+        let tail = format!("({key}{op}{cursor_key} OR ({key}={cursor_key} AND {id}>{cursor_id}))");
+        predicates.push(if let Some(rank_after) = cursor_rank {
+            let rank_after = bind(Integer(rank_after));
+            format!("({rank}>CAST({rank_after} AS BIGINT) OR ({rank}=CAST({rank_after} AS BIGINT) AND {tail}))")
+        } else {
+            tail
+        });
+    }
+    let limit = bind(Integer((page.source_limit() + 1) as i64));
+    let order = page.sort.candidate_order();
+    let sql = format!(
+        "SELECT {id} AS ticket_id, {key} AS sort_key, CAST({rank} AS BIGINT) AS sort_rank
+        FROM typed_tickets t WHERE {} ORDER BY {order} LIMIT {limit}",
+        predicates.join(" AND ")
+    );
+    Ok((sql, values))
 }
 
 fn ticket_event_ref(sequence: usize, event: &TicketEvent) -> String {
@@ -1413,7 +1588,6 @@ fn ticket_evidence_matches(evidence: &TicketEvidenceSummary, filter: &str) -> bo
 }
 
 fn ticket_attention_matches(
-    _state: &str,
     evidence: &TicketEvidenceSummary,
     is_blocked: bool,
     authoritative_events: &[TicketEvent],
@@ -1456,11 +1630,9 @@ fn closure_reason_text(action: &ticket::TicketCaseAction) -> Option<String> {
 }
 
 fn ticket_matches_query(
-    summary: &TicketSummary,
     detail: &TicketDetail,
     authoritative_body: &str,
     authoritative_events: &[TicketEvent],
-    authoritative_case_history: &[ticket::TicketCaseHistoryEntry],
     query: &TicketQueryRequest,
 ) -> bool {
     if let Some(parent) = &query.parent {
@@ -1484,18 +1656,18 @@ fn ticket_matches_query(
         && !query
             .states
             .iter()
-            .any(|state| server_api::BrowserTicketState::from(*state) == summary.state)
+            .any(|state| server_api::BrowserTicketState::from(*state) == detail.state)
     {
         return false;
     }
     if query
         .updated_after
         .as_ref()
-        .is_some_and(|after| summary.updated_at.as_deref().unwrap_or("") <= after.as_str())
+        .is_some_and(|after| detail.updated_at.as_deref().unwrap_or("") <= after.as_str())
         || query
             .updated_before
             .as_ref()
-            .is_some_and(|before| summary.updated_at.as_deref().unwrap_or("") >= before.as_str())
+            .is_some_and(|before| detail.updated_at.as_deref().unwrap_or("") >= before.as_str())
     {
         return false;
     }
@@ -1533,7 +1705,6 @@ fn ticket_matches_query(
     }
     if !query.attention.iter().all(|attention| {
         ticket_attention_matches(
-            summary.state.as_str(),
             &detail.evidence,
             !detail.relations.blockers.is_empty(),
             authoritative_events,
@@ -1588,10 +1759,10 @@ fn ticket_matches_query(
     }
     query.query.as_ref().is_none_or(|text| {
         let needle = text.to_lowercase();
-        authoritative_case_history.iter().any(|entry| {
+        detail.closure_history.iter().any(|entry| {
             closure_reason_text(&entry.action)
                 .is_some_and(|reason| reason.to_lowercase().contains(&needle))
-        }) || summary.title.to_lowercase().contains(&needle)
+        }) || detail.title.to_lowercase().contains(&needle)
             || authoritative_body.to_lowercase().contains(&needle)
             || authoritative_events
                 .iter()
@@ -1600,11 +1771,9 @@ fn ticket_matches_query(
 }
 
 fn ticket_query_item(
-    summary: TicketSummary,
     detail: &TicketDetail,
     authoritative_body: &str,
     authoritative_events: &[TicketEvent],
-    authoritative_case_history: &[ticket::TicketCaseHistoryEntry],
     query: &TicketQueryRequest,
 ) -> TicketQueryItem {
     let mut matched_fields = Vec::new();
@@ -1612,7 +1781,8 @@ fn ticket_query_item(
     let mut matching_event = None;
     if let Some(text) = query.query.as_ref() {
         let needle = text.to_lowercase();
-        if let Some(reason) = authoritative_case_history
+        if let Some(reason) = detail
+            .closure_history
             .iter()
             .filter_map(|entry| closure_reason_text(&entry.action))
             .find(|reason| reason.to_lowercase().contains(&needle))
@@ -1620,9 +1790,9 @@ fn ticket_query_item(
             matched_fields.push("closure_reason".into());
             snippet = Some(reason);
         }
-        if summary.title.to_lowercase().contains(&needle) {
+        if detail.title.to_lowercase().contains(&needle) {
             matched_fields.push("title".to_string());
-            snippet = Some(summary.title.clone());
+            snippet = Some(detail.title.clone());
         }
         if authoritative_body.to_lowercase().contains(&needle) {
             matched_fields.push("body".to_string());
@@ -1643,20 +1813,23 @@ fn ticket_query_item(
         }
     }
     TicketQueryItem {
-        id: summary.id,
-        resource_key: summary.resource_key,
-        title: summary.title,
-        state: summary.state,
+        id: detail.id.clone(),
+        resource_key: detail.resource_key.clone(),
+        title: detail.title.clone(),
+        state: detail.state.clone(),
         readiness: detail.readiness.clone(),
         tags: detail.tags.clone(),
-        priority: summary.priority,
+        priority: detail.priority.clone(),
         created_at: detail.created_at.clone(),
-        updated_at: summary.updated_at,
+        updated_at: detail.updated_at.clone(),
         content_digest: detail.content_digest.clone(),
         closure_operation_key: detail.closure_operation_key.clone(),
         current_closure: detail.current_closure.clone(),
         legacy_handoff: detail.legacy_handoff.clone(),
-        workspace_action_priority: summary.workspace_action_priority,
+        workspace_action_priority: workspace_action_priority_name(
+            TicketWorkspaceActionPriority::Background,
+        )
+        .into(),
         matched_fields,
         snippet: snippet.map(|value| truncate_body(&value, 512).0),
         matching_event,
@@ -1679,127 +1852,6 @@ fn matching_snippet(body: &str, text: &str) -> String {
     let start = body.floor_char_boundary(start);
     let end = body.ceil_char_boundary((start + 320).min(body.len()));
     body[start..end].to_string()
-}
-
-fn ticket_match_rank(item: &TicketQueryItem) -> usize {
-    if item.matched_fields.iter().any(|field| field == "title") {
-        0
-    } else if item.matched_fields.iter().any(|field| field == "body") {
-        1
-    } else if item.matched_fields.iter().any(|field| field == "event") {
-        2
-    } else {
-        3
-    }
-}
-
-fn ticket_sort_key(item: &TicketQueryItem, sort: TicketQuerySort) -> String {
-    match sort {
-        TicketQuerySort::Relevance => format!(
-            "{}|{}",
-            ticket_match_rank(item),
-            item.updated_at.as_deref().unwrap_or("")
-        ),
-        TicketQuerySort::UpdatedDesc => item.updated_at.clone().unwrap_or_default(),
-        TicketQuerySort::CreatedDesc => item.created_at.clone().unwrap_or_default(),
-        TicketQuerySort::Priority => format!(
-            "{}|{}",
-            match item.workspace_action_priority.as_str() {
-                "ready_for_queue" => 0,
-                "active_work" => 1,
-                _ => 2,
-            },
-            item.updated_at.as_deref().unwrap_or("")
-        ),
-        TicketQuerySort::Title => item.title.to_lowercase(),
-    }
-}
-
-fn sort_ticket_query_items(items: &mut [TicketQueryItem], sort: TicketQuerySort) {
-    items.sort_by(|left, right| match sort {
-        TicketQuerySort::Relevance => ticket_match_rank(left)
-            .cmp(&ticket_match_rank(right))
-            .then_with(|| right.updated_at.cmp(&left.updated_at))
-            .then_with(|| left.id.cmp(&right.id)),
-        TicketQuerySort::UpdatedDesc => right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.id.cmp(&right.id)),
-        TicketQuerySort::CreatedDesc => right
-            .created_at
-            .cmp(&left.created_at)
-            .then_with(|| left.id.cmp(&right.id)),
-        TicketQuerySort::Priority => {
-            let rank = |item: &TicketQueryItem| match item.workspace_action_priority.as_str() {
-                "ready_for_queue" => 0,
-                "active_work" => 1,
-                _ => 2,
-            };
-            rank(left)
-                .cmp(&rank(right))
-                .then_with(|| right.updated_at.cmp(&left.updated_at))
-                .then_with(|| left.id.cmp(&right.id))
-        }
-        TicketQuerySort::Title => left
-            .title
-            .to_lowercase()
-            .cmp(&right.title.to_lowercase())
-            .then_with(|| left.id.cmp(&right.id)),
-    });
-}
-
-fn make_ticket_cursor(item: &TicketQueryItem, sort: TicketQuerySort, fingerprint: &str) -> String {
-    make_bound_query_cursor(fingerprint, &ticket_sort_key(item, sort), &item.id)
-}
-
-fn ticket_item_after_cursor(
-    item: &TicketQueryItem,
-    sort: TicketQuerySort,
-    cursor: &(String, String),
-) -> bool {
-    let key = ticket_sort_key(item, sort);
-    match sort {
-        TicketQuerySort::UpdatedDesc | TicketQuerySort::CreatedDesc => {
-            key < cursor.0 || (key == cursor.0 && item.id > cursor.1)
-        }
-        TicketQuerySort::Title => key > cursor.0 || (key == cursor.0 && item.id > cursor.1),
-        TicketQuerySort::Relevance | TicketQuerySort::Priority => {
-            let (rank, updated) = key.split_once('|').unwrap_or(("9", ""));
-            let (cursor_rank, cursor_updated) = cursor.0.split_once('|').unwrap_or(("9", ""));
-            rank > cursor_rank
-                || (rank == cursor_rank
-                    && (updated < cursor_updated
-                        || (updated == cursor_updated && item.id > cursor.1)))
-        }
-    }
-}
-
-fn ticket_summary_from_ticket(ticket: &ticket::Ticket) -> Result<TicketSummary> {
-    let summary = ticket::TicketSummary {
-        id: ticket.meta.id.clone(),
-        resource_key: ticket.meta.resource_key.clone(),
-        slug: ticket.meta.slug.clone(),
-        title: ticket.meta.title.clone(),
-        status: ticket.meta.status.clone(),
-        kind: ticket.meta.kind.clone(),
-        priority: ticket.meta.priority.clone(),
-        labels: ticket.meta.labels.clone(),
-        tags: ticket.tags.clone(),
-        readiness: ticket.meta.readiness.clone(),
-        workflow_state: ticket.meta.workflow_state,
-        workflow_state_explicit: ticket.meta.workflow_state_explicit,
-        queued_by: ticket.meta.queued_by.clone(),
-        queued_at: ticket.meta.queued_at.clone(),
-        updated_at: ticket.meta.updated_at.clone(),
-    };
-    let mut summary = ticket_summary_from_sqlite_item(SqliteTicketListItem {
-        summary,
-        relation_blockers: ticket.relations.blockers.clone(),
-    })?;
-    summary.closure_operation_key = ticket.closure_operation_key.clone();
-    summary.current_closure = ticket.current_closure.clone();
-    summary.legacy_handoff = ticket.legacy_workflow_snapshot.clone();
-    Ok(summary)
 }
 
 fn ticket_summary_from_sqlite_item(item: SqliteTicketListItem) -> Result<TicketSummary> {
@@ -1834,7 +1886,10 @@ struct TicketSummaryCursorEnvelope {
     position: SqliteTicketListCursor,
 }
 
-fn make_ticket_summary_cursor(fingerprint: &str, position: SqliteTicketListCursor) -> String {
+pub(crate) fn make_ticket_summary_cursor(
+    fingerprint: &str,
+    position: SqliteTicketListCursor,
+) -> String {
     make_query_cursor(
         &serde_json::to_string(&TicketSummaryCursorEnvelope {
             version: 1,
@@ -1846,7 +1901,7 @@ fn make_ticket_summary_cursor(fingerprint: &str, position: SqliteTicketListCurso
     )
 }
 
-fn parse_ticket_summary_cursor(
+pub(crate) fn parse_ticket_summary_cursor(
     value: &str,
     expected_fingerprint: &str,
 ) -> Result<SqliteTicketListCursor> {
@@ -1995,7 +2050,6 @@ mod tests {
         post.kind = ticket::TicketEventKind::Comment;
         post.is_initial = true;
         assert!(!ticket_attention_matches(
-            "open",
             &evidence,
             false,
             &[post.clone()],
@@ -2003,7 +2057,6 @@ mod tests {
         ));
         post.edited_at = Some("2026-10-13T01:00:00Z".into());
         assert!(ticket_attention_matches(
-            "open",
             &evidence,
             false,
             &[post.clone()],
@@ -2011,7 +2064,6 @@ mod tests {
         ));
         post.is_initial = false;
         assert!(!ticket_attention_matches(
-            "open",
             &evidence,
             false,
             &[post],
@@ -2124,14 +2176,12 @@ mod tests {
         assert!(evidence.missing.contains(&"source_ref_unavailable".into()));
         assert!(!evidence.missing.contains(&"review_after_rescope".into()));
         assert!(!ticket_attention_matches(
-            "done",
             &evidence,
             false,
             &events,
             "stale_after_rescope"
         ));
         assert!(ticket_attention_matches(
-            "done",
             &evidence,
             false,
             &events,
@@ -2165,7 +2215,6 @@ mod tests {
             assert!(evidence.complete_for_integration, "{:?}", evidence.missing);
             assert!(ticket_evidence_matches(&evidence, "approved_review"));
             assert!(!ticket_attention_matches(
-                "done",
                 &evidence,
                 false,
                 &[],
@@ -2317,7 +2366,6 @@ mod tests {
         )];
         let stale = project_evidence(&requests, "ticket-content-3", &observations).1;
         assert!(ticket_attention_matches(
-            "done",
             &stale,
             false,
             &events,
@@ -2787,6 +2835,38 @@ VALUES ('workspace-test', 'ticket', 4);
             .unwrap();
         assert_eq!(third_page.items.len(), 1);
         assert!(!third_page.page.has_more);
+
+        // Priority ties use the same ordering and key on every page, even
+        // though current cases all project the same background priority.
+        let mut priority = TicketQueryRequest {
+            sort: Some("priority".into()),
+            limit: Some(1),
+            ..TicketQueryRequest::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for has_more in [true, true, false] {
+            let response = authority.query_tickets(priority.clone()).unwrap();
+            assert_eq!(response.items.len(), 1);
+            assert!(seen.insert(response.items[0].id.clone()));
+            assert_eq!(response.page.has_more, has_more);
+            priority.cursor = response.page.next_cursor;
+        }
+
+        // No durable MRs are linked in this fixture. The first page scans two
+        // candidates with no evidence matches; its continuation must advance.
+        let mut evidence = TicketQueryRequest {
+            evidence: vec!["merge_request".into()],
+            limit: Some(1),
+            ..TicketQueryRequest::default()
+        };
+        let first = authority.query_tickets(evidence.clone()).unwrap();
+        assert!(first.items.is_empty());
+        assert_eq!(first.page.source_limit, Some(2));
+        assert!(first.page.source_truncated);
+        evidence.cursor = Some(first.page.next_cursor.expect("scan continuation"));
+        let last = authority.query_tickets(evidence).unwrap();
+        assert!(last.items.is_empty());
+        assert!(!last.page.has_more);
     }
 
     #[tokio::test]

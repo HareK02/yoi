@@ -89,7 +89,7 @@ impl TicketCore {
 }
 
 /// Store facts, before author and conversation presentation.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct StoredEvent {
     pub(crate) event_ref: String,
     pub(crate) kind: String,
@@ -109,7 +109,22 @@ pub(crate) struct StoredEvent {
 }
 
 // Match the unparameterized Worker participation page in SQLite Ticket detail.
-const DETAIL_RELATED_WORKERS_LIMIT: i64 = 50;
+pub(super) const DETAIL_RELATED_WORKERS_LIMIT: i64 = 50;
+const CORE_SQL: &str = include_str!("postgres_ticket_read.sql");
+
+/// Use the same core projection as detail, but select a known canonical ID
+/// from the bounded query instead of resolving an external reference again.
+pub(super) fn candidate_core_sql() -> String {
+    let (_, projection) = CORE_SQL
+        .split_once("), events AS (")
+        .expect("Ticket core SQL must have an events projection after selection");
+    format!(
+        "WITH selected AS (
+            SELECT t.* FROM typed_tickets t
+            WHERE t.workspace_id=$1 AND t.ticket_id=candidate.ticket_id
+         ), events AS ({projection}"
+    )
+}
 
 impl PostgresCatalog {
     #[cfg(test)]
@@ -172,31 +187,51 @@ impl StoredMergeRequest {
 async fn load_core(tx: &Transaction<'_>, workspace: &str, reference: &str) -> Result<TicketCore> {
     let row = tx
         .query_opt(
-            include_str!("postgres_ticket_read.sql"),
+            CORE_SQL,
             &[&workspace, &reference, &DETAIL_RELATED_WORKERS_LIMIT],
         )
         .await
         .map_err(unavailable)?
         .ok_or_else(|| TicketError::NotFound(reference.to_owned()))?;
     let encoded: &str = row.try_get(0).map_err(unavailable)?;
-    let core: TicketCore = serde_json::from_str(encoded)
-        .map_err(|_| Error::Store("incomplete or invalid stored Ticket core".into()))?;
-    if let Some(repository) = &core.missing_repository {
-        return Err(Error::UnknownRepository(repository.clone()));
+    TicketCore::decode(encoded)
+}
+
+impl TicketCore {
+    pub(super) fn decode(encoded: &str) -> Result<Self> {
+        let core: Self = serde_json::from_str(encoded)
+            .map_err(|_| Error::Store("incomplete or invalid stored Ticket core".into()))?;
+        if let Some(repository) = &core.missing_repository {
+            return Err(Error::UnknownRepository(repository.clone()));
+        }
+        if core.initial_post.kind != "comment" {
+            return Err(Error::Store("invalid stored Ticket initial post".into()));
+        }
+        if core.parent_link.observation.parent_ticket_id.as_deref()
+            != core
+                .parent_link
+                .parent
+                .as_ref()
+                .map(|parent| parent.id.as_str())
+        {
+            return Err(Error::Store("incomplete stored Ticket parent link".into()));
+        }
+        Ok(core)
     }
-    if core.initial_post.kind != "comment" {
-        return Err(Error::Store("invalid stored Ticket initial post".into()));
+
+    pub(super) fn into_query_detail(self) -> Result<(TicketDetail, String, Vec<TicketEvent>)> {
+        let body = self.initial_post.body.clone();
+        let events = std::iter::once(self.initial_post.clone().into_domain(true))
+            .chain(
+                self.events
+                    .iter()
+                    .cloned()
+                    .map(|event| event.into_domain(false)),
+            )
+            .collect();
+        let detail = self.into_detail(TicketShowRequest::default())?;
+        Ok((detail, body, events))
     }
-    if core.parent_link.observation.parent_ticket_id.as_deref()
-        != core
-            .parent_link
-            .parent
-            .as_ref()
-            .map(|parent| parent.id.as_str())
-    {
-        return Err(Error::Store("incomplete stored Ticket parent link".into()));
-    }
-    Ok(core)
 }
 
 impl StoredEvent {
