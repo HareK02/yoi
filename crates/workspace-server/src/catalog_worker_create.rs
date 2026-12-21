@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::{
-    hosts::WorkspaceWorkerRuntime, retention::WorkerRemovalPlanRequest,
+    hosts::{WorkerLookupOutcome, WorkspaceWorkerRuntime},
+    retention::WorkerRemovalPlanRequest,
     worker_source::PostgresCatalog,
 };
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
@@ -80,12 +81,12 @@ impl PostgresWorkerCreate {
         let account = actor.account_id;
         let operation = core_worker_creation::account_creation_operation(&account, &request)?;
         let fingerprint = &operation.input_fingerprint;
-        let launch = if let Some(saved) = self
+        let (launch, dispatch) = if let Some(saved) = self
             .store
             .load_account_worker_launch(&workspace, &account, &operation.operation_id, fingerprint)
             .await?
         {
-            saved
+            (saved, false)
         } else {
             let (created_at, state) = self
                 .store
@@ -185,35 +186,75 @@ impl PostgresWorkerCreate {
             workspace_id: workspace.clone(),
             base_url: self.base_url.clone(),
         });
-        let create = WorkerCreateBinding {
-            worker_id: launch.reservation.worker_id,
-            create_fingerprint: launch.reservation.create_fingerprint.clone(),
-            plugin_execution: None,
-        };
         let save_failure = async |encoded: &str| {
             self.store
                 .save_account_worker_launch_failure(&launch, encoded)
                 .await
         };
-        let result = self.runtime.spawn_remote_worker(create, spawn).await;
-        if result.state != InternalWorkerOperationState::Accepted
-            || result
-                .worker
+        let matches_launch = |worker: &InternalWorkerSummary| {
+            worker.worker == expected
+                && worker.workspace.workspace_id.as_deref() == Some(workspace.as_str())
+        };
+        let (mut worker, diagnostics) = if dispatch {
+            let create = WorkerCreateBinding {
+                worker_id: launch.reservation.worker_id,
+                create_fingerprint: launch.reservation.create_fingerprint.clone(),
+                plugin_execution: None,
+            };
+            let result = self.runtime.spawn_remote_worker(create, spawn).await;
+            match result.worker {
+                Some(worker)
+                    if result.state == InternalWorkerOperationState::Accepted
+                        && matches_launch(&worker) =>
+                {
+                    (worker, result.diagnostics)
+                }
+                _ => {
+                    let failure = result
+                        .failure
+                        .unwrap_or_else(worker_startup::unknown_result);
+                    // Runtime cannot attest to Backend compensation or finalization.
+                    let mut observation = failure.operation().clone();
+                    observation.backend_compensation = None;
+                    let failure = failure.with_operation(observation);
+                    return Err(worker_create_not_accepted_error(
+                        request.runtime_id,
+                        Some(worker_startup::persist_async(&expected, failure, save_failure).await),
+                        result.diagnostics,
+                    ));
+                }
+            }
+        } else {
+            let failure = launch.observed_failure();
+            let pending_error = || {
+                worker_create_not_accepted_error(
+                    request.runtime_id.clone(),
+                    Some(failure.clone().unwrap_or_else(|| {
+                        worker_startup::correlate(worker_startup::unknown_result(), &expected)
+                    })),
+                    Vec::new(),
+                )
+            };
+            // A saved Backend finalization failure establishes prior acceptance.
+            // The lookup response alone lacks create identity and cannot establish it.
+            if !failure
                 .as_ref()
-                .is_none_or(|worker| worker.worker != expected)
-        {
-            // Reconciliation reuses the exact allocation. Even a typed rejection
-            // cannot settle an earlier unobserved send for this operation.
-            let failure = result
-                .failure
-                .unwrap_or_else(worker_startup::unknown_result);
-            return Err(worker_create_not_accepted_error(
-                request.runtime_id,
-                Some(worker_startup::persist_async(&expected, failure, save_failure).await),
-                result.diagnostics,
-            ));
-        }
-        let mut worker = result.worker.expect("accepted exact Runtime response");
+                .is_some_and(observed_reservation_finalize_failure)
+            {
+                return Err(pending_error());
+            }
+            let runtime = self.runtime.clone();
+            let worker_id = expected.worker_id.clone();
+            let lookup = tokio::task::spawn_blocking(move || runtime.worker(&worker_id))
+                .await
+                .map_err(|_| pending_error())?;
+            match lookup.outcome {
+                WorkerLookupOutcome::Found { worker } if matches_launch(&worker) => {
+                    (worker, lookup.diagnostics)
+                }
+                _ => return Err(pending_error()),
+            }
+        };
         worker.singleton_key = launch
             .reservation
             .singleton
@@ -241,7 +282,7 @@ impl PostgresWorkerCreate {
                 fingerprint,
                 &self.binding.binding_id,
                 &record,
-                |key| browser_created_worker_response(&workspace, key, worker, result.diagnostics),
+                |key| browser_created_worker_response(&workspace, key, worker, diagnostics),
             )
             .await
         {
@@ -266,6 +307,19 @@ impl PostgresWorkerCreate {
             }
         }
     }
+}
+
+fn observed_reservation_finalize_failure(
+    failure: &runtime_api::startup::WorkerCreateFailure,
+) -> bool {
+    use runtime_api::startup::{CompensationOutcome, CreationAcceptance, FinalizeStage};
+    let facts = failure.operation();
+    facts.acceptance == CreationAcceptance::Accepted
+        && facts.backend_compensation == Some(CompensationOutcome::Unknown)
+        && facts
+            .finalize
+            .as_ref()
+            .is_some_and(|f| f.stage == FinalizeStage::CreateReservation)
 }
 
 // This catalog exposes the existing account cleanup routes only for completed
@@ -546,12 +600,16 @@ impl AccountCleanup<'_> {
             }
         })
         .await
-        .map_err(|_| control_error(Cause::RemovalHeld))?;
-        let Some(receipt) = receipt else {
-            // An absent receipt is not evidence of no effect; only a read-only
-            // reconciliation against the retained input can resolve this state.
-            return Err(control_error(Cause::RemovalHeld).into());
-        };
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            // Failed transport or a missing receipt proves neither rejection nor success.
+            cleanup_api_error(
+                &candidate.runtime_id,
+                runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
+                "Runtime retention outcome unconfirmed. Reconcile the existing operation; do not repeat deletion.",
+            )
+        })?;
         self.lifecycle.store.complete_account_worker_removal(self.account, &binding.binding_id, &prepared, &receipt)
             .await.map_err(|error| {
                 tracing::warn!(operation_id=%prepared.plan.operation_id, %error, "Worker retention completion unconfirmed");

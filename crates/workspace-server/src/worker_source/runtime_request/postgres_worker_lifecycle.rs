@@ -467,6 +467,18 @@ pub(crate) struct AccountWorkerLaunch {
     pub completion: Option<BrowserCreateWorkerResponse>,
 }
 
+impl AccountWorkerLaunch {
+    pub(crate) fn observed_failure(&self) -> Option<runtime_api::startup::WorkerCreateFailure> {
+        use runtime_api::startup::{
+            DecodeStoredWorkerCreateFailure, decode_stored_worker_create_failure,
+        };
+        match decode_stored_worker_create_failure(self.failure_preimage.as_deref()?) {
+            DecodeStoredWorkerCreateFailure::Known(failure) => Some(failure),
+            _ => None,
+        }
+    }
+}
+
 impl PostgresCatalog {
     /// Call before evaluating mutable Profile/default settings. A saved completion
     /// is historical output, not a new Runtime dispatch or registration.
@@ -495,7 +507,8 @@ impl PostgresCatalog {
 
     /// The caller supplies the authenticated issuer and frozen request metadata.
     /// Drafts from the existing resolver have an empty Worker ID. Allocation is
-    /// serialized by operation, so concurrent replays use the winning ID/bundle.
+    /// serialized by operation. Only the inserting transaction returns dispatch
+    /// permission; existing reservations are reconciliation only.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn reserve_account_worker_launch(
         &self,
@@ -507,7 +520,7 @@ impl PostgresCatalog {
         draft_grant: &CoreWorkerExecutionGrant,
         bundle: &ConfigBundle,
         singleton_key: Option<&str>,
-    ) -> Result<AccountWorkerLaunch> {
+    ) -> Result<(AccountWorkerLaunch, bool)> {
         let workspace = draft_grant.workspace_id.as_str();
         let runtime = draft_grant.runtime_id.as_str();
         let operation = draft_grant.creation_operation_id.as_str();
@@ -545,7 +558,7 @@ impl PostgresCatalog {
                             "Worker launch replay targets different Runtime or singleton",
                         ));
                     }
-                    return Ok(saved);
+                    return Ok((saved, false));
                 }
 
                 validate_identifier("request_fingerprint", request_fingerprint)?;
@@ -610,21 +623,24 @@ impl PostgresCatalog {
                 )
                 .await
                 .map_err(unavailable)?;
-                Ok(AccountWorkerLaunch {
-                    reservation: WorkerCreateReservation {
-                        worker_id,
-                        create_fingerprint: create_fingerprint.to_owned(),
-                        subjektiv_memory_settings: None,
-                        feature_initialization: Default::default(),
-                        singleton,
+                Ok((
+                    AccountWorkerLaunch {
+                        reservation: WorkerCreateReservation {
+                            worker_id,
+                            create_fingerprint: create_fingerprint.to_owned(),
+                            subjektiv_memory_settings: None,
+                            feature_initialization: Default::default(),
+                            singleton,
+                        },
+                        grant,
+                        bundle: bundle.clone(),
+                        binding_id: binding_id.to_owned(),
+                        request_fingerprint: request_fingerprint.to_owned(),
+                        failure_preimage: None,
+                        completion: None,
                     },
-                    grant,
-                    bundle: bundle.clone(),
-                    binding_id: binding_id.to_owned(),
-                    request_fingerprint: request_fingerprint.to_owned(),
-                    failure_preimage: None,
-                    completion: None,
-                })
+                    true,
+                ))
             })
             .await
     }

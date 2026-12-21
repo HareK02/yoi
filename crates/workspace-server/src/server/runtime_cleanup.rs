@@ -8,6 +8,7 @@ use server_api::{
 
 pub(super) const WORKDIR_OBSERVATION_UNAVAILABLE: &str =
     "workspace_cleanup_runtime_observation_unavailable";
+pub(super) const WORKER_REMOVAL_UNCONFIRMED: &str = "worker_removal_outcome_unconfirmed";
 pub(super) const WORKER_COMMIT_UNCONFIRMED: &str = "worker_removal_commit_unconfirmed";
 pub(super) const WORKER_COMMIT_MESSAGE: &str = "Runtime retention result received; Worker metadata commit unconfirmed. Do not repeat deletion.";
 const PLAN_UNAVAILABLE: &str = "workspace_cleanup_plan_unavailable";
@@ -234,7 +235,7 @@ async fn dispatch<S: Sync, A: Future<Output = ApiResult<()>> + Send>(
                     cause: protocol::control_failure::RuntimeControlCause::RemovalHeld,
                     ..
                 }
-            ) || matches!(&error.error, Error::RuntimeOperationFailed {code,..} if code == WORKER_COMMIT_UNCONFIRMED);
+            ) || matches!(&error.error, Error::RuntimeOperationFailed {code,..} if code == WORKER_COMMIT_UNCONFIRMED || code == WORKER_REMOVAL_UNCONFIRMED);
             if targets.len() == 1 && !item_outcome {
                 authorize().await?;
                 if let Error::RuntimeControlFailed {
@@ -558,7 +559,9 @@ fn describe_failure(item: &mut Item, error: &Error) {
             }
         }
         Error::RuntimeOperationFailed { code, message, .. }
-            if code == PROVIDER_CONFIRMED || code == WORKER_COMMIT_UNCONFIRMED =>
+            if code == PROVIDER_CONFIRMED
+                || code == WORKER_COMMIT_UNCONFIRMED
+                || code == WORKER_REMOVAL_UNCONFIRMED =>
         {
             (false, format!("{code}: {message}"))
         }
