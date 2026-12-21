@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     hosts::{WorkerLookupOutcome, WorkspaceWorkerRuntime},
     retention::WorkerRemovalPlanRequest,
-    worker_source::PostgresCatalog,
+    worker_source::{AccountWorkerFinalization, PostgresCatalog},
 };
 use catalog_hosting_routes::WorkspaceCatalogRoutes;
 use server_api::authorization::{
@@ -133,7 +133,13 @@ impl PostgresWorkerCreate {
         validate_caller_worker_singleton_key(request.singleton_key.as_deref())?;
         let (launch, dispatch) = if let Some(saved) = self
             .store
-            .load_account_worker_launch(&workspace, &account, &operation.operation_id, fingerprint)
+            .load_account_worker_launch(
+                &workspace,
+                &account,
+                &operation.operation_id,
+                fingerprint,
+                &native.binding.binding_id,
+            )
             .await?
         {
             (saved, false)
@@ -215,16 +221,17 @@ impl PostgresWorkerCreate {
                 )
                 .await?
         };
-        if launch.binding_id != native.binding.binding_id
-            || launch.grant.runtime_id != request.runtime_id
-        {
+        if launch.grant.runtime_id != request.runtime_id {
             return Err(Error::RepositoryConflict(
                 "Worker creation belongs to a different Runtime binding".into(),
             )
             .into());
         }
-        if let Some(response) = launch.completion {
-            return Ok(response);
+        if launch.completed.is_some() {
+            let worker = RuntimeWorkerRef::new(&request.runtime_id, &launch.grant.worker_id);
+            return self
+                .replay_completed(native, &workspace, &account, &operation, &worker)
+                .await;
         }
         let expected = RuntimeWorkerRef::new(
             &request.runtime_id,
@@ -236,9 +243,14 @@ impl PostgresWorkerCreate {
             workspace_id: workspace.clone(),
             base_url: native.base_url.clone(),
         });
-        let save_failure = async |encoded: &str| {
+        let save_failure = async |encoded: &str, terminalized| {
             self.store
-                .save_account_worker_launch_failure(&launch, encoded)
+                .save_account_worker_launch_failure(
+                    &launch,
+                    &native.binding.binding_id,
+                    encoded,
+                    terminalized,
+                )
                 .await
         };
         let matches_launch = |worker: &InternalWorkerSummary| {
@@ -269,7 +281,12 @@ impl PostgresWorkerCreate {
                     let failure = failure.with_operation(observation);
                     return Err(worker_create_not_accepted_error(
                         request.runtime_id,
-                        Some(worker_startup::persist_async(&expected, failure, save_failure).await),
+                        Some(
+                            worker_startup::persist_async(&expected, failure, async |encoded| {
+                                save_failure(encoded, false).await
+                            })
+                            .await,
+                        ),
                         result.diagnostics,
                     ));
                 }
@@ -287,10 +304,7 @@ impl PostgresWorkerCreate {
             };
             // A saved Backend finalization failure establishes prior acceptance.
             // The lookup response alone lacks create identity and cannot establish it.
-            if !failure
-                .as_ref()
-                .is_some_and(observed_reservation_finalize_failure)
-            {
+            if !launch.can_reconcile(&native.binding.binding_id) {
                 return Err(pending_error());
             }
             let runtime = native.runtime.clone();
@@ -332,23 +346,105 @@ impl PostgresWorkerCreate {
                 fingerprint,
                 &native.binding.binding_id,
                 &record,
-                |key| browser_created_worker_response(&workspace, key, worker, diagnostics),
+                if dispatch {
+                    AccountWorkerFinalization::DispatchAccepted(&launch)
+                } else {
+                    AccountWorkerFinalization::Reconcile(&launch)
+                },
             )
             .await
         {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                // Neither a database failure nor an ambiguous acknowledgement
-                // undoes Runtime acceptance. Save observations, not compensation.
+            Ok(Some(key)) => Ok(browser_created_worker_response(
+                &workspace,
+                &key,
+                worker,
+                diagnostics,
+            )),
+            Ok(None) => {
+                self.replay_completed(native, &workspace, &account, &operation, &expected)
+                    .await
+            }
+            Err(failure) => {
+                // Only this in-flight dispatch has direct acceptance evidence.
+                // A lost COMMIT acknowledgement is not a rollback. Never invoke
+                // Runtime lifecycle controls based on it or on a later replay.
+                let mut compensation_diagnostics = Vec::new();
+                let mut terminalized = false;
+                let mut worker_absent = false;
+                if dispatch
+                    && failure.write_failed_before_commit
+                    && self
+                        .store
+                        .load_account_worker_launch(
+                            &workspace,
+                            &account,
+                            &operation.operation_id,
+                            fingerprint,
+                            &native.binding.binding_id,
+                        )
+                        .await
+                        .is_ok_and(|current| {
+                            current.is_some_and(|c| c.same_pending_attempt(&launch))
+                        })
+                {
+                    // The Remote control route rechecks the exact registered
+                    // endpoint for each operation, not just the Runtime name.
+                    let runtime = native.runtime.clone();
+                    let target = expected.clone();
+                    let target_workspace = workspace.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        compensate_pinned_worker(&runtime, &target_workspace, &target)
+                    })
+                    .await
+                    {
+                        Ok((absent, observed)) => {
+                            worker_absent = absent;
+                            compensation_diagnostics.extend(observed);
+                        }
+                        Err(_) => compensation_diagnostics.push(spawn_compensation_diagnostic(
+                            "worker_spawn_compensation_runtime_delete_failed",
+                            "Runtime compensation observation unavailable".into(),
+                        )),
+                    }
+                    if worker_absent {
+                        match self.store.terminalize_compensated_account_worker_launch(
+                            &account, fingerprint, &native.binding.binding_id, &launch,
+                        ).await {
+                            Ok(()) => terminalized = true,
+                            Err(_) => compensation_diagnostics.push(spawn_compensation_diagnostic(
+                                "worker_spawn_compensation_create_reservation_release_failed",
+                                "Could not confirm terminal Worker creation after Runtime compensation".into(),
+                            )),
+                        }
+                    } else {
+                        compensation_diagnostics.push(spawn_compensation_diagnostic(
+                            "worker_spawn_compensation_create_reservation_retained",
+                            "Retained Worker creation reservation because Runtime absence was not confirmed".into(),
+                        ));
+                    }
+                }
+                let stage = match failure.stage {
+                    runtime_api::startup::FinalizeStage::WorkerRegistry => {
+                        WorkerSpawnFinalizeStage::WorkerRegistry
+                    }
+                    _ => WorkerSpawnFinalizeStage::CreateReservation,
+                };
+                let compensation =
+                    spawn_compensation_outcome(worker_absent, &compensation_diagnostics);
+                let mut diagnostics = diagnostics;
+                diagnostics.extend(compensation_diagnostics);
                 let mut error = worker_startup::finalize_error(
-                    error.into(),
-                    WorkerSpawnFinalizeStage::CreateReservation,
-                    runtime_api::startup::CompensationOutcome::Unknown,
+                    ApiError::with_diagnostics(failure.error, diagnostics),
+                    stage,
+                    compensation,
                 );
                 if let Error::WorkerCreateFailed { failure, source } = error.error {
                     error.error = Error::WorkerCreateFailed {
                         failure: Box::new(
-                            worker_startup::persist_async(&expected, *failure, save_failure).await,
+                            worker_startup::persist_async(&expected, *failure, async |encoded| {
+                                save_failure(encoded, terminalized).await
+                            })
+                            .await,
                         ),
                         source,
                     };
@@ -357,19 +453,64 @@ impl PostgresWorkerCreate {
             }
         }
     }
-}
-
-fn observed_reservation_finalize_failure(
-    failure: &runtime_api::startup::WorkerCreateFailure,
-) -> bool {
-    use runtime_api::startup::{CompensationOutcome, CreationAcceptance, FinalizeStage};
-    let facts = failure.operation();
-    facts.acceptance == CreationAcceptance::Accepted
-        && facts.backend_compensation == Some(CompensationOutcome::Unknown)
-        && facts
-            .finalize
-            .as_ref()
-            .is_some_and(|f| f.stage == FinalizeStage::CreateReservation)
+    async fn replay_completed(
+        &self,
+        native: &VerifiedWorkerRuntime,
+        workspace: &str,
+        account: &str,
+        operation: &WorkerControlOperation,
+        worker: &RuntimeWorkerRef,
+    ) -> ApiResult<BrowserCreateWorkerResponse> {
+        let runtime = native.runtime.clone();
+        let worker_id = worker.worker_id.clone();
+        let observed = tokio::task::spawn_blocking(move || runtime.worker(&worker_id))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?;
+        let observation_failed = matches!(&observed.outcome, WorkerLookupOutcome::Failed { .. });
+        let observed = match observed.outcome {
+            WorkerLookupOutcome::Found { worker: observed }
+                if &observed.worker == worker
+                    && observed.workspace.workspace_id.as_deref() == Some(workspace) =>
+            {
+                Some(observed)
+            }
+            WorkerLookupOutcome::Found { .. } => {
+                return Err(Error::Store(
+                    "Runtime Worker observation does not match saved allocation".into(),
+                )
+                .into());
+            }
+            _ => None,
+        };
+        // Runtime I/O must not run under a database transaction. Recheck current
+        // membership, binding, grant and allocation (including retirement) after it.
+        let completed = self
+            .store
+            .load_account_worker_launch(
+                workspace,
+                account,
+                &operation.operation_id,
+                &operation.input_fingerprint,
+                &native.binding.binding_id,
+            )
+            .await?
+            .and_then(|launch| launch.completed)
+            .filter(|completed| &completed.record.worker == worker)
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Completed Worker allocation changed".into())
+            })?;
+        let mut summary = replayed_worker_summary(&completed.record, observed);
+        if observation_failed {
+            // Unavailable transport is not a positive Runtime not-found observation.
+            summary.diagnostics.clear();
+        }
+        Ok(browser_created_worker_response(
+            workspace,
+            &completed.resource_key,
+            summary,
+            Vec::new(),
+        ))
+    }
 }
 
 // This catalog exposes the existing account cleanup routes only for completed
@@ -676,6 +817,49 @@ impl AccountCleanup<'_> {
         runtime_cleanup::worker_result(item, None);
         Ok(())
     }
+}
+
+// Unlike the SQLite registry route, the catalog already owns the pinned
+// Runtime instance. Preserve the same typed per-action lookup and reject a
+// response for another Worker or Workspace rather than treating it as missing.
+fn compensate_pinned_worker(
+    runtime: &RemoteWorkerRuntime,
+    workspace: &str,
+    target: &RuntimeWorkerRef,
+) -> (bool, Vec<RuntimeDiagnostic>) {
+    let mismatch = || RuntimeRegistryError::RuntimeOperationFailed {
+        runtime_id: target.runtime_id.clone(),
+        code: "worker_compensation_identity_mismatch".into(),
+        message: "Runtime compensation response did not match the Worker allocation".into(),
+    };
+    let check = || {
+        let worker = runtime
+            .worker(&target.worker_id)
+            .into_worker(&target.runtime_id, &target.worker_id)?;
+        if worker.worker != *target || worker.workspace.workspace_id.as_deref() != Some(workspace) {
+            return Err(mismatch());
+        }
+        Ok(())
+    };
+    delete_worker_after_failed_spawn(
+        target,
+        |request| {
+            check()?;
+            Ok(runtime.cancel_worker(&target.worker_id, request))
+        },
+        |request| {
+            check()?;
+            Ok(runtime.stop_worker(&target.worker_id, request))
+        },
+        || {
+            check()?;
+            let result = runtime.delete_worker(&target.worker_id);
+            if result.worker != *target {
+                return Err(mismatch());
+            }
+            Ok(result)
+        },
+    )
 }
 
 fn spawn_request(

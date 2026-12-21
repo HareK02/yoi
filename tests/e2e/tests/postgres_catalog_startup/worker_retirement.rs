@@ -5,7 +5,10 @@
 
 use super::*;
 use protocol::WorkerLifecycleState;
-use server_api::{CleanupTargetKind, RuntimeCleanupExecutionResponse, RuntimeCleanupPlanResponse};
+use server_api::{
+    BrowserCreateWorkerResponse, CleanupTargetKind, RuntimeCleanupExecutionResponse,
+    RuntimeCleanupPlanResponse,
+};
 use tokio_postgres::Client as PgClient;
 use worker_runtime::error::RuntimeError;
 
@@ -134,11 +137,12 @@ impl WorkerProduct {
     async fn observe_launch(&self, db: &PgClient, operation: &str) -> Option<Value> {
         let account = self.owner["user"]["account_id"].as_str().unwrap();
         let operation = format!("human-worker:{account}:{operation}");
+        // Keep non-NULL receipt contents as text: JSON `null` must not pass as SQL NULL.
         db.query_opt(
             "SELECT jsonb_build_object('worker',s.worker_id,'state',s.state,
               'generation',s.singleton_generation,'singleton',s.singleton_key,
               'registered',r.worker_id IS NOT NULL,'revoked',g.revoked,
-              'receipt',l.completion_json::jsonb)::text
+              'receipt',l.completion_json::text)::text
              FROM yoi_catalog.worker_create_reservations s
              JOIN yoi_catalog.core_worker_launch_bindings l ON l.workspace_id=s.workspace_id
                AND l.operation_id=s.allocation_key AND l.runtime_id=s.runtime_id AND l.worker_id=s.worker_id
@@ -200,11 +204,14 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     let f = WorkerProduct::start(true).await;
     let server = f.serve();
     assert_eq!(ready(&server, &f.http).await, f.backend);
-    let first = body_at(
-        reply(f.create_worker(&singleton_create(FIRST))).await,
+    let first_request = singleton_create(FIRST);
+    let first: BrowserCreateWorkerResponse = serde_json::from_value(body_at(
+        reply(f.create_worker(&first_request)).await,
         StatusCode::OK,
-    );
-    let old_id = first["worker_id"].as_str().unwrap();
+    ))
+    .unwrap();
+    let old_id = first.worker_id.as_str();
+    assert_ne!(first.worker.lifecycle, Some(WorkerLifecycleState::Stopped));
     let old_ref = f
         .runtime
         .list_workers()
@@ -216,7 +223,7 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     assert_eq!(old_ref.worker_id.to_string(), old_id);
     f.assert_parent(old_id).await;
     let live = json!({"worker":old_id,"state":"created","generation":1,"singleton":SINGLETON,
-                     "registered":true,"revoked":0,"receipt":first});
+                     "registered":true,"revoked":0,"receipt":null});
     assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(live.clone()));
     assert_eq!(
         f.singleton_owner(&f.db).await,
@@ -243,6 +250,46 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     f.stop_worker_for_cleanup(old_id).await;
     f.assert_parent(old_id).await; // Stop alone is not retirement or revocation.
 
+    let replay: BrowserCreateWorkerResponse = serde_json::from_value(body_at(
+        reply(f.create_worker(&first_request)).await,
+        StatusCode::OK,
+    ))
+    .unwrap();
+    assert_eq!(replay.worker_id, old_id);
+    assert_eq!(replay.worker.worker_id, old_id);
+    assert_eq!(replay.console_href, first.console_href);
+    assert_eq!(replay.worker.lifecycle, Some(WorkerLifecycleState::Stopped));
+    assert!(replay.diagnostics.is_empty(), "{:?}", replay.diagnostics);
+    let workers = f.runtime.list_workers().unwrap();
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    assert_eq!(workers[0].worker_id.to_string(), old_id);
+    f.assert_catalog_counts(1, 1).await;
+
+    // Change only the launch history. The current Runtime trust and the
+    // registered Worker must still be usable for cleanup planning.
+    let historical_binding = "synthetic-launch-history-binding";
+    assert_eq!(
+        f.db.execute(
+            "UPDATE yoi_catalog.core_worker_launch_bindings AS l
+             SET runtime_binding_id=$4
+             FROM yoi_catalog.workspace_runtime_bindings AS b
+             WHERE l.workspace_id=$1 AND l.runtime_id=$2 AND l.worker_id=$3
+               AND b.workspace_id=l.workspace_id AND b.runtime_id=l.runtime_id
+               AND b.revoked_at IS NULL AND b.binding_id<>$4 AND l.runtime_binding_id IS NULL",
+            &[&f.workspace, &RUNTIME_ID, &old_id, &historical_binding],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let after_binding_change =
+        body_at(reply(f.create_worker(&first_request)).await, StatusCode::OK);
+    assert_eq!(after_binding_change["worker_id"], old_id);
+    assert_eq!(after_binding_change["console_href"], first.console_href);
+    assert_eq!(
+        after_binding_change["worker"]["lifecycle"],
+        json!(WorkerLifecycleState::Stopped)
+    );
     let selection = cleanup_selection(&f.cleanup_plan().await, old_id, false);
     let execution: RuntimeCleanupExecutionResponse = serde_json::from_value(body_at(
         reply(f.execute_cleanup(&selection)).await,
@@ -269,7 +316,7 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
     // exactly the same Runtime trust. The generation change cannot mask a gap.
     body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
     let retired = json!({"worker":old_id,"state":"removed","generation":1,"singleton":SINGLETON,
-                        "registered":false,"revoked":1,"receipt":first});
+                        "registered":false,"revoked":1,"receipt":null});
     assert_eq!(f.observe_launch(&f.db, FIRST).await, Some(retired.clone()));
     assert_eq!(
         f.singleton_owner(&f.db).await,
@@ -316,7 +363,7 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
         f.observe_launch(&independent, winner_op).await,
         Some(json!({
             "worker":new_id,"state":"created","generation":2,"singleton":SINGLETON,
-            "registered":true,"revoked":0,"receipt":winner,
+            "registered":true,"revoked":0,"receipt":null,
         }))
     );
     assert_eq!(f.observe_launch(&independent, loser_op).await, None);
@@ -324,13 +371,19 @@ async fn browser_retirement_fences_old_parent_before_singleton_replacement() {
         f.singleton_owner(&independent).await,
         (RUNTIME_ID.into(), new_id.into(), 2)
     );
+    let replay: BrowserCreateWorkerResponse = serde_json::from_value(body_at(
+        reply(f.create_worker(&singleton_create(winner_op))).await,
+        StatusCode::OK,
+    ))
+    .unwrap();
+    assert_eq!(replay.worker_id, new_id);
+    assert_eq!(replay.runtime_id, RUNTIME_ID);
+    assert_eq!(replay.workspace_id, f.workspace);
     assert_eq!(
-        body_at(
-            reply(f.create_worker(&singleton_create(winner_op))).await,
-            StatusCode::OK
-        ),
-        winner
+        replay.console_href,
+        winner["console_href"].as_str().unwrap()
     );
+    assert!(replay.diagnostics.is_empty(), "{:?}", replay.diagnostics);
     f.assert_parent(new_id).await;
     body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
     assert_eq!(f.runtime.list_workers().unwrap().len(), 1);

@@ -3,9 +3,8 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Serialize, de::DeserializeOwned};
-use server_api::{
-    BrowserCreateWorkerResponse,
-    authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding},
+use server_api::authorization::{
+    CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Row, Transaction};
@@ -18,8 +17,10 @@ use worker_runtime::{
 };
 
 use super::{
-    catalog::PostgresCatalog, membership::workspace_access_in_transaction, unavailable,
-    worker_lifecycle::lock_worker_authority,
+    catalog::PostgresCatalog,
+    membership::workspace_access_in_transaction,
+    unavailable,
+    worker_lifecycle::{lock_worker_authority, read_registry_record},
 };
 use crate::{
     Error, Result,
@@ -34,13 +35,13 @@ use crate::{
 
 const MAX_CLEANUP_WORKERS: usize = 500;
 
-// Only product launches with the retained allocation, grant and completion can
-// enter this cohort. Low-level reservations, imports and orphan Runtime entries
+// Only ordinary launches with a registered Worker, matching grant and
+// completed reservation enter this cohort. Low-level reservations, imports and orphan Runtime entries
 // are not eligible. A revoked execution grant is still launch history.
 const COHORT: &str = "SELECT r.workspace_id,r.runtime_id,r.worker_id,r.display_name,r.profile,
        r.retention_state,r.transcript_ref,r.session_ref,r.summary_ref,r.diagnostics_ref,
        r.created_at,r.updated_at,b.operation_id,b.grant_id,b.caller_account_id,
-       b.completion_json,g.grant_json,s.create_fingerprint,s.singleton_key,o.operation_id AS removal_operation
+       g.grant_json,s.create_fingerprint,s.singleton_key,o.operation_id AS removal_operation
   FROM worker_registry r
   JOIN core_worker_launch_bindings b USING (workspace_id,runtime_id,worker_id)
   JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id AND s.allocation_key=b.operation_id
@@ -49,8 +50,7 @@ const COHORT: &str = "SELECT r.workspace_id,r.runtime_id,r.worker_id,r.display_n
        AND g.creation_operation_id=b.operation_id AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
   LEFT JOIN worker_removal_operations o ON o.workspace_id=r.workspace_id AND o.runtime_id=r.runtime_id
        AND o.worker_id=r.worker_id AND o.state='executing'
- WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND b.runtime_binding_id=$3
-   AND b.completion_json IS NOT NULL AND s.state='created'
+ WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND s.state='created'
    AND s.create_fingerprint <> '' AND COALESCE(s.request_fingerprint,'') <> ''
    AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
    AND (s.singleton_key IS NULL OR EXISTS (
@@ -68,27 +68,11 @@ struct Launch {
 
 impl Launch {
     fn read(row: &Row) -> Result<Self> {
-        let worker = WorkerRegistryRecord {
-            workspace_id: get(row, "workspace_id")?,
-            worker: RuntimeWorkerRef::new(
-                get::<String>(row, "runtime_id")?,
-                get::<String>(row, "worker_id")?,
-            ),
-            display_name: get(row, "display_name")?,
-            profile: get(row, "profile")?,
-            retention_state: get(row, "retention_state")?,
-            transcript_ref: get(row, "transcript_ref")?,
-            session_ref: get(row, "session_ref")?,
-            summary_ref: get(row, "summary_ref")?,
-            diagnostics_ref: get(row, "diagnostics_ref")?,
-            created_at: get(row, "created_at")?,
-            updated_at: get(row, "updated_at")?,
-        };
+        let worker = read_registry_record(row)?;
         let operation: String = get(row, "operation_id")?;
         let grant_id: String = get(row, "grant_id")?;
         let issuer: String = get(row, "caller_account_id")?;
         let grant: CoreWorkerExecutionGrant = decode(get(row, "grant_json")?)?;
-        let receipt: BrowserCreateWorkerResponse = decode(get(row, "completion_json")?)?;
         let key: Option<&str> = get(row, "singleton_key")?;
         if !matches!(&grant.source, CoreWorkerGrantSource::Account { account_id } if account_id == &issuer)
             || grant.reference_encoding != PermissionReferenceEncoding::FeatureSetsV2
@@ -98,11 +82,6 @@ impl Launch {
             || grant.runtime_id != worker.worker.runtime_id
             || grant.worker_id != worker.worker.worker_id
             || grant.validate().is_err()
-            || receipt.workspace_id != worker.workspace_id
-            || receipt.runtime_id != worker.worker.runtime_id
-            || receipt.worker_id != worker.worker.worker_id
-            || receipt.worker.runtime_id != worker.worker.runtime_id
-            || receipt.worker.worker_id != worker.worker.worker_id
             || !worker
                 .worker
                 .worker_id
@@ -232,13 +211,8 @@ impl PostgresCatalog {
                 require_binding(tx, workspace, runtime, binding_id).await?;
                 let rows = tx
                     .query(
-                        &format!("{COHORT} ORDER BY r.worker_id LIMIT $4"),
-                        &[
-                            &workspace,
-                            &runtime,
-                            &binding_id,
-                            &((MAX_CLEANUP_WORKERS + 1) as i64),
-                        ],
+                        &format!("{COHORT} ORDER BY r.worker_id LIMIT $3"),
+                        &[&workspace, &runtime, &((MAX_CLEANUP_WORKERS + 1) as i64)],
                     )
                     .await
                     .map_err(unavailable)?;
@@ -308,7 +282,7 @@ impl PostgresCatalog {
             require_member(tx, workspace, account).await?;
             lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             require_binding(tx, workspace, &worker.runtime_id, binding_id).await?;
-            let launch = load_launch(tx, workspace, worker, binding_id).await?;
+            let launch = load_launch(tx, workspace, worker).await?;
             require_unpinned(&launch.worker)?;
             let saved = load_removal(tx, workspace, worker).await?;
             if let Some(saved) = saved {
@@ -397,7 +371,7 @@ impl PostgresCatalog {
                     Err(conflict("Worker removal receipt differs from committed result"))
                 };
             }
-            let launch = load_launch(tx, workspace, worker, binding_id).await?;
+            let launch = load_launch(tx, workspace, worker).await?;
             require_unpinned(&launch.worker)?;
             if &saved.prepare(&launch.worker)? != prepared {
                 return Err(conflict("Worker removal preparation changed"));
@@ -453,17 +427,11 @@ async fn load_launch(
     tx: &Transaction<'_>,
     workspace: &str,
     worker: &RuntimeWorkerRef,
-    binding_id: &str,
 ) -> Result<Launch> {
     let row = tx
         .query_opt(
-            &format!("{COHORT} AND r.worker_id=$4 FOR UPDATE OF r,b,s,g"),
-            &[
-                &workspace,
-                &worker.runtime_id,
-                &binding_id,
-                &worker.worker_id,
-            ],
+            &format!("{COHORT} AND r.worker_id=$3 FOR UPDATE OF r,b,s,g"),
+            &[&workspace, &worker.runtime_id, &worker.worker_id],
         )
         .await
         .map_err(unavailable)?

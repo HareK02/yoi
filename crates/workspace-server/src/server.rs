@@ -2772,66 +2772,12 @@ impl WorkerRemovalService {
             ));
             return (false, diagnostics);
         };
-        let lifecycle_request = WorkerLifecycleRequest {
-            stop_intent: None,
-            reason: Some("Backend spawn finalize failed; compensating Runtime Worker".to_string()),
-        };
-        let cancellation = runtime.cancel_worker(worker_ref, lifecycle_request.clone());
-        let stop = runtime.stop_worker(worker_ref, lifecycle_request);
-        let stop_accepted = stop
-            .as_ref()
-            .is_ok_and(|result| result.state == InternalWorkerOperationState::Accepted);
-        let termination_detail = (!stop_accepted).then(|| {
-            let cancellation = lifecycle_failure_detail("cancel", &cancellation);
-            let stop = lifecycle_failure_detail("stop", &stop);
-            format!("{cancellation}; {stop}")
-        });
-
-        let runtime_deleted = match runtime.delete_worker(worker_ref) {
-            Ok(result)
-                if result.state == InternalWorkerOperationState::Accepted && result.deleted =>
-            {
-                true
-            }
-            Ok(result) => {
-                let mut message = format!(
-                    "Runtime did not delete Worker {}:{}: state={:?}, deleted={}",
-                    worker_ref.runtime_id, worker_ref.worker_id, result.state, result.deleted
-                );
-                if let Some(detail) = termination_detail.as_deref() {
-                    message.push_str(&format!("; cancellation: {detail}"));
-                }
-                if !result.diagnostics.is_empty() {
-                    message.push_str(&format!(
-                        "; delete diagnostics: {}",
-                        runtime_diagnostics_message(&result.diagnostics)
-                    ));
-                }
-                diagnostics.push(spawn_compensation_diagnostic(
-                    "worker_spawn_compensation_runtime_delete_failed",
-                    message,
-                ));
-                false
-            }
-            Err(RuntimeRegistryError::UnknownWorker { .. }) => true,
-            Err(error) => {
-                let mut message = format!(
-                    "Failed to delete Runtime Worker {}:{}: {}",
-                    worker_ref.runtime_id,
-                    worker_ref.worker_id,
-                    error.message()
-                );
-                if let Some(detail) = termination_detail.as_deref() {
-                    message.push_str(&format!("; cancellation: {detail}"));
-                }
-                diagnostics.push(spawn_compensation_diagnostic(
-                    "worker_spawn_compensation_runtime_delete_failed",
-                    message,
-                ));
-                false
-            }
-        };
-        (runtime_deleted, diagnostics)
+        delete_worker_after_failed_spawn(
+            worker_ref,
+            |request| runtime.cancel_worker(worker_ref, request),
+            |request| runtime.stop_worker(worker_ref, request),
+            || runtime.delete_worker(worker_ref),
+        )
     }
 
     async fn resume_worker_retention(
@@ -7471,10 +7417,8 @@ impl WorkspaceApi {
                 .ok_or_else(|| {
                     Error::Store("completed Worker allocation has no registry evidence".into())
                 })?;
-            let summary = self
-                .runtime
-                .worker(&reserved_worker)
-                .unwrap_or_else(|_| worker_summary_from_registry(&record));
+            let summary =
+                replayed_worker_summary(&record, self.runtime.worker(&reserved_worker).ok());
             return Ok(WorkerSpawnResult {
                 failure: None,
                 state: InternalWorkerOperationState::Accepted,
@@ -35596,13 +35540,7 @@ fn compensate_failed_workspace_worker_create_observed(
         failure_phase,
         &diagnostics,
     );
-    let outcome = if !reserved_worker_absent {
-        runtime_api::startup::CompensationOutcome::Unknown
-    } else if diagnostics.is_empty() {
-        runtime_api::startup::CompensationOutcome::Completed
-    } else {
-        runtime_api::startup::CompensationOutcome::Residual
-    };
+    let outcome = spawn_compensation_outcome(reserved_worker_absent, &diagnostics);
     (diagnostics, outcome)
 }
 
@@ -35641,11 +35579,7 @@ fn compensate_failed_worker_spawn_observed(
             ),
         ));
     }
-    let outcome = if diagnostics.is_empty() {
-        runtime_api::startup::CompensationOutcome::Completed
-    } else {
-        runtime_api::startup::CompensationOutcome::Residual
-    };
+    let outcome = spawn_compensation_outcome(runtime_deleted, &diagnostics);
     (diagnostics, outcome)
 }
 
@@ -35736,6 +35670,93 @@ fn cleanup_spawn_created_workdirs(
         }
     }
     diagnostics
+}
+
+// Both catalogs use the same Runtime compensation observation. The caller
+// supplies the authorized route; a failed lookup must not imply absence.
+fn delete_worker_after_failed_spawn(
+    worker_ref: &RuntimeWorkerRef,
+    cancel: impl FnOnce(
+        WorkerLifecycleRequest,
+    ) -> std::result::Result<WorkerLifecycleResult, RuntimeRegistryError>,
+    stop: impl FnOnce(
+        WorkerLifecycleRequest,
+    ) -> std::result::Result<WorkerLifecycleResult, RuntimeRegistryError>,
+    delete: impl FnOnce() -> std::result::Result<crate::hosts::WorkerDeleteResult, RuntimeRegistryError>,
+) -> (bool, Vec<RuntimeDiagnostic>) {
+    let mut diagnostics = Vec::new();
+    let lifecycle_request = WorkerLifecycleRequest {
+        stop_intent: None,
+        reason: Some("Backend spawn finalize failed; compensating Runtime Worker".to_string()),
+    };
+    let cancellation = cancel(lifecycle_request.clone());
+    let stop = stop(lifecycle_request);
+    let stop_accepted = stop
+        .as_ref()
+        .is_ok_and(|result| result.state == InternalWorkerOperationState::Accepted);
+    let termination_detail = (!stop_accepted).then(|| {
+        let cancellation = lifecycle_failure_detail("cancel", &cancellation);
+        let stop = lifecycle_failure_detail("stop", &stop);
+        format!("{cancellation}; {stop}")
+    });
+
+    let runtime_deleted = match delete() {
+        Ok(result) if result.state == InternalWorkerOperationState::Accepted && result.deleted => {
+            true
+        }
+        Ok(result) => {
+            let mut message = format!(
+                "Runtime did not delete Worker {}:{}: state={:?}, deleted={}",
+                worker_ref.runtime_id, worker_ref.worker_id, result.state, result.deleted
+            );
+            if let Some(detail) = termination_detail.as_deref() {
+                message.push_str(&format!("; cancellation: {detail}"));
+            }
+            if !result.diagnostics.is_empty() {
+                message.push_str(&format!(
+                    "; delete diagnostics: {}",
+                    runtime_diagnostics_message(&result.diagnostics)
+                ));
+            }
+            diagnostics.push(spawn_compensation_diagnostic(
+                "worker_spawn_compensation_runtime_delete_failed",
+                message,
+            ));
+            false
+        }
+        Err(RuntimeRegistryError::UnknownWorker { .. }) => true,
+        Err(error) => {
+            let mut message = format!(
+                "Failed to delete Runtime Worker {}:{}: {}",
+                worker_ref.runtime_id,
+                worker_ref.worker_id,
+                error.message()
+            );
+            if let Some(detail) = termination_detail.as_deref() {
+                message.push_str(&format!("; cancellation: {detail}"));
+            }
+            diagnostics.push(spawn_compensation_diagnostic(
+                "worker_spawn_compensation_runtime_delete_failed",
+                message,
+            ));
+            false
+        }
+    };
+    (runtime_deleted, diagnostics)
+}
+
+fn spawn_compensation_outcome(
+    worker_absent: bool,
+    diagnostics: &[RuntimeDiagnostic],
+) -> runtime_api::startup::CompensationOutcome {
+    use runtime_api::startup::CompensationOutcome;
+    if !worker_absent {
+        CompensationOutcome::Unknown
+    } else if diagnostics.is_empty() {
+        CompensationOutcome::Completed
+    } else {
+        CompensationOutcome::Residual
+    }
 }
 
 fn lifecycle_failure_detail(
@@ -37782,6 +37803,13 @@ fn record_worker_summary(
         .store
         .get_worker_registry(&api.config.workspace_id, &worker_ref)?
         .unwrap_or(record))
+}
+
+fn replayed_worker_summary(
+    record: &WorkerRegistryRecord,
+    observed: Option<InternalWorkerSummary>,
+) -> InternalWorkerSummary {
+    observed.unwrap_or_else(|| worker_summary_from_registry(record))
 }
 
 fn worker_summary_from_registry(record: &WorkerRegistryRecord) -> InternalWorkerSummary {
@@ -48799,6 +48827,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stopped_retry.worker_id, created.worker_id);
+        assert_eq!(stopped_retry.console_href, created.console_href);
+        assert_eq!(
+            stopped_retry.worker.lifecycle,
+            Some(protocol::WorkerLifecycleState::Stopped)
+        );
+        assert!(stopped_retry.diagnostics.is_empty());
+        let cleanup = build_runtime_cleanup_plan(&api, &created.runtime_id).unwrap();
+        assert!(
+            cleanup
+                .workers
+                .iter()
+                .any(|candidate| candidate.worker_id == created.worker_id)
+        );
         let mut stopped_competing_request = request();
         stopped_competing_request.control_operation_id =
             Some("singleton-stopped-competing-create".into());
