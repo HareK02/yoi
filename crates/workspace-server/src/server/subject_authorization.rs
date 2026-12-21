@@ -263,6 +263,57 @@ fn denied(message: impl Into<String>) -> ApiError {
     Error::WorkspacePermissionDenied(message.into()).into()
 }
 
+impl WorkspaceApi {
+    /// Walk only saved native grants, using each parent's original scoped
+    /// redelegation ceiling. The caller must prove the returned origin still
+    /// owns the Subject body and check the current policy under its store fences.
+    pub(crate) fn saved_subject_delegation_origin<E: From<Error>>(
+        grant: &WorkerExecutionGrant,
+        change_id: &str,
+        mut load: impl FnMut(&RuntimeWorkerRef) -> std::result::Result<Option<WorkerExecutionGrant>, E>,
+        mut check_ceiling: impl FnMut(&ScopedPermission) -> std::result::Result<(), E>,
+    ) -> std::result::Result<RuntimeWorkerRef, E> {
+        let denied = |message: &str| Error::WorkspacePermissionDenied(message.into());
+        if grant.source_change_id != change_id {
+            return Err(
+                denied("delegated execution grant was revoked by permission replacement").into(),
+            );
+        }
+        let mut current = grant.clone();
+        let mut visited = HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert((current.runtime_id.clone(), current.worker_id.clone())) {
+                return Err(denied("cyclic execution grant lineage").into());
+            }
+            if current.subject_id != grant.subject_id || current.source_change_id != change_id {
+                return Err(denied("delegated execution source changed").into());
+            }
+            let scopes = current.permissions.iter().chain(&current.redelegation);
+            for permission in scopes.clone() {
+                check_ceiling(permission)?;
+            }
+            let origin =
+                RuntimeWorkerRef::new(&current.origin_runtime_id, &current.origin_worker_id);
+            let Some(parent) = load(&origin)? else {
+                return Ok(origin);
+            };
+            if !scopes.into_iter().all(|permission| {
+                parent
+                    .redelegation
+                    .iter()
+                    .any(|ceiling| ceiling.covers(permission))
+            }) {
+                return Err(denied(
+                    "execution grant exceeds its immediate parent's redelegation ceiling",
+                )
+                .into());
+            }
+            current = parent;
+        }
+        Err(denied("execution grant lineage exceeds the bounded delegation depth").into())
+    }
+}
+
 /// Minimal shared authority for Worker control and removal. In particular this
 /// must not retain WorkspaceApi or Runtime: the embedded removal dispatcher is
 /// itself owned by Runtime. Policy, lineage and body ownership keep one checker.
@@ -403,72 +454,31 @@ impl WorkerAuthorityView {
         let source = self
             .policy(&grant.subject_id)?
             .ok_or_else(|| denied("Subject permissions are unset"))?;
-        if source.change_id() != grant.source_change_id {
+        let origin = WorkspaceApi::saved_subject_delegation_origin(
+            &grant,
+            source.change_id(),
+            |origin| {
+                store
+                    .worker_execution_grant(&origin.runtime_id, &origin.worker_id)
+                    .map_err(subjektiv_store_error)
+                    .map_err(ApiError::from)
+            },
+            |permission| {
+                if source.allows(self, permission, true, &grant.subject_id)? {
+                    Ok(())
+                } else {
+                    Err(denied(
+                        "delegated execution exceeds the current Subject ceiling",
+                    ))
+                }
+            },
+        )?;
+        if self.current_body_subject(&origin)?.as_deref() != Some(grant.subject_id.as_str()) {
             return Err(denied(
-                "delegated execution grant was revoked by permission replacement",
+                "delegation origin is no longer the current Subject body",
             ));
         }
-        let mut current = grant.clone();
-        let mut visited = HashSet::new();
-        for _ in 0..64 {
-            if !visited.insert((current.runtime_id.clone(), current.worker_id.clone())) {
-                return Err(denied("cyclic execution grant lineage"));
-            }
-            if current.subject_id != grant.subject_id
-                || current.source_change_id != source.change_id()
-            {
-                return Err(denied("delegated execution source changed"));
-            }
-            for permission in current
-                .permissions
-                .iter()
-                .chain(current.redelegation.iter())
-            {
-                if !source.allows(self, permission, true, &grant.subject_id)? {
-                    return Err(denied(
-                        "delegated execution exceeds the current Subject ceiling",
-                    ));
-                }
-            }
-            let origin =
-                RuntimeWorkerRef::new(&current.origin_runtime_id, &current.origin_worker_id);
-            match store
-                .worker_execution_grant(&origin.runtime_id, &origin.worker_id)
-                .map_err(subjektiv_store_error)?
-            {
-                Some(parent) => {
-                    if current
-                        .permissions
-                        .iter()
-                        .chain(current.redelegation.iter())
-                        .any(|permission| {
-                            !parent
-                                .redelegation
-                                .iter()
-                                .any(|ceiling| ceiling.covers(permission))
-                        })
-                    {
-                        return Err(denied(
-                            "execution grant exceeds its immediate parent's redelegation ceiling",
-                        ));
-                    }
-                    current = parent;
-                }
-                None => {
-                    if self.current_body_subject(&origin)?.as_deref()
-                        != Some(grant.subject_id.as_str())
-                    {
-                        return Err(denied(
-                            "delegation origin is no longer the current Subject body",
-                        ));
-                    }
-                    return Ok(Some(grant));
-                }
-            }
-        }
-        Err(denied(
-            "execution grant lineage exceeds the bounded delegation depth",
-        ))
+        Ok(Some(grant))
     }
 
     #[cfg(test)]

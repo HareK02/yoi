@@ -536,3 +536,196 @@ async fn subject_create_recovery_waits_for_publication_and_only_pending_intent_f
     assert!(pending(&catalog, &workspace, &unrelated.worker).await);
     pg.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
+    use server_api::{
+        ActorAuthMethod, RequestActor, ServerRuntimeSource,
+        authorization::{
+            CurrentSubjectPolicy, OperationAuthorizationRequest, PermissionResource,
+            ScopedPermission, SubjectPermissionsUpdate, WorkerExecutionGrant,
+        },
+    };
+    use workspace_drive::{Mutation, RequestStatus};
+
+    let pg = PgFixture::start().await;
+    let (mut catalog, workspace, observer) = catalog(&pg.config()).await;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+    catalog.bind_drive_storage(Some(root), true).await.unwrap();
+    let catalog = Arc::new(catalog);
+    let native = catalog
+        .native_subjects
+        .as_ref()
+        .unwrap()
+        .open(&workspace)
+        .unwrap();
+    let subject = native
+        .create_subject(SubjectRole::new("Saved scoped fixture").unwrap())
+        .unwrap()
+        .id;
+    let body = seed_body(
+        &observer.client,
+        &workspace,
+        &subject,
+        "legacy-body",
+        "created",
+    )
+    .await;
+    let resource = PermissionResource::Workspace {
+        workspace_id: workspace.clone(),
+    };
+    let folder = ScopedPermission {
+        operation: "drive.create_folder".into(),
+        resource: resource.clone(),
+    };
+    let rename = ScopedPermission {
+        operation: "drive.relocate".into(),
+        resource,
+    };
+    let prior_change = native
+        .current_subject_policy(&subject)
+        .unwrap()
+        .map(|policy| policy.change_id);
+    let old_policy = native
+        .set_subject_permissions(
+            &subject,
+            &SubjectPermissionsUpdate {
+                operation_id: "old-policy".into(),
+                expected_change_id: prior_change,
+                execution: vec![],
+                delegation: vec![folder.clone(), rename.clone()],
+            },
+        )
+        .unwrap();
+    let policy = CurrentSubjectPolicy::from_legacy(old_policy).unwrap();
+    let stored = crate::policy_config::AdoptedSubjectPolicy::from_current(&subject, &policy);
+    // Seed the shared side of the cutover with the retained identity. Issue the
+    // native grant below through the old writer, not a PG or Drive audit row.
+    observer
+        .client
+        .execute(
+            "INSERT INTO workspace_configuration_policies VALUES ($1,$2,$3)",
+            &[
+                &workspace,
+                &subject,
+                &serde_json::to_string(&stored).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let saved = WorkerExecutionGrant {
+        subject_id: subject.clone(),
+        source_change_id: policy.change_id.clone(),
+        origin_runtime_id: RUNTIME.into(),
+        origin_worker_id: body.worker.worker_id,
+        runtime_id: RUNTIME.into(),
+        worker_id: "saved-child".into(),
+        profile: "builtin:coder".into(),
+        profile_digest: "saved-profile".into(),
+        permissions: vec![folder.clone()],
+        redelegation: vec![],
+    };
+    native.bind_worker_execution_grant(&saved).unwrap();
+    observer
+        .client
+        .execute(
+            "INSERT INTO worker_registry
+         (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ($1,$2,$3,'Saved child','normal','1','1')",
+            &[&workspace, &RUNTIME, &saved.worker_id],
+        )
+        .await
+        .unwrap();
+    let source = ServerRuntimeSource {
+        runtime_id: RUNTIME.into(),
+        worker_id: Some(saved.worker_id.clone()),
+        authentication_binding_id: BINDING.into(),
+    };
+    let request = |scope: ScopedPermission| OperationAuthorizationRequest {
+        operation: scope.operation,
+        resource: scope.resource,
+    };
+    let owner = RequestActor {
+        account_id: OWNER.into(),
+        user_id: "fixture-user".into(),
+        handle: "test-owner".into(),
+        display_name: "Owner".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let owner_drive = catalog
+        .open_authorized_drive(&workspace, &owner)
+        .await
+        .unwrap();
+    let parent = tokio::task::spawn_blocking({
+        let drive = owner_drive.clone();
+        move || drive.root().unwrap().id
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog
+            .open_worker_drive(&workspace, &source, vec![request(rename)], true)
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    let drive = catalog
+        .open_worker_drive(&workspace, &source, vec![request(folder.clone())], true)
+        .await
+        .unwrap();
+    let change = move |name: &str| Mutation::CreateFolder {
+        parent,
+        name: name.into(),
+    };
+    let result = tokio::task::spawn_blocking({
+        let drive = drive.clone();
+        move || drive.mutate("permitted", "saved-child", change("permitted"))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.node.name, "permitted");
+    catalog
+        .set_subject_policy(
+            &workspace,
+            &subject,
+            owner,
+            SubjectPermissionPolicyMutation {
+                operation_id: "similar-replacement".into(),
+                expected_change_id: Some(policy.change_id.clone()),
+                action: SubjectPermissionPolicyAction::Replace {
+                    execution: policy.execution,
+                    delegation: policy.delegation,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog
+            .open_worker_drive(&workspace, &source, vec![request(folder)], true)
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    tokio::task::spawn_blocking(move || {
+        assert!(matches!(
+            drive.mutate("revoked", "saved-child", change("revoked")),
+            Err(workspace_drive::Error::Denied)
+        ));
+        assert!(matches!(
+            owner_drive.request_status("revoked").unwrap(),
+            RequestStatus::Uncommitted
+        ));
+        assert_eq!(owner_drive.list(parent, None, 10).unwrap().nodes.len(), 1);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        native
+            .worker_execution_grant(RUNTIME, &saved.worker_id)
+            .unwrap(),
+        Some(saved)
+    );
+}
