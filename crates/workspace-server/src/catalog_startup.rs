@@ -278,10 +278,12 @@ async fn verify_isolated_runtime(
             "PostgreSQL Runtime startup identity mismatch".into(),
         ));
     }
-    Ok(catalog_worker_create::PostgresWorkerCreate::new(
+    let service = catalog_worker_create::PostgresWorkerCreate::new(
         store.clone(),
         binding,
         runtime,
         backend_url,
-    ))
+    );
+    service.recover_workdir_removals().await?;
+    Ok(service)
 }

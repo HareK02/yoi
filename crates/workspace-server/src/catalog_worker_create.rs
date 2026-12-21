@@ -99,6 +99,16 @@ impl PostgresWorkerCreate {
         }
     }
 
+    pub(super) async fn recover_workdir_removals(&self) -> Result<()> {
+        workdir_removal_backend::recover_postgres_workdir_removals(
+            self.store.clone(),
+            self.binding.clone(),
+            self.runtime.clone(),
+            self.workdir_removal_locks.clone(),
+        )
+        .await
+    }
+
     pub(super) async fn create(
         &self,
         context: server_api::ServerRequestContext,

@@ -8,7 +8,8 @@ pub(super) enum WorkdirRemovalStorage<'a> {
     Sqlite(&'a crate::SqliteWorkspaceStore),
     #[cfg(unix)]
     Postgres {
-        pg: &'a workdir_creation_backend::PgWorkdirs,
+        store: &'a crate::worker_source::PostgresCatalog,
+        account: Option<&'a str>,
         executor: &'a tokio::runtime::Handle,
     },
 }
@@ -19,7 +20,7 @@ macro_rules! removal_op {
             match self {
                 Self::Sqlite(store) => store.$name($($arg),*),
                 #[cfg(unix)]
-                Self::Postgres { pg, executor } => executor.block_on(pg.store.$name($($arg),*)),
+                Self::Postgres { store, executor, .. } => executor.block_on(store.$name($($arg),*)),
             }
         }
     };
@@ -95,9 +96,16 @@ impl WorkdirRemovalStorage<'_> {
         match self {
             Self::Sqlite(store) => store.get_workdir_registry(workspace, id),
             #[cfg(unix)]
-            Self::Postgres { pg, executor } => {
-                executor.block_on(pg.store.get_repository_workdir(workspace, &pg.account, id))
-            }
+            Self::Postgres {
+                store,
+                executor,
+                account,
+            } => match account {
+                Some(account) => {
+                    executor.block_on(store.get_repository_workdir(workspace, account, id))
+                }
+                None => executor.block_on(store.get_workdir_for_removal_recovery(workspace, id)),
+            },
         }
     }
 }
@@ -115,7 +123,8 @@ impl workdir_creation_backend::PgWorkdirs {
         RemoteWorkerRuntime::run_workdir_on_host(&self.host()?, move || {
             let workspace = &self.binding.workspace_id;
             let store = WorkdirRemovalStorage::Postgres {
-                pg: &self,
+                store: &self.store,
+                account: Some(&self.account),
                 executor: &executor,
             };
             let lock = lock_workdir_removal(&self.removal_locks, &id)?;
@@ -157,6 +166,38 @@ impl workdir_creation_backend::PgWorkdirs {
         })
         .await
     }
+}
+
+/// Startup reuses the orphan/CAS checks and absence-only reconciliation. This
+/// route is bound to the selected Runtime; it grants no account authority.
+#[cfg(unix)]
+pub(super) async fn recover_postgres_workdir_removals(
+    store: Arc<crate::worker_source::PostgresCatalog>,
+    binding: WorkspaceRuntimeBinding,
+    runtime: RemoteWorkerRuntime,
+    locks: WorkdirRemovalLocks,
+) -> Result<()> {
+    let executor = tokio::runtime::Handle::current();
+    let host = HostExecutors::shared().host()?;
+    let operations = store
+        .recoverable_workdir_removal_operations(&binding.workspace_id, &binding.runtime_id, 100)
+        .await?;
+    RemoteWorkerRuntime::run_workdir_on_host(&host, move || {
+        let owner = current_workdir_removal_attempt_owner()?;
+        let provider = SelectedRuntimeRemovalProvider(&binding.runtime_id, &runtime);
+        let storage = WorkdirRemovalStorage::Postgres {
+            store: &store,
+            account: None,
+            executor: &executor,
+        };
+        recover_workdir_removals_on(&locks, &binding.workspace_id, operations, |operation| {
+            run_workdir_removal_on(&storage, owner, operation, true, &provider, |operation| {
+                storage.commit_workdir_removal_removed(operation)
+            })
+        });
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(unix)]

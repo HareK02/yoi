@@ -532,3 +532,101 @@ async fn product_postgres_workdir_has_one_startup_occupant() {
     restarted.shutdown().unwrap();
     fixture.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_postgres_workdir_reconciles_failed_removal_commit_without_resending() {
+    let mut fixture = WorkerProduct::start(false).await;
+    let root = fixture.product.fixture.root().to_owned();
+    seed_repository(&fixture, &root.join("private-repository")).await;
+    let runtime_workdirs = configure_git_runtime(&mut fixture, &root.join("workdir-runtime")).await;
+    let owner = fixture.owner["access_token"].as_str().unwrap();
+    let server = fixture.serve();
+    let http = &fixture.http;
+    assert_eq!(ready(&server, http).await, fixture.backend);
+    let list = format!(
+        "{}/api/w/{}/working-directories",
+        fixture.backend, fixture.workspace
+    );
+    let created = response_json(
+        http.post(&list)
+            .bearer_auth(owner)
+            .json(&WorkingDirectoryCreateRequest {
+                runtime_id: Some(RUNTIME_ID.into()),
+                display_name: Some(LABEL.into()),
+                repository_key: REPOSITORY.into(),
+                selector: Some(SELECTOR.into()),
+                operation_id: Some(CREATE_OP.into()),
+            }),
+        StatusCode::CREATED,
+        "create checkout for removal checkpoint",
+    )
+    .await;
+    let id = created["item"]["working_directory_id"].as_str().unwrap();
+    fixture.db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_refuse_workdir_completion() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected removal completion failure'; END; $$;
+         CREATE TRIGGER fixture_refuse_workdir_completion BEFORE UPDATE
+         ON yoi_catalog.workdir_removal_operations FOR EACH ROW
+         WHEN (NEW.state='completed') EXECUTE FUNCTION yoi_catalog.fixture_refuse_workdir_completion();",
+    ).await.unwrap();
+    let response = http
+        .delete(format!("{list}/{id}"))
+        .bearer_auth(owner)
+        .json(&WorkingDirectoryRemovalRequest {
+            operation_id: REMOVE_OP.into(),
+            reason: "Exercise the isolated completion fault".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        response.text().await.unwrap()
+    );
+    // Provider deletion happened but both catalog writes rolled back. Never
+    // confirm by resending DELETE; recovery must observe provider absence.
+    assert!(!runtime_workdirs.join(id).exists());
+    let observe = async || {
+        let row = fixture
+            .db
+            .query_one(
+                "SELECT state, disposition, attempt_id IS NOT NULL, EXISTS (
+                SELECT 1 FROM yoi_catalog.workdir_registry r
+                WHERE (r.workspace_id,r.workdir_id)=(o.workspace_id,o.workdir_id)
+             ) FROM yoi_catalog.workdir_removal_operations o
+             WHERE o.workspace_id=$1 AND o.workdir_id=$2",
+                &[&fixture.workspace, &id],
+            )
+            .await
+            .unwrap();
+        (
+            row.get::<_, String>(0),
+            row.get::<_, Option<String>>(1),
+            row.get::<_, bool>(2),
+            row.get::<_, bool>(3),
+        )
+    };
+    assert_eq!(observe().await, ("pending".into(), None, true, true));
+    server.shutdown().unwrap();
+    fixture.db.batch_execute(
+        "DROP TRIGGER fixture_refuse_workdir_completion ON yoi_catalog.workdir_removal_operations;
+         DROP FUNCTION yoi_catalog.fixture_refuse_workdir_completion();",
+    ).await.unwrap();
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, http).await, fixture.backend);
+    assert_eq!(
+        observe().await,
+        ("completed".into(), Some("removed".into()), true, false)
+    );
+    assert!(
+        fixture
+            .runtime
+            .list_working_directories()
+            .unwrap()
+            .is_empty()
+    );
+    restarted.shutdown().unwrap();
+    fixture.finish().await;
+}

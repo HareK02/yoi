@@ -95,9 +95,20 @@ impl PostgresCatalog {
             .await
     }
 
+    pub(crate) async fn get_workdir_for_removal_recovery(
+        &self,
+        workspace: &str,
+        workdir: &str,
+    ) -> Result<Option<WorkdirRegistryRecord>> {
+        self.pool()
+            .transact(async |tx| load_repository_workdir(tx, workspace, workdir).await)
+            .await
+    }
+
     pub(crate) async fn recoverable_workdir_removal_operations(
         &self,
         workspace: &str,
+        runtime: &str,
         limit: usize,
     ) -> Result<Vec<WorkdirRemovalOperation>> {
         let limit = i64::try_from(limit)
@@ -107,11 +118,11 @@ impl PostgresCatalog {
                 tx.query(
                     &format!(
                         "SELECT {COLUMNS} FROM workdir_removal_operations
-                         WHERE workspace_id=$1 AND state='pending'
+                         WHERE workspace_id=$1 AND runtime_id=$2 AND state='pending'
                          ORDER BY updated_at COLLATE \"C\" ASC, operation_id COLLATE \"C\" ASC
-                         LIMIT $2"
+                         LIMIT $3"
                     ),
-                    &[&workspace, &limit],
+                    &[&workspace, &runtime, &limit],
                 )
                 .await
                 .map_err(unavailable)?

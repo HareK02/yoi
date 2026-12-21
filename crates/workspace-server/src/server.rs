@@ -31339,20 +31339,35 @@ fn reconcile_workdir_removal(
 }
 
 fn recover_workdir_removals(api: &WorkspaceApi) -> Result<()> {
-    for operation in api
+    let operations = api
         .config_store
-        .recoverable_workdir_removal_operations(api.workspace_id(), 100)?
-    {
+        .recoverable_workdir_removal_operations(api.workspace_id(), 100)?;
+    recover_workdir_removals_on(
+        &api.workdir_remove_locks,
+        api.workspace_id(),
+        operations,
+        |operation| execute_reserved_workdir_removal(api, operation, true),
+    );
+    Ok(())
+}
+
+fn recover_workdir_removals_on(
+    locks: &WorkdirRemovalLocks,
+    workspace: &str,
+    operations: Vec<WorkdirRemovalOperation>,
+    mut reconcile: impl FnMut(WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
+) {
+    for operation in operations {
         let result =
-            workdir_removal_execution_lock(api, &operation.working_directory_id).and_then(|lock| {
+            lock_workdir_removal(locks, &operation.working_directory_id).and_then(|lock| {
                 let _guard = lock
                     .lock()
                     .map_err(|_| Error::Store("Workdir removal lock was poisoned".to_string()))?;
-                execute_reserved_workdir_removal(api, operation.clone(), true)
+                reconcile(operation.clone())
             });
         if let Err(error) = result {
             tracing::warn!(
-                workspace_id = %api.workspace_id(),
+                workspace_id = %workspace,
                 workdir_id = %operation.working_directory_id,
                 operation_id = %operation.operation_id,
                 category = "workdir_removal_recovery_failed",
@@ -31360,7 +31375,6 @@ fn recover_workdir_removals(api: &WorkspaceApi) -> Result<()> {
             );
         }
     }
-    Ok(())
 }
 
 fn cleanup_workdir_decision(
