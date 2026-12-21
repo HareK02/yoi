@@ -574,6 +574,17 @@ impl AccountWorkerLaunch {
         decode_account_create_failure(self.failure_preimage.as_deref()?)
     }
 
+    pub(crate) fn same_pending_attempt(&self, original: &Self) -> bool {
+        self.completed.is_none()
+            && self.grant.grant_id == original.grant.grant_id
+            && self.grant.runtime_id == original.grant.runtime_id
+            && self.grant.worker_id == original.grant.worker_id
+            && self.reservation.create_fingerprint == original.reservation.create_fingerprint
+            && self.reservation.singleton == original.reservation.singleton
+            && self.saved_binding_id == original.saved_binding_id
+            && self.failure_preimage == original.failure_preimage
+    }
+
     pub(crate) fn can_reconcile(&self, binding_id: &str) -> bool {
         self.saved_binding_id.as_deref() == Some(binding_id)
             && self
@@ -610,6 +621,13 @@ fn observed_reservation_finalize_failure(
                 FinalizeStage::CreateReservation | FinalizeStage::WorkerRegistry
             )
         })
+}
+
+pub(crate) struct AccountWorkerFinalizeFailure {
+    pub(crate) error: Error,
+    pub(crate) stage: runtime_api::startup::FinalizeStage,
+    /// A write failed inside the transaction body, before COMMIT was sent.
+    pub(crate) write_failed_before_commit: bool,
 }
 
 pub(crate) enum AccountWorkerFinalization<'a> {
@@ -791,7 +809,9 @@ impl PostgresCatalog {
         launch: &AccountWorkerLaunch,
         attempt_binding_id: &str,
         encoded: &str,
+        terminalized: bool,
     ) -> Result<bool> {
+        let state = if terminalized { "removed" } else { "reserved" };
         let grant = &launch.grant;
         let previous = launch.failure_preimage.as_deref();
         crate::worker_create_failure_store::validate_create_failure_write(previous, encoded)?;
@@ -811,7 +831,7 @@ impl PostgresCatalog {
                      FROM core_worker_launch_bindings b
                      WHERE s.workspace_id=$1 AND s.allocation_key=$2 AND s.runtime_id=$3
                        AND s.worker_id=$4 AND s.create_fingerprint=$5
-                       AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state='reserved'
+                       AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state=$10
                        AND b.workspace_id=s.workspace_id AND b.operation_id=s.allocation_key
                        AND b.runtime_id=s.runtime_id AND b.worker_id=s.worker_id
                        AND b.runtime_binding_id IS NOT DISTINCT FROM $7 AND b.grant_id=$9",
@@ -825,11 +845,77 @@ impl PostgresCatalog {
                             &launch.saved_binding_id,
                             &encoded,
                             &grant.grant_id,
+                            &state,
                         ],
                     )
                     .await
                     .map_err(unavailable)?;
                 Ok(changed == 1)
+            })
+            .await
+    }
+
+    /// Only after the shared compensation path confirmed Runtime absence. The
+    /// failed completion was atomic, so a surviving registry/key is a conflict,
+    /// not authorization to remove a different result. Keep the reserved ID and
+    /// singleton generation as the terminal predecessor fence.
+    pub(crate) async fn terminalize_compensated_account_worker_launch(
+        &self,
+        issuer: &str,
+        caller_fingerprint: &str,
+        binding_id: &str,
+        attempt: &AccountWorkerLaunch,
+    ) -> Result<()> {
+        let grant = &attempt.grant;
+        let workspace = grant.workspace_id.as_str();
+        let worker = RuntimeWorkerRef::new(&grant.runtime_id, &grant.worker_id);
+        self.pool()
+            .transact(async |tx| {
+                require_launch_member(tx, workspace, issuer).await?;
+                let current = load_account_launch(
+                    tx,
+                    workspace,
+                    &grant.creation_operation_id,
+                    issuer,
+                    Some(caller_fingerprint),
+                    binding_id,
+                )
+                .await?
+                .ok_or_else(launch_denied)?;
+                if !current.same_pending_attempt(attempt) {
+                    return Err(conflict("Worker allocation changed during compensation"));
+                }
+                let changed = tx
+                    .execute(
+                        "UPDATE worker_create_reservations s SET state='removed',updated_at=$4
+                 WHERE s.workspace_id=$1 AND s.runtime_id=$2 AND s.worker_id=$3
+                   AND s.state='reserved' AND NOT EXISTS (SELECT 1 FROM worker_registry r
+                      WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND r.worker_id=$3)
+                   AND NOT EXISTS (SELECT 1 FROM workspace_resource_keys k
+                      WHERE k.workspace_id=$1 AND k.resource_kind='worker' AND k.resource_id=$5)",
+                        &[
+                            &workspace,
+                            &grant.runtime_id,
+                            &grant.worker_id,
+                            &now_rfc3339(),
+                            &crate::store::worker_resource_id(&worker),
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if changed != 1 {
+                    return Err(conflict(
+                        "Worker registry or resource key survived failed creation",
+                    ));
+                }
+                tx.execute(
+                    "UPDATE core_worker_execution_grants SET revoked=1
+                 WHERE workspace_id=$1 AND grant_id=$2",
+                    &[&workspace, &grant.grant_id],
+                )
+                .await
+                .map_err(unavailable)?;
+                Ok(())
             })
             .await
     }
@@ -844,10 +930,11 @@ impl PostgresCatalog {
         binding_id: &str,
         record: &WorkerRegistryRecord,
         finalization: AccountWorkerFinalization<'_>,
-    ) -> std::result::Result<Option<String>, (Error, runtime_api::startup::FinalizeStage)> {
+    ) -> std::result::Result<Option<String>, AccountWorkerFinalizeFailure> {
         let workspace = record.workspace_id.as_str();
         use runtime_api::startup::FinalizeStage;
         let mut stage = FinalizeStage::CreateReservation;
+        let mut write_failed_before_commit = false;
         let result = self
             .pool()
             .transact(async |tx| {
@@ -886,14 +973,23 @@ impl PostgresCatalog {
                     return Err(conflict("Worker create recovery evidence changed"));
                 }
                 stage = FinalizeStage::WorkerRegistry;
-                let key = allocate_worker_key(tx, workspace, &record.worker).await?;
-                upsert_registry(tx, record).await?;
-                stage = FinalizeStage::CreateReservation;
-                mark_create_completed(tx, workspace, &record.worker).await?;
-                Ok(Some(key))
+                let result = async {
+                    let key = allocate_worker_key(tx, workspace, &record.worker).await?;
+                    upsert_registry(tx, record).await?;
+                    stage = FinalizeStage::CreateReservation;
+                    mark_create_completed(tx, workspace, &record.worker).await?;
+                    Ok(Some(key))
+                }
+                .await;
+                write_failed_before_commit = result.is_err();
+                result
             })
             .await;
-        result.map_err(|error| (error, stage))
+        result.map_err(|error| AccountWorkerFinalizeFailure {
+            error,
+            stage,
+            write_failed_before_commit,
+        })
     }
 
     /// The create-config caller verifies a signed target binding `worker`,

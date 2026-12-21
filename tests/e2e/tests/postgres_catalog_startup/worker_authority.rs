@@ -2,6 +2,9 @@
 //! The read-only boundary test stages authority rows directly; the Worker Create
 //! test obtains them only through the product's HTTP lifecycle.
 
+#[path = "worker_authority/create_faults.rs"]
+mod create_faults;
+
 #[path = "worker_retirement.rs"]
 mod worker_retirement;
 
@@ -871,209 +874,6 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(link["parent"]["id"], parent_id);
     assert_eq!(link["parent"]["resource_key"], parent["resource_key"]);
 
-    // Fail the last write in the finalization transaction, after the Runtime
-    // accepted the create and PostgreSQL staged the registry and public key.
-    db.batch_execute(
-        "CREATE FUNCTION yoi_catalog.fixture_fail_create_commit() RETURNS trigger
-         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected create commit failure'; END; $$;
-         CREATE TRIGGER fixture_fail_create_commit BEFORE UPDATE OF state
-         ON yoi_catalog.worker_create_reservations FOR EACH ROW
-         WHEN (OLD.state = 'reserved' AND NEW.state = 'created')
-         EXECUTE FUNCTION yoi_catalog.fixture_fail_create_commit();",
-    )
-    .await
-    .unwrap();
-    let second = payload("finalize-fault");
-    let failure = workspace_json(create(&second), StatusCode::INTERNAL_SERVER_ERROR).await;
-    let facts = &failure["yoi_startup"]["operation"];
-    assert_eq!(facts["acceptance"], "accepted");
-    assert_eq!(facts["finalize"]["stage"], "create_reservation");
-    assert_eq!(facts["finalize"]["compensation"], "unknown");
-    let pending = observe("finalize-fault").await;
-    let retained = pending["worker_id"].as_str().unwrap();
-    assert_ne!(retained, worker);
-    assert_eq!(
-        pending,
-        json!({
-            "worker_id":retained,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
-        })
-    );
-    let encoded = saved_failure("finalize-fault").await.unwrap();
-    verify_failure(&encoded, &failure, retained);
-    let workers = runtime.list_workers().unwrap();
-    assert_eq!(workers.len(), 2);
-    assert!(
-        workers
-            .iter()
-            .any(|found| found.worker_id.to_string() == retained)
-    );
-    assert_eq!(
-        worker_keys().await,
-        1,
-        "rolled-back finalization cannot allocate a public key"
-    );
-    // Fail the independent observation UPDATE too. The public result still
-    // reports Runtime acceptance and the original finalization failure.
-    db.batch_execute(
-        "CREATE FUNCTION yoi_catalog.fixture_fail_diagnostic() RETURNS trigger
-         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure sink error'; END; $$;
-         CREATE TRIGGER fixture_fail_diagnostic BEFORE UPDATE OF startup_failure_json
-         ON yoi_catalog.worker_create_reservations FOR EACH ROW
-         EXECUTE FUNCTION yoi_catalog.fixture_fail_diagnostic();",
-    )
-    .await
-    .unwrap();
-    let sink_fault = workspace_json(
-        create(&payload("diagnostic-fault")),
-        StatusCode::INTERNAL_SERVER_ERROR,
-    )
-    .await;
-    let sink_pending = observe("diagnostic-fault").await;
-    let sink_worker = sink_pending["worker_id"].as_str().unwrap();
-    assert_eq!(
-        sink_fault["yoi_startup"]["backend_result_persistence"],
-        "outcome_unknown"
-    );
-    assert_eq!(
-        sink_fault["yoi_startup"]["operation"]["acceptance"],
-        "accepted"
-    );
-    assert_eq!(
-        sink_fault["yoi_startup"]["operation"]["finalize"],
-        facts["finalize"]
-    );
-    let sink_correlation = sink_fault["yoi_startup"]["operation"]["correlation"]
-        .as_str()
-        .unwrap();
-    assert!(!sink_correlation.is_empty() && !sink_correlation.contains(sink_worker));
-    assert_ne!(sink_correlation, facts["correlation"].as_str().unwrap());
-    assert_eq!(
-        sink_pending,
-        json!({
-            "worker_id":sink_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
-        })
-    );
-    assert!(saved_failure("diagnostic-fault").await.is_none());
-    assert_eq!(
-        saved_failure("finalize-fault").await.as_deref(),
-        Some(encoded.as_str())
-    );
-    assert_eq!(worker_keys().await, 1);
-    db.batch_execute(
-        "DROP TRIGGER fixture_fail_create_commit ON yoi_catalog.worker_create_reservations;
-         DROP FUNCTION yoi_catalog.fixture_fail_create_commit();
-         DROP TRIGGER fixture_fail_diagnostic ON yoi_catalog.worker_create_reservations;
-         DROP FUNCTION yoi_catalog.fixture_fail_diagnostic();",
-    )
-    .await
-    .unwrap();
-    server.shutdown().unwrap();
-    let server = serve();
-    assert_eq!(ready(&server, &http).await, backend);
-    assert_eq!(
-        saved_failure("finalize-fault").await.as_deref(),
-        Some(encoded.as_str())
-    );
-    assert!(saved_failure("diagnostic-fault").await.is_none());
-    assert_eq!(observe("diagnostic-fault").await, sink_pending);
-
-    // A Worker present in the catalog alone does not confirm its create operation.
-    let unrecorded = workspace_json(
-        create(&payload("diagnostic-fault")),
-        StatusCode::BAD_GATEWAY,
-    )
-    .await;
-    assert_eq!(
-        unrecorded["yoi_startup"]["operation"]["acceptance"],
-        "unknown"
-    );
-    assert_eq!(observe("diagnostic-fault").await, sink_pending);
-    assert!(saved_failure("diagnostic-fault").await.is_none());
-
-    // The new row retained acceptance, not permission to finish later.
-    let retained_failure = workspace_json(create(&second), StatusCode::INTERNAL_SERVER_ERROR).await;
-    assert_eq!(&retained_failure["yoi_startup"]["operation"], facts);
-    assert_eq!(observe("finalize-fault").await, pending);
-    assert_eq!(runtime.list_workers().unwrap().len(), 3);
-    assert_eq!(worker_keys().await, 1);
-    assert_eq!(
-        saved_failure("finalize-fault").await.as_deref(),
-        Some(encoded.as_str())
-    );
-
-    // Model the pre-upgrade case using a synthetic row with a saved generation.
-    // Neither the new reservation path nor the diagnostic sink writes it.
-    let saved = db.execute(
-        "UPDATE yoi_catalog.core_worker_launch_bindings SET runtime_binding_id='create-generation-1'
-         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND runtime_binding_id IS NULL",
-        &[&workspace, &runtime_id, &retained],
-    ).await.unwrap();
-    assert_eq!(saved, 1);
-    let recovered = workspace_json(create(&second), StatusCode::OK).await;
-    assert_eq!(recovered["worker_id"], retained);
-    assert_eq!(
-        observe("finalize-fault").await,
-        json!({
-            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":null,"binding":"create-generation-1",
-        })
-    );
-    assert_eq!(runtime.list_workers().unwrap().len(), 3);
-    assert_eq!(worker_keys().await, 2);
-    assert_eq!(
-        saved_failure("finalize-fault").await.as_deref(),
-        Some(encoded.as_str())
-    );
-
-    // Registry failure is not a reservation-write failure. The Runtime is
-    // still accepted, but neither the registry nor the key may commit alone.
-    db.batch_execute(
-        "CREATE FUNCTION yoi_catalog.fixture_fail_worker_registry() RETURNS trigger
-         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'registry fixture'; END; $$;
-         CREATE TRIGGER fixture_fail_worker_registry BEFORE INSERT ON yoi_catalog.worker_registry
-         FOR EACH ROW EXECUTE FUNCTION yoi_catalog.fixture_fail_worker_registry();",
-    )
-    .await
-    .unwrap();
-    let registry_request = payload("registry-fault");
-    let registry_failure =
-        workspace_json(create(&registry_request), StatusCode::INTERNAL_SERVER_ERROR).await;
-    let registry_pending = observe("registry-fault").await;
-    let registry_worker = registry_pending["worker_id"].as_str().unwrap();
-    assert_eq!(
-        registry_failure["yoi_startup"]["operation"]["acceptance"],
-        "accepted"
-    );
-    assert_eq!(
-        registry_failure["yoi_startup"]["operation"]["finalize"]["stage"],
-        "worker_registry"
-    );
-    assert_eq!(
-        registry_pending,
-        json!({
-            "worker_id":registry_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
-        })
-    );
-    verify_failure(
-        &saved_failure("registry-fault").await.unwrap(),
-        &registry_failure,
-        registry_worker,
-    );
-    assert_eq!(worker_keys().await, 2);
-    assert_eq!(runtime.list_workers().unwrap().len(), 4);
-    db.batch_execute(
-        "DROP TRIGGER fixture_fail_worker_registry ON yoi_catalog.worker_registry;
-         DROP FUNCTION yoi_catalog.fixture_fail_worker_registry();",
-    )
-    .await
-    .unwrap();
-    let replay_registry =
-        workspace_json(create(&registry_request), StatusCode::INTERNAL_SERVER_ERROR).await;
-    assert_eq!(
-        replay_registry["yoi_startup"]["operation"],
-        registry_failure["yoi_startup"]["operation"]
-    );
-    assert_eq!(observe("registry-fault").await, registry_pending);
-
     // Lose the private Runtime listener after product startup; there is no
     // acknowledgement. Keep the reservation, never manufacture rejection.
     let _ = shutdown.unwrap().send(());
@@ -1102,9 +902,8 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
             "worker_id":unknown_worker,"state":"reserved","registered":false,"revoked":0,"receipt":null,"binding":null,
         })
     );
-    assert_eq!(worker_keys().await, 2);
-    assert_eq!(runtime.list_workers().unwrap().len(), 4);
-    // No replay of this unknown operation or of the observation-sink failure.
+    assert_eq!(worker_keys().await, 1);
+    assert_eq!(runtime.list_workers().unwrap().len(), 1);
     server.shutdown().unwrap();
     tokio::task::spawn_blocking(move || runtime.stop_runtime())
         .await

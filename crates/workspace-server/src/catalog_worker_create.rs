@@ -243,9 +243,14 @@ impl PostgresWorkerCreate {
             workspace_id: workspace.clone(),
             base_url: native.base_url.clone(),
         });
-        let save_failure = async |encoded: &str| {
+        let save_failure = async |encoded: &str, terminalized| {
             self.store
-                .save_account_worker_launch_failure(&launch, &native.binding.binding_id, encoded)
+                .save_account_worker_launch_failure(
+                    &launch,
+                    &native.binding.binding_id,
+                    encoded,
+                    terminalized,
+                )
                 .await
         };
         let matches_launch = |worker: &InternalWorkerSummary| {
@@ -276,7 +281,12 @@ impl PostgresWorkerCreate {
                     let failure = failure.with_operation(observation);
                     return Err(worker_create_not_accepted_error(
                         request.runtime_id,
-                        Some(worker_startup::persist_async(&expected, failure, save_failure).await),
+                        Some(
+                            worker_startup::persist_async(&expected, failure, async |encoded| {
+                                save_failure(encoded, false).await
+                            })
+                            .await,
+                        ),
                         result.diagnostics,
                     ));
                 }
@@ -354,25 +364,87 @@ impl PostgresWorkerCreate {
                 self.replay_completed(native, &workspace, &account, &operation, &expected)
                     .await
             }
-            Err((error, stage)) => {
-                // A lost COMMIT acknowledgement is not a rollback. The separate
-                // observation transaction guards on the reservation still being
-                // reserved, after this attempt's Worker lock has been released.
-                let stage = match stage {
+            Err(failure) => {
+                // Only this in-flight dispatch has direct acceptance evidence.
+                // A lost COMMIT acknowledgement is not a rollback. Never invoke
+                // Runtime lifecycle controls based on it or on a later replay.
+                let mut compensation_diagnostics = Vec::new();
+                let mut terminalized = false;
+                let mut worker_absent = false;
+                if dispatch
+                    && failure.write_failed_before_commit
+                    && self
+                        .store
+                        .load_account_worker_launch(
+                            &workspace,
+                            &account,
+                            &operation.operation_id,
+                            fingerprint,
+                            &native.binding.binding_id,
+                        )
+                        .await
+                        .is_ok_and(|current| {
+                            current.is_some_and(|c| c.same_pending_attempt(&launch))
+                        })
+                {
+                    // The Remote control route rechecks the exact registered
+                    // endpoint for each operation, not just the Runtime name.
+                    let runtime = native.runtime.clone();
+                    let target = expected.clone();
+                    let target_workspace = workspace.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        compensate_pinned_worker(&runtime, &target_workspace, &target)
+                    })
+                    .await
+                    {
+                        Ok((absent, observed)) => {
+                            worker_absent = absent;
+                            compensation_diagnostics.extend(observed);
+                        }
+                        Err(_) => compensation_diagnostics.push(spawn_compensation_diagnostic(
+                            "worker_spawn_compensation_runtime_delete_failed",
+                            "Runtime compensation observation unavailable".into(),
+                        )),
+                    }
+                    if worker_absent {
+                        match self.store.terminalize_compensated_account_worker_launch(
+                            &account, fingerprint, &native.binding.binding_id, &launch,
+                        ).await {
+                            Ok(()) => terminalized = true,
+                            Err(_) => compensation_diagnostics.push(spawn_compensation_diagnostic(
+                                "worker_spawn_compensation_create_reservation_release_failed",
+                                "Could not confirm terminal Worker creation after Runtime compensation".into(),
+                            )),
+                        }
+                    } else {
+                        compensation_diagnostics.push(spawn_compensation_diagnostic(
+                            "worker_spawn_compensation_create_reservation_retained",
+                            "Retained Worker creation reservation because Runtime absence was not confirmed".into(),
+                        ));
+                    }
+                }
+                let stage = match failure.stage {
                     runtime_api::startup::FinalizeStage::WorkerRegistry => {
                         WorkerSpawnFinalizeStage::WorkerRegistry
                     }
                     _ => WorkerSpawnFinalizeStage::CreateReservation,
                 };
+                let compensation =
+                    spawn_compensation_outcome(worker_absent, &compensation_diagnostics);
+                let mut diagnostics = diagnostics;
+                diagnostics.extend(compensation_diagnostics);
                 let mut error = worker_startup::finalize_error(
-                    error.into(),
+                    ApiError::with_diagnostics(failure.error, diagnostics),
                     stage,
-                    runtime_api::startup::CompensationOutcome::Unknown,
+                    compensation,
                 );
                 if let Error::WorkerCreateFailed { failure, source } = error.error {
                     error.error = Error::WorkerCreateFailed {
                         failure: Box::new(
-                            worker_startup::persist_async(&expected, *failure, save_failure).await,
+                            worker_startup::persist_async(&expected, *failure, async |encoded| {
+                                save_failure(encoded, terminalized).await
+                            })
+                            .await,
                         ),
                         source,
                     };
@@ -745,6 +817,49 @@ impl AccountCleanup<'_> {
         runtime_cleanup::worker_result(item, None);
         Ok(())
     }
+}
+
+// Unlike the SQLite registry route, the catalog already owns the pinned
+// Runtime instance. Preserve the same typed per-action lookup and reject a
+// response for another Worker or Workspace rather than treating it as missing.
+fn compensate_pinned_worker(
+    runtime: &RemoteWorkerRuntime,
+    workspace: &str,
+    target: &RuntimeWorkerRef,
+) -> (bool, Vec<RuntimeDiagnostic>) {
+    let mismatch = || RuntimeRegistryError::RuntimeOperationFailed {
+        runtime_id: target.runtime_id.clone(),
+        code: "worker_compensation_identity_mismatch".into(),
+        message: "Runtime compensation response did not match the Worker allocation".into(),
+    };
+    let check = || {
+        let worker = runtime
+            .worker(&target.worker_id)
+            .into_worker(&target.runtime_id, &target.worker_id)?;
+        if worker.worker != *target || worker.workspace.workspace_id.as_deref() != Some(workspace) {
+            return Err(mismatch());
+        }
+        Ok(())
+    };
+    delete_worker_after_failed_spawn(
+        target,
+        |request| {
+            check()?;
+            Ok(runtime.cancel_worker(&target.worker_id, request))
+        },
+        |request| {
+            check()?;
+            Ok(runtime.stop_worker(&target.worker_id, request))
+        },
+        || {
+            check()?;
+            let result = runtime.delete_worker(&target.worker_id);
+            if result.worker != *target {
+                return Err(mismatch());
+            }
+            Ok(result)
+        },
+    )
 }
 
 fn spawn_request(

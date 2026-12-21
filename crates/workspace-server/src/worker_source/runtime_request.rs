@@ -633,7 +633,7 @@ impl PostgresCatalog {
     reason = "not selectable until the shared catalog is ported"
 )]
 mod postgres;
-#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[cfg(unix)]
 pub(crate) use postgres::AccountWorkerFinalization;
 #[cfg(all(unix, not(feature = "postgres-catalog-validation")))]
 pub(crate) use postgres::catalog::PostgresCatalog;

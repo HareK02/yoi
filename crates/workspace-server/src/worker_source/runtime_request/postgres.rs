@@ -18,7 +18,6 @@ mod membership;
 mod ticket_store;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
-#[cfg(feature = "postgres-catalog-validation")]
 pub(crate) use worker_lifecycle::AccountWorkerFinalization;
 #[path = "postgres_worker_removal.rs"]
 mod worker_removal;
