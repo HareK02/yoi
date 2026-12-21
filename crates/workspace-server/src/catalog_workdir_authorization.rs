@@ -10,7 +10,7 @@ use server_api::{
     authorization::{
         OperationAuthorizationRequest, OperationAuthorizationResponse, PermissionResource,
     },
-    server_api_operations::OperationAuthorize,
+    server_api_operations::{CurrentWorkerWorkdirAttachmentList, OperationAuthorize},
 };
 use workdir::{WorkdirSessionCapabilities, authorization::HostAuthorizationVerification};
 
@@ -29,11 +29,127 @@ pub(in crate::server) fn postgres_workdir_authorization_router(
             OperationAuthorize::METADATA.path,
             axum::routing::post(authorize),
         )
+        .route(
+            CurrentWorkerWorkdirAttachmentList::METADATA.path,
+            axum::routing::get(list_attachments),
+        )
         .with_state(WorkdirAuthorizationRoute {
             store,
             // The isolated catalog is served only by its direct loopback listener.
             audience: format!("http://{listen}"),
         })
+}
+
+impl WorkdirAuthorizationRoute {
+    async fn verify_worker(
+        &self,
+        workspace_id: &str,
+        request: &mut Request,
+    ) -> std::result::Result<crate::worker_source::VerifiedRuntimeRequestSource, Response> {
+        let target = signed_request_target(request.uri()).to_owned();
+        let method = request.method().as_str().to_owned();
+        let Some(proof) = request
+            .headers()
+            .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+            .and_then(|header| header.to_str().ok())
+            .map(str::to_owned)
+        else {
+            return Err(repository_api_rejection(
+                &target,
+                StatusCode::UNAUTHORIZED,
+                "Workdir requests require a signed Runtime Worker request",
+            ));
+        };
+        let digest = runtime_request_body_digest(request).await?;
+        // The existing PG Worker profile is not Ticket-specific: it verifies the
+        // exact audience, Workspace, method, target and body digest and consumes JTI.
+        let source = match self
+            .store
+            .verify_ticket_worker_source(
+                &self.audience,
+                &proof,
+                workspace_id,
+                &method,
+                &target,
+                &digest,
+            )
+            .await
+        {
+            Ok(source) => source,
+            Err(error) => {
+                return Err(runtime_request_proof_rejection(
+                    &method,
+                    &target,
+                    workspace_id,
+                    &error,
+                ));
+            }
+        };
+        let Some(worker_id) = source.worker_id.as_deref() else {
+            return Err(repository_api_rejection(
+                &target,
+                StatusCode::FORBIDDEN,
+                "Workdir request does not match its verified Worker",
+            ));
+        };
+        let hints = [
+            ("x-yoi-runtime-id", source.runtime_id.as_str()),
+            ("x-yoi-worker-id", worker_id),
+        ];
+        // Legacy headers can corroborate a proof, never select the Worker.
+        if hints
+            .iter()
+            .any(|(name, _)| request.headers().contains_key(*name))
+            && !hints.iter().all(|(name, expected)| {
+                let headers = request.headers().get_all(*name);
+                let mut values = headers.iter();
+                values
+                    .next()
+                    .is_some_and(|value| value.as_bytes() == expected.as_bytes())
+                    && values.next().is_none()
+            })
+        {
+            return Err(repository_api_rejection(
+                &target,
+                StatusCode::FORBIDDEN,
+                "Workdir request does not match its verified Worker",
+            ));
+        }
+        Ok(source)
+    }
+}
+
+async fn list_attachments(
+    State(route): State<WorkdirAuthorizationRoute>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Query(query): Query<server_api::CurrentWorkerWorkdirAttachmentListQuery>,
+    mut request: Request,
+) -> Response {
+    let source = match route.verify_worker(&workspace_id, &mut request).await {
+        Ok(source) => source,
+        Err(response) => return response,
+    };
+    let result = async {
+        let limit = query.limit.unwrap_or(50);
+        let offset = query.offset.unwrap_or(0);
+        validate_worker_attachment_page_limit(limit)?;
+        let (links, digest) = route
+            .store
+            .current_worker_workdir_links_page(
+                &workspace_id,
+                &source,
+                limit + 1,
+                offset,
+                query.connection_id.as_deref(),
+            )
+            .await?;
+        project_worker_attachment_page(&workspace_id, links, digest, limit, offset)
+    }
+    .await;
+    match result {
+        Ok(page) => api_macros::axum::json_response(StatusCode::OK, page),
+        Err(error) => catalog_error_response(error.into_repository_api_error()),
+    }
 }
 
 async fn authorize(
@@ -42,64 +158,13 @@ async fn authorize(
     mut request: Request,
 ) -> Response {
     let target = signed_request_target(request.uri()).to_owned();
-    let method = request.method().as_str().to_owned();
-    let Some(proof) = request
-        .headers()
-        .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
-        .and_then(|header| header.to_str().ok())
-        .map(str::to_owned)
-    else {
-        return repository_api_rejection(
-            &target,
-            StatusCode::UNAUTHORIZED,
-            "authorization requires a signed Runtime Worker request",
-        );
-    };
-    let digest = match runtime_request_body_digest(&mut request).await {
-        Ok(digest) => digest,
-        Err(rejection) => return rejection,
-    };
-    // The existing PG Worker profile is not Ticket-specific: it verifies the
-    // exact audience, Workspace, method, target and body digest and consumes JTI.
-    let source = match route
-        .store
-        .verify_ticket_worker_source(
-            &route.audience,
-            &proof,
-            &workspace_id,
-            &method,
-            &target,
-            &digest,
-        )
-        .await
-    {
+    let source = match route.verify_worker(&workspace_id, &mut request).await {
         Ok(source) => source,
-        Err(error) => {
-            return runtime_request_proof_rejection(&method, &target, &workspace_id, &error);
-        }
+        Err(response) => return response,
     };
     let Some(worker_id) = source.worker_id.as_deref() else {
         return authority_error(denied());
     };
-    let hints = [
-        ("x-yoi-runtime-id", source.runtime_id.as_str()),
-        ("x-yoi-worker-id", worker_id),
-    ];
-    // Legacy headers can corroborate a proof, never select the Worker.
-    if hints
-        .iter()
-        .any(|(name, _)| request.headers().contains_key(*name))
-        && !hints.iter().all(|(name, expected)| {
-            let headers = request.headers().get_all(*name);
-            let mut values = headers.iter();
-            values
-                .next()
-                .is_some_and(|value| value.as_bytes() == expected.as_bytes())
-                && values.next().is_none()
-        })
-    {
-        return authority_error(denied());
-    }
     let Json(input) = match Json::<OperationAuthorizationRequest>::from_request(request, &()).await
     {
         Ok(input) => input,

@@ -6107,11 +6107,12 @@ pub(crate) fn is_disallowed_remote_runtime_address(address: IpAddr) -> bool {
     }
 }
 
-/// Remote provider adapter. With PostgreSQL Workspace authorization, call
-/// `create_working_directory`, `list_working_directories`, `working_directory`,
-/// or `cleanup_working_directory` inside `run_workdir_on_host`, passing the
-/// existing bounded Host lane (cleanup lane for teardown). Do not call them
-/// directly from an async task or a future polled by `run_host_workflow`.
+/// Remote provider adapter. With PostgreSQL Workspace authorization, run the
+/// synchronous Workdir management and Worker attachment methods inside
+/// `run_workdir_on_host`, passing the existing bounded Host lane (cleanup lane
+/// for teardown). Do not call them directly from an async task or a future
+/// polled by `run_host_workflow`. The async Workdir session methods do not use
+/// this bridge.
 #[derive(Clone)]
 pub struct RemoteWorkerRuntime {
     runtime_id: String,
@@ -6646,6 +6647,29 @@ impl RemoteWorkerRuntime {
             > + Send
             + 'static,
     {
+        #[cfg(unix)]
+        if let Some(WorkspaceRuntimeAuthorization {
+            authority: WorkspaceRuntimeAuthority::Postgres(authority),
+            ..
+        }) = &self.workspace_authorization
+        {
+            use postgres_runtime::WorkdirHostBridgeFailure;
+            use runtime_api::client_support::{ClientError, ClientFailure};
+
+            let client = self.runtime_api_client(timeout, response_body_limit)?;
+            return match authority.run_from_workdir_blocking_lane(async move {
+                operation(client).await
+            }) {
+                Ok(result) => Ok(result),
+                Err(WorkdirHostBridgeFailure::NotAdmitted) => Err(runtime_authorization_unavailable()),
+                // Once scheduled, loss of the result does not prove that the
+                // Runtime did not receive the request. Keep it a transport failure.
+                Err(WorkdirHostBridgeFailure::ResultUnavailable) => {
+                    Ok(Err(ClientError::failure(ClientFailure::Transport)))
+                }
+            };
+        }
+
         match self.run_runtime_api_typed(timeout, response_body_limit, operation) {
             Ok(value) => Ok(Ok(value)),
             Err(RemoteRuntimeApiError::ClientSetup(diagnostic)) => Err(diagnostic),
@@ -6978,7 +7002,7 @@ impl RemoteWorkerRuntime {
                     workdir_id.to_owned(),
                     self.request_timeout,
                 ))
-                .map_err(|error| WorkdirError::Unavailable(error.message))?;
+                .map_err(|_| WorkdirError::Unavailable(runtime_authorization_unavailable().message))?;
         }
         close_abandoned_remote_sessions(
             self.workdir_sessions.clone(),

@@ -527,3 +527,189 @@ mod tests {
         assert!(decode_capabilities("none").is_err());
     }
 }
+
+impl super::catalog::PostgresCatalog {
+    pub(crate) async fn current_worker_workdir_links_page(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        limit: u32,
+        offset: u32,
+        connection_id: Option<&str>,
+    ) -> Result<(Vec<WorkerWorkdirLinkRecord>, String)> {
+        use crate::store::{WorkdirConnectionDigest, validate_workdir_connection_page};
+        use futures::TryStreamExt as _;
+        use tokio_postgres::types::ToSql;
+        validate_workdir_connection_page(limit, connection_id)?;
+        self.pool()
+            .transact(async |tx| {
+                super::worker_ticket::current_catalog_worker_allocation(tx, workspace, source)
+                    .await?;
+                let worker = RuntimeWorkerRef::new(
+                    &source.runtime_id,
+                    source.worker_id.as_deref().ok_or_else(|| {
+                        Error::WorkspacePermissionDenied("current Worker required".into())
+                    })?,
+                );
+                let mut digest = WorkdirConnectionDigest::new(workspace, &worker)?;
+                // One statement fixes the digest and page to the same snapshot.
+                let sql = format!(
+                    "{ACTIVE_LINKS} AND runtime_id=$2 AND worker_id=$3 ORDER BY alias COLLATE \"C\""
+                );
+                let parameters: [&(dyn ToSql + Sync); 3] =
+                    [&workspace, &worker.runtime_id, &worker.worker_id];
+                let rows = tx.query_raw(&sql, parameters).await.map_err(unavailable)?;
+                futures::pin_mut!(rows);
+                let mut links = Vec::new();
+                let mut offset = offset;
+                while let Some(row) = rows.try_next().await.map_err(unavailable)? {
+                    let link = decode_link(&row)?;
+                    digest.add(
+                        &link.alias,
+                        &link.connection_id,
+                        &link.workdir_id,
+                        link.capabilities,
+                    )?;
+                    if connection_id.is_none_or(|expected| expected == link.connection_id) {
+                        if offset > 0 {
+                            offset -= 1;
+                        } else if links.len() < limit as usize {
+                            links.push(link);
+                        }
+                    }
+                }
+                Ok((links, digest.finish()))
+            })
+            .await
+    }
+}
+
+/// The verified binding, current Workspace and Worker allocation must all still
+/// match at the saved stage. This is self authority, not an account grant.
+async fn require_current_workdir_worker(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    if source.runtime_id != worker.runtime_id
+        || source.worker_id.as_deref() != Some(worker.worker_id.as_str())
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "current Worker required".into(),
+        ));
+    }
+    super::worker_lifecycle::lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+    super::worker_ticket::current_catalog_worker_allocation(tx, workspace, source).await?;
+    Ok(())
+}
+
+impl super::catalog::PostgresCatalog {
+    pub(crate) async fn inspect_self_workdir_attach(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        alias: &str,
+        workdir: &str,
+        requested: Capabilities,
+    ) -> Result<Option<(WorkerWorkdirLinkRecord, Capabilities)>> {
+        use crate::server::attachment_workflow::{reattach_capabilities, require_available_alias};
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                let active = list_worker_workdir_links_on(tx, workspace, worker).await?;
+                let mut touched = active
+                    .iter()
+                    .map(|link| link.workdir_id.as_str())
+                    .collect::<Vec<_>>();
+                touched.push(workdir);
+                super::managed_workdirs::lock_workdirs_on(tx, workspace, &mut touched).await?;
+                if let Some(existing) = active_workdir_link_on(tx, workspace, workdir).await? {
+                    let effective = reattach_capabilities(&existing, worker, requested)?;
+                    if effective != existing.capabilities {
+                        let mut attenuated = existing.clone();
+                        attenuated.capabilities = effective;
+                        attach_worker_workdir_on(tx, &attenuated).await?;
+                    }
+                    return Ok(Some((existing, effective)));
+                }
+                require_available_alias(active, worker, alias)?;
+                Ok(None)
+            })
+            .await
+    }
+
+    pub(crate) async fn inspect_self_workdir_detach(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        alias: &str,
+        expected_connection: Option<&str>,
+    ) -> Result<WorkerWorkdirLinkRecord> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                crate::server::attachment_workflow::select_detach_link(
+                    list_worker_workdir_links_on(tx, workspace, worker).await?,
+                    worker,
+                    alias,
+                    expected_connection,
+                )
+            })
+            .await
+    }
+
+    pub(crate) async fn save_self_workdir_attach(
+        &self,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        link: &WorkerWorkdirLinkRecord,
+    ) -> Result<WorkerWorkdirLinkRecord> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, &link.workspace_id, source, &link.worker)
+                    .await?;
+                attach_worker_workdir_on(tx, link).await
+            })
+            .await
+    }
+
+    pub(crate) async fn save_self_workdir_detach(
+        &self,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        link: &WorkerWorkdirLinkRecord,
+        unlinked_at: &str,
+    ) -> Result<()> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, &link.workspace_id, source, &link.worker)
+                    .await?;
+                detach_worker_workdir_connection_on(
+                    tx,
+                    &link.workspace_id,
+                    &link.worker,
+                    &link.alias,
+                    &link.connection_id,
+                    unlinked_at,
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+    }
+
+    pub(crate) async fn restore_self_workdir_link(
+        &self,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        link: &WorkerWorkdirLinkRecord,
+    ) -> Result<()> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, &link.workspace_id, source, &link.worker)
+                    .await?;
+                restore_worker_workdir_connection_on(tx, link).await
+            })
+            .await
+    }
+}

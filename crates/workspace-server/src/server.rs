@@ -15,6 +15,7 @@
 
 use subjektiv::api::*;
 mod attachment_failure;
+pub(crate) mod attachment_workflow;
 mod backend_job_application;
 mod backend_job_profile;
 mod backend_job_receipt;
@@ -22295,165 +22296,9 @@ async fn scoped_attach_current_worker_workdir(
             Ok(worker_workdir_source_capabilities(&api, &worker, &workdir)?)
         })
         .await?;
-    let session_lock = current_worker_session_lock(&api, &worker);
-    let _session_guard = Arc::new(session_lock.lock_owned().await);
-    import_current_worker_workdir_observation(&api, &worker, Some(&_session_guard)).await?;
-    let stage_worker = worker.clone();
-    let stage_alias = alias.to_string();
-    let stage_workdir_id = workdir_id.to_string();
-    let existing =
-        run_worker_workdir_db_stage_locked(&api, &_session_guard, move |api| -> ApiResult<_> {
-            let existing = api
-                .store
-                .list_workdir_worker_links(&api.config.workspace_id, &stage_workdir_id)?
-                .into_iter()
-                .next();
-            if let Some(existing) = existing {
-                if existing.worker != stage_worker {
-                    return Err(Error::WorkdirOccupied {
-                        workdir_id: stage_workdir_id,
-                        runtime_id: existing.worker.runtime_id,
-                        worker_id: existing.worker.worker_id,
-                    }
-                    .into());
-                }
-                let effective_capabilities = existing.capabilities.intersection(capabilities);
-                if effective_capabilities != existing.capabilities {
-                    let mut attenuated = existing.clone();
-                    attenuated.capabilities = effective_capabilities;
-                    api.store.attach_worker_workdir(&attenuated)?;
-                }
-                Ok(Some((existing, effective_capabilities)))
-            } else {
-                if let Some(existing) = api
-                    .store
-                    .list_worker_workdir_links(&api.config.workspace_id, &stage_worker)?
-                    .into_iter()
-                    .find(|link| link.unlinked_at.is_none() && link.alias == stage_alias)
-                {
-                    return Err(Error::WorkdirAttachmentConflict(format!(
-                        "Worker {}:{} attachment alias '{}' is already bound to Workdir {}",
-                        stage_worker.runtime_id,
-                        stage_worker.worker_id,
-                        stage_alias,
-                        existing.workdir_id
-                    ))
-                    .into());
-                }
-                Ok(None)
-            }
-        })
-        .await?;
-    if let Some((link, effective_capabilities)) = existing {
-        sync_runtime_worker_workdir_attachments_locked(&api, &worker, &_session_guard).await?;
-        api.worker_projection
-            .refresh_async(&worker)
-            .await
-            .map_err(|error| ApiError::attachment_projection_failure(error, Op::Attach))?;
-        return Ok(Json(server_api::CurrentWorkerWorkdirAttachmentResponse {
-            workspace_id: api.config.workspace_id.clone(),
-            alias: link.alias.clone(),
-            working_directory_id: workdir_id.to_string(),
-            connection_id: link.connection_id.clone(),
-            capabilities: effective_capabilities,
-            environment: Some(
-                current_worker_attachment_environment_locked(
-                    &api,
-                    &worker,
-                    &link,
-                    effective_capabilities,
-                    false,
-                    &_session_guard,
-                )
-                .await?,
-            ),
-            attached: true,
-            already_attached: true,
-        }));
-    }
-    close_current_worker_attachment_session_locked(&api, &worker).await?;
-    let new_link = WorkerWorkdirLinkRecord {
-        connection_id: String::new(),
-        workspace_id: api.config.workspace_id.clone(),
-        worker: worker.clone(),
-        workdir_id: workdir_id.to_string(),
-        alias: alias.to_string(),
-        capabilities,
-        linked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-        unlinked_at: None,
-    };
-    let link = run_worker_workdir_db_stage_locked(&api, &_session_guard, move |api| {
-        api.store.attach_worker_workdir(&new_link)
-    })
-    .await?;
-    if let Err(error) =
-        sync_runtime_worker_workdir_attachments_locked(&api, &worker, &_session_guard).await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            &api,
-            &worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::DetachNewLink,
-            false,
-            false,
-            error,
-        )
-        .await);
-    }
-    let environment = match current_worker_attachment_environment_locked(
-        &api,
-        &worker,
-        &link,
-        capabilities,
-        true,
-        &_session_guard,
-    )
-    .await
-    {
-        Ok(environment) => environment,
-        Err(error) => {
-            return Err(attachment_failure::compensate_attachment(
-                &api,
-                &worker,
-                &link,
-                &_session_guard,
-                attachment_failure::Compensation::DetachNewLink,
-                true,
-                false,
-                error.into(),
-            )
-            .await);
-        }
-    };
-    if let Err(error) = api
-        .worker_projection
-        .refresh_async(&worker)
+    attachment_workflow::attach(&api, &worker, alias.as_str(), workdir_id, capabilities)
         .await
-        .map_err(|error| ApiError::attachment_projection_failure(error, Op::Attach))
-    {
-        return Err(attachment_failure::compensate_attachment(
-            &api,
-            &worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::DetachNewLink,
-            true,
-            true,
-            error,
-        )
-        .await);
-    }
-    Ok(Json(server_api::CurrentWorkerWorkdirAttachmentResponse {
-        workspace_id: api.config.workspace_id.clone(),
-        alias: alias.to_string(),
-        working_directory_id: workdir_id.to_string(),
-        connection_id: link.connection_id.clone(),
-        capabilities,
-        environment: Some(environment),
-        attached: true,
-        already_attached: false,
-    }))
+        .map(Json)
 }
 
 #[cfg(test)]
@@ -22528,18 +22373,33 @@ fn list_current_worker_workdir_attachments(
 ) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentListResponse> {
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
-    if limit == 0 || limit > 100 {
-        return Err(
-            Error::InvalidInput("attachment page limit must be 1..=100".to_string()).into(),
-        );
-    }
-    let (mut links, digest) = api.store.list_worker_workdir_links_page_with_digest(
+    validate_worker_attachment_page_limit(limit)?;
+    let (links, digest) = api.store.list_worker_workdir_links_page_with_digest(
         &api.config.workspace_id,
         worker,
         limit + 1,
         offset,
         query.connection_id.as_deref(),
     )?;
+    project_worker_attachment_page(api.workspace_id(), links, digest, limit, offset)
+}
+
+fn validate_worker_attachment_page_limit(limit: u32) -> ApiResult<()> {
+    if limit == 0 || limit > 100 {
+        return Err(
+            Error::InvalidInput("attachment page limit must be 1..=100".to_string()).into(),
+        );
+    }
+    Ok(())
+}
+
+fn project_worker_attachment_page(
+    workspace: &str,
+    mut links: Vec<WorkerWorkdirLinkRecord>,
+    digest: String,
+    limit: u32,
+    offset: u32,
+) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentListResponse> {
     let next_offset =
         if links.len() > limit as usize {
             Some(offset.checked_add(limit).ok_or_else(|| {
@@ -22550,7 +22410,7 @@ fn list_current_worker_workdir_attachments(
         };
     links.truncate(limit as usize);
     Ok(server_api::CurrentWorkerWorkdirAttachmentListResponse {
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.into(),
         items: links
             .into_iter()
             .map(|link| server_api::CurrentWorkerWorkdirAttachmentItem {
@@ -22590,153 +22450,13 @@ async fn scoped_detach_current_worker_workdir(
     .map(Json)
 }
 
-async fn restore_worker_workdir_connection_stage_locked(
-    api: &WorkspaceApi,
-    link: &WorkerWorkdirLinkRecord,
-    session_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-) -> Result<()> {
-    let link = link.clone();
-    run_worker_workdir_db_stage_locked(api, session_guard, move |api| {
-        api.store.restore_worker_workdir_connection(&link)
-    })
-    .await
-}
-
 async fn detach_current_worker_workdir(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
     alias: &str,
     expected_connection_id: Option<&str>,
 ) -> ApiResult<server_api::CurrentWorkerWorkdirAttachmentResponse> {
-    let session_lock = current_worker_session_lock(api, worker);
-    let _session_guard = Arc::new(session_lock.lock_owned().await);
-    let stage_api = api.clone();
-    let stage_worker = worker.clone();
-    let stage_alias = alias.to_string();
-    let expected_connection_id = expected_connection_id.map(str::to_string);
-    let link = api
-        .store
-        .db_executor()
-        .run(move || -> ApiResult<_> {
-            let link = stage_api
-                .store
-                .list_worker_workdir_links(&stage_api.config.workspace_id, &stage_worker)?
-                .into_iter()
-                .find(|link| link.unlinked_at.is_none() && link.alias == stage_alias)
-                .ok_or_else(|| {
-                    Error::WorkdirAttachmentConflict(format!(
-                        "Worker {}:{} has no Workdir attachment `{stage_alias}`",
-                        stage_worker.runtime_id, stage_worker.worker_id
-                    ))
-                })?;
-            if expected_connection_id
-                .as_ref()
-                .is_some_and(|expected| *expected != link.connection_id)
-            {
-                return Err(Error::WorkdirAttachmentConflict(format!(
-                    "Workdir attachment `{stage_alias}` connection changed during detach"
-                ))
-                .into());
-            }
-            Ok(link)
-        })
-        .await?;
-    api.runtime
-        .close_owned_workdir_sessions(worker, Some(&link.connection_id))
-        .await
-        .map_err(|error| Error::WorkdirSessionCloseFailed {
-            runtime_id: worker.runtime_id.clone(),
-            failure: crate::workdir_cleanup_failure::WorkdirCleanupFailure::SessionCloses(vec![
-                error,
-            ]),
-        })?;
-    close_current_worker_attachment_session_locked(api, worker).await?;
-    close_current_worker_command_sessions_for_alias_locked(api, worker, alias).await?;
-    // Even unconditional HTTP requests condition the mutation on the lifetime just read
-    // under the session lock, so a concurrent ledger replacement cannot be removed.
-    let stage_link = link.clone();
-    run_worker_workdir_db_stage_locked(api, &_session_guard, move |api| {
-        api.store.detach_worker_workdir_connection(
-            &api.config.workspace_id,
-            &stage_link.worker,
-            &stage_link.alias,
-            &stage_link.connection_id,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        )
-    })
-    .await?;
-    if let Err(error) =
-        sync_runtime_worker_workdir_attachments_locked(api, worker, &_session_guard).await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            false,
-            false,
-            error,
-        )
-        .await);
-    }
-    let stage_api = api.clone();
-    let stage_worker = worker.clone();
-    let remaining = api
-        .store
-        .db_executor()
-        .run(move || active_filesystem_workdir_links(&stage_api, &stage_worker))
-        .await?;
-    if remaining.len() == 1
-        && let Err(error) =
-            open_current_worker_workdir_session_locked(api, worker, &remaining[0], &_session_guard)
-                .await
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            true,
-            false,
-            error.into(),
-        )
-        .await);
-    }
-    if let Err(error) = api
-        .worker_projection
-        .refresh_async(&worker)
-        .await
-        .map_err(|error| {
-            ApiError::attachment_projection_failure(
-                error,
-                workdir::management_failure::WorkdirManagementOperation::Detach,
-            )
-        })
-    {
-        return Err(attachment_failure::compensate_attachment(
-            api,
-            worker,
-            &link,
-            &_session_guard,
-            attachment_failure::Compensation::RestorePreviousLink,
-            true,
-            true,
-            error,
-        )
-        .await);
-    }
-    Ok(server_api::CurrentWorkerWorkdirAttachmentResponse {
-        workspace_id: api.config.workspace_id.clone(),
-        alias: alias.to_string(),
-        working_directory_id: link.workdir_id,
-        connection_id: link.connection_id,
-        capabilities: workdir::WorkdirSessionCapabilities::EMPTY,
-        environment: None,
-        attached: false,
-        already_attached: false,
-    })
+    attachment_workflow::detach(api, worker, alias, expected_connection_id).await
 }
 
 async fn validated_current_worker_attachment_async(

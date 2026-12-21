@@ -1,8 +1,8 @@
 //! Opt-in via the `postgres_catalog_startup` target's `e2e` and
 //! `postgres-catalog-validation` features. Requires the existing validation
 //! binary, the private PostgreSQL fixture, and Git on PATH. When selecting
-//! the startup-occupancy case, run the test process with a private
-//! `YOI_RUNTIME_DIR` for the local Worker allocation table.
+//! the Worker cases, run the test process with a private `YOI_RUNTIME_DIR`
+//! for the local Worker allocation table.
 
 use super::*;
 use server_api::{
@@ -58,6 +58,14 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 async fn configure_git_runtime(fixture: &mut WorkerProduct, runtime_root: &Path) -> PathBuf {
+    configure_git_runtime_with_model(fixture, runtime_root, || Box::new(NoInitialModel)).await
+}
+
+async fn configure_git_runtime_with_model(
+    fixture: &mut WorkerProduct,
+    runtime_root: &Path,
+    model: impl Fn() -> Box<dyn agen::llm_client::client::LlmClient> + Send + Sync + 'static,
+) -> PathBuf {
     // The parent fixture starts a Runtime with no Git materializer. Replace it
     // before serving product requests, retaining its private listener address,
     // Workspace binding, Runtime identity and issuer trust.
@@ -73,7 +81,7 @@ async fn configure_git_runtime(fixture: &mut WorkerProduct, runtime_root: &Path)
         .with_runtime_store_dir(runtime_root)
         .with_remote_worker_mutation_identity(fixture.runtime_key.clone())
         .with_workspace_request_client(client)
-        .with_spawn_model_client_factory(|| Box::new(NoInitialModel));
+        .with_spawn_model_client_factory(model);
     let backend = WorkerRuntimeExecutionBackend::new(factory)
         .unwrap()
         .with_working_directory_materializer(RuntimeGitMaterializer::new(workdirs.clone()));
@@ -627,6 +635,382 @@ async fn product_postgres_workdir_reconciles_failed_removal_commit_without_resen
             .unwrap()
             .is_empty()
     );
+    restarted.shutdown().unwrap();
+    fixture.finish().await;
+}
+
+// This substitute supplies only model events. Controller, tool dispatch, Runtime
+// request signing, Workspace authority, provider I/O and ToolResults are real.
+#[derive(Clone, Default)]
+struct WorkdirToolModel(Arc<std::sync::Mutex<Option<WorkdirToolStep>>>);
+
+struct WorkdirToolStep {
+    id: &'static str,
+    trigger: String,
+    tool: &'static str,
+    input: Value,
+    issued: bool,
+    result: tokio::sync::oneshot::Sender<Result<agen::Item, String>>,
+}
+
+#[async_trait::async_trait]
+impl agen::llm_client::client::LlmClient for WorkdirToolModel {
+    async fn stream(
+        &self,
+        request: agen::llm_client::types::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::error::ClientError> {
+        use agen::llm_client::{
+            event::{Event, StopReason},
+            types::Role,
+        };
+
+        let mut slot = self.0.lock().unwrap();
+        if let Some(step) = slot.as_mut() {
+            if let Some(result) = request.items.iter().find(|item| {
+                matches!(item, agen::Item::ToolResult { call_id, .. } if call_id == step.id)
+            }) {
+                let step = slot.take().unwrap();
+                let _ = step.result.send(Ok((*result).clone()));
+            } else if !step.issued
+                && request
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|item| matches!(item, agen::Item::Message { role: Role::User, .. }))
+                    .is_some_and(|item| {
+                        serde_json::to_string(item).unwrap().contains(step.trigger.as_str())
+                    })
+            {
+                if request.tools.iter().any(|tool| tool.name == step.tool) {
+                    step.issued = true;
+                    let events = [
+                        Event::tool_use_start(0, step.id, step.tool),
+                        Event::tool_input_delta(0, step.input.to_string()),
+                        Event::tool_use_stop(0),
+                    ];
+                    return Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))));
+                }
+                let step = slot.take().unwrap();
+                let _ = step.result.send(Err(format!("{} not advertised", step.tool)));
+            }
+        }
+        let events = [
+            Event::text_block_start(0),
+            Event::text_delta(0, "fixture turn finished"),
+            Event::text_block_stop(0, Some(StopReason::EndTurn)),
+        ];
+        Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
+    }
+
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::client::LlmClient> {
+        Box::new(self.clone())
+    }
+}
+
+impl WorkdirToolModel {
+    async fn invoke(
+        &self,
+        fixture: &WorkerProduct,
+        worker: &worker_runtime::identity::WorkerRef,
+        id: &'static str,
+        tool: &'static str,
+        input: Value,
+    ) -> (bool, String, Option<String>) {
+        use worker_runtime::{catalog::WorkerStatus, interaction::WorkerInput};
+        let trigger = format!("isolated-workdir-e2e:{id}");
+        let (result, observed) = tokio::sync::oneshot::channel();
+        assert!(self.0.lock().unwrap().replace(WorkdirToolStep {
+            id,
+            trigger: trigger.clone(),
+            tool,
+            input,
+            issued: false,
+            result,
+        }).is_none());
+        let runtime = fixture.runtime.clone();
+        let worker = worker.clone();
+        let worker_for_submit = worker.clone();
+        let mut input = WorkerInput::user(trigger);
+        input.submission_request_id = Some(id.into());
+        // Submit once to the private Runtime. This is not an HTTP request forged
+        // on behalf of a Worker: the real Controller executes the model's tool.
+        let accepted = tokio::task::spawn_blocking(move || {
+            runtime.send_input(&worker_for_submit, input)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(accepted.submission.unwrap().submission_request_id, id);
+        let result = tokio::time::timeout(WAIT, observed)
+            .await
+            .unwrap_or_else(|_| panic!("{id}: no ToolResult"))
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        // A result can enter model history before the submission becomes Idle.
+        // Wait for this exact submission to finish before the next mutation.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let detail = fixture.runtime.worker_detail(&worker).unwrap();
+                if detail.status == WorkerStatus::Idle
+                    && detail.last_finished_submission_request_id.as_deref() == Some(id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{id}: Worker turn did not finish"));
+        let agen::Item::ToolResult { is_error, summary, content, .. } = result else {
+            unreachable!("script only captures ToolResult")
+        };
+        (is_error, summary, content)
+    }
+}
+
+// Use the same private PG + server setup as the inventory test, with only the
+// model client changed. Run with a private YOI_RUNTIME_DIR (local allocation).
+async fn workdir_tool_fixture() -> (WorkerProduct, WorkdirToolModel, PathBuf, String) {
+    let allocation_root = PathBuf::from(
+        std::env::var_os("YOI_RUNTIME_DIR")
+            .expect("point YOI_RUNTIME_DIR at a private temporary directory before running this test"),
+    );
+    assert!(
+        allocation_root.is_absolute() && allocation_root.is_dir(),
+        "YOI_RUNTIME_DIR must be an existing private absolute directory"
+    );
+    let mut fixture = WorkerProduct::start(false).await;
+    let root = fixture.product.fixture.root().to_owned();
+    seed_repository(&fixture, &root.join("private-repository")).await;
+    let model = WorkdirToolModel::default();
+    let client = model.clone();
+    let workdirs = configure_git_runtime_with_model(&mut fixture, &root.join("workdir-runtime"),
+        move || Box::new(client.clone()),
+    ).await;
+    let base = format!("{}/api/w/{}", fixture.backend, fixture.workspace);
+    (fixture, model, workdirs, base)
+}
+
+fn fixture_owner(fixture: &WorkerProduct) -> &str {
+    fixture.owner["access_token"].as_str().unwrap()
+}
+
+async fn create_tool_workdir(fixture: &WorkerProduct, base: &str) -> String {
+    let body = response_json(
+        fixture.http.post(format!("{base}/working-directories"))
+            .bearer_auth(fixture_owner(fixture))
+            .json(&WorkingDirectoryCreateRequest {
+                runtime_id: Some(RUNTIME_ID.into()),
+                repository_key: REPOSITORY.into(),
+                display_name: Some(LABEL.into()),
+                selector: Some(SELECTOR.into()),
+                operation_id: Some(CREATE_OP.into()),
+            }),
+        StatusCode::CREATED,
+        "create checkout for real Worker tools",
+    ).await;
+    body["item"]["working_directory_id"].as_str().unwrap().to_owned()
+}
+
+async fn launch_tool_worker(
+    fixture: &WorkerProduct,
+    base: &str,
+    launch_op: &str,
+    profile: &str,
+    startup_workdir: Option<&str>,
+    grants: Value,
+) -> worker_runtime::identity::WorkerRef {
+    let mut payload = account_create_payload(launch_op);
+    payload["profile"] = json!(profile);
+    payload["authorization"]["assignment"]["grants"] = grants;
+    if let Some(id) = startup_workdir {
+        payload["workdir_attachments"] = json!([{"alias":"checkout", "working_directory_id":id}]);
+    }
+    let result = response_json(
+        fixture.http.post(format!("{base}/workers")).bearer_auth(fixture_owner(fixture)).json(&payload),
+        StatusCode::OK,
+        "launch Worker through product API",
+    ).await;
+    assert_eq!(result["runtime_id"], RUNTIME_ID);
+    let id = result["worker_id"].as_str().unwrap();
+    fixture.runtime.list_workers().unwrap().into_iter()
+        .find(|worker| worker.worker_id.to_string() == id)
+        .expect("accepted Worker on the actual Runtime")
+        .worker_ref
+}
+
+async fn assert_worker_read(
+    model: &WorkdirToolModel,
+    fixture: &WorkerProduct,
+    worker: &worker_runtime::identity::WorkerRef,
+    case: &'static str,
+) {
+    let (error, summary, content) = model.invoke(
+        fixture, worker, case, "Read", json!({"file_path":MARKER, "target_workdir":"checkout"}),
+    ).await;
+    assert!(!error, "{case}: {summary}: {content:?}");
+    assert!(content.as_deref().is_some_and(|body| {
+        body.contains(std::str::from_utf8(MARKER_BYTES).unwrap().trim_end())
+    }), "{case}: did not read the private repository marker: {content:?}");
+}
+
+async fn worker_workdir_connection(fixture: &WorkerProduct, workdir: &str, worker: &str) -> String {
+    let row = fixture.db.query_one(
+        "SELECT worker_id, runtime_id, alias, connection_id
+         FROM yoi_catalog.worker_workdir_links
+         WHERE workspace_id=$1 AND workdir_id=$2 AND unlinked_at IS NULL",
+        &[&fixture.workspace, &workdir],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), worker);
+    assert_eq!(row.get::<_, &str>(1), RUNTIME_ID);
+    assert_eq!(row.get::<_, &str>(2), "checkout");
+    let connection: String = row.get(3);
+    assert!(!connection.is_empty());
+    connection
+}
+
+async fn request_fixture_removal(
+    fixture: &WorkerProduct,
+    url: &str,
+    operation: &str,
+    workdir: &str,
+) -> WorkingDirectoryRemovalResponse {
+    let response: WorkingDirectoryRemovalResponse = serde_json::from_value(response_json(
+        fixture.http.delete(url).bearer_auth(fixture_owner(fixture)).json(&WorkingDirectoryRemovalRequest {
+            operation_id: operation.into(),
+            reason: "Verify occupancy of the isolated Worker checkout".into(),
+        }),
+        StatusCode::OK,
+        "request removal of Worker checkout",
+    ).await).unwrap();
+    assert_eq!(response.working_directory_id, workdir);
+    response
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_postgres_worker_reads_startup_workdir_and_rechecks_grant_after_restart() {
+    let (fixture, model, workdirs, base) = workdir_tool_fixture().await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    let worker = launch_tool_worker(
+        &fixture, &base, "workdir-startup-reader", "builtin:coder", Some(&id),
+        json!([{"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}}]),
+    ).await;
+    let worker_id = worker.worker_id.to_string();
+    let connection = worker_workdir_connection(&fixture, &id, &worker_id).await;
+    assert_worker_read(&model, &fixture, &worker, "startup-read-before-restart").await;
+    let detail = format!("{base}/working-directories/{id}");
+    let retained = request_fixture_removal(&fixture, &detail, "remove-startup-occupied", &id).await;
+    assert_eq!(retained.disposition, WorkingDirectoryRemovalDisposition::Retained);
+    assert_eq!(retained.failure_category.as_deref(), Some("blocked_by_live_authority"));
+
+    server.shutdown().unwrap();
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, &fixture.http).await, fixture.backend);
+    assert_eq!(worker_workdir_connection(&fixture, &id, &worker_id).await, connection);
+    assert_worker_read(&model, &fixture, &worker, "startup-read-after-restart").await;
+
+    // This isolated catalog doesn't expose grant revocation. Change exactly
+    // the fixture grant's revocation flag, not its assignments, Worker/link
+    // state, Runtime proof or provider. The next real Read must fail closed.
+    let changed = fixture.db.execute(
+        "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=1
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND revoked=0",
+        &[&fixture.workspace, &RUNTIME_ID, &worker_id],
+    ).await.unwrap();
+    assert_eq!(changed, 1);
+    let (error, summary, content) = model.invoke(
+        &fixture, &worker, "startup-read-revoked", "Read",
+        json!({"file_path":MARKER, "target_workdir":"checkout"}),
+    ).await;
+    assert!(error, "revoked Worker still read the checkout: {summary}");
+    let content = content.expect("real Read denial should retain typed Workdir evidence");
+    let report: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(report["failure"]["domain"], "workdir", "{summary}: {report}");
+    assert_eq!(report["failure"]["reason"], "host_authorization_denied", "{summary}: {report}");
+    assert_eq!(report["failure"]["details"]["host_authorization"]["verification"], "request_verified");
+    assert!(!content.contains(std::str::from_utf8(MARKER_BYTES).unwrap().trim_end()));
+    assert!(workdirs.join(&id).join("checkout").join(MARKER).is_file());
+    assert_eq!(worker_workdir_connection(&fixture, &id, &worker_id).await, connection);
+
+    restarted.shutdown().unwrap();
+    fixture.finish().await;
+}
+
+// Uses the *existing* Worker self-attachment tools, not a synthetic proof or
+// direct Runtime mutation. The isolated catalog must mount the signed attach,
+// attachment authorization/inventory, detach and session-operation handlers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL Worker self-attachment and session-operation routing"]
+async fn product_postgres_worker_attaches_reads_and_detaches_workdir_across_restart() {
+    let (fixture, model, workdirs, base) = workdir_tool_fixture().await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    let detail = format!("{base}/working-directories/{id}");
+    let reader = json!({"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}});
+    let unauthorized = launch_tool_worker(
+        &fixture, &base, "workdir-no-attach-grant", "builtin:orchestrator", None,
+        json!([reader.clone()]),
+    ).await;
+    let attach = || json!({"alias":"checkout", "working_directory_id":id});
+    let (error, summary, content) = model.invoke(
+        &fixture, &unauthorized, "regular-attach-denied", "WorkdirAttach", attach(),
+    ).await;
+    assert!(error && summary.contains("Host denied workdir.attach"), "{summary}: {content:?}");
+    let inventory = response_json(fixture.http.get(&detail).bearer_auth(fixture_owner(&fixture)),
+        StatusCode::OK, "observe checkout after denied attach").await;
+    assert!(inventory["item"]["occupied_by"].is_null());
+
+    let worker = launch_tool_worker(
+        &fixture, &base, "workdir-regular-reader", "builtin:orchestrator", None,
+        json!([reader, {"kind":"namespace","value":{"namespace":"workdir","keys":[
+            "workdir.read", "workdir.attach", "workdir.attachment.read", "workdir.attachment.list", "workdir.detach"
+        ]}}]),
+    ).await;
+    let worker_id = worker.worker_id.to_string();
+    assert!(fixture.runtime.worker_detail(&worker).unwrap().workdir_attachments.is_empty());
+    let (error, summary, content) = model.invoke(
+        &fixture, &worker, "regular-attach", "WorkdirAttach", attach(),
+    ).await;
+    assert!(!error, "{summary}: {content:?}");
+    let receipt: Value = serde_json::from_str(content.as_deref().unwrap()).unwrap();
+    assert_eq!(receipt["working_directory_id"], id);
+    assert_eq!(receipt["alias"], "checkout");
+    assert_eq!(receipt["attached"], true);
+    assert_eq!(receipt["already_attached"], false);
+    let connection = worker_workdir_connection(&fixture, &id, &worker_id).await;
+    assert_eq!(receipt["connection_id"], connection);
+    assert_worker_read(&model, &fixture, &worker, "regular-read-before-restart").await;
+    let retained = request_fixture_removal(&fixture, &detail, "remove-regular-occupied", &id).await;
+    assert_eq!(retained.disposition, WorkingDirectoryRemovalDisposition::Retained);
+    assert_eq!(retained.failure_category.as_deref(), Some("blocked_by_live_authority"));
+
+    server.shutdown().unwrap();
+    let restarted = fixture.serve();
+    assert_eq!(ready(&restarted, &fixture.http).await, fixture.backend);
+    assert_eq!(worker_workdir_connection(&fixture, &id, &worker_id).await, connection);
+    assert_worker_read(&model, &fixture, &worker, "regular-read-after-restart").await;
+    let (error, summary, content) = model.invoke(
+        &fixture, &worker, "regular-detach", "WorkdirDetach", json!({"alias":"checkout"}),
+    ).await;
+    assert!(!error, "{summary}: {content:?}");
+    let receipt: Value = serde_json::from_str(content.as_deref().unwrap()).unwrap();
+    assert_eq!(receipt["working_directory_id"], id);
+    assert_eq!(receipt["connection_id"], connection);
+    assert_eq!(receipt["attached"], false);
+    let unlinked = fixture.db.query_one(
+        "SELECT unlinked_at IS NOT NULL FROM yoi_catalog.worker_workdir_links
+         WHERE workspace_id=$1 AND workdir_id=$2 AND connection_id=$3",
+        &[&fixture.workspace, &id, &connection],
+    ).await.unwrap();
+    assert!(unlinked.get::<_, bool>(0));
+    let inventory = response_json(fixture.http.get(&detail).bearer_auth(fixture_owner(&fixture)),
+        StatusCode::OK, "observe checkout after detach").await;
+    assert!(inventory["item"]["occupied_by"].is_null());
+
+    let removed = request_fixture_removal(&fixture, &detail, "remove-after-confirmed-detach", &id).await;
+    assert_eq!(removed.disposition, WorkingDirectoryRemovalDisposition::Removed);
+    assert!(!workdirs.join(id).exists());
     restarted.shutdown().unwrap();
     fixture.finish().await;
 }

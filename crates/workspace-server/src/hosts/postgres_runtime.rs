@@ -12,6 +12,12 @@ tokio::task_local! {
     static WORKDIR_HOST_LANE: ();
 }
 
+#[derive(Debug)]
+pub(super) enum WorkdirHostBridgeFailure {
+    NotAdmitted,
+    ResultUnavailable,
+}
+
 #[derive(Clone)]
 pub(super) struct PostgresRuntimeAuthority {
     catalog: Arc<PostgresCatalog>,
@@ -46,7 +52,7 @@ impl PostgresRuntimeAuthority {
     pub(super) fn run_from_workdir_blocking_lane<F, T>(
         &self,
         future: F,
-    ) -> Result<T, RuntimeDiagnostic>
+    ) -> Result<T, WorkdirHostBridgeFailure>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
@@ -73,7 +79,8 @@ impl PostgresRuntimeAuthority {
             authorizer
                 .issue_async(method, path_and_query, operation, worker_id, body)
                 .await
-        })?
+        })
+        .map_err(|_| runtime_authorization_unavailable())?
     }
 
     async fn current_identity(
@@ -132,13 +139,13 @@ impl PostgresRuntimeAuthority {
 fn run_on_catalog_from_blocking_lane<F, T>(
     runtime: &tokio::runtime::Handle,
     future: F,
-) -> Result<T, RuntimeDiagnostic>
+) -> Result<T, WorkdirHostBridgeFailure>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
     if WORKDIR_HOST_LANE.try_with(|()| ()).is_err() {
-        return Err(runtime_authorization_unavailable());
+        return Err(WorkdirHostBridgeFailure::NotAdmitted);
     }
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let _task = runtime.spawn(async move {
@@ -148,7 +155,7 @@ where
     // Host worker can wait; runtime shutdown drops the sender instead.
     receive
         .recv()
-        .map_err(|_| runtime_authorization_unavailable())
+        .map_err(|_| WorkdirHostBridgeFailure::ResultUnavailable)
 }
 
 impl RemoteWorkerRuntime {
@@ -189,7 +196,7 @@ mod tests {
     async fn postgres_workdir_bridge_requires_host_admission() {
         let runtime = tokio::runtime::Handle::current();
         let denied = run_on_catalog_from_blocking_lane(&runtime, async {}).unwrap_err();
-        assert_eq!(denied.code, "workspace_runtime_authorization_unavailable");
+        assert!(matches!(denied, WorkdirHostBridgeFailure::NotAdmitted));
 
         let host = crate::db_executor::DbExecutor::new(Default::default()).unwrap();
         let value = RemoteWorkerRuntime::run_workdir_on_host(&host, move || {

@@ -99,12 +99,12 @@ impl PostgresCatalog {
     }
 }
 
-async fn current_account_grant(
+/// Current signed Worker membership is distinct from an operation grant.
+pub(super) async fn current_catalog_worker_allocation(
     tx: &Transaction<'_>,
     workspace: &str,
     source: &VerifiedRuntimeRequestSource,
-    operation: &str,
-) -> Result<CoreWorkerExecutionGrant> {
+) -> Result<Option<String>> {
     let runtime = &source.runtime_id;
     let worker = source.worker_id.as_deref().ok_or_else(denied)?;
     tx.query_opt(
@@ -134,7 +134,7 @@ async fn current_account_grant(
         &[&workspace, runtime, &worker],
     ).await.map_err(unavailable)?.is_some();
     let Some(reservation) = reservation else {
-        return Err(denied());
+        return if registered { Ok(None) } else { Err(denied()) };
     };
     let state: &str = reservation.try_get(0).map_err(unavailable)?;
     if state == "removed" || (!registered && state != "reserved") {
@@ -158,6 +158,20 @@ async fn current_account_grant(
         }
         _ => return Err(denied()),
     }
+    Ok(Some(allocation.to_owned()))
+}
+
+async fn current_account_grant(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    operation: &str,
+) -> Result<CoreWorkerExecutionGrant> {
+    let runtime = &source.runtime_id;
+    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+    let allocation = current_catalog_worker_allocation(tx, workspace, source)
+        .await?
+        .ok_or_else(denied)?;
     let row = tx
         .query_opt(
             "SELECT grant_id, creation_operation_id, grant_json FROM core_worker_execution_grants
