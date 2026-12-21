@@ -10,6 +10,9 @@ mod pg_fixture;
 #[path = "postgres_catalog_startup/drive_audit.rs"]
 mod drive_audit;
 
+#[path = "postgres_catalog_startup/drive_content.rs"]
+mod drive_content;
+
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 

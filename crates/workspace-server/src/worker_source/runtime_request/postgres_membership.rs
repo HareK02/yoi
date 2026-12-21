@@ -83,15 +83,24 @@ impl PostgresCatalog {
     }
 
     pub(crate) async fn remove_workspace_member(
-        &self,
+        self: &std::sync::Arc<Self>,
         workspace: &str,
         actor: &RequestActor,
         account: &str,
         request: &WorkspaceMemberRemoveRequest,
     ) -> Result<WorkspaceMemberMutationResponse> {
-        self.authority()
-            .remove_workspace_member(workspace, &actor.account_id, account, request)
-            .await
+        let store = self.clone();
+        let workspace = workspace.to_owned();
+        let actor = actor.account_id.clone();
+        let account = account.to_owned();
+        let request = request.clone();
+        self.with_drive_revocation_fence(workspace, move |workspace| async move {
+            store
+                .authority()
+                .remove_workspace_member(&workspace, &actor, &account, &request)
+                .await
+        })
+        .await
     }
 }
 
@@ -324,7 +333,11 @@ const VISIBLE_ACCOUNTS: &str = "FROM workspaces w JOIN accounts a ON a.kind='use
       SELECT 1 FROM workspace_members m WHERE m.workspace_id=w.workspace_id AND m.account_id=a.account_id))
     AND NOT EXISTS(SELECT 1 FROM users u JOIN user_activations p USING(user_id) WHERE u.account_id=a.account_id)";
 
-async fn can_access(tx: &Transaction<'_>, workspace: &str, account: &str) -> Result<bool> {
+pub(super) async fn can_access(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    account: &str,
+) -> Result<bool> {
     tx.query_one(
         &format!("SELECT EXISTS(SELECT 1 {VISIBLE_ACCOUNTS} AND a.account_id=$2)"),
         &[&workspace, &account],

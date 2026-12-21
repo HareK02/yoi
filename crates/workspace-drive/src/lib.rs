@@ -201,6 +201,7 @@ type AuthorityFence = dyn Fn() -> Result<Box<dyn std::any::Any>> + Send + Sync;
 pub struct Drive {
     authorizer: Option<Arc<Authorizer>>,
     authority_fence: Option<Arc<AuthorityFence>>,
+    before_publication: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     database: FeatureDatabase,
     authority_database: Option<FeatureDatabase>,
     blobs: Arc<blob::BlobStore>,
@@ -237,6 +238,7 @@ impl Drive {
         Ok(Self {
             authorizer: None,
             authority_fence: None,
+            before_publication: None,
             authority_database: None,
             database,
             blobs,
@@ -351,6 +353,19 @@ impl Drive {
             ..self.clone()
         }
     }
+    /// Recheck a separate authority before publishing a local mutation. The
+    /// Host must also fence authority writers with this scope's lifecycle lock;
+    /// a second check alone cannot serialize revocation across databases.
+    pub fn with_publication_check<F>(&self, check: F) -> Self
+    where
+        F: Fn() -> Result<()> + Send + Sync + 'static,
+    {
+        Self {
+            before_publication: Some(Arc::new(check)),
+            ..self.clone()
+        }
+    }
+
     fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let _authority_fence = self
             .authority_fence
@@ -519,6 +534,9 @@ impl Drive {
             };
             tx.execute("INSERT INTO drive_receipts(request_id,fingerprint,result_json,committed_at_ms) VALUES (?1,?2,?3,?4)",
                 params![request_id,fingerprint,serde_json::to_string(&result)?,at])?;
+            if let Some(check) = &self.before_publication {
+                check()?;
+            }
             Ok(result)
         })
     }

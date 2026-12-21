@@ -1,0 +1,229 @@
+//! PG caller admission for existing Drive HTTP operations. Unported Worker
+//! and Subject authority cannot fall back to browser credentials.
+
+use super::*;
+use axum::{
+    Extension,
+    extract::{DefaultBodyLimit, Query},
+};
+use server_api::{
+    DriveGrantCreateRequest, DriveGrantListQuery, DriveHttpOperation, ServerRequestContext,
+    server_api_operations as operations,
+};
+
+impl WorkspaceCatalogRoutes {
+    pub(in crate::server) fn postgres_drive_routes(&self) -> Router {
+        let Self::Postgres { store, .. } = self else {
+            unreachable!("only PostgreSQL startup mounts these Drive routes");
+        };
+        Router::new()
+            .route(operations::DriveGrantList::METADATA.path, get(list))
+            .route(operations::DriveGrantCreate::METADATA.path, post(create))
+            .route(
+                operations::DriveGrantRevoke::METADATA.path,
+                axum::routing::delete(revoke),
+            )
+            .route(operations::DriveRoot::METADATA.path, get(root))
+            .route(
+                operations::DriveCapabilities::METADATA.path,
+                get(capabilities),
+            )
+            .route(operations::DriveMetadata::METADATA.path, get(metadata))
+            .route(operations::DriveList::METADATA.path, get(children))
+            .route(operations::DriveSearch::METADATA.path, get(search))
+            .route(operations::DriveReadText::METADATA.path, get(read_text))
+            .route(operations::DriveReadChunk::METADATA.path, get(read_chunk))
+            .route(operations::DriveMutate::METADATA.path, post(mutate))
+            .route(
+                operations::DriveRequestStatus::METADATA.path,
+                get(request_status),
+            )
+            .merge(drive::streaming_router(drive::StreamingBackend::Postgres(
+                store.clone(),
+            )))
+            .route_layer(middleware::from_fn_with_state(self.clone(), authenticate))
+            .layer(DefaultBodyLimit::max(512 * 1024))
+            .layer(middleware::from_fn(drive::normalize_rejections))
+            .with_state(store.clone())
+    }
+}
+
+async fn authenticate(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let rejected = || drive::error_response(drive::failure(403));
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return rejected();
+    }
+    let actor = match routes.actor(headers).await {
+        Ok(Some(actor)) => actor,
+        Ok(None) => return rejected(),
+        Err(error) => return drive::error_response(drive_grants::pre_error(error)),
+    };
+    // The isolated catalog has no trusted Browser origin. In particular an
+    // ambient session cannot authorize a mutation on these routes.
+    if matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
+        && !matches!(
+            *request.method(),
+            Method::GET | Method::HEAD | Method::OPTIONS
+        )
+    {
+        return rejected();
+    }
+    request.extensions_mut().insert(ServerRequestContext {
+        actor: Some(actor),
+        worker_source: None,
+        runtime_source: None,
+        origin: None,
+        transport_headers: Vec::new(),
+    });
+    next.run(request).await
+}
+
+type Store = Arc<crate::worker_source::PostgresCatalog>;
+
+async fn list(
+    State(store): State<Store>,
+    Extension(context): Extension<ServerRequestContext>,
+    AxumPath(workspace): AxumPath<String>,
+    Query(query): Query<DriveGrantListQuery>,
+) -> Response {
+    respond(
+        drive_grants::list_grants(
+            drive_grants::AuditBackend::Postgres(&store),
+            &context,
+            &workspace,
+            query,
+        )
+        .await,
+        DriveHttpOperation::GrantList,
+    )
+}
+
+async fn create(
+    State(store): State<Store>,
+    Extension(context): Extension<ServerRequestContext>,
+    AxumPath(workspace): AxumPath<String>,
+    Json(request): Json<DriveGrantCreateRequest>,
+) -> Response {
+    respond(
+        drive_grants::create_grant(
+            drive_grants::AuditBackend::Postgres(&store),
+            &context,
+            &workspace,
+            request,
+        )
+        .await,
+        DriveHttpOperation::GrantCreate,
+    )
+}
+
+async fn revoke(
+    State(store): State<Store>,
+    Extension(context): Extension<ServerRequestContext>,
+    AxumPath((workspace, grant)): AxumPath<(String, String)>,
+) -> Response {
+    respond(
+        drive_grants::revoke_grant(
+            drive_grants::AuditBackend::Postgres(&store),
+            &context,
+            &workspace,
+            &grant,
+        )
+        .await,
+        DriveHttpOperation::GrantRevoke,
+    )
+}
+
+fn respond(
+    result: std::result::Result<impl serde::Serialize, server_api::DriveHttpApiError>,
+    op: DriveHttpOperation,
+) -> Response {
+    match result {
+        Ok(value) => api_macros::axum::json_response(StatusCode::OK, value),
+        Err(error) => drive::error_response(drive::http_error(error, op)),
+    }
+}
+
+// Match the generated HTTP adapters: typed path/query/body extractors and the
+// same public response mapping. Streaming is shared directly with SQLite.
+macro_rules! json_content_route {
+    ($route:ident, $method:ident, $op:ident $(, $extractor:ident<$ty:ty>)?) => {
+        async fn $route(
+            State(store): State<Store>,
+            Extension(context): Extension<ServerRequestContext>,
+            AxumPath(workspace): AxumPath<String>,
+            $($extractor(input): $extractor<$ty>,)?
+        ) -> Response {
+            respond(drive::$method(drive::ContentBackend::Postgres(&store), &context, &workspace $(, json_content_route!(@input $extractor input))?).await, DriveHttpOperation::$op)
+        }
+    };
+    (@input $extractor:ident $input:ident) => { $input };
+}
+
+json_content_route!(root, root, Root);
+json_content_route!(capabilities, capabilities, Capabilities);
+json_content_route!(
+    metadata,
+    metadata,
+    Metadata,
+    Query<server_api::DriveEntryQuery>
+);
+json_content_route!(children, list, List, Query<server_api::DriveListQuery>);
+json_content_route!(search, search, Search, Query<server_api::DriveSearchQuery>);
+json_content_route!(
+    read_text,
+    read_text,
+    ReadText,
+    Query<server_api::DriveReadTextQuery>
+);
+json_content_route!(
+    mutate,
+    mutate,
+    Mutate,
+    Json<server_api::DriveMutationRequest>
+);
+
+async fn request_status(
+    State(store): State<Store>,
+    Extension(context): Extension<ServerRequestContext>,
+    AxumPath((workspace, request)): AxumPath<(String, String)>,
+) -> Response {
+    respond(
+        drive::request_status(
+            drive::ContentBackend::Postgres(&store),
+            &context,
+            &workspace,
+            request,
+        )
+        .await,
+        DriveHttpOperation::RequestStatus,
+    )
+}
+
+async fn read_chunk(
+    State(store): State<Store>,
+    Extension(context): Extension<ServerRequestContext>,
+    AxumPath(workspace): AxumPath<String>,
+    Query(query): Query<server_api::DriveReadChunkQuery>,
+) -> Response {
+    match drive::read_chunk(
+        drive::ContentBackend::Postgres(&store),
+        &context,
+        &workspace,
+        query,
+    )
+    .await
+    {
+        Ok(body) => api_macros::axum::binary_response(StatusCode::OK, body),
+        Err(error) => {
+            drive::error_response(drive::http_error(error, DriveHttpOperation::ReadChunk))
+        }
+    }
+}

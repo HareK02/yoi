@@ -57,7 +57,7 @@ fn worker_request(context: &ServerRequestContext) -> bool {
                 || name.eq_ignore_ascii_case("x-yoi-worker-id")
         })
 }
-fn browser_actor(context: &ServerRequestContext) -> DriveResult<&RequestActor> {
+pub(super) fn browser_actor(context: &ServerRequestContext) -> DriveResult<&RequestActor> {
     if worker_request(context) {
         return Err(fail(DriveApiErrorCode::Denied));
     }
@@ -212,10 +212,17 @@ pub(super) async fn authorized_drive(
             Ok(())
         })
     };
+    check_authorized(api.store.db_executor(), drive, write).await
+}
+
+pub(super) async fn check_authorized(
+    executor: crate::db_executor::DbExecutor,
+    drive: workspace_drive::Drive,
+    write: bool,
+) -> DriveResult<workspace_drive::Drive> {
     // Reject missing/read-only grants before upload body reception. This check
     // is admission only: every later operation rechecks under its own lock.
-    api.store
-        .db_executor()
+    executor
         .run(move || {
             Ok::<_, Error>((|| {
                 drive.check_authorized(write)?;

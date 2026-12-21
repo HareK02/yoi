@@ -71,6 +71,43 @@ fn mutation_actor(context: &ServerRequestContext) -> DriveResult<String> {
 }
 
 type DriveResult<T> = std::result::Result<T, DriveHttpApiError>;
+#[derive(Clone, Copy)]
+pub(super) enum ContentBackend<'a> {
+    Sqlite(&'a WorkspaceApi),
+    #[cfg(unix)]
+    Postgres(&'a Arc<crate::worker_source::PostgresCatalog>),
+}
+
+impl<'a> From<&'a WorkspaceApi> for ContentBackend<'a> {
+    fn from(api: &'a WorkspaceApi) -> Self {
+        Self::Sqlite(api)
+    }
+}
+
+async fn authorized_drive<'a>(
+    api: impl Into<ContentBackend<'a>>,
+    context: &ServerRequestContext,
+    workspace: &str,
+    write: bool,
+    requests: Vec<OperationAuthorizationRequest>,
+) -> DriveResult<Drive> {
+    match api.into() {
+        ContentBackend::Sqlite(api) => {
+            drive_grants::authorized_drive(api, context, workspace, write, requests).await
+        }
+        #[cfg(unix)]
+        ContentBackend::Postgres(catalog) => {
+            let actor = drive_grants::browser_actor(context)?;
+            let drive = catalog
+                .open_authorized_drive(workspace, actor)
+                .await
+                .map_err(drive_grants::pre_error)?;
+            drive_grants::check_authorized(crate::db_executor::DbExecutor::shared(), drive, write)
+                .await
+        }
+    }
+}
+
 const TRANSFER_CHUNK: usize = 64 * 1024;
 
 pub(super) fn failure(status: u16) -> DriveHttpApiError {
@@ -307,12 +344,12 @@ fn limit(value: Option<u32>, maximum: usize) -> DriveResult<usize> {
     }
     Ok(limit)
 }
-pub(super) async fn root(
-    api: &WorkspaceApi,
+pub(super) async fn root<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
 ) -> DriveResult<DriveEntry> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -326,12 +363,12 @@ pub(super) async fn root(
 }
 /// Query only the authenticated caller's current ceiling using the operation authorizer.
 /// This is admission/publication evidence, never authority retained for a later mutation.
-pub(super) async fn capabilities(
-    api: &WorkspaceApi,
+pub(super) async fn capabilities<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
 ) -> DriveResult<DriveCapabilities> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -354,13 +391,13 @@ pub(super) async fn capabilities(
     .await?;
     Ok(DriveCapabilities { write })
 }
-pub(super) async fn metadata(
-    api: &WorkspaceApi,
+pub(super) async fn metadata<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveEntryQuery,
 ) -> DriveResult<DriveEntry> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -379,13 +416,13 @@ pub(super) async fn metadata(
     .await
     .map(public_node)
 }
-pub(super) async fn list(
-    api: &WorkspaceApi,
+pub(super) async fn list<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveListQuery,
 ) -> DriveResult<DriveListResponse> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -409,13 +446,13 @@ pub(super) async fn list(
         next_after: cursor(workspace, page.next_after),
     })
 }
-pub(super) async fn search(
-    api: &WorkspaceApi,
+pub(super) async fn search<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveSearchQuery,
 ) -> DriveResult<DriveListResponse> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -434,13 +471,13 @@ pub(super) async fn search(
         next_after: cursor(workspace, page.next_after),
     })
 }
-pub(super) async fn read_text(
-    api: &WorkspaceApi,
+pub(super) async fn read_text<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveReadTextQuery,
 ) -> DriveResult<DriveReadTextResponse> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -476,13 +513,13 @@ pub(super) async fn read_text(
         truncated: !chunk.eof,
     })
 }
-pub(super) async fn read_chunk(
-    api: &WorkspaceApi,
+pub(super) async fn read_chunk<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveReadChunkQuery,
 ) -> DriveResult<BinaryBody> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -570,13 +607,13 @@ fn result(request_id: String, result: workspace_drive::MutationResult) -> DriveM
         entry: (!result.deleted).then(|| public_node(result.node)),
     }
 }
-pub(super) async fn mutate(
-    api: &WorkspaceApi,
+pub(super) async fn mutate<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     request: DriveMutationRequest,
 ) -> DriveResult<DriveMutationResponse> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -630,16 +667,15 @@ fn upload_mutation(
         _ => Err(failure(400)),
     }
 }
-pub(super) async fn upload(
-    api: &WorkspaceApi,
+pub(super) async fn upload<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveUploadQuery,
     body: BinaryBody,
 ) -> DriveResult<DriveMutationResponse> {
     let drive =
-        drive_grants::authorized_drive(api, context, workspace, true, upload_permissions(&query)?)
-            .await?;
+        authorized_drive(api, context, workspace, true, upload_permissions(&query)?).await?;
     let actor = mutation_actor(context)?;
     let bytes = receive(
         axum::body::Body::from(body.into_bytes()),
@@ -665,13 +701,13 @@ async fn publish_upload(
     .await?;
     Ok(result(request_id, mutated))
 }
-pub(super) async fn request_status(
-    api: &WorkspaceApi,
+pub(super) async fn request_status<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     request_id: String,
 ) -> DriveResult<DriveRequestStatusResponse> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -706,13 +742,13 @@ pub(super) async fn request_status(
     })
 }
 
-async fn select_download(
-    api: &WorkspaceApi,
+async fn select_download<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveDownloadQuery,
 ) -> DriveResult<(Drive, workspace_drive::Node)> {
-    let drive = drive_grants::authorized_drive(
+    let drive = authorized_drive(
         api,
         context,
         workspace,
@@ -742,8 +778,8 @@ async fn select_download(
     safe_content_type(node.content_type.as_deref().unwrap_or("")).map_err(|_| failure(503))?;
     Ok((drive, node))
 }
-pub(super) async fn download(
-    api: &WorkspaceApi,
+pub(super) async fn download<'a>(
+    api: impl Into<ContentBackend<'a>>,
     context: &ServerRequestContext,
     workspace: &str,
     query: DriveDownloadQuery,
@@ -790,7 +826,7 @@ fn validator(node: &workspace_drive::Node) -> String {
 
 pub(super) fn router(service: Arc<ServerApiContractService>) -> Router {
     Router::new()
-        .merge(streaming_router(service.clone()))
+        .merge(streaming_router(StreamingBackend::Sqlite(service.clone())))
         .merge(server_api::server_api_axum::drive_root(service.clone()))
         .merge(server_api::server_api_axum::drive_metadata(service.clone()))
         .merge(server_api::server_api_axum::drive_capabilities(
@@ -848,7 +884,26 @@ pub(super) async fn normalize_rejections(request: Request, next: Next) -> Respon
     }
 }
 
-fn streaming_router(service: Arc<ServerApiContractService>) -> Router {
+#[derive(Clone)]
+pub(super) enum StreamingBackend {
+    Sqlite(Arc<ServerApiContractService>),
+    #[cfg(unix)]
+    Postgres(Arc<crate::worker_source::PostgresCatalog>),
+}
+
+impl StreamingBackend {
+    fn content(&self) -> DriveResult<ContentBackend<'_>> {
+        match self {
+            Self::Sqlite(service) => Ok(service.workspace_api().map_err(|_| failure(404))?.into()),
+            #[cfg(unix)]
+            Self::Postgres(catalog) => Ok(ContentBackend::Postgres(catalog)),
+        }
+    }
+}
+
+pub(super) fn streaming_router<S: Clone + Send + Sync + 'static>(
+    service: StreamingBackend,
+) -> Router<S> {
     // The operation inventory is the route authority, not duplicated string literals.
     use api_macros::Operation;
     use axum::routing::put;
@@ -859,23 +914,17 @@ fn streaming_router(service: Arc<ServerApiContractService>) -> Router {
         .with_state(service)
 }
 async fn streaming_upload(
-    State(service): State<Arc<ServerApiContractService>>,
+    State(service): State<StreamingBackend>,
     AxumPath(workspace): AxumPath<String>,
     Extension(context): Extension<ServerRequestContext>,
     query: std::result::Result<Query<DriveUploadQuery>, axum::extract::rejection::QueryRejection>,
     request: Request,
 ) -> Response {
     let result = async {
-        let api = service.workspace_api().map_err(|_| failure(404))?;
+        let api = service.content()?;
         let Query(query) = query.map_err(|_| failure(400))?;
-        let drive = drive_grants::authorized_drive(
-            api,
-            &context,
-            &workspace,
-            true,
-            upload_permissions(&query)?,
-        )
-        .await?;
+        let drive =
+            authorized_drive(api, &context, &workspace, true, upload_permissions(&query)?).await?;
         let actor = mutation_actor(&context)?;
         // Reject malformed metadata, foreign refs and over-limit declarations before reading.
         upload_mutation(&workspace, &query, Vec::new())?;
@@ -896,7 +945,7 @@ async fn streaming_upload(
             }
         }
         let bytes = receive(request.into_body(), query.size.into(), &query.sha256).await?;
-        // The bound Drive authorizer runs again under attached-authority IMMEDIATE,
+        // The bound authorizer runs again under the Drive transaction,
         // so a grant revoked during reception cannot publish or replay a receipt.
         publish_upload(drive, actor, &workspace, query, bytes).await
     }
@@ -907,13 +956,13 @@ async fn streaming_upload(
     }
 }
 async fn streaming_download(
-    State(service): State<Arc<ServerApiContractService>>,
+    State(service): State<StreamingBackend>,
     AxumPath(workspace): AxumPath<String>,
     Extension(context): Extension<ServerRequestContext>,
     query: std::result::Result<Query<DriveDownloadQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let result = async {
-        let api = service.workspace_api().map_err(|_| failure(404))?;
+        let api = service.content()?;
         let Query(query) = query.map_err(|_| failure(400))?;
         let (drive, node) = select_download(api, &context, &workspace, query).await?;
         // Validate the referenced blob before HTTP success, including a zero-byte file.

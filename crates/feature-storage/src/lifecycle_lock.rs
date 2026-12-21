@@ -155,6 +155,19 @@ impl Lifecycle {
         exclusive: bool,
         sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
     ) -> Result<File> {
+        self.acquire_with_sync(exclusive, false, sync)
+    }
+
+    pub(crate) fn try_lock_exclusive(&self) -> Result<File> {
+        self.acquire_with_sync(true, true, &mut sync_directory)
+    }
+
+    fn acquire_with_sync(
+        &self,
+        exclusive: bool,
+        nonblocking: bool,
+        sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<File> {
         #[cfg(feature = "test-support")]
         self.observation.acquisition();
         let proof = {
@@ -196,7 +209,9 @@ impl Lifecycle {
         let lock = proof.open()?;
         #[cfg(feature = "test-support")]
         let started = self.observation.lock_start();
-        let result = if exclusive {
+        let result = if nonblocking {
+            lock.try_lock().map_err(std::io::Error::from)
+        } else if exclusive {
             lock.lock()
         } else {
             lock.lock_shared()

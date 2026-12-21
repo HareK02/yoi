@@ -986,6 +986,13 @@ impl ScopedFeatureStorage {
         self.manager.lifecycle_observation()
     }
 
+    /// Take the existing exclusive scope lease without waiting or opening a DB.
+    /// For Host authority changes that must exclude in-flight Feature effects
+    /// (which hold the shared lease through commit). No recursive scope access.
+    pub fn try_exclusive_effect_fence(&self) -> Result<fs::File> {
+        self.manager.lifecycle(&self.scope_id).try_lock_exclusive()
+    }
+
     pub fn scope_id(&self) -> &str {
         &self.scope_id
     }

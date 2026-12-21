@@ -51,6 +51,7 @@ pub enum OpenCatalog {
 
 pub struct PostgresCatalog {
     authority: PostgresProofStore,
+    pub(super) drive: super::drive::DrivePlacement,
 }
 
 impl CatalogEndpoint<'_> {
@@ -87,9 +88,16 @@ impl CatalogEndpoint<'_> {
 impl PostgresCatalog {
     pub async fn open(endpoint: CatalogEndpoint<'_>, mode: OpenCatalog) -> Result<Self> {
         let config = endpoint.connection_config()?;
+        let drive = super::drive::DrivePlacement::new(
+            endpoint.socket_dir,
+            endpoint.database,
+            endpoint.port,
+            endpoint.catalog_id,
+        )?;
         let id = endpoint.catalog_id.to_string();
         let mut catalog = Self {
             authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
+            drive,
         };
         catalog
             .pool()

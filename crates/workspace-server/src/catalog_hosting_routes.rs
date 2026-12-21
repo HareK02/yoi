@@ -5,8 +5,8 @@ use api_macros::Operation;
 use server_api::server_api_operations::{Health, HostingAccess};
 
 #[cfg(unix)]
-#[path = "catalog_drive_audit_routes.rs"]
-mod drive_audit;
+#[path = "catalog_drive_routes.rs"]
+mod drive_routes;
 
 #[cfg(unix)]
 #[path = "catalog_membership_routes.rs"]
