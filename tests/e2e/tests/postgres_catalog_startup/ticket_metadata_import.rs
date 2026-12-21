@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::params;
 
-fn backup(source: &Path, archive: &Path, evidence_name: &str) {
+pub(super) fn backup(source: &Path, archive: &Path, evidence_name: &str) {
     let source = checked_sqlite(source);
     let mut target = rusqlite::Connection::open(archive).unwrap();
     assert!(matches!(

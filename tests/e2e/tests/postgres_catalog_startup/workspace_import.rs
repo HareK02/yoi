@@ -886,3 +886,6 @@ async fn supported_synthetic_slice_import_starts_restarts_and_continues_numberin
 
 #[path = "ticket_metadata_import.rs"]
 mod ticket_metadata_import;
+
+#[path = "ticket_history_import.rs"]
+mod ticket_history_import;

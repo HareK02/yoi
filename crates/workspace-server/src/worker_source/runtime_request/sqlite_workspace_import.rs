@@ -197,6 +197,10 @@ const TABLES: &[Table] = &[
     table!(typed_ticket_risk_flags: workspace_id Text, ticket_id Text, ordinal Int, risk_flag Text),
     table!(typed_ticket_events: workspace_id Text, ticket_id Text, event_index Int, event_ref Text, kind Text, author Text, at Text, status Text, from_state Text, to_state Text, reason Text, state_field Text, heading Text, body Text, edited_at Text, edited_by Text, archived Bool),
     table!(typed_ticket_event_attributes: workspace_id Text, ticket_id Text, event_index Int, key Text, value Text),
+    // Preserve historical targets and edit facts alongside their events. In
+    // particular, source_event_ref is nullable and is not a body snapshot.
+    table!(typed_ticket_event_references: workspace_id Text, ticket_id Text, event_index Int, ordinal Int, kind Text, target Text),
+    table!(typed_ticket_content_changes: change_id Text, workspace_id Text, ticket_id Text, kind Text, actor Text, at Text, title_changed Bool, body_changed Bool, targets_changed Bool, source_event_ref Text),
     table!(typed_ticket_case_metadata: workspace_id Text, ticket_id Text, closure_operation_key Text),
     table!(typed_ticket_case_history: workspace_id Text, ticket_id Text, ordinal Int, operation_key Text, request_fingerprint Text, judgment_json Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),

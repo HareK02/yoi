@@ -642,6 +642,12 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     // The highest surviving Worker key is not the allocator's high-water mark.
     let (_dir, path) = archive(&format!(
         "{WORKDIR_CREATE_HISTORY}
+         INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,body)
+           VALUES ('workspace','ticket',-1,'ticket:-1','comment','current body');
+         INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
+         INSERT INTO typed_ticket_content_changes VALUES
+           ('body-edit','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
+           ('title-edit','workspace','ticket','content_edit',NULL,'t2',1,0,0,NULL);
          UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
          INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0');
          INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);",
@@ -655,6 +661,14 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     let driver = tokio::spawn(connection);
 
     for (sql, mismatch) in [
+        (
+            "UPDATE yoi_catalog.typed_ticket_event_references SET target='wrong-history'",
+            Some("typed_ticket_event_references"),
+        ),
+        (
+            "DELETE FROM yoi_catalog.typed_ticket_content_changes WHERE source_event_ref IS NULL",
+            Some("typed_ticket_content_changes"),
+        ),
         (
             "UPDATE yoi_catalog.workdir_create_operations SET working_directory_id='replacement' WHERE operation_id='create'",
             Some("workdir_create_operations"),
