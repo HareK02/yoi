@@ -587,3 +587,111 @@ fn partial_git_teardown_needs_explicit_discard_if_head_was_removed() {
     restarted.discard_partial_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
+
+#[test]
+fn fresh_git_teardown_removes_head_before_other_unlinks_and_can_retry() {
+    let (runtime, materializer, binding) = fixture();
+    let id = &binding.working_directory.id;
+    fs::write(binding.root.join(".git/teardown-stop"), "fixture").unwrap();
+    interrupted(&materializer, id, Fault::Name("teardown-stop"));
+    assert!(!binding.root.join("README.md").exists());
+    assert!(!binding.root.join(".git/HEAD").exists());
+    assert!(binding.root.join(".git/teardown-stop").is_file());
+    drop(materializer);
+    let restarted = RuntimeGitMaterializer::new(runtime.path());
+    assert_eq!(
+        restarted.cleanup_working_directory(id).unwrap_err().code,
+        "working_directory_cleanup_changes_unknown"
+    );
+    restarted.discard_partial_working_directory(id).unwrap();
+    assert!(!binding.working_directory_root.exists());
+}
+
+#[test]
+fn older_git_teardown_with_head_but_missing_objects_or_refs_can_explicitly_retry() {
+    for missing in ["objects", "refs"] {
+        let (runtime, materializer, binding) = fixture();
+        let id = &binding.working_directory.id;
+        fail_once(&materializer, id);
+        fs::remove_file(binding.root.join("README.md")).unwrap();
+        fs::remove_dir_all(binding.root.join(".git").join(missing)).unwrap();
+        assert!(binding.root.join(".git/HEAD").is_file());
+        drop(materializer);
+        let restarted = RuntimeGitMaterializer::new(runtime.path());
+        assert_eq!(
+            restarted.cleanup_working_directory(id).unwrap_err().code,
+            "working_directory_cleanup_changes_unknown"
+        );
+        assert!(binding.root.join(".git/HEAD").is_file());
+        restarted.discard_partial_working_directory(id).unwrap();
+        assert!(!binding.working_directory_root.exists());
+    }
+}
+
+#[test]
+fn rmdir_refusal_restores_only_the_existing_workdir_management_record_for_retry() {
+    const ID: &str = "fixture-final-rmdir";
+    let repo = create_clean_repo();
+    let runtime = tempfile::tempdir().unwrap();
+    let materializer = RuntimeGitMaterializer::new(runtime.path());
+    let mut request = request(repo.path());
+    request.backend_workdir_id = Some(ID.into());
+    let binding = materializer.create(&request).unwrap();
+    let materialization = binding.working_directory_root.join(MATERIALIZATION_RECORD);
+    interrupted(&materializer, ID, Fault::Name(ID));
+    assert!(materialization.is_file());
+    assert_eq!(
+        fs::read_dir(&binding.working_directory_root)
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(!runtime.path().join(".cleanup-authority").exists());
+    drop(materializer);
+    let restarted = RuntimeGitMaterializer::new(runtime.path());
+    assert_eq!(
+        restarted
+            .working_directory_status(ID)
+            .unwrap()
+            .summary
+            .status,
+        WorkingDirectoryStatusKind::CleanupPending
+    );
+    restarted.cleanup_working_directory(ID).unwrap();
+    assert!(!binding.working_directory_root.exists());
+    // Never infer a now-missing identity from any directory with the same name.
+    fs::create_dir(&binding.working_directory_root).unwrap();
+    assert_eq!(
+        restarted
+            .discard_partial_working_directory(ID)
+            .unwrap_err()
+            .code,
+        "working_directory_cleanup_ownership_unknown"
+    );
+    assert!(binding.working_directory_root.is_dir());
+}
+
+#[test]
+fn readonly_shared_parent_is_not_modified_or_stripped_of_workdir_evidence() {
+    let (runtime, materializer, binding) = fixture();
+    let id = &binding.working_directory.id;
+    let materialization = binding.working_directory_root.join(MATERIALIZATION_RECORD);
+    let original = fs::read(&materialization).unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        set_mode(runtime.path(), 0o555);
+        let result = materializer.cleanup_working_directory(id);
+        assert_eq!(mode(runtime.path()), 0o555);
+        set_mode(runtime.path(), 0o755);
+        assert_eq!(
+            result.unwrap_err().code,
+            "working_directory_cleanup_permission_denied"
+        );
+        assert!(binding.root.join("README.md").exists());
+        assert_eq!(fs::read(materialization).unwrap(), original);
+    }
+    drop(materializer);
+    RuntimeGitMaterializer::new(runtime.path())
+        .cleanup_working_directory(id)
+        .unwrap();
+    assert!(!binding.working_directory_root.exists());
+}

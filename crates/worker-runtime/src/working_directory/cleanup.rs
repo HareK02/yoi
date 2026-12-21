@@ -9,7 +9,9 @@
 //! tracked files remain dirty on retry; ignored entries in a pending checkout cannot be attributed
 //! to the earlier attempt. Once Git is unusable, only an empty or absent checkout with a valid
 //! materialization record can finish automatically. A fresh explicit partial-discard request may
-//! remove managed pending residue if `.git` or its HEAD is absent; it still cannot override a dirty Git status.
+//! remove managed pending residue if the standalone Git layout is incomplete, but cannot override
+//! a dirty or unrelated usable checkout. Final rmdir refusal restores the management record only
+//! in the same root; an abrupt stop between the two syscalls can leave ownership unprovable.
 //! Resuming work with a usable checkout returns the managed state to Active before use.
 //! Missing ownership evidence is not permission to remove.
 use super::*;
@@ -155,20 +157,20 @@ fn remove_with_mount_info(
     {
         match open_directory(checkout, git_name) {
             Ok(git) => {
-                // A missing HEAD means an interrupted Git teardown can leave a
-                // directory without a usable repository. Do not waive failures
-                // for an existing HEAD, a substituted repo, or an unsafe path.
-                let head_missing = match inspect(&git, OsStr::new("HEAD")) {
-                    Ok(_) => false,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-                    Err(error) => return Err(io("inspect_git_head", error)),
-                };
-                if !(pending && discard_partial && head_missing) {
-                    check_git(
-                        &record.root,
-                        &record.working_directory.evidence.resolved_commit,
-                    )?;
-                    check_clean_checkout(&record.root, pending && !discard_partial)?;
+                match inspect_git(&record.root, &["rev-parse", "--verify", "HEAD^{tree}"]) {
+                    Ok(_) => {
+                        check_creation_commit(
+                            &record.root,
+                            &record.working_directory.evidence.resolved_commit,
+                        )?;
+                        check_clean_checkout(&record.root, pending && !discard_partial)?;
+                    }
+                    Err(_)
+                        if pending
+                            && discard_partial
+                            && incomplete_standalone_git(&git)
+                                .map_err(|e| io("inspect_git_layout", e))? => {}
+                    Err(error) => return Err(error),
                 }
                 verify_directory(checkout, git_name, &git).map_err(|e| io("recheck_git", e))?;
                 Some(git)
@@ -185,6 +187,9 @@ fn remove_with_mount_info(
     if let Some(checkout) = &checkout {
         verify_directory(&tree, checkout_name, checkout).map_err(|e| io("recheck_checkout", e))?;
     }
+    // Never modify the shared parent, and catch lack of permission before
+    // committing to any Workdir deletion or permission changes.
+    check_parent_removal_access(&parent).map_err(|e| io("check_parent_removal_access", e))?;
     prepare_known_directory(&tree).map_err(|e| io("prepare_root_permissions", e))?;
     if !pending {
         // Update only the existing lifecycle field, not deletion evidence.
@@ -207,6 +212,10 @@ fn remove_with_mount_info(
                 .map_err(|e| io("recheck_checkout", e))?;
             verify_directory(checkout, git_name, &git).map_err(|e| io("recheck_git", e))?;
             prepare_known_directory(checkout).map_err(|e| io("prepare_checkout_permissions", e))?;
+            // After admission and payload removal, deliberately retire HEAD
+            // first. An interruption from here is a recognizable partial Git
+            // teardown, not a usable checkout with protected tracked changes.
+            erase_git_head(&git).map_err(|e| io("unlink_git_head", e))?;
             erase_children(&git, None, 0).map_err(|e| io("unlink_git_contents", e))?;
             unlink_directory(checkout, git_name, &git).map_err(|e| io("unlink_git", e))?;
         }
@@ -217,7 +226,15 @@ fn remove_with_mount_info(
     }
     verify_directory(&parent, root_name, &tree).map_err(|e| io("recheck_root", e))?;
     unlink_record(&tree, record_identity).map_err(|e| io("unlink_materialization_record", e))?;
-    unlink_directory(&parent, root_name, &tree).map_err(|e| io("unlink_cleanup_root", e))?;
+    if let Err(error) = unlink_directory(&parent, root_name, &tree) {
+        // The kernel refused final removal. Keep the *same* management record
+        // only if the original directory is still at this name; never overwrite
+        // a replacement. There is no independent recovery file or inventory.
+        if let Err(restore_error) = restore_pending_record(&parent, root_name, &tree, &record) {
+            let _ = io("restore_materialization_after_rmdir_failure", restore_error);
+        }
+        return Err(io("unlink_cleanup_root", error));
+    }
     parent
         .sync_all()
         .map_err(|e| io("sync_physical_removal", e))?;
@@ -274,6 +291,14 @@ fn inspect_git(root: &Path, args: &[&str]) -> Result<bool, WorkingDirectoryDiagn
 #[cfg(target_os = "linux")]
 fn check_git(root: &Path, creation_commit: &str) -> Result<(), WorkingDirectoryDiagnostic> {
     inspect_git(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    check_creation_commit(root, creation_commit)
+}
+
+#[cfg(target_os = "linux")]
+fn check_creation_commit(
+    root: &Path,
+    creation_commit: &str,
+) -> Result<(), WorkingDirectoryDiagnostic> {
     // A clean unrelated repository at `checkout` is not the materialization.
     // The creation object must still exist, but HEAD can have legitimately moved.
     inspect_git(
@@ -542,6 +567,61 @@ mod linux {
         open(dir, name, libc::O_PATH)?.metadata()
     }
 
+    pub(super) fn check_parent_removal_access(parent: &fs::File) -> io::Result<()> {
+        // SAFETY: the owned descriptor and fixed NUL-terminated name are valid.
+        let result = unsafe {
+            libc::faccessat(
+                parent.as_raw_fd(),
+                c".".as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn incomplete_standalone_git(git: &fs::File) -> io::Result<bool> {
+        // Do not generalize any Git error (e.g. unreadable configuration or
+        // object corruption) to permission. These are required entries of the
+        // standalone clone Runtime created, not linked-worktree metadata.
+        match inspect(git, OsStr::new("commondir")) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut missing = false;
+        for (name, directory) in [("HEAD", false), ("objects", true), ("refs", true)] {
+            match inspect(git, OsStr::new(name)) {
+                Ok(m) if if directory { m.is_dir() } else { m.is_file() } => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => missing = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(missing)
+    }
+
+    pub(super) fn erase_git_head(git: &fs::File) -> io::Result<()> {
+        let name = OsStr::new("HEAD");
+        match inspect(git, name) {
+            Ok(m) if m.is_file() => {
+                add_owner_removal_permissions(git)?;
+                let live = inspect(git, name)?;
+                if identity(&m) != identity(&live) || !live.is_file() {
+                    return Err(changed());
+                }
+                unlink(git, name, false)
+            }
+            Ok(_) => Err(changed()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn verify_directory(
         parent: &fs::File,
         name: &OsStr,
@@ -682,6 +762,25 @@ mod linux {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+
+    pub(super) fn restore_pending_record(
+        parent: &fs::File,
+        name: &OsStr,
+        tree: &fs::File,
+        record: &WorkingDirectoryMaterializationRecord,
+    ) -> io::Result<()> {
+        let raw = serde_json::to_vec_pretty(record)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        verify_directory(parent, name, tree)?;
+        let mut file = open(
+            tree,
+            OsStr::new(MATERIALIZATION_RECORD),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )?;
+        file.write_all(&raw)?;
+        file.sync_all()?;
+        tree.sync_all()
     }
 
     pub(super) fn unlink_record(dir: &fs::File, expected: Identity) -> io::Result<()> {
