@@ -1252,8 +1252,16 @@ impl Runtime {
         &self,
         working_directory_id: &str,
     ) -> Result<CatalogWorkingDirectoryStatus, RuntimeError> {
+        self.cleanup_working_directory_with_mode(working_directory_id, false)
+    }
+
+    pub(crate) fn cleanup_working_directory_with_mode(
+        &self,
+        working_directory_id: &str,
+        discard_partial: bool,
+    ) -> Result<CatalogWorkingDirectoryStatus, RuntimeError> {
         // Admit cleanup atomically with attachment/use admission, but reserve
-        // only this Workdir while the provider hashes/unlinks. No filesystem
+        // only this Workdir while the provider inspects/unlinks. No filesystem
         // work or wait for a Workdir operation may hold the global state mutex.
         let backend = {
             let mut state = self.lock()?;
@@ -1288,7 +1296,7 @@ impl Runtime {
             cleanup: true,
         };
         backend
-            .cleanup_working_directory(working_directory_id)
+            .cleanup_working_directory(working_directory_id, discard_partial)
             .map_err(RuntimeError::from)
     }
 

@@ -43,9 +43,7 @@ impl WorkdirRemovalStorage<'_> {
         intent: &WorkdirRemovalIntent,
     ) -> Result<WorkdirRemovalReservation> {
         match self {
-            Self::Sqlite(store) => store
-                .reserve_workdir_removal_operation(intent)
-                .map(WorkdirRemovalReservation::Observed),
+            Self::Sqlite(store) => store.reserve_workdir_removal_with_status(intent),
             #[cfg(unix)]
             Self::Postgres {
                 store,
@@ -239,23 +237,15 @@ impl workdir_creation_backend::PgWorkdirs {
                 &source_actor,
                 reason,
                 &request.operation_id,
+                request.discard_partial,
             )?;
             let provider = RuntimeRegistry::new(vec![Arc::new(self.runtime)]);
-            let (operation, execution) = match reservation {
-                WorkdirRemovalReservation::Inserted(operation) => {
-                    (operation, WorkdirRemovalExecution::NewReservation)
-                }
-                WorkdirRemovalReservation::Observed(operation) => {
-                    (operation, WorkdirRemovalExecution::Request)
-                }
-            };
-            run_workdir_removal_on(
+            run_requested_workdir_removal(
                 &store,
                 owner,
-                operation,
-                execution,
+                reservation,
+                request.discard_partial,
                 &provider,
-                |operation| store.commit_workdir_removal_removed(operation),
             )
             .map(|operation| workdir_removal_response(&operation))
             .map_err(ApiError::from)
