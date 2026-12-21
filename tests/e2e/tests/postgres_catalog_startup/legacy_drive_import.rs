@@ -65,7 +65,7 @@ async fn allocator(pg: &Config) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires YOI_E2E_LEGACY_DRIVE_SERVER_BIN at c2d9e77e (SQLite 154)"]
+#[ignore = "requires YOI_E2E_LEGACY_DRIVE_SERVER_BIN at 363abe928 (SQLite 157)"]
 async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recovery() {
     let product = Product::new();
     let historical = Product {
@@ -159,18 +159,8 @@ async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recove
 
     let outage = Instant::now();
     old.fence(false).await;
-    // The importer admits 157, not arbitrary historical schemas. Use the
-    // product's normal SQLite upgrade against the stopped synthetic live DB;
-    // never upgrade, trim, or seed the resulting backup.
-    let update = legacy
-        .command(
-            &product,
-            &home,
-            &["migrate", "--database", db_path.to_str().unwrap()],
-        )
-        .collect_private_output(WAIT)
-        .unwrap();
-    assert!(update.status.success(), "offline SQLite upgrade failed");
+    // The historical product still issued grants at SQLite 157. Check the
+    // source as-is; neither the live catalog nor the backup gets a migration.
     let archive = legacy.fixture.root().join("unmodified-drive-archive.db");
     let watermark = {
         let src = checked_sqlite(&db_path);
@@ -197,7 +187,7 @@ async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recove
     let drive_root = home.join("yoi").canonicalize().unwrap();
     let initial_files = snapshot_files(&drive_root);
     stamp(
-        "old listener stopped, product upgraded and raw Backup sealed",
+        "old listener stopped and raw SQLite 157 Backup sealed",
         outage,
     );
 
