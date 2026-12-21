@@ -1968,6 +1968,21 @@ impl ProductCliProcess {
     pub fn shutdown(mut self) -> Result<()> {
         self.0.shutdown(EXIT_WAIT).map(|_| ())
     }
+
+    /// Inject an abrupt exit only into this owned child, then reap it.
+    #[cfg(unix)]
+    pub fn kill_for_test(mut self) -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let status = self.0.kill_and_reap(EXIT_WAIT)?;
+        self.0.join_readers_until(Instant::now() + EXIT_WAIT)?;
+        if status.signal() != Some(libc::SIGKILL) {
+            return Err(HarnessError::Protocol(format!(
+                "expected injected SIGKILL, got {status}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
