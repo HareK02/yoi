@@ -10,11 +10,11 @@ mod pg_fixture;
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
-#[path = "postgres_catalog_startup/worker_authority.rs"]
-mod worker_authority;
-
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
+
+#[path = "postgres_catalog_startup/worker_authority.rs"]
+mod worker_authority;
 
 use std::{
     fs,
@@ -31,8 +31,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 5;
-const UNKNOWN_CATALOG_VERSION: i32 = 6;
+const CURRENT_CATALOG_VERSION: i32 = 6;
+const UNKNOWN_CATALOG_VERSION: i32 = 7;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -712,12 +712,17 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v2_catalog_without_modifying_setup_admin() {
-    product_preserves_prior_catalog(2).await;
+async fn product_preserves_v4_workspace_and_adds_retention() {
+    product_preserves_prior_catalog(4).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v3_ticket_and_enables_current_writes() {
+async fn product_preserves_v5_current_retention_and_pinned_snapshot() {
+    product_preserves_prior_catalog(5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_refuses_retired_v3_without_modification() {
     product_preserves_prior_catalog(3).await;
 }
 
@@ -742,7 +747,7 @@ async fn product_preserves_prior_catalog(version: i32) {
         INSERT INTO users VALUES ('v2-user', 'v2-account', 'v2-admin', 'Prior Admin', '1', '1');
         INSERT INTO hosting_administrators VALUES ('v2-user', '1');",
     )).await.unwrap();
-    if version == 3 {
+    {
         db.batch_execute(concat!(
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v3.sql"),
             "INSERT INTO workspaces VALUES ('old-w','Existing Workspace','active','1','1','v2-account');
@@ -753,6 +758,57 @@ async fn product_preserves_prior_catalog(version: i32) {
                  VALUES ('old-w','old-t',-1,'old-t:-1','comment','legacy','old v3 body');",
         )).await.unwrap();
     }
+    if version >= 4 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v4.sql"))
+            .await.unwrap();
+    }
+    if version == 5 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v5.sql"))
+            .await.unwrap();
+        use worker_runtime::retention::{DiagnosticsDisposition, SessionDisposition};
+        use yoi_workspace_server::retention::{
+            ArchiveRetention, MetadataDisposition, WorkerRetentionPolicyUpdate,
+            worker_retention_policy_digest,
+        };
+        for (id, duration) in [("retained-old", 1800_i64), ("retained-current", 3600)] {
+            let digest = worker_retention_policy_digest(&WorkerRetentionPolicyUpdate {
+                policy_id: id.into(),
+                session_disposition: SessionDisposition::Archive,
+                metadata_disposition: MetadataDisposition::Tombstone,
+                archive_retention: ArchiveRetention::ForSeconds {
+                    seconds: duration as u64,
+                },
+                diagnostics_disposition: DiagnosticsDisposition::Purge,
+                diagnostics_retention_seconds: None,
+            });
+            db.execute(
+                "INSERT INTO workspace_worker_retention_policy_snapshots
+                 VALUES ('old-w',$1,$2,'archive','tombstone','for_seconds',$3,'purge',NULL,'2')",
+                &[&id, &digest, &duration],
+            )
+            .await
+            .unwrap();
+        }
+        db.batch_execute(
+            "INSERT INTO workspace_worker_retention_policies
+            SELECT workspace_id,policy_id,policy_digest,'3'
+            FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';",
+        )
+        .await
+        .unwrap();
+    }
+    let snapshot_retention = async || {
+        db.query_one("SELECT jsonb_build_array(
+            (SELECT to_jsonb(p) FROM workspace_worker_retention_policies p WHERE p.workspace_id='old-w'),
+            (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.policy_id)
+             FROM workspace_worker_retention_policy_snapshots s WHERE s.workspace_id='old-w'))::text", &[])
+            .await.unwrap().get::<_, String>(0)
+    };
+    let retained_policy = if version == 5 {
+        Some(snapshot_retention().await)
+    } else {
+        None
+    };
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
         &[&CATALOG_ID, &version],
@@ -790,7 +846,7 @@ async fn product_preserves_prior_catalog(version: i32) {
     assert_eq!(catalog_version(&db).await, version);
     assert!(
         db.query_one(
-            "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL",
+            "SELECT to_regclass('yoi_catalog.core_worker_launch_bindings') IS NULL",
             &[]
         )
         .await
@@ -798,39 +854,92 @@ async fn product_preserves_prior_catalog(version: i32) {
         .get::<_, bool>(0)
     );
     assert_eq!(snapshot_admin().await, before);
-
-    if version == 2 {
+    if version == 3 {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
         );
-        assert_eq!(catalog_version(&db).await, 2);
+        assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
         assert!(last_used(&db, &hash).await.is_none());
-        assert!(
-            db.query_one(
-                "SELECT to_regclass('yoi_catalog.typed_tickets') IS NULL
-                    AND to_regclass('yoi_catalog.core_worker_launch_bindings') IS NULL",
+        let row = db
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.typed_ticket_content_changes') IS NULL,
+                    to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL,
+                    (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
                 &[],
             )
             .await
-            .unwrap()
-            .get::<_, bool>(0)
-        );
-    } else {
-        let existing = product.serve(&config, false);
-        let url = ready(&existing, &http).await;
-        assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+            .unwrap();
+        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, &str>(2), "old v3 body");
+        drop(db);
+        driver.abort();
+        pg.stop();
+        product.finish();
+        return;
+    }
+    if version == 4 {
+        // Refuse a late v6 failure without publishing v5 retention, its seeded
+        // rows, or any earlier Worker authority table from the same transaction.
+        db.batch_execute("CREATE TABLE core_worker_launch_bindings (injected_fault BOOL)")
+            .await
+            .unwrap();
+        product.refused(product.serve(&config, false), "DB executor unavailable");
+        let row = db
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NULL,
+                to_regclass('yoi_catalog.worker_registry') IS NULL,
+                (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, &str>(2), "old v3 body");
+        assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
+        db.batch_execute("DROP TABLE core_worker_launch_bindings")
+            .await
+            .unwrap();
+    }
+    let existing = product.serve(&config, false);
+    let url = ready(&existing, &http).await;
+    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert_eq!(snapshot_admin().await, before);
+    if let Some(expected) = retained_policy {
+        assert_eq!(snapshot_retention().await, expected);
+    } else {
+        let retention = db.query_one(
+        "SELECT p.policy_id, r.created_at, p.updated_at, r.session_disposition, r.metadata_disposition
+           FROM workspace_worker_retention_policies p
+           JOIN workspace_worker_retention_policy_snapshots r USING (workspace_id, policy_id, policy_digest)
+          WHERE p.workspace_id = 'old-w'",
+        &[],
+    ).await.unwrap();
         assert_eq!(
-            workspace_json(
-                http.get(format!("{url}{ACCESS}")).bearer_auth(token),
-                StatusCode::OK
-            )
-            .await,
-            json!({"is_admin": true})
+            (0..5)
+                .map(|i| retention.get::<_, &str>(i))
+                .collect::<Vec<_>>(),
+            [
+                yoi_workspace_server::retention::CONSERVATIVE_POLICY_ID,
+                "1",
+                "1",
+                "archive",
+                "tombstone"
+            ]
         );
-        assert!(last_used(&db, &hash).await.is_some());
+    }
+    assert_eq!(
+        workspace_json(
+            http.get(format!("{url}{ACCESS}")).bearer_auth(token),
+            StatusCode::OK
+        )
+        .await,
+        json!({"is_admin": true})
+    );
+    assert!(last_used(&db, &hash).await.is_some());
+    {
         let ticket = format!("{url}/api/w/old-w/tickets/T-1");
         let response = http.get(&ticket).bearer_auth(token).send().await.unwrap();
         let status = response.status();
@@ -855,8 +964,17 @@ async fn product_preserves_prior_catalog(version: i32) {
             edited["initial_post"]["event_ref"],
             retained["initial_post"]["event_ref"]
         );
-        existing.shutdown().unwrap();
     }
+    assert!(
+        db.query_one(
+            "SELECT to_regclass('yoi_catalog.core_worker_launch_bindings') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    existing.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();
@@ -1995,3 +2113,6 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
     pg.stop();
     product.finish();
 }
+
+#[path = "postgres_catalog_startup/worker_retention.rs"]
+mod worker_retention;
