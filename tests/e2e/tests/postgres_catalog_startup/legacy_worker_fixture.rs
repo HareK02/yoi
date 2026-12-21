@@ -1,6 +1,9 @@
 //! Raw SQLite Worker history is evidence, not current Runtime authority. The
 //! real PG product continues allocation after restart only with a freshly
 //! trusted loopback Runtime; it never contacts the archived one.
+//! `sqlite_accepted_worker_finalize_failures_preserve_compensation_evidence`
+//! uses the same product binary with SQLite only and injects write failures at
+//! the product DB boundary after acceptance by a synthetic loopback Runtime.
 
 use std::{
     collections::BTreeMap,
@@ -49,6 +52,36 @@ const FAILED: &str = "fixture-failed";
 const UNKNOWN: &str = "fixture-unknown";
 const CORE_REVOCATION: &str = "fixture-revoke-core-execution";
 
+#[derive(Clone, Copy)]
+struct FinalizeCase {
+    name: &'static str,
+    stage: &'static str,
+    deleted: bool,
+}
+
+const FINALIZE_CASES: [FinalizeCase; 4] = [
+    FinalizeCase {
+        name: "fixture-registry-deleted",
+        stage: "worker_registry",
+        deleted: true,
+    },
+    FinalizeCase {
+        name: "fixture-registry-unknown",
+        stage: "worker_registry",
+        deleted: false,
+    },
+    FinalizeCase {
+        name: "fixture-reservation-deleted",
+        stage: "create_reservation",
+        deleted: true,
+    },
+    FinalizeCase {
+        name: "fixture-reservation-unknown",
+        stage: "create_reservation",
+        deleted: false,
+    },
+];
+
 #[derive(Default)]
 struct RuntimeState {
     workers: BTreeMap<String, Value>,
@@ -67,6 +100,10 @@ pub(super) struct WorkerEvidence {
 
 impl LegacyWorkerFixture {
     pub(in super::super) async fn start() -> Self {
+        Self::start_with_cases(&[]).await
+    }
+
+    async fn start_with_cases(cases: &'static [FinalizeCase]) -> Self {
         let server = MockServer::start().await;
         assert!(server.address().ip().is_loopback());
         let state = Arc::new(Mutex::new(RuntimeState::default()));
@@ -77,10 +114,18 @@ impl LegacyWorkerFixture {
                 let name = body["display_name"].as_str().unwrap();
                 let worker = body["worker_id"].as_str().unwrap();
                 let mut state = create.lock().unwrap();
-                assert!(state.attempts.insert(name.into(), worker.into()).is_none(), "duplicate Runtime create: {name}");
+                let case = cases.iter().find(|case| case.name == name);
+                if let Some(previous) = state.attempts.get(name) {
+                    assert!(case.is_some_and(|case| !case.deleted), "unexpected repeat Runtime create: {name}");
+                    assert_eq!(previous, worker, "repeat create allocated a different Worker");
+                    // Model an idempotent Runtime reply without executing again. The
+                    // recorded request still exposes a Server-side retransmission.
+                    return ResponseTemplate::new(200).set_body_json(json!({"worker": state.workers[worker]}));
+                }
+                state.attempts.insert(name.into(), worker.into());
                 match name {
                     UNKNOWN => ResponseTemplate::new(200).set_body_json(json!({})),
-                    name if name == FAILED || CONFIRMED.contains(&name) => {
+                    name if name == FAILED || CONFIRMED.contains(&name) || case.is_some() => {
                         let profile_source = &body["profile_source"];
                         let archive = &profile_source["archive"];
                         let result = json!({
@@ -97,7 +142,7 @@ impl LegacyWorkerFixture {
                     }
                     _ => panic!("unexpected synthetic create {name}"),
                 }
-            }).expect(4).mount(&server).await;
+            }).expect(4..=4 + cases.iter().filter(|case| !case.deleted).count() as u64).mount(&server).await;
         let list = state.clone();
         Mock::given(method("GET"))
             .and(path("/v1/workers"))
@@ -118,6 +163,11 @@ impl LegacyWorkerFixture {
                     Some(summary) => {
                         ResponseTemplate::new(200).set_body_json(json!({"worker":summary}))
                     }
+                    None if cases.iter().any(|case| {
+                        case.deleted && state.attempts.get(case.name).is_some_and(|id| id == worker)
+                    }) => ResponseTemplate::new(404).set_body_json(json!({
+                        "error":{"code":"worker_not_found","message":"Synthetic Worker was deleted"}
+                    })),
                     None => ResponseTemplate::new(503),
                 }
             })
@@ -134,23 +184,30 @@ impl LegacyWorkerFixture {
             .mount(&server)
             .await;
         let delete = state.clone();
-        Mock::given(method("DELETE"))
+        let delete_mock = Mock::given(method("DELETE"))
             .and(path_regex(r"^/v1/workers/[^/]+$"))
             .respond_with(move |request: &Request| {
                 let worker = request.url.path().rsplit('/').next().unwrap();
                 let mut state = delete.lock().unwrap();
-                if state.attempts.get(FAILED).is_some_and(|id| id == worker) {
+                let case = cases
+                    .iter()
+                    .find(|case| state.attempts.get(case.name).is_some_and(|id| id == worker));
+                if state.attempts.get(FAILED).is_some_and(|id| id == worker)
+                    || case.is_some_and(|case| case.deleted)
+                {
                     assert!(state.workers.remove(worker).is_some());
                     ResponseTemplate::new(200)
                         .set_body_json(json!({"worker":{"worker_id":worker,"deleted":true}}))
                 } else {
-                    assert_eq!(state.attempts[UNKNOWN], worker);
+                    assert!(case.is_some() || state.attempts[UNKNOWN] == worker);
                     ResponseTemplate::new(503)
                 }
-            })
-            .expect(1)
-            .mount(&server)
-            .await;
+            });
+        if cases.is_empty() {
+            delete_mock.expect(1).mount(&server).await;
+        } else {
+            delete_mock.mount(&server).await;
+        }
         Self {
             server,
             identity: RuntimeIdentityMaterial::generate(RUNTIME).unwrap(),
@@ -158,14 +215,27 @@ impl LegacyWorkerFixture {
         }
     }
 
-    pub(super) async fn populate(
-        &self,
-        http: &Client,
-        url: &str,
-        id: &str,
-        token: &str,
-        member_token: &str,
-    ) -> WorkerEvidence {
+    async fn finalize_calls(&self, case: FinalizeCase, worker: &str) -> (usize, usize) {
+        let requests = self.server.received_requests().await.unwrap();
+        let worker_path = format!("/v1/workers/{worker}");
+        let creates = requests
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "POST"
+                    && request.url.path() == "/v1/workers"
+                    && request.body_json::<Value>().unwrap()["display_name"] == case.name
+            })
+            .count();
+        let deletes = requests
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == "DELETE" && request.url.path() == worker_path
+            })
+            .count();
+        (creates, deletes)
+    }
+
+    async fn register(&self, http: &Client, url: &str, id: &str, token: &str) {
         let registered = response(
             http.post(format!("{url}/api/w/{id}/runtimes"))
                 .bearer_auth(token)
@@ -178,6 +248,17 @@ impl LegacyWorkerFixture {
         )
         .await;
         assert_eq!(registered["runtime_id"], RUNTIME);
+    }
+
+    pub(super) async fn populate(
+        &self,
+        http: &Client,
+        url: &str,
+        id: &str,
+        token: &str,
+        member_token: &str,
+    ) -> WorkerEvidence {
+        self.register(http, url, id, token).await;
         for (name, caller) in [(CONFIRMED[0], member_token), (CONFIRMED[1], token)] {
             let created = response(create(http, url, id, caller, name), StatusCode::OK).await;
             assert_eq!(created["runtime_id"], RUNTIME);
@@ -429,12 +510,8 @@ fn archived_rows(db: &Connection, table: &str) -> Rows {
 // The post-create comparison discounts only the known new rows and the
 // expected counter increment. A modified, removed, or duplicate old row fails
 // the same full-value comparison used immediately after import.
-async fn reconcile_worker_archive(
-    source: &ArchivedWorkspace,
-    pg: &Config,
-    issued: Option<(&str, &Value)>,
-) {
-    let worker = issued.map(|(worker, _)| worker);
+async fn reconcile_worker_archive(source: &ArchivedWorkspace, pg: &Config, issued: Option<&str>) {
+    let worker = issued;
     let expected: Vec<_> = {
         let db = checked_sqlite(&source.path);
         WORKER_TABLES
@@ -534,11 +611,11 @@ async fn reconcile_worker_archive(
     assert_eq!(markers, [(source.id.clone(), RUNTIME.to_owned())]);
     let launches = observer.query(
         "SELECT l.workspace_id,l.runtime_id,l.worker_id,l.completion_json,s.state,g.revoked,
-                l.runtime_binding_id=b.binding_id AS current_binding
+                l.runtime_binding_id
          FROM yoi_catalog.core_worker_launch_bindings l
          JOIN yoi_catalog.worker_create_reservations s ON (s.workspace_id,s.allocation_key)=(l.workspace_id,l.operation_id)
          JOIN yoi_catalog.core_worker_execution_grants g ON (g.workspace_id,g.grant_id)=(l.workspace_id,l.grant_id)
-         JOIN yoi_catalog.workspace_runtime_bindings b ON (b.workspace_id,b.runtime_id)=(l.workspace_id,l.runtime_id)",
+         ",
         &[],
     ).await.unwrap();
     let launch_count = observer
@@ -550,20 +627,17 @@ async fn reconcile_worker_archive(
         .unwrap()
         .get::<_, i64>(0);
     assert_eq!(launch_count, i64::from(issued.is_some()));
-    if let Some((worker, response)) = issued {
+    if let Some(worker) = issued {
         let [row] = launches.as_slice() else {
             panic!("expected just one native launch")
         };
         assert_eq!(row.get::<_, &str>(0), source.id);
         assert_eq!(row.get::<_, &str>(1), RUNTIME_ID);
         assert_eq!(row.get::<_, &str>(2), worker);
-        assert_eq!(
-            &serde_json::from_str::<Value>(row.get(3)).unwrap(),
-            response
-        );
+        assert!(row.get::<_, Option<String>>(3).is_none());
         assert_eq!(row.get::<_, &str>(4), "created");
         assert_eq!(row.get::<_, i32>(5), 0);
-        assert!(row.get::<_, bool>(6));
+        assert!(row.get::<_, Option<String>>(6).is_none());
     } else {
         assert!(
             launches.is_empty(),
@@ -867,11 +941,34 @@ async fn continue_worker_allocation(
     };
     assert_eq!(candidate["worker_id"], worker);
     assert!(candidate["removal_operation_id"].is_null());
-    reconcile_worker_archive(source, pg, Some((worker, &reply))).await;
+    reconcile_worker_archive(source, pg, Some(worker)).await;
     stamp(
         "fresh Runtime W-5, signed Ticket read and independent old-row reconciliation",
         start,
     );
+    restarted.fence(false).await;
+    let reopened = Listener::ready(
+        product.command(&[
+            "serve",
+            "--listen",
+            backend.strip_prefix("http://").unwrap(),
+            "--catalog-validation",
+            config.to_str().unwrap(),
+        ]),
+        http,
+    )
+    .await;
+    let replay = workspace_json(
+        http.post(format!("{backend}/api/w/{}/workers", source.id))
+            .bearer_auth(source.owner_token())
+            .json(&account_create_payload("signed-create")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replay["worker_id"], worker);
+    assert_eq!(replay["console_href"], reply["console_href"]);
+    assert_eq!(fresh.runtime.list_workers().unwrap().len(), 1);
+    reconcile_worker_archive(source, pg, Some(worker)).await;
     let next = create_ticket(
         http,
         &ticket_collection(backend, &source.id),
@@ -883,8 +980,198 @@ async fn continue_worker_allocation(
     .await;
     assert_eq!(next["resource_key"], "T-3");
     super::check_next_allocations(pg, source, &next, 6, 4).await;
-    restarted.fence(false).await;
+    reopened.fence(false).await;
     fresh.finish().await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FinalizeEvidence {
+    state: String,
+    allocation: String,
+    startup_failure: String,
+    key_sequence: Option<i64>,
+    registered: bool,
+    transcript: Option<String>,
+    singleton_key: String,
+    generation: i64,
+    singleton_owner: Option<i64>,
+    next_sequence: i64,
+}
+
+impl FinalizeEvidence {
+    fn read(database: &Path, id: &str, worker: &str) -> Self {
+        // Import preflight intentionally rejects the synthetic trigger objects.
+        let db = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db.query_row(
+            "SELECT r.state, r.allocation_key, r.startup_failure_json, k.sequence,
+                    g.worker_id IS NOT NULL, g.transcript_ref,
+                    r.singleton_key, r.singleton_generation, s.generation, c.next_sequence
+             FROM worker_create_reservations r
+             LEFT JOIN worker_registry g USING (workspace_id, runtime_id, worker_id)
+             LEFT JOIN workspace_resource_keys k ON k.workspace_id=r.workspace_id
+                AND k.resource_kind='worker' AND k.resource_id=hex(r.runtime_id)||':'||hex(r.worker_id)
+             LEFT JOIN worker_singleton_owners s ON s.workspace_id=r.workspace_id
+                AND s.runtime_id=r.runtime_id AND s.worker_id=r.worker_id AND s.singleton_key=r.singleton_key
+             JOIN workspace_resource_key_counters c ON c.workspace_id=r.workspace_id AND c.resource_kind='worker'
+             WHERE r.workspace_id=?1 AND r.runtime_id=?2 AND r.worker_id=?3",
+            params![id, RUNTIME, worker],
+            |r| Ok(Self {
+                state: r.get(0)?, allocation: r.get(1)?, startup_failure: r.get(2)?,
+                key_sequence: r.get(3)?, registered: r.get(4)?, transcript: r.get(5)?,
+                singleton_key: r.get(6)?, generation: r.get(7)?, singleton_owner: r.get(8)?,
+                next_sequence: r.get(9)?,
+            }),
+        ).expect("expected retained SQLite reservation and typed startup failure")
+    }
+
+    fn assert_failure(&self, case: FinalizeCase, result: &Value, sequence: i64, worker: &str) {
+        let expected_compensation = if case.deleted { "completed" } else { "unknown" };
+        let facts = &result["yoi_startup"];
+        let operation = &facts["operation"];
+        assert_eq!(
+            result["yoi_failure"]["reason"], "finalize_failed",
+            "{}: {result}",
+            case.name
+        );
+        assert_eq!(operation["acceptance"], "accepted");
+        assert_eq!(operation["execution"], "accepted");
+        assert_eq!(
+            operation["finalize"],
+            json!({"stage":case.stage,"compensation":expected_compensation})
+        );
+        assert_eq!(operation["backend_compensation"], expected_compensation);
+        assert_eq!(facts["backend_result_persistence"], "persisted");
+        assert!(operation["correlation"].is_string());
+        let saved: Value = serde_json::from_str(&self.startup_failure).unwrap();
+        let primary: Value = serde_json::from_str(saved["primary"].as_str().unwrap()).unwrap();
+        assert_eq!(primary["reason"], "finalize_failed");
+        assert_eq!(saved["facts"]["operation"], *operation);
+        assert_eq!(saved["facts"]["backend_result_persistence"], "persisted");
+        assert!(self.allocation.ends_with(case.name));
+        assert_eq!(
+            self.state,
+            if case.deleted { "removed" } else { "reserved" }
+        );
+        assert_eq!(self.key_sequence, (!case.deleted).then_some(sequence));
+        assert_eq!(self.next_sequence, sequence + 1);
+        assert_eq!(self.registered, !case.deleted);
+        // With uncertain cleanup the provisional registry row survives. Only
+        // a successful registry finalization would have set its transcript.
+        let transcript = (!case.deleted && case.stage == "create_reservation")
+            .then(|| format!("runtime://{RUNTIME}/workers/{worker}/transcript"));
+        assert_eq!(self.transcript, transcript);
+        assert_eq!(self.singleton_key, case.name);
+        // Removed reservations keep their historical generation and owner
+        // pointer; an uncertain reservation still occupies that generation.
+        assert_eq!((self.generation, self.singleton_owner), (1, Some(1)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_accepted_worker_finalize_failures_preserve_compensation_evidence() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let product = Product::new();
+        let legacy = Legacy::new();
+        let home = legacy.fixture.root().join("sqlite-finalize-data");
+        let path = legacy_db(&home);
+        let owner = super::bootstrap_owner(&product, &legacy, &home);
+        let token = owner["access_token"].as_str().unwrap();
+        let http = Client::builder()
+            .timeout(WAIT)
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let runtime = LegacyWorkerFixture::start_with_cases(&FINALIZE_CASES).await;
+        let first = legacy.serve(&product, &home, &http).await;
+        let created = response(
+            http.post(format!("{}{}", first.url, super::WORKSPACES))
+                .bearer_auth(token)
+                .json(&super::workspace_intent()),
+            StatusCode::CREATED,
+        ).await;
+        let id = created["workspace"]["workspace_id"].as_str().unwrap();
+        runtime.register(&http, &first.url, id, token).await;
+        let install_faults = || {
+            let db = Connection::open(&path).unwrap();
+            db.busy_timeout(WAIT).unwrap();
+            // The pre-dispatch registry row has no transcript_ref. Reject
+            // only the later INSERT ... ON CONFLICT upsert, and reject only
+            // the reserved-to-created transition for the independent case.
+            db.execute_batch(&format!("
+                CREATE TRIGGER fixture_fail_worker_registry BEFORE INSERT ON worker_registry
+                WHEN NEW.runtime_id='{RUNTIME}' AND NEW.display_name LIKE 'fixture-registry-%'
+                     AND NEW.transcript_ref IS NOT NULL
+                BEGIN SELECT RAISE(ABORT, 'synthetic worker_registry finalize failure'); END;
+                CREATE TRIGGER fixture_fail_create_reservation BEFORE UPDATE OF state ON worker_create_reservations
+                WHEN NEW.runtime_id='{RUNTIME}' AND NEW.singleton_key LIKE 'fixture-reservation-%'
+                     AND OLD.state='reserved' AND NEW.state='created'
+                BEGIN SELECT RAISE(ABORT, 'synthetic create reservation finalize failure'); END;
+            ")).unwrap();
+        };
+        install_faults();
+        let create = |url: &str, case: FinalizeCase| {
+            let mut intent = create_intent(case.name);
+            intent["singleton_key"] = json!(case.name);
+            http.post(format!("{url}/api/w/{id}/workers"))
+                .bearer_auth(token)
+                .json(&intent)
+        };
+        let mut evidence = Vec::new();
+        for (index, case) in FINALIZE_CASES.into_iter().enumerate() {
+            let sequence = i64::try_from(index + 1).unwrap();
+            let result = response(create(&first.url, case), StatusCode::INTERNAL_SERVER_ERROR).await;
+            let worker = runtime.state.lock().unwrap().attempts[case.name].clone();
+            let saved = FinalizeEvidence::read(&path, id, &worker);
+            saved.assert_failure(case, &result, sequence, &worker);
+            assert_eq!(runtime.state.lock().unwrap().workers.contains_key(&worker), !case.deleted);
+            let (creates, deletes) = runtime.finalize_calls(case, &worker).await;
+            assert_eq!(creates, 1, "{}: must send exactly one initial create", case.name);
+            assert!(deletes > 0, "{}: compensation never attempted deletion", case.name);
+            evidence.push((case, worker, saved, deletes));
+        }
+        first.fence(false).await;
+        // Product startup checks the exact SQLite schema. Fixtures must only
+        // install write failures after each listener is ready.
+        Connection::open(&path).unwrap().execute_batch(
+            "DROP TRIGGER fixture_fail_worker_registry; DROP TRIGGER fixture_fail_create_reservation;",
+        ).unwrap();
+        let restarted = legacy.serve(&product, &home, &http).await;
+        install_faults();
+        for (case, worker, mut saved, prior_deletes) in evidence {
+            let reopened = FinalizeEvidence::read(&path, id, &worker);
+            saved.next_sequence = i64::try_from(FINALIZE_CASES.len() + 1).unwrap();
+            assert_eq!(reopened, saved, "{}: restart altered evidence", case.name);
+            assert_eq!(runtime.finalize_calls(case, &worker).await, (1, prior_deletes));
+            let status = if case.deleted { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
+            let retry = response(create(&restarted.url, case), status).await;
+            let (creates, deletes) = runtime.finalize_calls(case, &worker).await;
+            // SQLite blocks exact retry once deletion is confirmed. A still
+            // reserved legacy operation, however, can resend the same Runtime
+            // ID; an idempotent Runtime reply is not evidence of non-resend.
+            if case.deleted {
+                assert_eq!(creates, 1, "{}: resent a terminal create", case.name);
+                assert_eq!(deletes, prior_deletes, "{}: retried terminal compensation", case.name);
+                assert!(retry.get("yoi_startup").is_none());
+            } else {
+                assert_eq!(creates, 2, "{}: legacy retry did not resend the reserved ID", case.name);
+                assert!(deletes > prior_deletes, "{}: retry did not reattempt compensation", case.name);
+                assert_eq!(retry["yoi_startup"]["operation"]["finalize"]["stage"], case.stage);
+                assert_eq!(retry["yoi_startup"]["operation"]["backend_compensation"], "unknown");
+            }
+            assert_eq!(FinalizeEvidence::read(&path, id, &worker), saved);
+            assert_eq!(runtime.state.lock().unwrap().workers.contains_key(&worker), !case.deleted);
+        }
+        runtime.server.verify().await;
+        restarted.fence(false).await;
+        product.finish();
+        legacy.fixture.cleanup().unwrap();
+    })
+    .await
+    .expect("SQLite Worker finalize fault matrix deadline exceeded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

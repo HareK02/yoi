@@ -28,6 +28,7 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+pub(crate) use worker_lifecycle::AccountWorkerFinalization;
 #[path = "postgres_worker_removal.rs"]
 mod worker_removal;
 #[path = "postgres_worker_retention.rs"]

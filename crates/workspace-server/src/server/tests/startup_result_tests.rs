@@ -327,6 +327,114 @@ async fn persisted_result_public_problem_and_single_http_log_have_matching_seman
 }
 
 #[tokio::test]
+async fn sqlite_create_finalize_faults_keep_compensation_evidence_on_reopen() {
+    for (trigger, stage) in [
+        (
+            // Let the initial placeholder insert succeed; fail the post-acceptance upsert.
+            "BEFORE INSERT ON worker_registry WHEN EXISTS (
+                SELECT 1 FROM worker_registry r
+                WHERE r.workspace_id = NEW.workspace_id AND r.runtime_id = NEW.runtime_id
+                  AND r.worker_id = NEW.worker_id
+            )",
+            FinalizeStage::WorkerRegistry,
+        ),
+        (
+            "BEFORE UPDATE OF state ON worker_create_reservations WHEN NEW.state = 'created'",
+            FinalizeStage::CreateReservation,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(dir.path());
+        let api = test_api(dir.path()).await;
+        let request = || CreateWorkspaceWorkerRequest {
+            runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
+            display_name: "SQLite create fault fixture".into(),
+            singleton_key: Some("custom:sqlite-create-fault".into()),
+            profile: Some("builtin:companion".into()),
+            initial_submit: Vec::new(),
+            workdir_attachments: Vec::new(),
+            feature_connections: Default::default(),
+            control_operation_id: Some("sqlite-create-fault".into()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        };
+        let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fixture_create_fault {trigger}
+            BEGIN SELECT RAISE(ABORT, 'fixture create finalization fault'); END;"
+        ))
+        .unwrap();
+        let error =
+            create_workspace_worker_as_owner(State(api.clone()), HeaderMap::new(), Json(request()))
+                .await
+                .unwrap_err();
+        let Error::WorkerCreateFailed { failure, .. } = error.error else {
+            panic!("expected typed SQLite startup failure: {:?}", error.error);
+        };
+        let worker = db
+            .query_row(
+                "SELECT runtime_id,worker_id,state FROM worker_create_reservations
+            WHERE workspace_id=?1 AND singleton_key='custom:sqlite-create-fault'",
+                [TEST_WORKSPACE_ID],
+                |row| {
+                    assert_eq!(row.get::<_, String>(2)?, "removed");
+                    Ok(RuntimeWorkerRef::new(
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(failure.operation().acceptance, CreationAcceptance::Accepted);
+        let finalize = failure.operation().finalize.as_ref().unwrap();
+        assert_eq!(finalize.stage, stage);
+        assert_ne!(finalize.compensation, CompensationOutcome::Unknown);
+        assert!(api.runtime.worker(&worker).is_err());
+        assert!(
+            api.store
+                .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM workspace_resource_keys
+            WHERE workspace_id=?1 AND resource_kind='worker'",
+                [TEST_WORKSPACE_ID],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let before = lifecycle_snapshot(&api);
+        db.execute_batch("DROP TRIGGER fixture_create_fault")
+            .unwrap();
+        drop(db);
+        drop(api);
+        let reopened = test_api(dir.path()).await;
+        let saved = retained(&reopened, &worker);
+        assert_eq!(saved.operation(), failure.operation());
+        assert_eq!(
+            saved.backend_result_persistence(),
+            Some(StartupPersistenceOutcome::Persisted)
+        );
+        let replay = create_workspace_worker_as_owner(
+            State(reopened.clone()),
+            HeaderMap::new(),
+            Json(request()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            replay.error.to_string().contains("terminally removed"),
+            "{replay:?}"
+        );
+        assert_eq!(lifecycle_snapshot(&reopened), before);
+    }
+}
+
+#[tokio::test]
 async fn sqlite_result_write_failure_preserves_primary_facts_prior_bytes_and_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     let api = test_api(dir.path()).await;

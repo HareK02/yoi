@@ -721,7 +721,7 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v6_workdir_catalog_upgrade_is_atomic_and_does_not_mint_authority() {
+async fn v7_workdir_catalog_upgrade_is_atomic_and_does_not_mint_authority() {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     let mut fixture = PgFixture::start().await;
@@ -740,16 +740,17 @@ async fn v6_workdir_catalog_upgrade_is_atomic_and_does_not_mint_authority() {
         include_str!("postgres_catalog_v4.sql"),
         include_str!("postgres_catalog_v5.sql"),
         include_str!("postgres_catalog_v6.sql"),
+        include_str!("postgres_catalog_v7.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 6)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 7)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
-    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v6-owner','Owner','1','1');
+    db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v7-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
@@ -760,7 +761,9 @@ async fn v6_workdir_catalog_upgrade_is_atomic_and_does_not_mint_authority() {
             .query_one(
                 "SELECT schema_version,
             to_regclass('yoi_catalog.workdir_registry') IS NOT NULL,
-            to_regclass('yoi_catalog.legacy_core_worker_launch_bindings') IS NOT NULL,
+            (SELECT is_nullable='YES' FROM information_schema.columns
+             WHERE table_schema='yoi_catalog' AND table_name='core_worker_launch_bindings'
+               AND column_name='runtime_binding_id'),
             (SELECT next_sequence FROM workspace_resource_key_counters
              WHERE workspace_id='existing' AND resource_kind='ticket'),
             (SELECT expires_at FROM worker_mutation_source_proof_jtis
@@ -779,13 +782,13 @@ async fn v6_workdir_catalog_upgrade_is_atomic_and_does_not_mint_authority() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (6, false, false, 11, 12345));
+    assert_eq!(observe().await, (7, false, false, 11, 12345));
     db.batch_execute("DROP TABLE workdir_removal_operations")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (8, true, true, 11, 12345));
+    assert_eq!(observe().await, (9, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -863,7 +866,7 @@ async fn adopted_v7_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (8, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (9, 0));
     fixture.stop();
 }
 

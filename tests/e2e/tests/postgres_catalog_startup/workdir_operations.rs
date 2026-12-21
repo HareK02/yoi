@@ -1392,3 +1392,77 @@ async fn product_postgres_worker_attaches_reads_and_detaches_workdir_across_rest
     restarted.shutdown().unwrap();
     fixture.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_postgres_worker_compensation_releases_startup_workdir_only_after_absence() {
+    let (fixture, _model, workdirs, base) = workdir_tool_fixture().await;
+    let server = fixture.serve();
+    assert_eq!(ready(&server, &fixture.http).await, fixture.backend);
+    let id = create_tool_workdir(&fixture, &base).await;
+    fixture
+        .db
+        .batch_execute(
+            "CREATE FUNCTION yoi_catalog.fixture_fail_attached_worker_finalize() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'attached Worker finalize fixture'; END; $$;
+         CREATE TRIGGER fixture_fail_attached_worker_finalize BEFORE UPDATE OF state
+         ON yoi_catalog.worker_create_reservations FOR EACH ROW
+         WHEN (OLD.state='reserved' AND NEW.state='created'
+               AND NEW.allocation_key LIKE '%:fault-attached-worker')
+         EXECUTE FUNCTION yoi_catalog.fixture_fail_attached_worker_finalize();",
+        )
+        .await
+        .unwrap();
+    let mut payload = account_create_payload("fault-attached-worker");
+    payload["workdir_attachments"] = json!([{"alias":"checkout", "working_directory_id":id}]);
+    let reply = fixture
+        .http
+        .post(format!("{base}/workers"))
+        .bearer_auth(fixture_owner(&fixture))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert!(!reply.status().is_success());
+    let problem: Value = reply.json().await.unwrap();
+    assert_eq!(
+        problem["yoi_startup"]["operation"]["backend_compensation"], "completed",
+        "{problem}"
+    );
+    let row = fixture.db.query_one(
+        "SELECT s.worker_id,s.state,g.revoked,
+         EXISTS (SELECT 1 FROM yoi_catalog.worker_registry r WHERE r.workspace_id=s.workspace_id
+            AND r.runtime_id=s.runtime_id AND r.worker_id=s.worker_id),
+         EXISTS (SELECT 1 FROM yoi_catalog.worker_workdir_links WHERE workspace_id=s.workspace_id AND workdir_id=$2)
+         FROM yoi_catalog.worker_create_reservations s JOIN yoi_catalog.core_worker_execution_grants g
+           ON g.workspace_id=s.workspace_id AND g.creation_operation_id=s.allocation_key
+         WHERE s.workspace_id=$1 AND s.allocation_key LIKE '%:fault-attached-worker'",
+        &[&fixture.workspace, &id],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(1), "removed");
+    assert_eq!(row.get::<_, i32>(2), 1);
+    assert!(!row.get::<_, bool>(3) && !row.get::<_, bool>(4));
+    assert!(
+        fixture
+            .runtime
+            .list_workers()
+            .unwrap()
+            .iter()
+            .all(|worker| worker.worker_id.to_string() != row.get::<_, &str>(0))
+    );
+    assert_eq!(
+        fs::read(workdirs.join(&id).join("checkout").join(MARKER)).unwrap(),
+        MARKER_BYTES
+    );
+    // A new, independent Worker may acquire the same Workdir; the failed create is never resent.
+    launch_tool_worker(
+        &fixture,
+        &base,
+        "successor-attached-worker",
+        "builtin:default",
+        Some(&id),
+        json!([]),
+    )
+    .await;
+    server.shutdown().unwrap();
+    fixture.finish().await;
+}
