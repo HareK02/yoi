@@ -34283,7 +34283,7 @@ async fn create_workspace_worker_authenticated_on_host(
         workdir_attachments,
         feature_connections,
         authorization,
-        control_operation_id,
+        control_operation_id: _,
     } = request;
     let source = if let Some(context) = context {
         authenticated_ticket_worker_source(&headers, context)?
@@ -34335,26 +34335,10 @@ async fn create_workspace_worker_authenticated_on_host(
                 "Worker creation requires authenticated owner context".into(),
             )
         })?;
-        let key = control_operation_id
-            .as_deref()
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(|| {
-                Error::InvalidInput(
-                    "control_operation_id is required for replay-safe Worker creation".into(),
-                )
-            })?;
-        let encoded = serde_json::to_vec(&(account, &caller_request))
-            .map_err(|error| Error::Config(error.to_string()))?;
-        Some(WorkerControlOperation {
-            operation_id: format!("human-worker:{account}:{key}"),
-            input_fingerprint: format!(
-                "sha256:{}",
-                Sha256::digest(encoded)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
-        })
+        Some(core_worker_creation::account_creation_operation(
+            account,
+            &caller_request,
+        )?)
     };
     // Serialize resolution through dispatch for this exact caller intent. The DB
     // reservation independently fences competing server instances.
