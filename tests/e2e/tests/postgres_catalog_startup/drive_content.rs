@@ -333,6 +333,15 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
+    assert_drive_cutover(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
+    assert_drive_cutover(false).await;
+}
+
+async fn assert_drive_cutover(preexisting_drive: bool) {
     use super::{recovery::Legacy, workspace_import};
     use yoi_workspace_server::worker_source::PostgresCatalog;
 
@@ -341,25 +350,19 @@ async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
-    let source = workspace_import::stop_and_archive_source(&product, &legacy, &http, true).await;
+    let source = workspace_import::stop_and_archive_source(
+        &product,
+        &legacy,
+        &http,
+        Some(preexisting_drive),
+    )
+    .await;
     let digest = source.archive_digest();
-    PostgresCatalog::import_synthetic_sqlite_workspace(
-        &source.path,
-        workspace_import::endpoint(&pg_config),
-    )
-    .await
-    .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(
-        &source.path,
-        workspace_import::endpoint(&pg_config),
-    )
-    .await
-    .unwrap();
-    let (file, old_receipt) = source.drive.as_ref().unwrap();
-    let file = &file["entry"]["entry"];
-    let node = file["node_id"].as_str().unwrap();
+    let endpoint = || workspace_import::endpoint(&pg_config);
+    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint())
+        .await
+        .unwrap();
     let id = &source.id;
-
     let config = product.config("drive-cutover.toml", &pg_config, CATALOG_ID);
     let wrong = product.config("drive-wrong-root.toml", &pg_config, CATALOG_ID);
     let unconfigured = product.config("drive-no-root.toml", &pg_config, CATALOG_ID);
@@ -367,12 +370,39 @@ async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
     fs::create_dir_all(wrong_root.join("server/feature-storage")).unwrap();
     Product::set_drive_root(&wrong, &wrong_root);
     Product::set_drive_root(&config, &source.drive_root);
-    for restart in [false, true] {
+    let refuses = |path: &Path| {
         let failed = product
-            .serve(&wrong, false)
+            .serve(path, false)
             .collect_private_output(WAIT)
             .unwrap();
         assert!(!failed.status.success());
+    };
+    assert!(
+        PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
+            &source.path,
+            endpoint(),
+            &wrong_root,
+        )
+        .await
+        .is_err()
+    );
+    refuses(&wrong);
+    PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
+        &source.path,
+        endpoint(),
+        &source.drive_root,
+    )
+    .await
+    .unwrap();
+    refuses(&config); // Old authority is still at its original path.
+    workspace_import::park_shared_catalog(&legacy, &source.drive_root);
+    let mut file = source
+        .drive
+        .as_ref()
+        .map(|(saved, _)| saved["entry"]["entry"].clone());
+    let mut pg_receipt = None;
+    for restart in [false, true] {
+        refuses(&wrong);
         assert!(!wrong_root.join("drives").exists());
         assert_eq!(
             fs::read_dir(wrong_root.join("server/feature-storage"))
@@ -380,19 +410,39 @@ async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
                 .count(),
             0
         );
-        // First, disallow a false initial binding. The second run below also
-        // checks that the same wrong path cannot replace a saved binding.
         let server = product.serve(&config, false);
         let url = ready(&server, &http).await;
         let route = format!("{url}/api/w/{id}/drive");
         let member = &source.member.token;
-        let receipt = workspace_json(
-            http.get(format!("{route}/requests/legacy-drive-file"))
-                .bearer_auth(member),
-            StatusCode::OK,
+        workspace_json(
+            http.get(format!("{route}/root"))
+                .bearer_auth(&source.outsider.token),
+            StatusCode::FORBIDDEN,
         )
         .await;
-        assert_eq!(&receipt, old_receipt);
+        if let Some((_, old_receipt)) = &source.drive {
+            let receipt = workspace_json(
+                http.get(format!("{route}/requests/legacy-drive-file"))
+                    .bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(&receipt, old_receipt);
+        } else if !restart {
+            assert!(!source.drive_root.join("drives").exists());
+            let root = workspace_json(
+                http.get(format!("{route}/root")).bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            let saved = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
+                "request_id":"first-use","mutation":{"operation":"create_text","parent":root["entry"],
+                "name":"First.txt","text":"prior bytes","content_type":"text/plain"}
+            })), StatusCode::OK).await;
+            file = Some(saved["entry"]["entry"].clone());
+        }
+        let file = file.as_ref().unwrap();
+        let node = file["node_id"].as_str().unwrap();
         let read = workspace_json(
             http.get(format!(
                 "{route}/read-text?entry_workspace_id={id}&id={node}"
@@ -404,23 +454,27 @@ async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
         assert_eq!(&read["entry"]["entry"], file);
         if !restart {
             assert_eq!(read["text"], "prior bytes");
-            workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
-                "request_id":"update-after-cutover","mutation":{"operation":"update_text","id":file,"expected_mutation_id":"legacy-drive-file",
-                "text":"PG-authorized bytes","content_type":"text/plain"}
+            let saved = workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
+                "request_id":"update-after-cutover","mutation":{"operation":"update_text","id":file,
+                "expected_mutation_id":read["entry"]["last_mutation_id"],"text":"PG-authorized bytes","content_type":"text/plain"}
             })), StatusCode::OK).await;
+            pg_receipt = Some(saved);
         } else {
             assert_eq!(read["text"], "PG-authorized bytes");
             assert_eq!(read["entry"]["last_mutation_id"], "update-after-cutover");
+            let receipt = workspace_json(
+                http.get(format!("{route}/requests/update-after-cutover"))
+                    .bearer_auth(member),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(Some(&receipt["response"]), pg_receipt.as_ref());
         }
         assert!(!source.drive_root.join("server/server.db").exists());
         assert!(product.sqlite_barrier.is_file());
         server.shutdown().unwrap();
     }
-    let missing = product
-        .serve(&unconfigured, false)
-        .collect_private_output(WAIT)
-        .unwrap();
-    assert!(!missing.status.success());
+    refuses(&unconfigured);
     assert_eq!(source.archive_digest(), digest);
     pg.stop();
     legacy.fixture.cleanup().unwrap();

@@ -74,14 +74,6 @@ impl BlobStore {
     /// Create and durably link a flat blob directory, rejecting symlinks in
     /// every existing component (including ancestors of an absolute root).
     pub fn open(root: &Path) -> Result<Self, BlobError> {
-        Self::open_directory(root, true)
-    }
-
-    pub(super) fn open_existing(root: &Path) -> Result<Self, BlobError> {
-        Self::open_directory(root, false)
-    }
-
-    fn open_directory(root: &Path, create: bool) -> Result<Self, BlobError> {
         if root.as_os_str().is_empty()
             || root.components().any(|c| matches!(c, Component::ParentDir))
         {
@@ -92,7 +84,7 @@ impl BlobStore {
         } else {
             io_at(root, std::env::current_dir())?.join(root)
         };
-        check_directories(&root, create)?;
+        check_directories(&root, true)?;
         let store = LocalFileSystem::new_with_prefix(&root)?;
         Ok(Self {
             root,

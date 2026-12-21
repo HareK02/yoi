@@ -2,7 +2,7 @@
 -- still belong to the workspace-drive feature store, not the shared catalog.
 CREATE TABLE workspace_drive_grants (
     workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
-    grant_id BIGINT PRIMARY KEY CHECK (grant_id > 0),
+    grant_id BIGINT PRIMARY KEY,
     runtime_id TEXT NOT NULL,
     worker_id TEXT NOT NULL,
     access TEXT NOT NULL CHECK (access IN ('read_only', 'read_write')),
@@ -16,7 +16,6 @@ CREATE TABLE workspace_drive_grants (
 );
 CREATE UNIQUE INDEX workspace_drive_grants_active_worker
     ON workspace_drive_grants(workspace_id, runtime_id, worker_id) WHERE NOT revoked;
-CREATE INDEX workspace_drive_grants_workspace_page ON workspace_drive_grants(workspace_id, grant_id);
 
 -- Preserve historic rows across Worker removal, without making them usable
 -- during a later lifetime of the same Runtime/Worker identity.
@@ -35,12 +34,12 @@ CREATE TRIGGER workspace_drive_grants_worker_deleted
     BEFORE DELETE ON worker_registry FOR EACH ROW
     EXECUTE FUNCTION revoke_drive_grants_on_worker_removal();
 
--- One physical Host placement for every process using this catalog. This
--- non-rebindable pointer is not a record of Drive operations or grants.
+-- The attached SQLite writer lock was common to file effects and authority
+-- writers. With separate stores, validation servers must agree on the physical
+-- owner of the existing file lock. This carries no imported data, path, policy,
+-- or opening mode. The audit table above has no dependency on this row.
 CREATE TABLE drive_storage_placement (
     singleton BOOL PRIMARY KEY CHECK (singleton),
-    data_root TEXT NOT NULL,
     data_directory TEXT NOT NULL,
-    feature_directory TEXT NOT NULL,
-    existing_only BOOL NOT NULL
+    feature_directory TEXT NOT NULL
 );

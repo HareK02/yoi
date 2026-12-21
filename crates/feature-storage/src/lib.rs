@@ -415,6 +415,32 @@ impl FeatureStorage {
         })
     }
 
+    /// Check an offline backup against this Host's currently owned catalog.
+    /// The original file is checked by physical identity, the backup by the
+    /// identity stored in its pages. This does not adopt either file, and
+    /// does not attest the backup's freshness or compare its domain rows.
+    pub fn verify_host_catalog_snapshot(&self, original: &Path, snapshot: &Path) -> Result<()> {
+        for path in [original, snapshot, &self.inner.root.join(".owner.sqlite")] {
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Err(FeatureStorageError::Identity(
+                    "expected regular Host catalog, backup and ownership files".into(),
+                ));
+            }
+        }
+        let scope = "_host_catalog";
+        let feature = "catalog";
+        let lifecycle = self.lifecycle(scope);
+        let _lease = lifecycle.lock(false)?;
+        let binding = lifecycle.lookup(scope, feature)?.ok_or_else(|| {
+            FeatureStorageError::Identity("no current Host catalog ownership record".into())
+        })?;
+        binding.check_file(original)?;
+        let original = Connection::open_with_flags(original, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        binding.check_database(&original)?;
+        let snapshot = Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        binding.check_database(&snapshot)
+    }
+
     /// Restricts storage to a Host-issued scope.
     /// A scope is a physical sharing boundary; it creates no Workspace record or model authorization credentials.
     /// The same API supports Backend Workspace IDs and persistent local Host scope IDs.

@@ -36,19 +36,49 @@ impl PostgresCatalog {
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        let expected = Snapshot::read(archive)?;
-        let id = endpoint.catalog_id.to_string();
-        let store = import_store(endpoint)?;
-        store
-            .0
-            .transact(async |tx| {
-                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                    .await
-                    .map_err(unavailable)?;
-                expected.reconcile(tx, &id).await
-            })
-            .await
+        verify_workspace_with_placement(archive, endpoint, None).await
     }
+
+    /// Reconcile the same offline archive and bind the existing Host's physical
+    /// lock root. Keep the original catalog stopped at its original path until
+    /// verification commits; park it before admitting any PG product requests.
+    /// This works even if the old Host never provisioned a Drive. This is
+    /// synthetic rehearsal support, not a cutover API; exclude all other writers.
+    pub async fn verify_synthetic_sqlite_workspace_with_drive(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+    ) -> Result<()> {
+        let placement =
+            super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
+        verify_workspace_with_placement(archive, endpoint, Some(placement)).await
+    }
+}
+
+async fn verify_workspace_with_placement(
+    archive: &Path,
+    endpoint: CatalogEndpoint<'_>,
+    placement: Option<super::super::drive::Placement>,
+) -> Result<()> {
+    let expected = Snapshot::read(archive)?;
+    let id = endpoint.catalog_id.to_string();
+    let store = import_store(endpoint)?;
+    store
+        .0
+        .transact(async |tx| {
+            let mode = if placement.is_some() {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+            } else {
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            };
+            tx.batch_execute(mode).await.map_err(unavailable)?;
+            expected.reconcile(tx, &id).await?;
+            if let Some(binding) = &placement {
+                super::super::drive::bind_verified_placement(tx, binding).await?;
+            }
+            Ok(())
+        })
+        .await
 }
 
 fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {

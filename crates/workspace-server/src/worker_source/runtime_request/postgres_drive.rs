@@ -9,7 +9,7 @@
 //! for this one effect: the native lease still orders cooperating writers
 //! against the local commit. Never treat an unconfirmed observation that way.
 //! The isolated catalog has no Workspace deletion execution, account
-//! suspension/deletion or Worker/Subject Drive authorization route.
+//! suspension/deletion or Subject Drive authorization route.
 
 use std::{
     future::Future,
@@ -37,13 +37,12 @@ pub(super) struct DrivePlacement {
     root: PathBuf,
     data_directory: String,
     feature_directory: String,
-    existing_only: bool,
     storage: crate::FeatureStorage,
     registration: OnceLock<crate::RegisteredFeature>,
     executor: OnceLock<Option<DbExecutor>>,
 }
 
-type Placement = (String, String, String, bool);
+pub(super) type Placement = (String, String);
 
 fn misplaced() -> Error {
     Error::Config("Drive requires the catalog's one bound physical Server data root".into())
@@ -60,24 +59,21 @@ fn feature_storage_root(data_root: &Path) -> PathBuf {
 }
 
 impl DrivePlacement {
-    fn new(root: PathBuf, existing_only: bool) -> Result<Self> {
-        if !root.is_absolute() || root.to_str().is_none() || root.canonicalize()? != root {
+    fn new(root: PathBuf) -> Result<Self> {
+        if !root.is_absolute() || root.canonicalize()? != root {
             return Err(misplaced());
         }
         reject_symlink_ancestors(&root)?;
         let legacy_database = ServerConfig::server_database_path_for_data_dir(&root);
         let storage = crate::FeatureStorage::for_server_database(&legacy_database)?;
-        let result = Self {
+        Ok(Self {
             data_directory: directory_identity(&root)?,
             feature_directory: directory_identity(&feature_storage_root(&root))?,
             root,
-            existing_only,
             storage,
             registration: OnceLock::new(),
             executor: OnceLock::new(),
-        };
-        result.verify_directories()?;
-        Ok(result)
+        })
     }
 
     fn verify_directories(&self) -> Result<()> {
@@ -98,12 +94,18 @@ impl DrivePlacement {
     }
 
     fn binding(&self) -> Placement {
-        (
-            self.root.to_str().unwrap().into(),
-            self.data_directory.clone(),
-            self.feature_directory.clone(),
-            self.existing_only,
-        )
+        (self.data_directory.clone(), self.feature_directory.clone())
+    }
+
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub(super) fn verify_cutover_source(root: PathBuf, snapshot: &Path) -> Result<Placement> {
+        let placement = Self::new(root)?;
+        let original = ServerConfig::server_database_path_for_data_dir(&placement.root);
+        reject_symlink_ancestors(snapshot.parent().ok_or_else(misplaced)?)?;
+        placement
+            .storage
+            .verify_host_catalog_snapshot(&original, snapshot)?;
+        Ok(placement.binding())
     }
 
     fn executor(&self) -> Result<DbExecutor> {
@@ -145,20 +147,23 @@ impl DrivePlacement {
         let path = drive_blob_root(&self.root, workspace)?;
         reject_symlink_ancestors(&path)?;
         let registration = self.registration(&scope)?;
-        if self.existing_only {
-            Drive::open_existing(&scope, registration, &path)
-        } else {
-            Drive::open(&scope, registration, &path)
-        }
-        .map_err(Error::from)
+        // Use the same ensure/open as the SQLite Server. Already bound
+        // feature files are verified by FeatureStorage; an unused Workspace
+        // may still initialize its first Drive on this validated root.
+        Drive::open(&scope, registration, &path).map_err(Error::from)
     }
 }
 
 async fn read_placement(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<Placement>> {
-    tx.query_opt("SELECT data_root, data_directory, feature_directory, existing_only FROM drive_storage_placement WHERE singleton", &[])
-        .await.map_err(unavailable)?
-        .map(|row| Ok((row.try_get(0)?,row.try_get(1)?,row.try_get(2)?,row.try_get(3)?)))
-        .transpose().map_err(unavailable)
+    tx.query_opt(
+        "SELECT data_directory, feature_directory FROM drive_storage_placement WHERE singleton",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+    .transpose()
+    .map_err(unavailable)
 }
 
 /// Unbound processes (including those started before the first binding) may
@@ -175,6 +180,35 @@ pub(super) async fn require_no_drive_placement(tx: &tokio_postgres::Transaction<
         return Err(Error::DbExecutorUnavailable);
     }
     Ok(())
+}
+
+/// Reserve the placement only during explicit empty initialization or offline
+/// verification of the old Host catalog. Never infer it from the first caller
+/// or require a preexisting per-Workspace Drive to prove Host placement.
+#[cfg(feature = "postgres-catalog-validation")]
+pub(super) async fn bind_verified_placement(
+    tx: &tokio_postgres::Transaction<'_>,
+    binding: &Placement,
+) -> Result<()> {
+    tx.query_one(
+        "SELECT 1 FROM catalog_identity WHERE singleton FOR UPDATE",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?;
+    match read_placement(tx).await? {
+        Some(current) if &current == binding => Ok(()),
+        Some(_) => Err(misplaced()),
+        None => {
+            tx.execute(
+                "INSERT INTO drive_storage_placement (singleton, data_directory, feature_directory) VALUES(TRUE,$1,$2)",
+                &[&binding.0, &binding.1],
+            )
+            .await
+            .map_err(unavailable)?;
+            Ok(())
+        }
+    }
 }
 
 impl PostgresCatalog {
@@ -195,65 +229,21 @@ impl PostgresCatalog {
                 Err(misplaced())
             };
         };
-        let existing_only = previous.as_ref().map_or(!initialize_empty, |bound| bound.3);
-        let workspaces = if previous.is_none() && existing_only {
-            self.list_workspaces().await?
-        } else {
-            Vec::new()
-        };
-        let needs_legacy_proof = previous.is_none() && existing_only;
         let placement = DbExecutor::shared()
             .run(move || {
-                let placement = DrivePlacement::new(root, existing_only)?;
-                if needs_legacy_proof {
-                    let mut found = false;
-                    for workspace in workspaces
-                        .iter()
-                        .filter(|workspace| workspace.state == "active")
-                    {
-                        let scope = placement.scope(&workspace.workspace_id)?;
-                        let blobs = drive_blob_root(&placement.root, &workspace.workspace_id)?;
-                        reject_symlink_ancestors(&blobs)?;
-                        if !blobs.is_dir() {
-                            continue;
-                        }
-                        let registration = placement.registration(&scope)?;
-                        // Verify the legacy FeatureStorage ownership and regular blob
-                        // directory without provisioning a new DB at this root.
-                        scope.existing_identity(registration)?;
-                        found = true;
-                    }
-                    if !found {
-                        return Err(misplaced());
-                    }
-                }
-                Ok(placement)
+                let placement = DrivePlacement::new(root)?;
+                placement.verify_directories()?;
+                Ok::<_, Error>(placement)
             })
             .await?;
         let binding = placement.binding();
-        self.pool()
-            .transact(async |tx| {
-                tx.query_one(
-                    "SELECT 1 FROM catalog_identity WHERE singleton FOR UPDATE",
-                    &[],
-                )
-                .await
-                .map_err(unavailable)?;
-                match read_placement(tx).await? {
-                    Some(current) if current == binding => Ok(()),
-                    Some(_) => Err(misplaced()),
-                    None => {
-                        tx.execute(
-                            "INSERT INTO drive_storage_placement VALUES(TRUE,$1,$2,$3,$4)",
-                            &[&binding.0, &binding.1, &binding.2, &binding.3],
-                        )
-                        .await
-                        .map_err(unavailable)?;
-                        Ok(())
-                    }
-                }
-            })
-            .await?;
+        if initialize_empty {
+            self.pool()
+                .transact(async |tx| bind_verified_placement(tx, &binding).await)
+                .await?;
+        } else if previous.as_ref() != Some(&binding) {
+            return Err(misplaced());
+        }
         self.drive = Some(placement);
         Ok(())
     }

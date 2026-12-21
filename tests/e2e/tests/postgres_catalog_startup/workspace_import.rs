@@ -158,7 +158,7 @@ pub(super) struct ArchivedWorkspace {
     owner: Value,
     pub(super) member: OrdinaryUser,
     pub(super) grant_receipt: Value,
-    outsider: OrdinaryUser,
+    pub(super) outsider: OrdinaryUser,
     pub(super) id: String,
     open: Value,
     closed: Value,
@@ -207,14 +207,14 @@ pub(super) async fn stop_and_archive(
     legacy: &Legacy,
     http: &Client,
 ) -> ArchivedWorkspace {
-    stop_and_archive_source(product, legacy, http, false).await
+    stop_and_archive_source(product, legacy, http, None).await
 }
 
 pub(super) async fn stop_and_archive_source(
     product: &Product,
     legacy: &Legacy,
     http: &Client,
-    include_drive: bool,
+    keep_drive_source: Option<bool>,
 ) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
@@ -251,8 +251,17 @@ pub(super) async fn stop_and_archive_source(
     assert_eq!(membership["replayed"], false);
     assert_eq!(membership["present"], true);
 
-    let drive = if include_drive {
-        let route = format!("{}/api/w/{id}/drive", old.url);
+    let route = format!("{}/api/w/{id}/drive", old.url);
+    if keep_drive_source.is_some() {
+        workspace_json(
+            http.get(format!("{route}/root"))
+                .bearer_auth(&outsider.token),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert!(!home.join("yoi/drives").exists());
+    }
+    let drive = if keep_drive_source == Some(true) {
         let root = workspace_json(
             http.get(format!("{route}/root")).bearer_auth(&member.token),
             StatusCode::OK,
@@ -377,24 +386,7 @@ pub(super) async fn stop_and_archive_source(
     drop(archived);
     let server_root = source.parent().unwrap();
     let drive_root = server_root.parent().unwrap().canonicalize().unwrap();
-    if include_drive {
-        // Retain the *same* drive directories/inodes. Park only the stopped
-        // shared SQLite authority; no PG process needs to be able to open it.
-        let parked = legacy.fixture.root().join("parked-shared");
-        fs::create_dir(&parked).unwrap();
-        for name in [
-            "server.db",
-            "server.db-wal",
-            "server.db-shm",
-            "server.db-journal",
-        ] {
-            let from = server_root.join(name);
-            if from.exists() {
-                fs::rename(from, parked.join(name)).unwrap();
-            }
-        }
-        assert!(!source.exists());
-    } else {
+    if keep_drive_source.is_none() {
         fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
         assert!(!home.exists());
     }
@@ -413,6 +405,27 @@ pub(super) async fn stop_and_archive_source(
         outbox_next,
         outage: outage_started,
     }
+}
+
+pub(super) fn park_shared_catalog(legacy: &Legacy, root: &Path) {
+    let server_root = root.join("server");
+    let source = server_root.join("server.db");
+    // Keep the same physical FeatureStorage and blobs; only park the stopped
+    // shared SQLite authority after the offline PostgreSQL verification.
+    let parked = legacy.fixture.root().join("parked-shared");
+    fs::create_dir(&parked).unwrap();
+    for name in [
+        "server.db",
+        "server.db-wal",
+        "server.db-shm",
+        "server.db-journal",
+    ] {
+        let from = server_root.join(name);
+        if from.exists() {
+            fs::rename(from, parked.join(name)).unwrap();
+        }
+    }
+    assert!(!source.exists());
 }
 
 pub(super) fn endpoint(pg: &Config) -> CatalogEndpoint<'_> {
