@@ -104,7 +104,7 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
             .unwrap();
         for (operation, worker, state, revoked) in [
             ("done", "created", "created", 1),
-            ("failed", "compensated", "removed", 0),
+            ("failed", "compensated", "removed", 1),
             ("lost", "unknown", "reserved", 0),
         ] {
             db.execute("INSERT INTO worker_create_reservations
@@ -127,7 +127,17 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
             )
             .unwrap();
         }
-        db.execute_batch("UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=2 WHERE allocation_key='lost';
+        // Only the completed launch needs readable initialization. Keep the
+        // unresolved launch's missing evidence as-is (never reconstruct it).
+        db.execute_batch("UPDATE worker_create_reservations SET request_fingerprint='request' WHERE allocation_key='done';").unwrap();
+        crate::store::refresh_worker_create_evidence(
+            db,
+            "workspace",
+            &RuntimeWorkerRef::new("external", "created"),
+        )
+        .unwrap();
+        db.execute_batch("UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=1 WHERE allocation_key='failed';
+            UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=2 WHERE allocation_key='lost';
             INSERT INTO worker_singleton_owners VALUES ('workspace','only','external','unknown',2,'t0','t4');
             INSERT INTO core_worker_grant_revocations SELECT 'workspace','revoke',account_id,'done' FROM accounts;
             INSERT INTO worker_registry_projection_removals VALUES ('workspace','external','compensated');
@@ -171,6 +181,55 @@ fn legacy_worker_snapshot_rejects_invalid_typed_json_and_unmatched_identities() 
         let before = std::fs::read(&path).unwrap();
         let error = Snapshot::read(&path).err().expect("must fail preflight");
         assert!(error.to_string().contains(reason), "{reason}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn legacy_worker_snapshot_rejects_inconsistent_history_before_admission() {
+    for (sql, reason) in [
+        (
+            "DELETE FROM worker_singleton_owners WHERE singleton_key='only'",
+            "nonterminal Worker singleton reservation has no matching owner",
+        ),
+        (
+            // The owner still matches a row, but not the unresolved successor.
+            "UPDATE worker_singleton_owners SET generation=1,worker_id='compensated' WHERE singleton_key='only'",
+            "nonterminal Worker singleton reservation has no matching owner",
+        ),
+        (
+            "UPDATE core_worker_execution_grants SET revoked=0 WHERE grant_id='done'",
+            "revocation receipt contradicts the grant state",
+        ),
+        (
+            "UPDATE workspace_resource_keys SET resource_id=hex('external')||':'||hex('different') WHERE resource_key='W-1'",
+            "completed Worker has no matching registration or resource key",
+        ),
+        (
+            "DELETE FROM worker_control_grants; DELETE FROM worker_registry WHERE worker_id='created'",
+            "completed Worker has no matching registration or resource key",
+        ),
+        (
+            "UPDATE worker_create_reservations SET request_fingerprint=NULL WHERE allocation_key='done'",
+            "completed Worker has missing or invalid Feature initialization evidence",
+        ),
+        (
+            "UPDATE worker_create_reservations SET feature_initialization_json=NULL WHERE allocation_key='done'",
+            "completed Worker has missing or invalid Feature initialization evidence",
+        ),
+        (
+            "UPDATE worker_create_reservations SET initialization_binding=NULL WHERE allocation_key='done'",
+            "completed Worker has missing or invalid Feature initialization evidence",
+        ),
+        (
+            "UPDATE worker_create_reservations SET request_fingerprint='different request' WHERE allocation_key='done'",
+            "completed Worker has missing or invalid Feature initialization evidence",
+        ),
+    ] {
+        let (_dir, path) = worker_archive(sql);
+        let before = std::fs::read(&path).unwrap();
+        let error = Snapshot::read(&path).err().expect("must fail preflight");
+        assert!(error.to_string().contains(reason), "{sql}: {error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

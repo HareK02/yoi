@@ -70,8 +70,24 @@ impl PostgresWorkerCreate {
             )
             .await?
         {
+            // This compatibility read proves saved registration, not a Runtime lookup.
             let mut worker = worker_summary_from_registry(&record);
             worker.singleton_key = singleton_key;
+            worker.state = "unavailable".to_string();
+            worker.last_seen_at = None;
+            worker.implementation.display_hint = "Worker observation unavailable".to_string();
+            worker.diagnostics = vec![RuntimeDiagnostic {
+                command: None,
+                session: None,
+                workdir: None,
+                control: None,
+                startup: None,
+                code: "worker_observation_unavailable".to_string(),
+                severity: HostDiagnosticSeverity::Info,
+                message:
+                    "This response uses the saved Backend registry; the Runtime was not queried."
+                        .to_string(),
+            }];
             return Ok(browser_created_worker_response(
                 &workspace,
                 &key,

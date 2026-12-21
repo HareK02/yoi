@@ -5,14 +5,20 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use server_api::authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource};
 use tokio_postgres::{Transaction, types::ToSql};
-use worker_runtime::{catalog::ProfileSelector, config_bundle::ConfigBundle};
+use worker_runtime::{
+    catalog::ProfileSelector, config_bundle::ConfigBundle, identity::RuntimeWorkerRef,
+};
 
 use super::{
     CatalogEndpoint, PostgresCatalog, PostgresProofStore, check_catalog,
     sqlite_admin_import::{initialize_import, open_archive, reject, require_supported_inventory},
     unavailable,
 };
-use crate::{Result, hosts::EMBEDDED_RUNTIME_ID};
+use crate::{
+    Result,
+    hosts::EMBEDDED_RUNTIME_ID,
+    store::{validate_imported_worker_initialization, worker_resource_id},
+};
 
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
@@ -339,6 +345,15 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             "unsupported SQLite Core Worker grant without a matching ordinary legacy launch",
         ),
         (
+            // A recorded revocation cannot leave its grant active. Grants
+            // may also be revoked by a lifecycle path with no such receipt.
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_grant_revocations r
+                JOIN main.core_worker_execution_grants g
+                  ON (g.workspace_id,g.grant_id)=(r.workspace_id,r.grant_id)
+                WHERE g.revoked IS NOT 1)",
+            "SQLite Core Worker revocation receipt contradicts the grant state",
+        ),
+        (
             "SELECT EXISTS(SELECT 1 FROM main.worker_registry w
                 WHERE NOT EXISTS (SELECT 1 FROM main.worker_create_reservations r
                     WHERE (r.workspace_id,r.runtime_id,r.worker_id) =
@@ -351,6 +366,17 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
                     WHERE (r.workspace_id,r.runtime_id,r.worker_id,r.singleton_key,r.singleton_generation) =
                           (s.workspace_id,s.runtime_id,s.worker_id,s.singleton_key,s.generation)))",
             "unsupported SQLite Worker singleton owner relationship",
+        ),
+        (
+            // The owner pointer can advance after a removal. A nonterminal
+            // reservation, however, must still fence the singleton key.
+            "SELECT EXISTS(SELECT 1 FROM main.worker_create_reservations r
+                WHERE r.state IN ('reserved','created')
+                  AND (r.singleton_key IS NOT NULL OR r.singleton_generation IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM main.worker_singleton_owners s
+                    WHERE (s.workspace_id,s.runtime_id,s.worker_id,s.singleton_key,s.generation) =
+                          (r.workspace_id,r.runtime_id,r.worker_id,r.singleton_key,r.singleton_generation)))",
+            "SQLite nonterminal Worker singleton reservation has no matching owner",
         ),
         (
             "SELECT EXISTS(SELECT 1 FROM main.worker_plugin_launches p
@@ -379,9 +405,11 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
 
     let mut launches = conn.prepare(
         "SELECT g.workspace_id,g.grant_id,g.creation_operation_id,g.runtime_id,g.worker_id,
-                g.grant_json,l.config_bundle_json
+                g.grant_json,l.config_bundle_json,r.state
            FROM main.core_worker_execution_grants g JOIN main.core_worker_launch_bindings l
-             ON (l.workspace_id,l.operation_id) = (g.workspace_id,g.creation_operation_id)",
+             ON (l.workspace_id,l.operation_id) = (g.workspace_id,g.creation_operation_id)
+           JOIN main.worker_create_reservations r
+             ON (r.workspace_id,r.allocation_key) = (l.workspace_id,l.operation_id)",
     )?;
     let mut rows = launches.query([])?;
     while let Some(row) = rows.next()? {
@@ -420,6 +448,32 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             return Err(reject(
                 "SQLite legacy launch bundle does not match its grant",
             ));
+        }
+
+        // Historical reserved/removed rows are not eligible for a compatibility
+        // response, even when they retain a key or a registry projection.
+        if row.get::<_, String>(7)? == "created" {
+            let worker = RuntimeWorkerRef::new(&grant.runtime_id, &grant.worker_id);
+            let (registered, keyed): (bool, bool) = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.worker_registry
+                    WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3),
+                        EXISTS(SELECT 1 FROM main.workspace_resource_keys
+                    WHERE workspace_id=?1 AND resource_kind='worker' AND resource_id=?4)",
+                rusqlite::params![
+                    grant.workspace_id,
+                    worker.runtime_id,
+                    worker.worker_id,
+                    worker_resource_id(&worker),
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if !registered || !keyed {
+                return Err(reject(
+                    "SQLite completed Worker has no matching registration or resource key",
+                ));
+            }
+            validate_imported_worker_initialization(conn, &grant.workspace_id, &grant.creation_operation_id)
+                .map_err(|_| reject("SQLite completed Worker has missing or invalid Feature initialization evidence"))?;
         }
     }
 

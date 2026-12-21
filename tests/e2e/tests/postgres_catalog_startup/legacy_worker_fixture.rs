@@ -619,12 +619,24 @@ impl LegacyWorkerFixture {
         assert_eq!(confirmed["worker"]["worker_id"], attempts[CONFIRMED[0]]);
         assert_eq!(confirmed["worker"]["display_name"], CONFIRMED[0]);
         assert_eq!(confirmed["worker"]["profile"], "builtin:companion");
-        assert!(
-            confirmed["worker"]["lifecycle"].is_null(),
-            "no Runtime observation"
+        let worker = &confirmed["worker"];
+        assert!(worker.get("lifecycle").is_none(), "no Runtime observation");
+        assert!(worker["last_seen_at"].is_null());
+        assert_eq!(worker["state"], "unavailable");
+        assert_eq!(worker["host_id"], "backend-registry");
+        assert_eq!(
+            worker["implementation"]["display_hint"],
+            "Worker observation unavailable"
         );
-        assert_eq!(confirmed["worker"]["state"], "missing");
-        assert_eq!(confirmed["worker"]["host_id"], "backend-registry");
+        let diagnostics = worker["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "worker_observation_unavailable");
+        assert!(
+            diagnostics[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("the Runtime was not queried")
+        );
         assert_eq!(
             confirmed["console_href"],
             format!("/w/{}/workers/W-1/console", source.id)
