@@ -79,6 +79,7 @@ enum CatalogBackend {
         store: Arc<crate::worker_source::PostgresCatalog>,
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
         runtime: PostgresRuntime,
+        browser_origins: Arc<[String]>,
     },
 }
 
@@ -202,7 +203,23 @@ impl CatalogLaunch {
             store: Arc::new(catalog),
             signing_materials: Arc::new(FsWorkspaceSigningMaterialStore::new(signing_material_dir)),
             runtime,
+            browser_origins: Arc::default(),
         })
+    }
+
+    /// Explicit browser origins are independent of the selected shared database.
+    #[cfg(unix)]
+    pub fn with_browser_origins(mut self, public_urls: &[String]) -> Result<Self> {
+        let CatalogBackend::Postgres {
+            browser_origins, ..
+        } = &mut self.0
+        else {
+            return Err(Error::Config(
+                "browser origins must be configured on the Workspace host".into(),
+            ));
+        };
+        *browser_origins = crate::config::resolve_browser_public_urls(public_urls)?.into();
+        Ok(self)
     }
 
     pub(super) async fn prepare(
@@ -252,6 +269,7 @@ impl CatalogLaunch {
                 store: postgres,
                 signing_materials,
                 runtime,
+                browser_origins,
             } => {
                 let operations = store.deletions().await.map_err(|error| {
                     Error::Config(format!(
@@ -266,6 +284,8 @@ impl CatalogLaunch {
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials: signing_materials.clone(),
+                    browser_origins: browser_origins.clone(),
+                    notification_changes: Default::default(),
                 };
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())

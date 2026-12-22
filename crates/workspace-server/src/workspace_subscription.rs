@@ -19,10 +19,13 @@ use tokio::sync::mpsc;
 use worker_runtime::identity::RuntimeWorkerRef;
 
 use crate::runtime_subscription::RuntimeSubscriptionBroker;
+#[cfg(unix)]
+use crate::server::CatalogNotificationConnection;
 use crate::server::{
     WorkerOperationContext, WorkerProtocolEnd, WorkspaceApi, WorkspaceWorker,
     WorkspaceWorkerMethodSender,
 };
+use crate::user_notifications::ChangeSubscription;
 
 fn connection_close(error: crate::Error) -> WsMessage {
     let denied = matches!(error, crate::Error::WorkspacePermissionDenied(_));
@@ -52,6 +55,53 @@ struct ActiveSubscription {
     methods: Option<WorkspaceWorkerMethodSender>,
 }
 
+#[derive(Clone)]
+enum Connection {
+    Workspace {
+        api: WorkspaceApi,
+        context: WorkerOperationContext,
+    },
+    #[cfg(unix)]
+    Catalog(CatalogNotificationConnection),
+}
+
+impl Connection {
+    fn workspace(&self) -> Option<(&WorkspaceApi, &WorkerOperationContext)> {
+        match self {
+            Self::Workspace { api, context } => Some((api, context)),
+            #[cfg(unix)]
+            Self::Catalog(_) => None,
+        }
+    }
+
+    async fn revalidate(&self, action: bool) -> crate::Result<()> {
+        match self {
+            Self::Workspace { api, context } => context.revalidate_connection(api, action).await,
+            #[cfg(unix)]
+            Self::Catalog(connection) => connection.revalidate().await,
+        }
+    }
+
+    fn notifications(&self) -> Option<ChangeSubscription> {
+        match self {
+            Self::Workspace {
+                api,
+                context:
+                    WorkerOperationContext::Browser {
+                        source: protocol::AuthenticatedInputSource::Account { account_id },
+                        ..
+                    },
+            } => Some(
+                api.user_notification_changes
+                    .subscribe(api.workspace_id(), account_id),
+            ),
+            Self::Workspace { .. } => None,
+            #[cfg(unix)]
+            Self::Catalog(connection) => Some(connection.notifications()),
+        }
+    }
+}
+
 pub(crate) async fn serve_workspace_subscription<S>(
     api: WorkspaceApi,
     socket: S,
@@ -64,13 +114,31 @@ pub(crate) async fn serve_workspace_subscription<S>(
         + 'static,
     S::Error: Send,
 {
-    let broker = api.runtime_subscription_broker().clone();
+    serve_subscription(Connection::Workspace { api, context }, socket).await;
+}
+
+#[cfg(unix)]
+pub(crate) async fn serve_catalog_subscription(
+    connection: CatalogNotificationConnection,
+    socket: axum::extract::ws::WebSocket,
+) {
+    serve_subscription(Connection::Catalog(connection), socket).await;
+}
+
+async fn serve_subscription<S>(connection: Connection, socket: S)
+where
+    S: futures::Stream<Item = Result<WsMessage, axum::Error>>
+        + futures::Sink<WsMessage>
+        + Unpin
+        + Send
+        + 'static,
+    S::Error: Send,
+{
     let (mut socket_sender, mut socket_receiver) = socket.split();
     let (control_outbound, mut control_receiver) = mpsc::channel::<WsMessage>(OUTBOUND_CAPACITY);
     let (protocol_outbound, mut protocol_receiver) = mpsc::channel::<WsMessage>(OUTBOUND_CAPACITY);
     let (writer_done, finished) = tokio::sync::oneshot::channel();
-    let writer_api = api.clone();
-    let writer_context = context.clone();
+    let writer_connection = connection.clone();
     let mut writer = SubscriptionTask(tokio::spawn(async move {
         let mut recheck = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut rejection = None;
@@ -80,15 +148,12 @@ pub(crate) async fn serve_workspace_subscription<S>(
                 message = control_receiver.recv() => message,
                 message = protocol_receiver.recv() => message,
                 _ = recheck.tick() => {
-                    if let Err(error) = writer_context.revalidate_connection(&writer_api, false).await { rejection = Some(connection_close(error)); break; }
+                    if let Err(error) = writer_connection.revalidate(false).await { rejection = Some(connection_close(error)); break; }
                     continue;
                 },
             };
             let Some(message) = message else { break };
-            if let Err(error) = writer_context
-                .revalidate_connection(&writer_api, false)
-                .await
-            {
+            if let Err(error) = writer_connection.revalidate(false).await {
                 rejection = Some(connection_close(error));
                 break;
             }
@@ -121,7 +186,7 @@ pub(crate) async fn serve_workspace_subscription<S>(
     let receiving = async {
         while let Some(message) = socket_receiver.next().await {
             let Ok(message) = message else { break };
-            if let Err(error) = context.revalidate_connection(&api, true).await {
+            if let Err(error) = connection.revalidate(true).await {
                 // Let the single writer deliver a bounded close; it revalidates before
                 // any queued data, so a revoked receiver cannot release old snapshots.
                 let _ = control_outbound.send(connection_close(error)).await;
@@ -138,10 +203,13 @@ pub(crate) async fn serve_workspace_subscription<S>(
                     subscriptions.retain(|_, subscription| !subscription.task.0.is_finished());
                     match frame.payload {
                         SubscriptionFramePayload::MessagingRequest(request) => {
+                            let Some((api, context)) = connection.workspace() else {
+                                break;
+                            };
                             messaging
                                 .request(
-                                    &api,
-                                    &context,
+                                    api,
+                                    context,
                                     request,
                                     &control_outbound,
                                     &protocol_outbound,
@@ -161,24 +229,13 @@ pub(crate) async fn serve_workspace_subscription<S>(
                             ))
                             .expect("generated Workspace subscription id is valid");
                             next_subscription_id = next_subscription_id.saturating_add(1);
-                            match selector {
-                                EventSubscriptionSelector::UserNotifications => {
-                                    let account = match &context {
-                                        WorkerOperationContext::Browser {
-                                            source:
-                                                protocol::AuthenticatedInputSource::Account {
-                                                    account_id,
-                                                },
-                                            ..
-                                        } => Some(account_id.clone()),
-                                        _ => None,
-                                    };
-                                    if let Some(account) = account {
-                                        // Install receiver before the subscribed barrier. HTTP after
-                                        // that barrier closes initial-read and reconnect races.
-                                        let changes = api.user_notification_changes.subscribe();
+                            let workspace = connection.workspace();
+                            match (selector, workspace) {
+                                (EventSubscriptionSelector::UserNotifications, _) => {
+                                    // Install receiver before the subscribed barrier. HTTP after
+                                    // that barrier closes initial-read and reconnect races.
+                                    if let Some(changes) = connection.notifications() {
                                         let task = tokio::spawn(run_user_notifications(
-                                            account,
                                             changes,
                                             request_id,
                                             subscription_id.clone(),
@@ -202,10 +259,10 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                         .await;
                                     }
                                 }
-                                EventSubscriptionSelector::WorkspaceWorkers => {
+                                (EventSubscriptionSelector::WorkspaceWorkers, Some((api, _))) => {
                                     let task = tokio::spawn(run_workspace_workers(
                                         api.clone(),
-                                        broker.clone(),
+                                        api.runtime_subscription_broker().clone(),
                                         request_id,
                                         subscription_id.clone(),
                                         control_outbound.clone(),
@@ -218,13 +275,16 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                         },
                                     );
                                 }
-                                EventSubscriptionSelector::WorkerProtocol {
-                                    worker_id,
-                                    runtime_id: Some(runtime_id),
-                                    internal_session_id,
-                                } => {
+                                (
+                                    EventSubscriptionSelector::WorkerProtocol {
+                                        worker_id,
+                                        runtime_id: Some(runtime_id),
+                                        internal_session_id,
+                                    },
+                                    Some((api, context)),
+                                ) => {
                                     let connection = match WorkspaceWorker::resolve_async(
-                                        &api,
+                                        api,
                                         &runtime_id,
                                         worker_id.as_str(),
                                     )
@@ -232,7 +292,7 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                     {
                                         Ok(worker) => worker
                                             .connect_event_subscription(
-                                                &context,
+                                                context,
                                                 internal_session_id.as_deref(),
                                             )
                                             .await
@@ -282,11 +342,19 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                         }
                                     }
                                 }
-                                _ => {
+                                (_, workspace) => {
+                                    let message = if workspace.is_some() {
+                                        "Expected user_notifications, workspace_workers or a runtime-scoped worker_protocol selector"
+                                    } else {
+                                        "Only user_notifications is available on this catalog"
+                                    };
                                     let _ = send_rejected(
-                                    &control_outbound, request_id, SubscriptionRejectionCode::UnsupportedSelector,
-                                    "Workspace clients may subscribe only to workspace_workers or a runtime-scoped worker_protocol selector".to_string(),
-                                ).await;
+                                        &control_outbound,
+                                        request_id,
+                                        SubscriptionRejectionCode::UnsupportedSelector,
+                                        message.into(),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -344,7 +412,10 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                 .await;
                                 continue;
                             };
-                            if methods.send(&context, message.method).await.is_err() {
+                            let Some((_, context)) = connection.workspace() else {
+                                break;
+                            };
+                            if methods.send(context, message.method).await.is_err() {
                                 break;
                             }
                         }
@@ -1148,8 +1219,7 @@ mod tests {
 }
 
 async fn run_user_notifications(
-    account: String,
-    mut changes: tokio::sync::broadcast::Receiver<String>,
+    mut changes: ChangeSubscription,
     request_id: protocol::subscription::SubscriptionRequestId,
     subscription_id: SubscriptionId,
     outbound: mpsc::Sender<WsMessage>,
@@ -1172,7 +1242,7 @@ async fn run_user_notifications(
     }
     loop {
         match changes.recv().await {
-            Ok(recipient) if recipient == account => {
+            Ok(()) => {
                 if send_event(
                     &outbound,
                     &subscription_id,
@@ -1184,7 +1254,6 @@ async fn run_user_notifications(
                     return;
                 }
             }
-            Ok(_) => (),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 let _ = send_frame(&outbound, SubscriptionFrame::new(SubscriptionFramePayload::Event(SubscriptionEvent::SubscriptionClosed {
                     subscription_id, code: SubscriptionTerminationCode::Lagged,
@@ -1200,12 +1269,13 @@ async fn run_user_notifications(
 #[cfg(test)]
 #[tokio::test]
 async fn user_notifications_lag_terminates_and_requires_http_catchup() {
-    let (changes, receiver) = tokio::sync::broadcast::channel(1);
-    changes.send("account".to_string()).unwrap();
-    changes.send("account".to_string()).unwrap();
+    let changes = crate::user_notifications::Changes::default();
+    let receiver = changes.subscribe("workspace", "account");
+    for _ in 0..129 {
+        changes.publish("workspace", "account");
+    }
     let (outbound, mut frames) = mpsc::channel(4);
     run_user_notifications(
-        "account".into(),
         receiver,
         protocol::subscription::SubscriptionRequestId::new("lag-test").unwrap(),
         SubscriptionId::new("lagged").unwrap(),

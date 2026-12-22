@@ -30,7 +30,7 @@ struct History {
     related: Value,
     outsider_token: String,
     recipient: String,
-    author: String,
+    recipient_token: String,
     read_receipt: Value,
     subject: Option<PlacedSubject>,
 }
@@ -397,7 +397,7 @@ async fn legacy_history(
         related,
         outsider_token: outsider.token,
         recipient: recipient.account,
-        author: text(&owner["user"]["account_id"]).into(),
+        recipient_token: recipient.token,
         read_receipt,
         subject,
     }
@@ -532,25 +532,33 @@ async fn assert_personal_notifications_after_restart(
         (3, false, 4, false)
     );
 
-    // The adopted PG catalog has the read-change trigger, but no PG personal
-    // feed HTTP handler in v12. Exercise the scoped update, not a new route.
-    db.batch_execute("SET search_path = yoi_catalog,pg_temp")
-        .await
-        .unwrap();
-    let read = "UPDATE yoi_catalog.user_notifications SET read_at=$4 WHERE workspace_id=$1 AND account_id=$2 AND id=$3 AND read_at IS NULL";
-    let now = chrono::Utc::now().to_rfc3339();
-    assert_eq!(
-        db.execute(read, &[&source.workspace, &source.author, &2_i64, &now])
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.execute(read, &[&source.workspace, &source.recipient, &2_i64, &now])
-            .await
-            .unwrap(),
-        1
-    );
+    // Exercise the regular notification API on the imported rows; keep the
+    // independent connection for checking the saved history and allocator.
+    let inbox = format!("{url}/api/w/{}/user-notifications", source.workspace);
+    let feed = workspace_json(
+        http.get(&inbox).bearer_auth(&source.recipient_token),
+        StatusCode::OK,
+    )
+    .await;
+    let items = feed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "2");
+    assert!(items[0]["read_at"].is_null());
+    assert_eq!(items[1]["id"], "1");
+    assert_eq!(items[1]["read_at"], read_at);
+    let read = format!("{inbox}/2/read");
+    denied(
+        http.post(&read).bearer_auth(&source.token),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let receipt = workspace_json(
+        http.post(&read).bearer_auth(&source.recipient_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(receipt["id"], "2");
+    let now = text(&receipt["read_at"]).to_owned();
     assert_eq!(histories().await, [(1, 1), (2, 2), (3, 1), (4, 2)]);
     let post = mention(
         http,

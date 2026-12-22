@@ -38,6 +38,12 @@ pub struct ServerBrowserConfig {
     pub public_urls: Vec<String>,
 }
 
+impl ServerBrowserConfig {
+    pub fn validated_public_urls(&self) -> Result<Vec<String>> {
+        resolve_browser_public_urls(&self.public_urls)
+    }
+}
+
 #[derive(Clone)]
 pub struct ResolvedWorkspaceBackendConfig {
     pub server: ServerConfig,
@@ -146,7 +152,7 @@ impl ResolvedWorkspaceBackendConfig {
     }
 }
 
-fn resolve_browser_public_urls(values: &[String]) -> Result<Vec<String>> {
+pub(crate) fn resolve_browser_public_urls(values: &[String]) -> Result<Vec<String>> {
     if values.is_empty() {
         return Err(Error::Config(
             "browser.public_urls must not be empty".into(),

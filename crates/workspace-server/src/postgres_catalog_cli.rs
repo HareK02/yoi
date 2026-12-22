@@ -26,6 +26,7 @@ struct CatalogConfig {
     runtime_endpoint: Option<SocketAddr>,
     isolated_runtime: Option<SocketAddr>,
     drive_data_root: Option<PathBuf>,
+    browser: Option<yoi_workspace_server::config::ServerBrowserConfig>,
 }
 
 fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
@@ -101,6 +102,12 @@ pub(super) async fn select_for_serve(
         OpenCatalog::Existing
     };
     let (config, id) = read_config(selection)?;
+    // Reject malformed explicit origins before initializing the shared database.
+    let browser_origins = config
+        .browser
+        .as_ref()
+        .map(|browser| browser.validated_public_urls())
+        .transpose()?;
     let config_path = selection
         .path
         .canonicalize()
@@ -142,13 +149,17 @@ pub(super) async fn select_for_serve(
             .await?;
     #[cfg(feature = "postgres-catalog-validation")]
     if selection.validation {
-        return Ok((
-            CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
-            listener,
-        ));
+        let launch =
+            CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime);
+        return Ok((configure_browser(launch, browser_origins)?, listener));
     }
-    Ok((
-        CatalogLaunch::postgres(catalog, material_dir, config.runtime_endpoint),
-        listener,
-    ))
+    let launch = CatalogLaunch::postgres(catalog, material_dir, config.runtime_endpoint);
+    Ok((configure_browser(launch, browser_origins)?, listener))
+}
+
+fn configure_browser(launch: CatalogLaunch, browser: Option<Vec<String>>) -> Result<CatalogLaunch> {
+    match browser {
+        Some(public_urls) => launch.with_browser_origins(&public_urls),
+        None => Ok(launch),
+    }
 }
