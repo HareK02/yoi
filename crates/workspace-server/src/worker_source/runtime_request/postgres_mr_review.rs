@@ -65,6 +65,32 @@ pub(super) async fn register_reviewer_child_session(
 /// Workdir evidence. IDs alone do not attest the linked subject values.
 /// The storage rechecks Ticket digest, link, ownership, reviewability and
 /// linked IDs, then atomically records the event, grant and child consumption.
+pub(super) async fn require_active_reviewer_child(
+    tx: &Transaction<'_>,
+    ws: &str,
+    auth: &MergeRequestAuth,
+    child_session_id: &str,
+) -> Result<()> {
+    // An attestation may be tried against different MRs/Tickets concurrently.
+    // The MR lock cannot protect that race; lock the active child row as well.
+    let child = tx
+        .query_opt(
+            "SELECT reviewer_profile FROM merge_request_reviewer_child_sessions
+             WHERE workspace_id=$1 AND child_session_id=$2 AND parent_runtime_id=$3
+               AND parent_worker_id=$4 AND status='active' FOR UPDATE",
+            &[&ws, &child_session_id, &auth.runtime_id, &auth.worker_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            MergeRequestError::Unauthorized("reviewer child attestation missing".into())
+        })?;
+    if child.try_get::<_, &str>(0).map_err(unavailable)? != REVIEWER_PROFILE {
+        return Err(MergeRequestError::Unauthorized("reviewer profile mismatch".into()).into());
+    }
+    Ok(())
+}
+
 pub(super) async fn request_review(
     tx: &Transaction<'_>,
     mut i: RequestMergeRequestReview,
@@ -86,28 +112,7 @@ pub(super) async fn request_review(
     i.require_reviewable(&mr, ReviewRequestStage::InTransaction)?;
     i.validate_linked_ids(&linked_ids(tx, ws, &i.ticket_id).await?)?;
 
-    // An attestation may be tried against different MRs/Tickets concurrently.
-    // The MR lock cannot protect that race; lock the active child row as well.
-    let child = tx
-        .query_opt(
-            "SELECT reviewer_profile FROM merge_request_reviewer_child_sessions
-             WHERE workspace_id=$1 AND child_session_id=$2 AND parent_runtime_id=$3
-               AND parent_worker_id=$4 AND status='active' FOR UPDATE",
-            &[
-                &ws,
-                &i.child_session_id,
-                &i.auth.runtime_id,
-                &i.auth.worker_id,
-            ],
-        )
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(|| {
-            MergeRequestError::Unauthorized("reviewer child attestation missing".into())
-        })?;
-    if child.try_get::<_, &str>(0).map_err(unavailable)? != REVIEWER_PROFILE {
-        return Err(MergeRequestError::Unauthorized("reviewer profile mismatch".into()).into());
-    }
+    require_active_reviewer_child(tx, ws, &i.auth, &i.child_session_id).await?;
     let event = i.event(
         Uuid::now_v7().to_string(),
         mr_write::next_sequence(tx, ws, id).await?,

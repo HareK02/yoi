@@ -2,8 +2,16 @@
 //! current Runtime binding and Repository/config snapshot, and the Workdir
 //! connection fence. This adapter neither reads nor records MR state.
 
-use super::{catalog_worker_create::VerifiedWorkerRuntime, *};
-use crate::{hosts::WorkspaceWorkerRuntime, worker_source::SourceWorkdirMismatch};
+use super::{
+    catalog_mr_routes::configured_repository, catalog_worker_create::VerifiedWorkerRuntime, *,
+};
+use crate::{
+    hosts::WorkspaceWorkerRuntime,
+    store::RepositoryRecord,
+    worker_source::{
+        ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs,
+    },
+};
 use workdir::WorkdirSessionCapabilities;
 
 fn require_runtime(native: &VerifiedWorkerRuntime, workspace_id: &str) -> ApiResult<()> {
@@ -204,47 +212,59 @@ fn logical_generation(
         .ok_or_else(|| conflict("merge_request_source_connection_unconfirmed: Runtime connection generation is unavailable"))
 }
 
-/// Return the unique, readable connection with a fresh clean checkout of the
-/// provider-published selector and HEAD. Pass the full active link/registry
-/// snapshot (including non-candidates) under the caller's connection fence.
-/// `source` must be the fresh Runtime source observation, not user input or
-/// saved Workdir metadata. The caller checks current filesystem.read
-/// authority for candidate Workdirs and revalidates the binding, repository,
-/// grant and connection snapshot at admission. This is provider evidence only.
-pub(super) async fn require_worker_workdir_source(
+/// Shared OPEN and formal review source check. A Workdir business refusal
+/// does not negate the published ref; an unconfirmed check returns no evidence.
+/// Without Workdirs this is only a linked-subject provider read.
+pub(super) async fn observe_source_checkout(
     native: &VerifiedWorkerRuntime,
-    workspace_id: &str,
+    record: RepositoryRecord,
+    config_digest: &str,
     worker: &RuntimeWorkerRef,
-    repository: &ConfiguredRepository,
     selector: &str,
-    source: &RepositoryRefObservation,
-    links: Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
-) -> ApiResult<WorkerWorkdirLinkRecord> {
-    check_worker_workdir_source(
-        native,
-        workspace_id,
-        worker,
-        repository,
-        selector,
-        source,
-        links,
-    )
-    .await?
-    .map_err(|mismatch| mismatch.into_error().into())
+    workdirs: Option<SourceWorkdirs>,
+) -> ApiResult<PublishedSourceCheck> {
+    if worker.runtime_id != native.binding.runtime_id {
+        return Err(
+            Error::WorkspacePermissionDenied("Coder Runtime is not available".into()).into(),
+        );
+    }
+    let workspace = record.workspace_id.clone();
+    let repository = configured_repository(record);
+    let observation =
+        observe_published_source_ref(native, &workspace, &repository, selector, config_digest)
+            .await?;
+    let checkout = if let Some(workdirs) = workdirs {
+        check_worker_workdir_source(
+            native,
+            &workspace,
+            worker,
+            &repository,
+            selector,
+            &observation,
+            workdirs,
+        )
+        .await?
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+    Ok(PublishedSourceCheck {
+        subject_ref: observation.resolved_ref,
+        checkout,
+    })
 }
 
-type CheckoutMatch<T> = std::result::Result<T, SourceWorkdirMismatch>;
-
-/// Distinguish a checked but mismatched checkout from an unproven check.
-pub(super) async fn check_worker_workdir_source(
+/// Pass all active link/registry rows under the caller's connection fence and
+/// current filesystem.read authority. This adapter does not acquire authority.
+async fn check_worker_workdir_source(
     native: &VerifiedWorkerRuntime,
     workspace_id: &str,
     worker: &RuntimeWorkerRef,
     repository: &ConfiguredRepository,
     selector: &str,
     source: &RepositoryRefObservation,
-    links: Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
-) -> ApiResult<CheckoutMatch<WorkerWorkdirLinkRecord>> {
+    links: SourceWorkdirs,
+) -> ApiResult<SourceCheckout<WorkerWorkdirLinkRecord>> {
     require_runtime(native, workspace_id)?;
     if worker.runtime_id != native.binding.runtime_id || !safe_runtime_segment(&worker.worker_id) {
         return Err(Error::WorkspacePermissionDenied(
@@ -301,7 +321,7 @@ fn resolve_source(
     links: &[(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)],
     complete_plan: Option<Vec<LogicalWorkdirAttachment>>,
 ) -> ApiResult<
-    CheckoutMatch<(
+    SourceCheckout<(
         WorkerWorkdirLinkRecord,
         worker_runtime::catalog::WorkingDirectorySummary,
     )>,
@@ -364,6 +384,7 @@ fn resolve_source(
     };
     let mut selected = None;
     let mut last_diagnostic = None;
+    let mut all_checkouts_observed = true;
     for (link, _) in &candidates {
         let reply = runtime.working_directory(&link.workdir_id);
         let observed = reply
@@ -387,7 +408,10 @@ fn resolve_source(
                     ));
                 }
             }
-            Err(diagnostic) => last_diagnostic = Some(diagnostic),
+            Err(diagnostic) => {
+                all_checkouts_observed &= checkout_facts_observed(&observed.summary, repository_id);
+                last_diagnostic = Some(diagnostic);
+            }
         }
     }
 
@@ -415,19 +439,39 @@ fn resolve_source(
     if let Some(link) = selected {
         return Ok(Ok((link.0.clone(), link.1)));
     }
-    // Only an actual selector/HEAD comparison on a still-current connection
-    // can take the review handoff's evidence-only commit path.
     let diagnostic = last_diagnostic.ok_or_else(|| {
         conflict("source_workdir_repository_mismatch: no available connection for this Repository and Runtime")
     })?;
-    let mismatch = SourceWorkdirMismatch {
+    if !all_checkouts_observed {
+        return Err(Error::RuntimeOperationFailed {
+            runtime_id: worker.runtime_id.clone(),
+            code: diagnostic.code,
+            message: diagnostic.message,
+        }
+        .into());
+    }
+    Ok(Err(ConfirmedCheckoutRejection {
         runtime_id: worker.runtime_id.clone(),
         diagnostic,
-    };
-    if mismatch.diagnostic.code == "source_workdir_ref_mismatch" {
-        return Ok(Err(mismatch));
-    }
-    Err(mismatch.into_error().into())
+    }))
+}
+
+/// A negative business decision needs the same repository and actual checkout
+/// facts. A diagnostic string alone also covers missing/unknown observations.
+fn checkout_facts_observed(
+    checkout: &worker_runtime::catalog::WorkingDirectorySummary,
+    repository: &str,
+) -> bool {
+    checkout.repository_id == repository
+        && checkout.observed_at_epoch_seconds.is_some()
+        && matches!(checkout.cleanliness.as_deref(), Some("clean" | "dirty"))
+        && checkout.current_ref.as_deref().is_some_and(is_object_id)
+        && checkout
+            .current_selector
+            .as_deref()
+            .is_some_and(|selector| {
+                crate::repositories::normalize_target_branch_selector(repository, selector).is_ok()
+            })
 }
 
 pub(super) fn publication_request(

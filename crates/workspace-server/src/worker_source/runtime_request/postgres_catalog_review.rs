@@ -15,42 +15,16 @@ use tokio_postgres::Transaction;
 use worker_runtime::identity::RuntimeWorkerRef;
 
 use super::{
-    catalog::PostgresCatalog, managed_workdirs, mr, mr_read, mr_review, mr_write, ticket_store,
-    unavailable, workdir, worker_lifecycle, workspace_bootstrap,
+    catalog::PostgresCatalog,
+    managed_workdirs, mr, mr_read, mr_review,
+    mr_source::{ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs},
+    mr_write, ticket_store, unavailable, workdir, worker_lifecycle, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
-    store::{
-        RepositoryRecord, WorkdirRegistryRecord, WorkdirRegistrySource, WorkerWorkdirLinkRecord,
-    },
+    store::{RepositoryRecord, WorkdirRegistrySource},
     worker_source::VerifiedRuntimeRequestSource,
 };
-
-pub(crate) type ReviewSourceWorkdirs = Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>;
-
-pub(crate) struct ReviewSourceEvidence {
-    pub subject_ref: String,
-    pub checkout: std::result::Result<(), SourceWorkdirMismatch>,
-}
-
-/// A checked Workdir did not match the published source. Authority,
-/// transport and storage failures are not checkout mismatches.
-pub(crate) struct SourceWorkdirMismatch {
-    pub runtime_id: String,
-    pub diagnostic: worker_runtime::working_directory::WorkingDirectoryDiagnostic,
-}
-
-impl SourceWorkdirMismatch {
-    pub(crate) fn into_error(self) -> Error {
-        Error::RuntimeOperationFailed {
-            runtime_id: self.runtime_id,
-            code: self.diagnostic.code,
-            message: self.diagnostic.message,
-        }
-    }
-}
-
-type ReviewHandoff<T> = std::result::Result<T, SourceWorkdirMismatch>;
 
 fn not_ready(message: &str) -> Error {
     MergeRequestError::NotReady(message.into()).into()
@@ -91,74 +65,47 @@ fn primary_ticket(mr: &MergeRequest) -> Result<&str> {
         .ok_or_else(|| not_ready("Merge Request has no linked Ticket"))
 }
 
-/// Caller has fenced the Ticket and linked MR source groups. `workdirs`
-/// is provided only for the addressed open MR's formal handoff, not for other
-/// linked observations or a bearer submission.
+/// Caller has fenced the Ticket and linked MR source groups. Formal handoff
+/// checks the addressed checkout before visiting any linked subjects, as in
+/// the legacy path. Bearer submission does not require a Coder checkout.
 async fn current_review_snapshot<F>(
     tx: &Transaction<'_>,
     ws: &str,
     id: &str,
     ticket: &str,
     records: &[MergeRequest],
-    mut workdirs: Option<ReviewSourceWorkdirs>,
-    observe: &impl Fn(
-        RepositoryRecord,
-        String,
-        RuntimeWorkerRef,
-        String,
-        Option<ReviewSourceWorkdirs>,
-    ) -> F,
-) -> Result<ReviewHandoff<CurrentReviewSnapshot>>
+    workdirs: Option<SourceWorkdirs>,
+    observe: &impl Fn(RepositoryRecord, String, RuntimeWorkerRef, String, Option<SourceWorkdirs>) -> F,
+) -> Result<SourceCheckout<CurrentReviewSnapshot>>
 where
-    F: Future<Output = Result<ReviewSourceEvidence>> + Send,
+    F: Future<Output = Result<PublishedSourceCheck>> + Send,
 {
     let digest = workspace_bootstrap::read_config(tx, ws)
         .await?
         .projection_digest;
+    let mut addressed_subject = None;
+    if let Some(workdirs) = workdirs {
+        let addressed = records
+            .iter()
+            .find(|mr| mr.merge_request_id == id && mr.state.is_open())
+            .ok_or_else(|| {
+                not_ready("Review Workdir does not match an open addressed Merge Request")
+            })?;
+        match read_review_subject(tx, ws, addressed, &digest, Some(workdirs), observe).await? {
+            Ok(subject) => addressed_subject = Some(subject),
+            Err(rejection) => return Ok(Err(rejection)),
+        }
+    }
     let mut subjects = Vec::with_capacity(records.len());
     for linked in records {
-        let subject_ref = if linked.state.is_completed() {
-            linked
-                .merged_result()
-                .map_err(|e| not_ready(&e.to_string()))?
-                .approved_source_ref
-                .clone()
-        } else {
-            let selector = linked
-                .selector_from
-                .clone()
-                .ok_or_else(|| not_ready("linked MR source requires repair"))?;
-            let repository = mr::repository_for_mr(tx, linked).await?;
-            let matching = (linked.merge_request_id == id)
-                .then(|| workdirs.take())
-                .flatten();
-            let ReviewSourceEvidence {
-                subject_ref,
-                checkout,
-            } = observe(
-                repository,
-                digest.clone(),
-                worker_of(linked)?,
-                selector.clone(),
-                matching,
-            )
-            .await?;
-            if linked.state.is_open() {
-                mr_write::record_source_group(
-                    tx,
-                    ws,
-                    &linked.repository_id,
-                    &selector,
-                    &subject_ref,
-                    None,
-                )
-                .await?;
-            }
-            if let Err(mismatch) = checkout {
-                return Ok(Err(mismatch));
-            }
-            subject_ref
-        };
+        let subject_ref =
+            if let Some(subject) = addressed_subject.take_if(|_| linked.merge_request_id == id) {
+                subject
+            } else {
+                read_review_subject(tx, ws, linked, &digest, None, observe)
+                    .await?
+                    .map_err(ConfirmedCheckoutRejection::into_error)?
+            };
         subjects.push(MergeRequestReviewSubject {
             merge_request_id: linked.merge_request_id.clone(),
             subject_ref,
@@ -175,6 +122,46 @@ where
         ticket_content_digest: ticket_store::mr_ticket_digest(tx, ws, ticket).await?,
         ticket_merge_request_subjects: subjects,
     }))
+}
+
+async fn read_review_subject<F>(
+    tx: &Transaction<'_>,
+    ws: &str,
+    request: &MergeRequest,
+    digest: &str,
+    workdirs: Option<SourceWorkdirs>,
+    observe: &impl Fn(RepositoryRecord, String, RuntimeWorkerRef, String, Option<SourceWorkdirs>) -> F,
+) -> Result<SourceCheckout<String>>
+where
+    F: Future<Output = Result<PublishedSourceCheck>> + Send,
+{
+    if request.state.is_completed() {
+        return Ok(Ok(request
+            .merged_result()
+            .map_err(|e| not_ready(&e.to_string()))?
+            .approved_source_ref
+            .clone()));
+    }
+    let selector = request
+        .selector_from
+        .as_deref()
+        .ok_or_else(|| not_ready("linked MR source requires repair"))?;
+    let repository = mr::repository_for_mr(tx, request).await?;
+    let evidence = observe(
+        repository,
+        digest.to_owned(),
+        worker_of(request)?,
+        selector.to_owned(),
+        workdirs,
+    )
+    .await?;
+    if request.state.is_open() {
+        evidence
+            .record_in_group(tx, ws, &request.repository_id, selector)
+            .await
+    } else {
+        Ok(evidence.checkout.map(|()| evidence.subject_ref))
+    }
 }
 
 pub(super) async fn fence_linked_mrs(
@@ -224,7 +211,20 @@ pub(super) async fn fence_linked_mrs(
     for row in rows {
         let id: String = row.try_get(0).map_err(unavailable)?;
         if row.try_get::<_, bool>(1).map_err(unavailable)? {
-            records.push(mr_read::get(tx, ws, &id).await?);
+            let record = mr_read::get(tx, ws, &id).await?;
+            if let Some(selector) = record.selector_from.as_deref() {
+                if record.state.is_open()
+                    && !repos
+                        .iter()
+                        .zip(&selectors)
+                        .any(|(repo, fenced)| repo == &record.repository_id && fenced == selector)
+                {
+                    return Err(not_ready(
+                        "linked MR source group changed before observation",
+                    ));
+                }
+            }
+            records.push(record);
         }
     }
     Ok(records)
@@ -234,7 +234,7 @@ pub(super) async fn review_workdirs(
     tx: &Transaction<'_>,
     ws: &str,
     worker: &RuntimeWorkerRef,
-) -> Result<ReviewSourceWorkdirs> {
+) -> Result<SourceWorkdirs> {
     let links =
         managed_workdirs::require_managed_workdir_admission_for_worker(tx, ws, worker, &[]).await?;
     let mut workdirs = Vec::with_capacity(links.len());
@@ -290,14 +290,14 @@ impl PostgresCatalog {
             String,
             RuntimeWorkerRef,
             String,
-            Option<ReviewSourceWorkdirs>,
+            Option<SourceWorkdirs>,
         ) -> F
         + Send
         + Sync
         + 'static,
     ) -> Result<RequestedMergeRequestReview>
     where
-        F: Future<Output = Result<ReviewSourceEvidence>> + Send,
+        F: Future<Output = Result<PublishedSourceCheck>> + Send,
     {
         let workspace = ws.to_owned();
         let ws = workspace.clone();
@@ -345,6 +345,15 @@ impl PostgresCatalog {
                 } else {
                     None
                 };
+                mr_write::lock_open_ticket(tx, ws, ticket).await?;
+                // Pin the addressed Repository before the source-group locks,
+                // as OPEN does, through the evidence-only or review commit.
+                if links.is_some() && tx.query_opt(
+                    "SELECT 1 FROM repositories WHERE workspace_id=$1 AND repository_id=$2 FOR SHARE",
+                    &[&ws, &preliminary.repository_id],
+                ).await.map_err(unavailable)?.is_none() {
+                    return Err(not_ready("Review Repository changed before observation"));
+                }
                 let records = fence_linked_mrs(tx, ws, ticket).await?;
                 let current = records
                     .iter()
@@ -352,6 +361,7 @@ impl PostgresCatalog {
                     .ok_or(MergeRequestError::NotFound)?;
                 if current.state.is_canceled()
                     || current.state.is_open() != preliminary.state.is_open()
+                    || current.repository_id != preliminary.repository_id
                 {
                     return Err(not_ready("Merge Request changed before review request"));
                 }
@@ -359,8 +369,14 @@ impl PostgresCatalog {
                 let snapshot = match current_review_snapshot(tx, ws, id, ticket, &records, links, &observe).await? {
                     Ok(snapshot) => snapshot,
                     // Keep the verified source observations, but never admit a
-                    // handoff or consume the registered child on a mismatch.
-                    Err(mismatch) => return Ok(Err(mismatch)),
+                    // handoff or consume the registered child on a refusal.
+                    Err(rejection) => {
+                        // The provider and checkout are proven, but an unbound
+                        // child is still not a valid handoff actor. The read
+                        // neither consumes the child nor issues a grant.
+                        mr_review::require_active_reviewer_child(tx, ws, &auth, &input.child_session_id).await?;
+                        return Ok(Err(rejection));
+                    }
                 };
                 mr_review::request_review(
                     tx,
@@ -380,7 +396,7 @@ impl PostgresCatalog {
                 .map(Ok)
             }))
             .await?
-            .map_err(SourceWorkdirMismatch::into_error)
+            .map_err(ConfirmedCheckoutRejection::into_error)
     }
 
     pub(crate) async fn submit_catalog_mr_review<F>(
@@ -393,13 +409,13 @@ impl PostgresCatalog {
             String,
             RuntimeWorkerRef,
             String,
-            Option<ReviewSourceWorkdirs>,
+            Option<SourceWorkdirs>,
         ) -> F
         + Send
         + Sync,
     ) -> Result<merge_request::ReviewEvent>
     where
-        F: Future<Output = Result<ReviewSourceEvidence>> + Send,
+        F: Future<Output = Result<PublishedSourceCheck>> + Send,
     {
         let outcome = self
             .pool()
@@ -430,7 +446,7 @@ impl PostgresCatalog {
                 let snapshot =
                     current_review_snapshot(tx, ws, id, ticket, &records, None, &observe)
                         .await?
-                        .map_err(SourceWorkdirMismatch::into_error)?;
+                        .map_err(ConfirmedCheckoutRejection::into_error)?;
                 if let Some(status) =
                     mr_review::review_capability_status(tx, ws, id, capability, Some(&snapshot))
                         .await?

@@ -217,39 +217,31 @@ async fn open(
                 &source,
                 input,
                 move |repo, digest, worker, workdirs| async move {
-                    let ws = repo.workspace_id.clone();
-                    let repo = configured_repository(repo);
-                    let observed = catalog_mr_provider::observe_published_source_ref(
+                    let observed = catalog_mr_provider::observe_source_checkout(
                         &native,
-                        &ws,
-                        &repo,
-                        &source_selector,
+                        repo.clone(),
                         &digest,
-                    )
-                    .await
-                    .map_err(|e| e.error)?;
-                    catalog_mr_provider::require_worker_workdir_source(
-                        &native,
-                        &ws,
                         &worker,
-                        &repo,
                         &source_selector,
-                        &observed,
-                        workdirs,
+                        Some(workdirs),
                     )
                     .await
                     .map_err(|e| e.error)?;
-                    catalog_mr_provider::observe_published_ref(
-                        &native,
-                        &ws,
-                        &repo,
-                        &target_selector,
-                        &digest,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| e.error)?;
-                    Ok(observed.resolved_ref)
+                    if observed.checkout.is_ok() {
+                        // The target is only needed to admit creation; a checked
+                        // refusal already rules it out. Unconfirmed providers fail closed.
+                        catalog_mr_provider::observe_published_ref(
+                            &native,
+                            &repo.workspace_id,
+                            &configured_repository(repo.clone()),
+                            &target_selector,
+                            &digest,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| e.error)?;
+                    }
+                    Ok(observed)
                 },
             )
             .await

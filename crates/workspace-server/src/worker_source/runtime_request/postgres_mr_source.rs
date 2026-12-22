@@ -14,8 +14,53 @@ use tokio_postgres::Transaction;
 use super::{mr, mr_read, mr_write, unavailable, workspace_bootstrap};
 use crate::{
     Error, Result,
-    store::{RepositoryRecord, WorkspaceRuntimeBinding},
+    store::{
+        RepositoryRecord, WorkdirRegistryRecord, WorkerWorkdirLinkRecord, WorkspaceRuntimeBinding,
+    },
 };
+
+pub(crate) type SourceWorkdirs = Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>;
+
+pub(crate) type SourceCheckout<T> = std::result::Result<T, ConfirmedCheckoutRejection>;
+
+pub(crate) struct PublishedSourceCheck {
+    pub subject_ref: String,
+    pub checkout: SourceCheckout<()>,
+}
+
+/// A business refusal backed by an observed checkout on a confirmed connection.
+/// Unknown authority, connection, checkout or storage is an outer error instead.
+pub(crate) struct ConfirmedCheckoutRejection {
+    pub runtime_id: String,
+    pub diagnostic: worker_runtime::working_directory::WorkingDirectoryDiagnostic,
+}
+
+impl ConfirmedCheckoutRejection {
+    pub(crate) fn into_error(self) -> Error {
+        Error::RuntimeOperationFailed {
+            runtime_id: self.runtime_id,
+            code: self.diagnostic.code,
+            message: self.diagnostic.message,
+        }
+    }
+}
+
+impl PublishedSourceCheck {
+    /// The caller has fenced authority and this exact source group. Persist the
+    /// published evidence independent of whether the checked checkout admits
+    /// the operation. Storage errors never become evidence-only outcomes.
+    pub(super) async fn record_in_group(
+        self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        repository: &str,
+        selector: &str,
+    ) -> Result<SourceCheckout<String>> {
+        mr_write::record_source_group(tx, workspace, repository, selector, &self.subject_ref, None)
+            .await?;
+        Ok(self.checkout.map(|()| self.subject_ref))
+    }
+}
 
 pub(super) type TicketSourceObservation = std::result::Result<String, MergeRequestRefDiagnostic>;
 

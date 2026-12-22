@@ -17,15 +17,15 @@ use super::{
     managed_workdirs,
     mr_authority::MrWorkerAuthority,
     mr_read,
-    mr_source::{TicketSourceObservation, TicketSourceReads},
+    mr_source::{
+        ConfirmedCheckoutRejection, PublishedSourceCheck, SourceWorkdirs, TicketSourceObservation,
+        TicketSourceReads,
+    },
     mr_write, ticket_store, unavailable, workdir, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
-    store::{
-        RepositoryRecord, WorkdirRegistryRecord, WorkdirRegistrySource, WorkerWorkdirLinkRecord,
-        WorkspaceRuntimeBinding,
-    },
+    store::{RepositoryRecord, WorkdirRegistrySource, WorkspaceRuntimeBinding},
     worker_source::VerifiedRuntimeRequestSource,
 };
 
@@ -128,20 +128,15 @@ impl PostgresCatalog {
         reference: &str,
         source: &VerifiedRuntimeRequestSource,
         request: OpenMergeRequestRequest,
-        observe: impl FnOnce(
-            RepositoryRecord,
-            String,
-            RuntimeWorkerRef,
-            Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
-        ) -> F
+        observe: impl FnOnce(RepositoryRecord, String, RuntimeWorkerRef, SourceWorkdirs) -> F
         + Send
         + 'static,
     ) -> Result<(MergeRequest, String)>
     where
-        F: Future<Output = Result<String>> + Send,
+        F: Future<Output = Result<PublishedSourceCheck>> + Send,
     {
         let (workspace, reference) = (ws.to_owned(), reference.to_owned());
-        let (outcome, key) = self.with_mr_authority(ws, Some(source), move |tx, authority| Box::pin(async move {
+        let outcome = self.with_mr_authority(ws, Some(source), move |tx, authority| Box::pin(async move {
             let ws = workspace.as_str();
             let authority = authority.ok_or_else(denied)?;
             let worker = authority.worker().clone();
@@ -179,16 +174,20 @@ impl PostgresCatalog {
             }
             mr_write::lock_source_group(tx, ws, &id, &request.selector_from).await?;
             let observed = observe(repo, digest, worker.clone(), workdirs).await?;
-            mr_write::record_source_group(tx, ws, &id, &request.selector_from, &observed, None).await?;
+            let observed = match observed.record_in_group(tx, ws, &id, &request.selector_from).await? {
+                Ok(subject) => subject,
+                Err(rejection) => return Ok(Err(rejection)),
+            };
             let outcome = mr_write::try_open(tx, OpenMergeRequest {
                 merge_request_id: Uuid::now_v7().to_string(), ticket_id: ticket, repository_id: id.clone(),
                 selector_from: request.selector_from, selector_to: request.selector_to, summary: request.summary,
                 auth: MergeRequestAuth { workspace_id: ws.into(), repository_id: id, runtime_id: worker.runtime_id, worker_id: worker.worker_id, assignment_id: String::new() }, now: Utc::now(),
             }, &observed).await?;
-            Ok((outcome, key))
+            Ok(Ok((outcome, key)))
         })).await?;
-        // A duplicate creates nothing. Return its existing 409 only after the
-        // authorized group observations (and their notification sources) commit.
+        // A checked refusal or a duplicate creates nothing. Return its error
+        // only after the authorized group movement and notification commit.
+        let (outcome, key) = outcome.map_err(ConfirmedCheckoutRejection::into_error)?;
         outcome.into_result().map(|mr| (mr, key))
     }
 

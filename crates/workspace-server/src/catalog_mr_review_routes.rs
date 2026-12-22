@@ -1,7 +1,6 @@
 //! Formal review HTTP uses the shared MR Runtime proof path for launch and
 //! revoke. Verdict submission instead consumes the exact privately bound grant.
 use super::*;
-use crate::worker_source::{ReviewSourceEvidence, ReviewSourceWorkdirs};
 use server_api::server_api_operations::{
     MergeRequestReviewCapabilityRegister, MergeRequestReviewRevoke, MergeRequestReviewSubmit,
     MergeRequestReviewerChildRegister,
@@ -25,52 +24,6 @@ pub(super) fn routes() -> Router<MrRoutes> {
             MergeRequestReviewRevoke::METADATA.path,
             axum::routing::post(revoke_review),
         )
-}
-
-async fn review_source(
-    native: &VerifiedWorkerRuntime,
-    record: crate::store::RepositoryRecord,
-    digest: String,
-    worker: RuntimeWorkerRef,
-    selector: String,
-    workdirs: Option<ReviewSourceWorkdirs>,
-) -> Result<ReviewSourceEvidence> {
-    if worker.runtime_id != native.binding.runtime_id {
-        return Err(Error::WorkspacePermissionDenied(
-            "Coder Runtime is not available".into(),
-        ));
-    }
-    let ws = record.workspace_id.clone();
-    let repository = configured_repository(record);
-    let observation = catalog_mr_provider::observe_published_source_ref(
-        native,
-        &ws,
-        &repository,
-        &selector,
-        &digest,
-    )
-    .await
-    .map_err(|e| e.error)?;
-    let checkout = if let Some(workdirs) = workdirs {
-        catalog_mr_provider::check_worker_workdir_source(
-            native,
-            &ws,
-            &worker,
-            &repository,
-            &selector,
-            &observation,
-            workdirs,
-        )
-        .await
-        .map_err(|e| e.error)?
-        .map(|_| ())
-    } else {
-        Ok(())
-    };
-    Ok(ReviewSourceEvidence {
-        subject_ref: observation.resolved_ref,
-        checkout,
-    })
 }
 
 async fn register_child(
@@ -120,7 +73,13 @@ async fn request_review(
                 input,
                 move |repo, digest, worker, selector, workdirs| {
                     let native = native.clone();
-                    async move { review_source(&native, repo, digest, worker, selector, workdirs).await }
+                    async move {
+                        catalog_mr_provider::observe_source_checkout(
+                            &native, repo, &digest, &worker, &selector, workdirs,
+                        )
+                        .await
+                        .map_err(|error| error.error)
+                    }
                 },
             )
             .await
@@ -147,7 +106,14 @@ async fn submit_review(
             &id,
             input,
             |repo, digest, worker, selector, workdirs| {
-                review_source(&routes.native, repo, digest, worker, selector, workdirs)
+                let native = &routes.native;
+                async move {
+                    catalog_mr_provider::observe_source_checkout(
+                        native, repo, &digest, &worker, &selector, workdirs,
+                    )
+                    .await
+                    .map_err(|error| error.error)
+                }
             },
         )
         .await;

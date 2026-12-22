@@ -23,8 +23,10 @@ use worker_runtime::{
 
 use super::{
     catalog::PostgresCatalog,
-    catalog_review::{ReviewSourceWorkdirs, fence_linked_mrs, review_workdirs},
-    mr, mr_completion, mr_read, mr_write, unavailable, workspace_bootstrap,
+    catalog_review::{fence_linked_mrs, review_workdirs},
+    mr, mr_completion, mr_read,
+    mr_source::SourceWorkdirs,
+    mr_write, unavailable, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
@@ -41,7 +43,7 @@ pub(crate) struct CatalogPublicationObservation {
     pub target: String,
     pub approved_source: String,
     /// Admitted Repository Workdirs only; do not inspect another checkout.
-    pub workdirs: ReviewSourceWorkdirs,
+    pub workdirs: SourceWorkdirs,
     /// Full managed logical plan for a read-only Runtime connection check.
     pub logical_attachments: Vec<LogicalWorkdirAttachment>,
 }

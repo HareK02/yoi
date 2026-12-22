@@ -641,7 +641,8 @@ pub(crate) use postgres::classification_authorization_pair;
 pub(crate) use postgres::{
     AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
     CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
-    ReviewSourceEvidence, ReviewSourceWorkdirs, SourceWorkdirMismatch, SubjectBodyStartAdmission,
+    ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs,
+    SubjectBodyStartAdmission,
 };
 
 #[cfg(all(test, unix))]
