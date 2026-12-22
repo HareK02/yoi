@@ -78,6 +78,8 @@ mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
+#[path = "postgres_user_notifications.rs"]
+mod user_notifications;
 #[path = "postgres_worker_observation.rs"]
 mod worker_observation;
 #[path = "postgres_worker_removal.rs"]
@@ -274,6 +276,15 @@ impl PgPool {
         &self,
         operation: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.transact_at(IsolationLevel::ReadCommitted, operation)
+            .await
+    }
+
+    async fn transact_at<T>(
+        &self,
+        isolation: IsolationLevel,
+        operation: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut lease = self.lease().await?;
         let deadline = lease.deadline;
         let tx = timeout_at(
@@ -282,7 +293,7 @@ impl PgPool {
                 .session
                 .client
                 .build_transaction()
-                .isolation_level(IsolationLevel::ReadCommitted)
+                .isolation_level(isolation)
                 .start(),
         )
         .await
