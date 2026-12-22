@@ -1188,8 +1188,31 @@ fn private_repository(root: &Path) -> PathBuf {
 }
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
+#[test]
+fn postgres_selection_runtime_worker_workdir_and_recovery() {
+    // The linked Worker still uses the process's allocation location at
+    // startup. Isolating only the Server can leave it using the caller's
+    // runtime directory, even though the Runtime store itself is private.
+    let fixture = ProcessFixture::new("pg-workdir-case").unwrap();
+    let server = fs::canonicalize(
+        std::env::var_os("YOI_E2E_SERVER_BIN").expect("supply an existing yoi-server binary"),
+    )
+    .unwrap();
+    fixture
+        .run_private_catalog_case(
+            &std::env::current_exe().unwrap(),
+            concat!("worker_authority::", "runtime_worker_workdir_scenario"),
+            &server,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    fixture.cleanup().unwrap();
+}
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_selection_runtime_worker_workdir_and_recovery() {
+#[ignore = "launched in a private process by postgres_selection_runtime_worker_workdir_and_recovery"]
+async fn runtime_worker_workdir_scenario() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

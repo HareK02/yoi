@@ -1857,17 +1857,9 @@ impl ProcessFixture {
         Ok(())
     }
 
-    /// Spawn an explicitly supplied product binary with fixture-only environment
-    /// and bounded in-memory capture. Never persist an initial API credential.
-    pub fn spawn_private_product(
-        &self,
-        binary: &Path,
-        args: &[&str],
-        data_home: &Path,
-    ) -> Result<ProductCliProcess> {
+    fn private_command(&self, binary: &Path, data_home: &Path) -> Command {
         let mut command = Command::new(binary);
         command
-            .args(args)
             .env_clear()
             .current_dir(self.root())
             .env("HOME", &self.allocation.home)
@@ -1876,6 +1868,19 @@ impl ProcessFixture {
             .env("XDG_CONFIG_HOME", &self.allocation.xdg_config_home)
             .env("XDG_RUNTIME_DIR", &self.allocation.xdg_runtime_dir)
             .stdin(Stdio::null());
+        command
+    }
+
+    /// Spawn an explicitly supplied product binary with fixture-only environment
+    /// and bounded in-memory capture. Never persist an initial API credential.
+    pub fn spawn_private_product(
+        &self,
+        binary: &Path,
+        args: &[&str],
+        data_home: &Path,
+    ) -> Result<ProductCliProcess> {
+        let mut command = self.private_command(binary, data_home);
+        command.args(args);
         ManagedProcess::spawn_captured(
             "private product",
             command,
@@ -1885,6 +1890,55 @@ impl ProcessFixture {
         )
         .map(ProductCliProcess)
     }
+
+    /// Run one catalog scenario in a private process: the linked Runtime and
+    /// Worker also need fixture-only HOME/XDG, not just the Server subprocess.
+    /// PATH selects the test's PostgreSQL and Git; the Server binary is pinned
+    /// explicitly. Do not forward the caller's Yoi overrides or proxy settings.
+    pub fn run_private_catalog_case(
+        &self,
+        test_binary: &Path,
+        test: &str,
+        server_binary: &Path,
+        timeout: Duration,
+    ) -> Result<()> {
+        let search_path = std::env::var_os("PATH").ok_or_else(|| {
+            HarnessError::Protocol("catalog tests require PG and Git on PATH".into())
+        })?;
+        let search_path = std::env::join_paths(
+            std::env::split_paths(&search_path).filter(|path| path.is_absolute()),
+        )
+        .map_err(|error| HarnessError::Protocol(format!("invalid catalog test PATH: {error}")))?;
+        let mut command = self.private_command(test_binary, &self.allocation.xdg_data_home);
+        command
+            .env("PATH", search_path)
+            .env("YOI_E2E_SERVER_BIN", server_binary)
+            .args(["--ignored", "--exact", test, "--test-threads=1"]);
+        let mut child = ManagedProcess::spawn_captured_in_scope(
+            "private catalog test",
+            command,
+            None,
+            None,
+            CaptureLimits::command_output(),
+            ProcessScope::Group,
+        )?;
+        let output = child.collect_output(timeout)?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;"))
+        {
+            fs::write(self.artifacts_dir().join("case.stdout"), output.stdout)?;
+            fs::write(self.artifacts_dir().join("case.stderr"), output.stderr)?;
+            return Err(HarnessError::Protocol(format!(
+                "expected one successful private catalog case ({test}); status: {}; see {}",
+                output.status,
+                self.artifacts_dir().display(),
+            )));
+        }
+        Ok(())
+    }
+
     /// fixtureはargvで渡す。環境は共有harnessが隔離したHOME/XDGだけを供給する。
     /// 戻る前にexitと出力readerの回収を確認し、timeoutでも所有childを回収する。
     pub fn run_test_helper(
@@ -2013,8 +2067,15 @@ impl CaptureLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ProcessScope {
+    Child,
+    Group,
+}
+
 #[derive(Debug)]
 struct ManagedProcess {
+    scope: ProcessScope,
     diagnostic_files: bool,
     name: String,
     child: Child,
@@ -2036,11 +2097,33 @@ impl ManagedProcess {
 
     fn spawn_captured(
         name: &str,
-        mut command: Command,
+        command: Command,
         stdout_path: Option<PathBuf>,
         stderr_path: Option<PathBuf>,
         limits: CaptureLimits,
     ) -> Result<Self> {
+        Self::spawn_captured_in_scope(
+            name,
+            command,
+            stdout_path,
+            stderr_path,
+            limits,
+            ProcessScope::Child,
+        )
+    }
+
+    fn spawn_captured_in_scope(
+        name: &str,
+        mut command: Command,
+        stdout_path: Option<PathBuf>,
+        stderr_path: Option<PathBuf>,
+        limits: CaptureLimits,
+        scope: ProcessScope,
+    ) -> Result<Self> {
+        if matches!(scope, ProcessScope::Group) {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn()?;
         let stdout_pipe = child
@@ -2090,6 +2173,7 @@ impl ManagedProcess {
             ),
         ];
         Ok(Self {
+            scope,
             diagnostic_files: matches!(limits.file, FileCapture::DiagnosticUntil(_)),
             name: name.to_string(),
             child,
@@ -2216,6 +2300,12 @@ impl ManagedProcess {
     fn kill_and_reap(&mut self, timeout: Duration) -> Result<ExitStatus> {
         if let Ok(Some(status)) = self.child.try_wait() {
             return Ok(status);
+        }
+        // The private catalog case owns a Server and PostgreSQL subprocess.
+        // While the group leader is still unreaped, its ID cannot name an
+        // unrelated group. Do not signal a group after observing leader exit.
+        if matches!(self.scope, ProcessScope::Group) {
+            let _ = unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
         }
         // killと自然終了の競合ではtry_waitで回収を確認する。
         let _ = self.child.kill();
