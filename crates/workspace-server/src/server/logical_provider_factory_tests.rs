@@ -5,9 +5,10 @@ use super::*;
 #[path = "tests/mr_source_tests.rs"]
 mod mr_source;
 use server_api::worker_workdirs::{
-    ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirDesired as Desired,
-    ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
-    ManagedWorkerWorkdirMutationRequest as Mutation, ManagedWorkerWorkdirOperation as Operation,
+    CurrentConnectionObservation, ManagedWorkerWorkdirConnection as Connection,
+    ManagedWorkerWorkdirDesired as Desired, ManagedWorkerWorkdirInspectRequest as Inspect,
+    ManagedWorkerWorkdirInspection as Inspection, ManagedWorkerWorkdirMutationRequest as Mutation,
+    ManagedWorkerWorkdirOperation as Operation,
     ManagedWorkerWorkdirOperationState as OperationState, ManagedWorkerWorkdirTarget as Target,
 };
 use std::time::Duration;
@@ -216,6 +217,7 @@ struct Fixture {
     model: ProviderModel,
     _servers: Servers,
     observation_fault: RuntimeObservationFaultState,
+    source_callbacks: Arc<Mutex<Vec<(bool, StatusCode)>>>,
     _runtime_server: super::subject_authorization_tests::ConnectedRuntimeServer,
     api: WorkspaceApi,
     identity: RuntimeIdentityMaterial,
@@ -386,11 +388,15 @@ impl Fixture {
         // A real listening Backend is essential: production Runtime clients fetch
         // bootstrap permissions, current Config and managed-source proofs here.
         let config_http = config_observations.clone();
+        let source_callbacks = Arc::new(Mutex::new(Vec::new()));
+        let callback_http = source_callbacks.clone();
         let router = build_router(api.clone()).layer(axum::middleware::from_fn(
             move |request: Request<Body>, next: axum::middleware::Next| {
                 let observations = config_http.clone();
+                let callbacks = callback_http.clone();
                 async move {
                     let config = request.uri().path().ends_with("/runtime-config");
+                    let managed_source = request.uri().path().ends_with("/managed-source");
                     let start = std::time::Instant::now();
                     if config {
                         observations
@@ -398,7 +404,25 @@ impl Fixture {
                             .unwrap()
                             .push("config_http_entered".into());
                     }
+                    let (request, prepare_source) = if managed_source {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                        let input: server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest =
+                            serde_json::from_slice(&bytes).unwrap();
+                        (
+                            Request::from_parts(parts, Body::from(bytes)),
+                            Some(input.prepare_source),
+                        )
+                    } else {
+                        (request, None)
+                    };
                     let response = next.run(request).await;
+                    if let Some(prepare_source) = prepare_source {
+                        callbacks
+                            .lock()
+                            .unwrap()
+                            .push((prepare_source, response.status()));
+                    }
                     if config {
                         observations.lock().unwrap().push(format!(
                             "config_http_completed:{}:{}ms",
@@ -513,6 +537,7 @@ impl Fixture {
             model,
             _servers: servers,
             observation_fault,
+            source_callbacks,
             _runtime_server: runtime_server,
             api,
             identity,
@@ -639,6 +664,7 @@ impl Fixture {
                 capabilities: Caps::READ_WRITE,
             }),
         };
+        let before_callbacks = self.source_callbacks.lock().unwrap().len();
         let (status, body) = self
             .manage("change", serde_json::to_value(&mutation).unwrap())
             .await;
@@ -647,6 +673,24 @@ impl Fixture {
         let OperationState::Applied { connection } = &result.state else {
             panic!("real Runtime must finish {operation}: {result:?}")
         };
+        assert!(result.failure.is_none(), "{operation}: {result:?}");
+        assert_eq!(
+            result.current_connection,
+            Some(CurrentConnectionObservation::Confirmed {
+                connection: connection.clone(),
+            })
+        );
+        {
+            let callbacks = self.source_callbacks.lock().unwrap();
+            let new_callbacks = &callbacks[before_callbacks..];
+            assert!(
+                !new_callbacks.is_empty()
+                    && new_callbacks.iter().all(|(prepare, status)| {
+                        *status == StatusCode::OK && *prepare == workdir.is_some()
+                    }),
+                "{operation} must use the production admission callback, opening a source only for attach: {new_callbacks:?}"
+            );
+        }
         assert_eq!(&self.inspect().await.connection, connection);
         connection.clone()
     }

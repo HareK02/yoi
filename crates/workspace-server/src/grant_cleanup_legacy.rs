@@ -102,13 +102,7 @@ pub(crate) fn begin_legacy_observation(
     if proposed.as_ref() != expected.resource_target() {
         return Err(conflict());
     }
-    crate::store::managed_workdirs::require_managed_workdir_admission_on(
-        &tx,
-        &expected.workspace,
-        request.target.as_ref().map(|t| &t.worker),
-        &[expected.workdir.as_str()],
-        None,
-    )?;
+
     let operation = CleanupOperation {
         request: request.clone(),
         release_confirmed: false,

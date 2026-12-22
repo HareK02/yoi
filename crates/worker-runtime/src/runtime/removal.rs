@@ -91,7 +91,7 @@ impl RuntimeState {
             match std::fs::metadata(&path) {
                 Ok(_) => {
                     return Err(rejected(
-                        "Worker removal has permanently frozen original ingress and restore",
+                        "Worker removal has permanently frozen original ingress, restore, and live Workdir changes",
                     ));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -855,7 +855,7 @@ impl Runtime {
         let lease = self.worker_operation_lock(request.worker_id)?;
         let _operation = lease.lock().map_err(|_| RuntimeError::StatePoisoned)?;
         let worker_ref = WorkerRef::new(request.worker_id);
-        let (root, create_fingerprint, termination, backend) = {
+        let (root, create_fingerprint, termination, backend, pending_workdir_route) = {
             let mut state = self.lock()?;
             state.ensure_running()?;
             state.ensure_workspace_owner(scope, false)?;
@@ -886,6 +886,7 @@ impl Runtime {
                 fingerprint,
                 worker.restore_guard.execution_termination.clone(),
                 state.execution_backend.clone(),
+                worker.workdir_attachments_guard.has_pending_route(),
             )
         };
         if let Some(backend) = backend {
@@ -903,6 +904,15 @@ impl Runtime {
                 ));
             }
             return Ok(saved.freeze);
+        }
+        // The execution preflight protects live Controller routes, including
+        // in-process reservations. A retained managed admission (including the
+        // older pre-dispatch form) may still own a source even without a live
+        // Controller; a rejected request or a receipt alone is not such a fence.
+        if pending_workdir_route {
+            return Err(execution_unconfirmed(
+                "Worker removal is blocked by an unresolved Workdir route reservation",
+            ));
         }
         // The Worker lifecycle lock and producer lock exclude all ingress while
         // the sources are inspected. Publish exclusion and fixed ends atomically;

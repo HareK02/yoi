@@ -704,7 +704,7 @@ impl RuntimeAttachmentOperationResponse {
 
 fn workdir_change_settled_response(
     worker_id: &str,
-    request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    request: &runtime_api::WorkerWorkdirRouteSettlementRequest,
     settled: runtime_api::WorkerWorkdirChangeSettled,
 ) -> RuntimeOperationResponse {
     if settled.worker_ref.worker_id.to_string() != worker_id || settled.request != *request {
@@ -1514,6 +1514,18 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         }
     }
 
+    fn observe_managed_worker_workdir_attachments(
+        &self,
+        _worker_id: &str,
+        _attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> RuntimeAttachmentObservation {
+        RuntimeAttachmentObservation {
+            result: None,
+            current_generation: None,
+            cause: Some(RuntimeControlCause::UnsupportedOperation),
+        }
+    }
+
     fn observe_worker_workdir_route(
         &self,
         _worker_id: &str,
@@ -1553,7 +1565,7 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn settle_reserved_worker_workdir_change(
         &self,
         _worker_id: &str,
-        _request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        _request: runtime_api::WorkerWorkdirRouteSettlementRequest,
     ) -> RuntimeOperationResponse {
         RuntimeAttachmentOperationResponse::failure(Some(RuntimeControlCause::UnsupportedOperation))
             .response
@@ -2588,6 +2600,18 @@ impl RuntimeRegistry {
             .observe_worker_workdir_attachments(&worker.worker_id, attachments))
     }
 
+    pub fn observe_managed_worker_workdir_attachments(
+        &self,
+        worker: &RuntimeWorkerRef,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> Result<RuntimeAttachmentObservation, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        Ok(self
+            .runtime(&worker.runtime_id)?
+            .observe_managed_worker_workdir_attachments(&worker.worker_id, attachments))
+    }
+
     pub fn observe_worker_workdir_route(
         &self,
         worker: &RuntimeWorkerRef,
@@ -2639,7 +2663,7 @@ impl RuntimeRegistry {
     pub fn settle_reserved_worker_workdir_change(
         &self,
         worker: &RuntimeWorkerRef,
-        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        request: runtime_api::WorkerWorkdirRouteSettlementRequest,
     ) -> Result<RuntimeOperationResponse, RuntimeRegistryError> {
         validate_backend_identifier("runtime_id", &worker.runtime_id)?;
         validate_backend_identifier("worker_id", &worker.worker_id)?;
@@ -4243,6 +4267,38 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         }
     }
 
+    fn observe_managed_worker_workdir_attachments(
+        &self,
+        worker_id: &str,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> RuntimeAttachmentObservation {
+        let Some(worker_ref) = self.worker_ref(worker_id) else {
+            return RuntimeAttachmentObservation {
+                result: None,
+                current_generation: None,
+                cause: Some(RuntimeControlCause::InvalidWorkerIdentifier),
+            };
+        };
+        match self
+            .runtime
+            .observe_managed_worker_workdir_attachments_scoped(
+                &RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend"),
+                &worker_ref,
+                attachments,
+            ) {
+            Ok(result) => RuntimeAttachmentObservation {
+                result: Some(result.result),
+                current_generation: result.current_generation,
+                cause: None,
+            },
+            Err(error) => RuntimeAttachmentObservation {
+                result: None,
+                current_generation: None,
+                cause: Some(error.control_cause()),
+            },
+        }
+    }
+
     fn observe_worker_workdir_route(
         &self,
         worker_id: &str,
@@ -4340,7 +4396,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
     fn settle_reserved_worker_workdir_change(
         &self,
         worker_id: &str,
-        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        request: runtime_api::WorkerWorkdirRouteSettlementRequest,
     ) -> RuntimeOperationResponse {
         let Some(worker_ref) = self.worker_ref(worker_id) else {
             return RuntimeAttachmentOperationResponse::failure(Some(
@@ -7353,6 +7409,79 @@ impl RemoteWorkerRuntime {
     }
 }
 
+impl RemoteWorkerRuntime {
+    fn observe_attachment_set(
+        &self,
+        worker_id: &str,
+        attachments: Vec<LogicalWorkdirAttachment>,
+        managed: bool,
+    ) -> RuntimeAttachmentObservation {
+        let attachments = match runtime_contract_convert(attachments) {
+            Ok(attachments) => attachments,
+            Err(_) => {
+                return RuntimeAttachmentObservation {
+                    result: None,
+                    current_generation: None,
+                    cause: Some(RuntimeControlCause::RequestEncodingFailed),
+                };
+            }
+        };
+        let request = runtime_api::WorkerWorkdirAttachmentsRequest {
+            logical_workdir_attachments: attachments,
+        };
+        let expected_request = request.clone();
+        let expected_worker_id = worker_id.to_string();
+        let worker_id = expected_worker_id.clone();
+        let observed = self.run_runtime_api_observed(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move {
+                if managed {
+                    client
+                        .observe_managed_worker_workdir_attachments(worker_id, request)
+                        .await
+                } else {
+                    client
+                        .observe_worker_workdir_attachments(worker_id, request)
+                        .await
+                }
+            },
+        );
+        match observed {
+            Ok(Ok(value))
+                if value.worker_ref.worker_id.to_string() == expected_worker_id
+                    && value.request == expected_request =>
+            {
+                RuntimeAttachmentObservation {
+                    result: Some(value.result),
+                    current_generation: value.current_generation,
+                    cause: None,
+                }
+            }
+            Ok(Ok(_)) => RuntimeAttachmentObservation {
+                result: None,
+                current_generation: None,
+                cause: Some(RuntimeControlCause::InvalidResponse),
+            },
+            Ok(Err(error)) => RuntimeAttachmentObservation {
+                result: None,
+                current_generation: None,
+                cause: match error {
+                    runtime_api::client_support::ClientError::Public { error, .. } => {
+                        error.control_cause()
+                    }
+                    _ => None,
+                },
+            },
+            Err(_) => RuntimeAttachmentObservation {
+                result: None,
+                current_generation: None,
+                cause: Some(RuntimeControlCause::ClientSetupFailed),
+            },
+        }
+    }
+}
+
 impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn workdir_session_recovery(&self) -> Option<workdir::http::RemoteWorkdirSessionRegistry> {
         Some(self.workdir_sessions.clone())
@@ -7811,63 +7940,15 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         worker_id: &str,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> RuntimeAttachmentObservation {
-        let attachments = match runtime_contract_convert(attachments) {
-            Ok(attachments) => attachments,
-            Err(_) => {
-                return RuntimeAttachmentObservation {
-                    result: None,
-                    current_generation: None,
-                    cause: Some(RuntimeControlCause::RequestEncodingFailed),
-                };
-            }
-        };
-        let request = runtime_api::WorkerWorkdirAttachmentsRequest {
-            logical_workdir_attachments: attachments,
-        };
-        let expected_request = request.clone();
-        let expected_worker_id = worker_id.to_string();
-        let worker_id = expected_worker_id.clone();
-        let observed = self.run_runtime_api_observed(
-            self.request_timeout,
-            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
-            move |client| async move {
-                client
-                    .observe_worker_workdir_attachments(worker_id, request)
-                    .await
-            },
-        );
-        match observed {
-            Ok(Ok(value))
-                if value.worker_ref.worker_id.to_string() == expected_worker_id
-                    && value.request == expected_request =>
-            {
-                RuntimeAttachmentObservation {
-                    result: Some(value.result),
-                    current_generation: value.current_generation,
-                    cause: None,
-                }
-            }
-            Ok(Ok(_)) => RuntimeAttachmentObservation {
-                result: None,
-                current_generation: None,
-                cause: Some(RuntimeControlCause::InvalidResponse),
-            },
-            Ok(Err(error)) => RuntimeAttachmentObservation {
-                result: None,
-                current_generation: None,
-                cause: match error {
-                    runtime_api::client_support::ClientError::Public { error, .. } => {
-                        error.control_cause()
-                    }
-                    _ => None,
-                },
-            },
-            Err(_) => RuntimeAttachmentObservation {
-                result: None,
-                current_generation: None,
-                cause: Some(RuntimeControlCause::ClientSetupFailed),
-            },
-        }
+        self.observe_attachment_set(worker_id, attachments, false)
+    }
+
+    fn observe_managed_worker_workdir_attachments(
+        &self,
+        worker_id: &str,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> RuntimeAttachmentObservation {
+        self.observe_attachment_set(worker_id, attachments, true)
     }
 
     fn observe_worker_workdir_route(
@@ -7988,7 +8069,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn settle_reserved_worker_workdir_change(
         &self,
         worker_id: &str,
-        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        request: runtime_api::WorkerWorkdirRouteSettlementRequest,
     ) -> RuntimeOperationResponse {
         let expected = request.clone();
         let id = worker_id.to_string();
@@ -14708,9 +14789,15 @@ mod tests {
             logical_workdir_attachments: Vec::new(),
         };
         let receipt = json!({"worker_ref":{"worker_id":worker_id}, "request":request, "resulting_generation":"after"});
-        let settlement = json!({"worker_ref":{"worker_id":worker_id}, "request":request});
+        let settle = runtime_api::WorkerWorkdirRouteSettlementRequest {
+            request: request.clone(),
+            disposition: runtime_api::WorkerWorkdirRouteSettlementDisposition::Applied {
+                resulting_generation: "after".into(),
+            },
+        };
+        let settlement = json!({"worker_ref":{"worker_id":worker_id}, "request":settle});
         let mut foreign = settlement.clone();
-        foreign["request"]["request_id"] = json!("foreign-change");
+        foreign["request"]["disposition"]["resulting_generation"] = json!("foreign-generation");
         let apply_path = format!("/v1/workers/{worker_id}/workdir-attachments/changes/apply");
         let settle_path = format!("/v1/workers/{worker_id}/workdir-attachments/changes/settle");
         let (base_url, server) = serve_mock_http(vec![
@@ -14727,11 +14814,11 @@ mod tests {
         );
         assert_eq!(
             runtime
-                .settle_reserved_worker_workdir_change(worker_id, request.clone())
+                .settle_reserved_worker_workdir_change(worker_id, settle.clone())
                 .status,
             RuntimeOperationStatus::Accepted
         );
-        let invalid = runtime.settle_reserved_worker_workdir_change(worker_id, request);
+        let invalid = runtime.settle_reserved_worker_workdir_change(worker_id, settle);
         assert_eq!(invalid.status, RuntimeOperationStatus::Unknown);
         assert_eq!(invalid.cause, Some(RuntimeControlCause::InvalidResponse));
         server.join().unwrap();

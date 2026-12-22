@@ -3,8 +3,82 @@ mod workdir_disconnect_tests {
     // bootstrap and the model are fixtures; provider release is explicit here.
     use super::*;
 
+    use runtime_api::{
+        WorkerWorkdirAttachmentsOperationReceipt as Receipt,
+        WorkerWorkdirAttachmentsOperationRequest as Request,
+        WorkerWorkdirRouteSettlementDisposition as Disposition,
+        WorkerWorkdirRouteSettlementRequest as Settlement,
+    };
+
+    fn applied(receipt: Receipt) -> Settlement {
+        Settlement {
+            request: receipt.request,
+            disposition: Disposition::Applied {
+                resulting_generation: receipt.resulting_generation,
+            },
+        }
+    }
+
+    fn unapplied(request: Request) -> Settlement {
+        Settlement {
+            request,
+            disposition: Disposition::Unapplied,
+        }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[derive(Debug, Default)]
+    struct AdmissionClient {
+        active: AtomicBool,
+        calls: Mutex<Vec<Request>>,
+        authorized: Mutex<
+            Option<(
+                std::sync::mpsc::SyncSender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    }
+
+    #[cfg(feature = "fs-store")]
+    impl WorkspaceClient for AdmissionClient {
+        fn workspace_id(&self) -> Option<&str> {
+            Some("managed-workspace")
+        }
+        fn kind(&self) -> &str {
+            "test-managed-admission"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn execute(
+            &self,
+            request: worker::WorkspaceRequest,
+        ) -> Result<worker::WorkspaceResponse, worker::WorkspaceClientError> {
+            assert!(
+                request
+                    .path
+                    .ends_with("/workdir-attachments/managed-source")
+            );
+            let input: server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert!(!input.prepare_source);
+            self.calls.lock().unwrap().push(input.child);
+            let admitted = self.active.load(Ordering::Acquire);
+            if admitted && let Some((reached, resume)) = self.authorized.lock().unwrap().take() {
+                reached.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(worker::WorkspaceResponse {
+                status: if admitted { 200 } else { 409 },
+                content_type: Some("application/json".into()),
+                body: "null".into(),
+            })
+        }
+    }
+
     struct DisconnectFactory {
         root: PathBuf,
+        admission_client: Option<Arc<dyn WorkspaceClient>>,
         router: Arc<workdir::WorkdirSessionRouter>,
     }
 
@@ -20,7 +94,10 @@ mod workdir_disconnect_tests {
                 FsWorkerStore::new(self.root.join("workers")).unwrap(),
             );
             let context = WorkerWorkspaceContext::no_workspace();
-            let workspace_client = context.client_handle();
+            let workspace_client = self
+                .admission_client
+                .clone()
+                .unwrap_or_else(|| context.client_handle());
             let mut worker = Worker::new(
                 manifest,
                 Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(
@@ -91,11 +168,19 @@ mod workdir_disconnect_tests {
             .unwrap();
         let backend = Arc::new(
             WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                admission_client: None,
                 root: root.path().to_owned(),
                 router: router.clone(),
             })
             .unwrap(),
         );
+        #[cfg(feature = "fs-store")]
+        let runtime = EmbeddedRuntime::with_fs_store_and_execution_backend(
+            crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("aggregate")),
+            backend,
+        )
+        .unwrap();
+        #[cfg(not(feature = "fs-store"))]
         let runtime =
             EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend).unwrap();
         runtime.store_config_bundle(test_bundle()).unwrap();
@@ -155,6 +240,60 @@ mod workdir_disconnect_tests {
                 .reserve_worker_workdir_change_scoped(&scope, &detail.worker_ref, other)
                 .is_err()
         );
+        #[cfg(feature = "fs-store")]
+        {
+            use runtime_api::WorkerWorkdirAttachmentsMatch as Match;
+            let old_set = vec![crate::catalog::LogicalWorkdirAttachment {
+                alias: alias.clone(),
+                working_directory_id: "live-share".into(),
+                capabilities: Caps::READ_ONLY,
+            }];
+            // The in-process seam doesn't save a managed pending marker. Test
+            // both the independent live capabilities after Apply and the
+            // managed comparison against the still-canonical old set.
+            runtime
+                .test_runtime_store()
+                .fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
+            assert!(
+                runtime
+                    .apply_reserved_worker_workdir_change_scoped(
+                        &scope,
+                        &detail.worker_ref,
+                        request.clone()
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                router
+                    .resolve(Some("source"))
+                    .unwrap()
+                    .session
+                    .capabilities(),
+                Caps::ALL
+            );
+            let observed = runtime
+                .observe_managed_worker_workdir_attachments_scoped(
+                    &scope,
+                    &detail.worker_ref,
+                    old_set.clone(),
+                )
+                .unwrap();
+            assert_eq!(observed.result, Match::Unconfirmed);
+            assert_eq!(observed.current_generation, None);
+            if replacement_workdir == "live-share" {
+                assert_eq!(
+                    runtime
+                        .observe_worker_workdir_attachments_state_scoped(
+                            &scope,
+                            &detail.worker_ref,
+                            old_set
+                        )
+                        .unwrap()
+                        .result,
+                    Match::Matching
+                );
+            }
+        }
         let receipt = runtime
             .apply_reserved_worker_workdir_change_scoped(
                 &scope,
@@ -187,7 +326,7 @@ mod workdir_disconnect_tests {
             "receipt alone cannot drop the Host fence"
         );
         runtime
-            .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, request)
+            .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, applied(receipt))
             .unwrap();
         futures::executor::block_on(current.session.write(write())).unwrap();
         assert!(futures::executor::block_on(old.write(write())).is_err());
@@ -207,6 +346,237 @@ mod workdir_disconnect_tests {
         runtime.stop_worker(&detail.worker_ref, None).unwrap();
     }
 
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn source_bound_disconnect_checks_current_owner_and_route_and_reads_exact_apply_after_write_error()
+     {
+        use runtime_api::{
+            WorkerWorkdirAttachmentsOperationOutcome as Outcome,
+            WorkerWorkdirRouteReservationOutcome as Admission,
+        };
+        use workdir::WorkdirSessionCapabilities as Caps;
+
+        let root = tempfile::tempdir().unwrap();
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let old = router
+            .attach(
+                alias.clone(),
+                Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                    workdir::Workdir::new("old"),
+                    root.path().to_path_buf(),
+                    root.path().to_path_buf(),
+                    manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                    Caps::READ_ONLY,
+                )),
+            )
+            .unwrap();
+        let client = Arc::new(AdmissionClient::default());
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                admission_client: Some(client.clone()),
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime = EmbeddedRuntime::with_fs_store_and_execution_backend(
+            crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("aggregate")),
+            backend,
+        )
+        .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let scope = crate::runtime::RuntimeWorkspaceScope::new("managed-workspace", "test-server");
+        let mut create = create_request("source-bound-disconnect");
+        create.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "managed-workspace".into(),
+            base_url: "http://workspace.invalid".into(),
+        });
+        let worker = runtime
+            .create_worker_scoped(&scope, create)
+            .unwrap()
+            .worker_ref;
+        runtime
+            .replace_worker_workdir_attachments(
+                &worker,
+                vec![crate::catalog::LogicalWorkdirAttachment {
+                    alias: alias.clone(),
+                    working_directory_id: "old".into(),
+                    capabilities: Caps::READ_ONLY,
+                }],
+            )
+            .unwrap();
+        let generation = runtime
+            .observe_worker_workdir_attachments_state(&worker, vec![])
+            .unwrap()
+            .current_generation
+            .unwrap();
+        let live = runtime
+            .observe_worker_workdir_route_scoped(&scope, &worker, &alias)
+            .unwrap();
+        let request = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "disconnect-once".into(),
+            expected_generation: generation,
+            logical_workdir_attachments: vec![],
+        };
+        let reservation = runtime_api::WorkerWorkdirRouteReservationRequest {
+            request: request.clone(),
+            alias,
+            expected_runtime_owner: live.runtime_owner,
+            expected_route_generation: live.route_generation,
+        };
+        let reserve =
+            |input| runtime.reserve_source_bound_workdir_change_scoped(&scope, &worker, input);
+        let observe = || {
+            runtime.observe_worker_workdir_attachments_operation_scoped(
+                &scope,
+                &worker,
+                request.clone(),
+            )
+        };
+        let mut stale_owner = reservation.clone();
+        stale_owner.expected_runtime_owner.push_str("-predecessor");
+        assert!(reserve(stale_owner).is_err());
+        let mut stale_route = reservation.clone();
+        stale_route.expected_route_generation = None;
+        assert!(reserve(stale_route).is_err());
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        assert!(client.calls.lock().unwrap().is_empty());
+        // Same owner and generations as the previous exact Absent read. A
+        // delayed Reserve whose dispatch has gone away cannot acquire a lease.
+        assert!(reserve(reservation.clone()).is_err());
+        assert_eq!(*client.calls.lock().unwrap(), vec![request.clone()]);
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        client.active.store(true, Ordering::Release);
+
+        let store = runtime.test_runtime_store();
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
+        assert!(reserve(reservation.clone()).is_err());
+        assert_eq!(observe().unwrap().result, Outcome::ReservationPending);
+        runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker, unapplied(request.clone()))
+            .unwrap();
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        assert!(router.resolve(Some("source")).is_ok());
+
+        let mut reservation = reservation;
+        reservation.request.request_id = "next-disconnect".into();
+        let request = reservation.request.clone();
+        let observe = || {
+            runtime.observe_worker_workdir_attachments_operation_scoped(
+                &scope,
+                &worker,
+                request.clone(),
+            )
+        };
+        // Inject the delay after the callback checks the active dispatch but
+        // before Router admission. A read issued after dispatch retirement must
+        // serialize with this in-flight reservation and see its real lease.
+        let (reached, wait_reached) = std::sync::mpsc::sync_channel(0);
+        let (resume, wait_resume) = std::sync::mpsc::sync_channel(0);
+        *client.authorized.lock().unwrap() = Some((reached, wait_resume));
+        std::thread::scope(|threads| {
+            let reserve = &reserve;
+            let input = reservation.clone();
+            let in_flight = threads.spawn(move || reserve(input));
+            wait_reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            client.active.store(false, Ordering::Release);
+            let (read_started, wait_read_started) = std::sync::mpsc::sync_channel(0);
+            let (read_done, wait_read_done) = std::sync::mpsc::channel();
+            let observe = &observe;
+            threads.spawn(move || {
+                read_started.send(()).unwrap();
+                read_done.send(observe()).unwrap();
+            });
+            wait_read_started
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let premature = wait_read_done.recv_timeout(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert!(matches!(
+                premature,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(
+                in_flight.join().unwrap().unwrap().outcome,
+                Admission::Reserved
+            );
+            assert_eq!(
+                wait_read_done
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+                    .result,
+                Outcome::ReservationPending
+            );
+        });
+        let calls = client.calls.lock().unwrap().len();
+        assert_eq!(
+            reserve(reservation.clone()).unwrap().outcome,
+            Admission::Reserved
+        );
+        assert_eq!(
+            client.calls.lock().unwrap().len(),
+            calls,
+            "existing lease does not reenter dispatch"
+        );
+
+        let old_set = vec![crate::catalog::LogicalWorkdirAttachment {
+            alias: reservation.alias.clone(),
+            working_directory_id: "old".into(),
+            capabilities: Caps::READ_ONLY,
+        }];
+        let managed = |attachments| {
+            runtime
+                .observe_managed_worker_workdir_attachments_scoped(&scope, &worker, attachments)
+                .unwrap()
+        };
+        use runtime_api::WorkerWorkdirAttachmentsMatch as Match;
+        assert_eq!(managed(old_set.clone()).result, Match::Matching);
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
+        let apply = || {
+            runtime.apply_reserved_worker_workdir_change_scoped(&scope, &worker, request.clone())
+        };
+        assert!(apply().is_err());
+        assert_eq!(observe().unwrap().result, Outcome::Unconfirmed);
+        assert_eq!(managed(old_set.clone()).result, Match::Unconfirmed);
+        assert_eq!(managed(vec![]).current_generation, None);
+        assert!(
+            runtime
+                .settle_worker_workdir_change_scoped(&scope, &worker, unapplied(request.clone()))
+                .is_err()
+        );
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::AfterRename);
+        assert!(apply().is_err());
+        assert!(router.resolve(Some("source")).is_err());
+        assert!(
+            futures::executor::block_on(old.stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::root()
+            }))
+            .is_err()
+        );
+        store.fail_next_worker_reconcile_read();
+        assert!(observe().is_err());
+        let observed = observe().unwrap();
+        let Outcome::Receipt { receipt } = observed.result else {
+            panic!("exact live apply is unconfirmed")
+        };
+        assert_eq!(
+            observed.current_generation,
+            Some(receipt.resulting_generation.clone())
+        );
+        runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker, applied(receipt))
+            .unwrap();
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        assert!(
+            reserve(reservation).is_err(),
+            "delayed pre-apply generation cannot reacquire a route"
+        );
+        runtime.stop_worker(&worker, None).unwrap();
+        runtime.delete_worker_scoped(&scope, &worker).unwrap();
+    }
+
     #[test]
     fn prepared_sources_reach_controller_for_new_aliases_and_reattach_after_empty_set() {
         // Source injection is a real provider handle, never an environment
@@ -220,6 +590,7 @@ mod workdir_disconnect_tests {
         let router = Arc::new(workdir::WorkdirSessionRouter::new());
         let backend = Arc::new(
             WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                admission_client: None,
                 root: root.path().to_owned(),
                 router: router.clone(),
             })
@@ -295,7 +666,7 @@ mod workdir_disconnect_tests {
                     },
                 )
                 .unwrap();
-            runtime
+            let receipt = runtime
                 .apply_reserved_worker_workdir_change_scoped(
                     &scope,
                     &detail.worker_ref,
@@ -303,7 +674,7 @@ mod workdir_disconnect_tests {
                 )
                 .unwrap();
             runtime
-                .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, request)
+                .settle_worker_workdir_change_scoped(&scope, &detail.worker_ref, applied(receipt))
                 .unwrap();
             if let Some(id) = destination {
                 let session = router.resolve(Some(name)).unwrap().session;
@@ -358,6 +729,7 @@ mod workdir_disconnect_tests {
             .unwrap();
         let backend = Arc::new(
             WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                admission_client: None,
                 root: root.path().to_owned(),
                 router: router.clone(),
             })
@@ -410,6 +782,7 @@ mod workdir_disconnect_tests {
         router.attach(alias.clone(), old_source.clone()).unwrap();
         let backend = Arc::new(
             WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                admission_client: None,
                 root: root.path().to_owned(),
                 router: router.clone(),
             })

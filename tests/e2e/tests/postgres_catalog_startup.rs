@@ -54,7 +54,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 13;
+const CURRENT_CATALOG_VERSION: i32 = 14;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
     "PostgreSQL Runtime recovery is not available for pending removal operations";
@@ -925,24 +925,23 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rejects_retired_v10_without_modification() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV10).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v11_and_installs_ticket_receipts() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV11).await;
+async fn postgres_selection_rejects_retired_v11_without_modification() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV11).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::PendingRemovalV11).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV13).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_upgrades_v11_without_inventing_a_drive_watermark() {
-    product_opens_prior_catalog(CatalogSelector::Validation, PriorCatalog::UpgradeV11).await;
+async fn product_upgrades_v12_without_inventing_a_drive_watermark() {
+    product_opens_prior_catalog(
+        CatalogSelector::Validation,
+        PriorCatalog::UpgradeV12WithoutWatermark,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -957,18 +956,21 @@ async fn postgres_selection_rolls_back_drive_v12_if_ticket_receipt_ddl_fails() {
 
 #[derive(Clone, Copy)]
 enum PriorCatalog {
-    RetiredV10,
-    UpgradeV11,
-    PendingRemovalV11,
+    RetiredV11,
     UpgradeV12,
+    #[cfg(feature = "postgres-catalog-validation")]
+    UpgradeV12WithoutWatermark,
     ReceiptConflictV12,
+    ExecutingRemovalV13,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
     let version: i32 = match scenario {
-        PriorCatalog::RetiredV10 => 10,
-        PriorCatalog::UpgradeV11 | PriorCatalog::PendingRemovalV11 => 11,
+        PriorCatalog::RetiredV11 => 11,
         PriorCatalog::UpgradeV12 | PriorCatalog::ReceiptConflictV12 => 12,
+        #[cfg(feature = "postgres-catalog-validation")]
+        PriorCatalog::UpgradeV12WithoutWatermark => 12,
+        PriorCatalog::ExecutingRemovalV13 => 13,
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1100,24 +1102,14 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         ).await.unwrap().get::<_, String>(0)
     };
     let retained_ticket = snapshot_ticket().await;
-    let expected_watermark = if version == 12 {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"),
-            "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 42);",
-        )).await.unwrap();
-        Some(42_i64)
-    } else {
-        None
-    };
-    let read_watermark = async || {
-        db.query_opt(
-            "SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator",
-            &[],
-        )
-        .await
-        .unwrap()
-        .map(|row| row.get::<_, i64>(0))
-    };
+    db.batch_execute(concat!(
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+        "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
+    )).await.unwrap();
     let snapshot_drive = async || {
         db.query_one(
             "SELECT to_jsonb(g)::text FROM workspace_drive_grants g WHERE grant_id=17",
@@ -1127,20 +1119,43 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_drive = if version >= 11 {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
-            "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
-        )).await.unwrap();
-        Some(snapshot_drive().await)
-    } else {
-        None
+    let retained_drive = snapshot_drive().await;
+    if version >= 12 {
+        db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"
+        ))
+        .await
+        .unwrap();
+    }
+    let expected_watermark = match scenario {
+        PriorCatalog::RetiredV11 => None,
+        #[cfg(feature = "postgres-catalog-validation")]
+        PriorCatalog::UpgradeV12WithoutWatermark => None,
+        _ => Some(42_i64),
     };
-    if matches!(scenario, PriorCatalog::PendingRemovalV11) {
+    if let Some(watermark) = expected_watermark {
+        db.execute(
+            "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, $1)",
+            &[&watermark],
+        )
+        .await
+        .unwrap();
+    }
+    let read_watermark = async || {
+        db.query_opt(
+            "SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get::<_, i64>(0))
+    };
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
+        db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v13.sql"
+        ))
+        .await
+        .unwrap();
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1164,16 +1179,17 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     };
     let retained_workdir = snapshot_workdir().await;
     let snapshot_removal = async || {
-        db.query_one(
-            "SELECT to_jsonb(o)::text FROM worker_removal_operations o
-                      WHERE operation_id='retained-removal'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0)
+        let row = db
+            .query_one(
+                "SELECT (to_jsonb(o) - 'dispatch_phase')::text, to_jsonb(o)->>'dispatch_phase'
+                 FROM worker_removal_operations o WHERE operation_id='retained-removal'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::PendingRemovalV11) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1227,7 +1243,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     product.refused(product.serve(&config, true), "empty dedicated database");
     assert_eq!(catalog_version(&db).await, version);
     assert_eq!(snapshot_admin().await, before);
-    if matches!(scenario, PriorCatalog::RetiredV10) {
+    if matches!(scenario, PriorCatalog::RetiredV11) {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -1238,13 +1254,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert_eq!(snapshot_retention().await, retained_policy);
         assert_eq!(snapshot_workdir().await, retained_workdir);
         assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(snapshot_drive().await, retained_drive);
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.workspace_drive_grants') IS NULL,
-                    to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NULL,
+                "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NULL,
                     to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL",
+                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL,
+                    NOT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema='yoi_catalog' AND table_name='worker_removal_operations'
+                          AND column_name='dispatch_phase')",
                 &[],
             )
             .await
@@ -1256,12 +1275,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         product.finish();
         return;
     }
-    if let Some(expected) = retained_removal {
-        // The v11 upgrade preserves the admitted operation, but detached startup
-        // cannot resume it or begin serving requests.
+    if let Some((expected, prior_phase)) = retained_removal {
+        // Adopted v13 has no dispatch evidence for an executing removal. Upgrade
+        // the schema, but do not infer that it is safe to resume during startup.
+        assert_eq!(prior_phase, None);
         product.refused(product.serve(&config, false), PENDING_REMOVAL);
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-        assert_eq!(snapshot_removal().await, expected);
+        assert_eq!(
+            snapshot_removal().await,
+            (expected, Some("legacy_completed_only".to_owned())),
+        );
         assert_eq!(snapshot_workdir().await, retained_workdir);
         assert_eq!(read_watermark().await, expected_watermark);
         assert!(last_used(&db, &hash).await.is_none());
@@ -1289,7 +1312,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert!(row.get::<_, bool>(0));
         assert_eq!(row.get::<_, i64>(1), 0);
         assert_eq!(snapshot_ticket().await, retained_ticket);
-        assert_eq!(Some(snapshot_drive().await), retained_drive);
+        assert_eq!(snapshot_drive().await, retained_drive);
         assert_eq!(read_watermark().await, expected_watermark);
         assert_eq!(snapshot_admin().await, before);
         assert!(last_used(&db, &hash).await.is_none());
@@ -1304,9 +1327,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy);
-    if let Some(expected) = retained_drive {
-        assert_eq!(snapshot_drive().await, expected);
-    }
+    assert_eq!(snapshot_drive().await, retained_drive);
     assert_eq!(snapshot_ticket().await, retained_ticket);
     assert_eq!(read_watermark().await, expected_watermark);
     let receipts = db

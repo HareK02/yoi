@@ -1367,8 +1367,18 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         &self,
         _worker_ref: &WorkerRef,
         _reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        _existing_only: bool,
     ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
         Err("source-bound live Workdir reservation is unsupported".into())
+    }
+
+    /// Exact live admission/apply observation; no route mutation or replay.
+    fn admitted_workdir_change_applied(
+        &self,
+        _worker_ref: &WorkerRef,
+        _request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
     }
 
     /// Observe the running connection lifetime for reservation CAS.
@@ -1415,6 +1425,16 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         _desired: &[(workdir::WorkdirAttachmentAlias, String)],
     ) -> Result<(), String> {
         Err("execution backend cannot revoke live Workdir attachments".into())
+    }
+
+    /// Confirm the live managed routes against the Runtime canonical set and fence.
+    fn managed_workdir_routes_match(
+        &self,
+        _worker_ref: &WorkerRef,
+        _canonical: &[crate::catalog::LogicalWorkdirAttachment],
+        _pending: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+    ) -> Result<bool, String> {
+        Err("execution backend cannot observe managed live Workdir routes".into())
     }
 
     /// Read live routes, not Runtime's saved logical attachment projection.
@@ -1669,9 +1689,19 @@ impl WorkerExecutionBackendRef {
         &self,
         worker_ref: &WorkerRef,
         reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        existing_only: bool,
     ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
         self.backend
-            .reserve_source_bound_workdir_change(worker_ref, reservation)
+            .reserve_source_bound_workdir_change(worker_ref, reservation, existing_only)
+    }
+
+    pub(crate) fn admitted_workdir_change_applied(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<Option<bool>, String> {
+        self.backend
+            .admitted_workdir_change_applied(worker_ref, request)
     }
 
     pub(crate) fn workdir_route_generation(
@@ -1728,6 +1758,16 @@ impl WorkerExecutionBackendRef {
     ) -> Result<(), String> {
         self.backend
             .revoke_workdir_attachments(worker_ref, operation_id, desired)
+    }
+
+    pub(crate) fn managed_workdir_routes_match(
+        &self,
+        worker_ref: &WorkerRef,
+        canonical: &[crate::catalog::LogicalWorkdirAttachment],
+        pending: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+    ) -> Result<bool, String> {
+        self.backend
+            .managed_workdir_routes_match(worker_ref, canonical, pending)
     }
 
     pub(crate) fn workdir_attachments_conform_to(

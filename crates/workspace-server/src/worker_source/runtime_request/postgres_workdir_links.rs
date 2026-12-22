@@ -11,10 +11,7 @@ use workdir::{WorkdirAttachmentAlias, WorkdirSessionCapabilities as Capabilities
 use worker_runtime::{catalog::LogicalWorkdirAttachment, identity::RuntimeWorkerRef};
 
 use super::{
-    managed_workdirs::{
-        lock_workdirs_on, require_managed_workdir_admission_for_locked_workdir,
-        require_managed_workdir_admission_for_worker,
-    },
+    managed_workdirs::{lock_workdirs_on, lock_worker_workdirs_on},
     unavailable,
     workdir::{load_registry, lock_workdir, upsert_registry_on},
 };
@@ -76,7 +73,7 @@ fn decode_link(row: &Row) -> Result<WorkerWorkdirLinkRecord> {
     })
 }
 
-/// Inspection read; binding must use managed admission and the Host's live-use guards.
+/// Inspection read; binding must check the current lifetime and use Host live-use guards.
 pub(super) async fn list_worker_workdir_links_on(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -229,9 +226,7 @@ pub(super) async fn attach_worker_workdir_on(
     validate_new_link(record, "a new attachment cannot already be unlinked")?;
     let workspace = record.workspace_id.as_str();
     let workdir = record.workdir_id.as_str();
-    let active =
-        require_managed_workdir_admission_for_worker(tx, workspace, &record.worker, &[workdir])
-            .await?;
+    let active = lock_worker_workdirs_on(tx, workspace, &record.worker, &[workdir]).await?;
     // The repository-only PostgreSQL schema has no external grant table yet.
     // Consult it only for an external registration, and fail closed if unavailable.
     let source_kind = registered_source_kind(tx, workspace, workdir).await?;
@@ -321,7 +316,7 @@ pub(super) async fn detach_worker_workdir_connection_on(
             "Workdir attachment `{alias}` connection changed during detach"
         ))
     };
-    let active = require_managed_workdir_admission_for_worker(tx, workspace, worker, &[])
+    let active = lock_worker_workdirs_on(tx, workspace, worker, &[])
         .await?
         .into_iter()
         .find(|link| link.alias == alias && link.connection_id == expected_connection_id)
@@ -357,7 +352,7 @@ pub(super) async fn restore_worker_workdir_connection_on(
     tx: &Transaction<'_>,
     record: &WorkerWorkdirLinkRecord,
 ) -> Result<()> {
-    require_managed_workdir_admission_for_worker(
+    lock_worker_workdirs_on(
         tx,
         &record.workspace_id,
         &record.worker,
@@ -404,7 +399,6 @@ pub(super) async fn reserve_worker_workdir_attachment_on(
     reserved_at: &str,
 ) -> Result<()> {
     lock_workdir(tx, workspace, workdir).await?;
-    require_managed_workdir_admission_for_locked_workdir(tx, workspace, workdir).await?;
     registered_source_kind(tx, workspace, workdir).await?;
     require_no_pending_removal(tx, workspace, workdir).await?;
     if exists(
@@ -493,7 +487,7 @@ pub(super) async fn finalize_reserved_worker_workdir_attachment_on(
     )?;
     let workspace = record.workspace_id.as_str();
     let workdir = record.workdir_id.as_str();
-    require_managed_workdir_admission_for_worker(tx, workspace, &record.worker, &[workdir]).await?;
+    lock_worker_workdirs_on(tx, workspace, &record.worker, &[workdir]).await?;
     if !owns_reservation(tx, workspace, workdir, reservation_id).await? {
         return Err(reservation_changed(workdir));
     }
@@ -502,7 +496,7 @@ pub(super) async fn finalize_reserved_worker_workdir_attachment_on(
     Ok(link)
 }
 
-/// Stale or non-owner release is a no-op, even if a managed operation is pending.
+/// Stale or non-owner release is a no-op.
 pub(super) async fn release_worker_workdir_attachment_reservation_on(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -513,7 +507,6 @@ pub(super) async fn release_worker_workdir_attachment_reservation_on(
     if !owns_reservation(tx, workspace, workdir, reservation_id).await? {
         return Ok(());
     }
-    require_managed_workdir_admission_for_locked_workdir(tx, workspace, workdir).await?;
     delete_reservation(tx, workspace, workdir, reservation_id).await
 }
 
@@ -742,20 +735,16 @@ impl super::catalog::PostgresCatalog {
                 {
                     return Err(changed());
                 }
-                let active = require_managed_workdir_admission_for_worker(
-                    tx,
-                    workspace,
-                    worker,
-                    &[expected.workdir_id.as_str()],
-                )
-                .await?
-                .into_iter()
-                .find(|link| {
-                    link.alias == expected.alias
-                        && link.workdir_id == expected.workdir_id
-                        && link.connection_id == expected.connection_id
-                })
-                .ok_or_else(changed)?;
+                let active =
+                    lock_worker_workdirs_on(tx, workspace, worker, &[expected.workdir_id.as_str()])
+                        .await?
+                        .into_iter()
+                        .find(|link| {
+                            link.alias == expected.alias
+                                && link.workdir_id == expected.workdir_id
+                                && link.connection_id == expected.connection_id
+                        })
+                        .ok_or_else(changed)?;
                 let record = load_bounded_attachment_registry_on(tx, workspace, &active.workdir_id)
                     .await?
                     .ok_or_else(|| Error::RuntimeOperationFailed {
@@ -773,7 +762,7 @@ impl super::catalog::PostgresCatalog {
     }
 
     /// Prepare a whole-set Runtime replacement from current active lifetimes.
-    /// Fence the whole Worker, even for an empty set or an excluded Workdir.
+    /// Keep the Worker lifecycle lock even for an empty set or an excluded Workdir.
     pub(crate) async fn prepare_self_runtime_workdir_attachments(
         &self,
         workspace: &str,
@@ -784,9 +773,7 @@ impl super::catalog::PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_current_workdir_worker(tx, workspace, source, worker).await?;
-                let active =
-                    require_managed_workdir_admission_for_worker(tx, workspace, worker, &[])
-                        .await?;
+                let active = lock_worker_workdirs_on(tx, workspace, worker, &[]).await?;
                 let mut attachments = Vec::new();
                 for link in active {
                     if Some(link.workdir_id.as_str()) == excluded_workdir {
@@ -943,11 +930,6 @@ impl super::catalog::PostgresCatalog {
                         "Worker must be registered before importing Workdir observations".into(),
                     ));
                 }
-                let eligible_ids = eligible.iter()
-                    .map(|(record, _, _)| record.workdir_id.as_str())
-                    .collect::<Vec<_>>();
-                require_managed_workdir_admission_for_worker(tx, workspace, worker, &eligible_ids)
-                    .await?;
                 for (record, alias, update) in eligible {
                     if update {
                         upsert_registry_on(tx, record).await?;
@@ -1016,7 +998,7 @@ impl super::catalog::PostgresCatalog {
                     .map(|link| link.workdir_id.as_str())
                     .collect::<Vec<_>>();
                 touched.push(workdir);
-                super::managed_workdirs::lock_workdirs_on(tx, workspace, &mut touched).await?;
+                lock_workdirs_on(tx, workspace, &mut touched).await?;
                 if let Some(existing) = active_workdir_link_on(tx, workspace, workdir).await? {
                     let effective = reattach_capabilities(&existing, worker, requested)?;
                     if effective != existing.capabilities {

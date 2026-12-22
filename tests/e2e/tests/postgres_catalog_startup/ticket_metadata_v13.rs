@@ -1,4 +1,4 @@
-//! Fresh-v13 rehearsal only. Do not turn this into an upgrade or cutover test.
+//! Fresh current-catalog rehearsal only. Do not turn this into an upgrade or cutover test.
 use super::super::super::{CURRENT_CATALOG_VERSION, catalog_version};
 use super::super::ticket_history_import::PlacedSubject;
 use super::*;
@@ -255,7 +255,7 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
             .await
             .unwrap();
     }
-    assert_eq!(catalog_version(&db).await, 13);
+    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     for (table, count) in TABLES {
         assert_eq!(
             db.query_one(&format!("SELECT count(*) FROM yoi_catalog.{table}"), &[])
@@ -284,13 +284,24 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
         (outbox.get::<_, i64>(0), outbox.get::<_, bool>(1)),
         (old_outbox_next, false)
     );
+    // v14 records dispatch phases only for native removal admission. This
+    // archive must not synthesize a native removal, before or after startup.
+    let assert_no_native_removal =
+        || async {
+            let row = db.query_one(
+            "SELECT count(*), count(dispatch_phase) FROM yoi_catalog.worker_removal_operations",
+            &[],
+        ).await.unwrap();
+            assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+        };
+    assert_no_native_removal().await;
     let original = source.observe(&db).await;
     let preserved = source.observe_preserved_history(&db).await;
     eprintln!(
-        "v13 empty database: six tables, exact receipts and allocator reconciled on separate connections"
+        "Fresh current catalog: six tables, exact receipts and allocator reconciled on separate connections"
     );
 
-    let cfg = product.config("ticket-metadata-v13.toml", &pg, CATALOG_ID);
+    let cfg = product.config("ticket-metadata-import.toml", &pg, CATALOG_ID);
     if let Some(subject) = subject {
         Product::set_drive_root(&cfg, &subject.data_root);
         let restored: bool = db.query_one(
@@ -317,6 +328,7 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
     assert_eq!(detail["parent_link"]["parent"]["resource_key"], "T-2");
     first.fence(false).await;
     let restarted = Listener::ready(product.serve(&cfg, false), http).await;
+    assert_no_native_removal().await;
     if let Some(subject) = subject {
         let policy = workspace_json(
             http.get(format!(
@@ -479,9 +491,8 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires v13 and a sealed #33 synthetic archive; never select an existing database"]
+#[ignore = "requires a sealed #33 synthetic archive; never select an existing database"]
 async fn v13_retained_six_table_archive() {
-    assert_eq!(CURRENT_CATALOG_VERSION, 13);
     let path = PathBuf::from(
         std::env::var_os("YOI_E2E_TICKET_RAW_ARCHIVE").expect("supply the preserved #33 backup"),
     );
@@ -502,9 +513,8 @@ async fn v13_retained_six_table_archive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires v13 fresh initialization and a legacy SQLite Server binary"]
-async fn v13_synthetic_ticket_notifications_and_subjects_resume_together() {
-    assert_eq!(CURRENT_CATALOG_VERSION, 13);
+#[ignore = "requires fresh initialization and a legacy SQLite Server binary"]
+async fn synthetic_ticket_notifications_and_subjects_resume_together() {
     tokio::time::timeout(Duration::from_secs(140), async {
         let product = Product::new();
         let mut old = Product::new();

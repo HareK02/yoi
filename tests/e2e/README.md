@@ -146,6 +146,9 @@ Ticket 分類の署名付き HTTP と既存 Worker クライアントは、通�
 Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
 検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
+新規 PG カタログは v14。既設は v12・v13・v14 に対応し、最古対応の v12 より古い版は更新しない。
+起動試験では、v11 の無変更拒否、v12 から v14 への更新時の Drive 履歴・採番と Ticket 履歴の保持、Ticket 操作受領票の追加に失敗した際のロールバックを確認する。
+採用済み v13 の `executing` Worker 除去は v14 への更新後も未送信とみなさず、復旧できない構成での起動を拒否する。検証選択（`postgres-catalog-validation`）では、空の v12 Drive 高水位テーブルに値を補わないことも確認する。
 
 PG 17 (`nix shell .#postgresql-test`) と Git を PATH に置き、専用 checkout と出力で実行する。
 Worker/Workdir 復旧ケースは指定した通常 `yoi-server` と、テスト実行ファイルにリンクした Runtime・Worker を使う。別の `yoi-runtime` や Worker 実行ファイルは不要。テストプロセスにも私有 HOME/XDG を与え、呼出元の `YOI_RUNTIME_DIR` やプロキシ設定を継承しない。
