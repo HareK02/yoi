@@ -78,8 +78,20 @@ async fn seed_v14_catalog(db: &Client, schema: &str) {
 
 async fn seed_supported_catalog(db: &Client, version: i32) {
     match version {
-        13 => seed_v13_catalog(db).await,
         14 => seed_v14_catalog(db, include_str!("postgres_catalog_v14.sql")).await,
+        15 => {
+            seed_v14_catalog(db, include_str!("postgres_catalog_v14.sql")).await;
+            db.batch_execute(concat!(
+                include_str!("postgres_mr_schema.sql"),
+                "\n",
+                include_str!("postgres_mr_notifications.sql")
+            ))
+            .await
+            .unwrap();
+            db.execute("UPDATE catalog_identity SET schema_version = 15", &[])
+                .await
+                .unwrap();
+        }
         _ => unreachable!(),
     }
 }
@@ -145,7 +157,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(13), Some(14)] {
+    for source in [None, Some(14), Some(15)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -167,7 +179,7 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
         drop(open(OpenCatalog::Existing).await.unwrap());
         assert_eq!(
             catalog_shape(db).await,
-            (15, [true; 5]),
+            (16, [true; 5]),
             "source: {source:?}"
         );
         let error = db
@@ -261,7 +273,7 @@ async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
     seed_v13_catalog(db).await;
     seed_linked_mr(db).await;
     let before = retained_mr(db).await;
-    for version in [12_i32, 16] {
+    for version in [13_i32, 17] {
         db.execute(
             "UPDATE catalog_identity SET schema_version = $1",
             &[&version],
@@ -313,8 +325,8 @@ async fn candidate_only_v14_is_not_the_adopted_catalog() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
-    for version in [13, 14] {
+async fn v14_and_v15_roll_back_on_late_v16_failure() {
+    for version in [14, 15] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let observer = PgSession::connect(&config).await.unwrap();
@@ -322,10 +334,10 @@ async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
         seed_supported_catalog(db, version).await;
         seed_linked_mr(db).await;
         let before = retained_mr(db).await;
-        // A name collision after the shared emitter is installed must roll back
-        // both the MR schema and the preceding notification DDL.
+        // A late name collision must roll back the new table and, when
+        // upgrading from v14, the intervening MR schema as well.
         db.batch_execute(
-            "CREATE FUNCTION capture_merge_request_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+            "CREATE FUNCTION capture_implementation_result() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RETURN NULL; END;
              $$;",
         )
@@ -335,16 +347,295 @@ async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
         assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
         assert_eq!(
             catalog_shape(db).await,
-            (version, [version == 14, false, false, false, false])
+            (
+                version,
+                [
+                    true,
+                    version == 15,
+                    version == 15,
+                    version == 15,
+                    version == 15
+                ]
+            )
         );
         assert_eq!(retained_mr(db).await, before);
+        assert!(
+            db.query_one(
+                "SELECT to_regclass('yoi_catalog.ticket_implementation_results') IS NULL",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        );
 
-        db.batch_execute("DROP FUNCTION capture_merge_request_notification();")
+        db.batch_execute("DROP FUNCTION capture_implementation_result();")
             .await
             .unwrap();
         drop(open().await.unwrap());
-        assert_eq!(catalog_shape(db).await, (15, [true; 5]));
+        assert_eq!(catalog_shape(db).await, (16, [true; 5]));
         assert_eq!(retained_mr(db).await, before);
         fixture.stop();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn implementation_result_admission_replay_and_settlement_share_the_product_store() {
+    use std::sync::Arc;
+
+    use feature_permissions::{
+        NamespaceId, NamespacePermissions, PermissionAssignment, PermissionKey, PermissionReference,
+    };
+    use server_api::{
+        ActorAuthMethod, MergeRequestReviewSubject, RequestActor, TicketImplementationResultKind,
+        TicketImplementationResultRequest, WorkspaceCreateRequest,
+        authorization::{
+            CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+        },
+    };
+    use worker_runtime::identity::RuntimeWorkerRef;
+
+    use crate::{
+        store::WorkerRegistryRecord,
+        worker_source::{TicketClassificationActor, VerifiedRuntimeRequestSource},
+        workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore,
+    };
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let store = Arc::new(
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap(),
+    );
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute(
+        "SET search_path = yoi_catalog,pg_temp;
+        INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+        INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1');",
+    )
+    .await
+    .unwrap();
+    let workspace = store
+        .create_workspace(
+            WorkspaceCreateRequest {
+                operation_key: "fixture-workspace".into(),
+                display_name: "Results fixture".into(),
+                repository: None,
+            },
+            "owner".into(),
+            Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+        )
+        .await
+        .unwrap()
+        .workspace
+        .workspace_id;
+    let owner = RequestActor {
+        user_id: "owner-user".into(),
+        account_id: "owner".into(),
+        handle: "fixture-owner".into(),
+        display_name: "Owner".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let canonical = store
+        .create_ticket(&workspace, &owner, ticket::NewTicket::new("Linked"))
+        .await
+        .unwrap();
+    let other = store
+        .create_ticket(&workspace, &owner, ticket::NewTicket::new("Unlinked"))
+        .await
+        .unwrap();
+    let linked = canonical.id;
+    let other = other.id;
+    db.execute(
+        "INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,
+              source_kind,source_uri,source_fingerprint)
+          VALUES ($1,'repo','repo','git','https://example.test/repo','1','1',
+                  'url','https://example.test/repo','fixture-fingerprint')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO merge_requests
+             (workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at)
+          VALUES ($1,'mr','repo','topic','develop','1','1')", &[&workspace]).await.unwrap();
+    db.execute(
+        "INSERT INTO merge_request_ticket_relations VALUES ($1,'mr',$2,'implements','1')",
+        &[&workspace, &linked],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO merge_request_source_observations
+             (workspace_id,merge_request_id,subject_ref,observed_at)
+          VALUES ($1,'mr','observed','1')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO workspace_runtime_bindings
+           (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+            binding_id,authentication_mode,created_at,updated_at)
+           VALUES ($1,'runtime','Runtime','http://fixture.invalid','unused','fixture-key',
+                   'binding','workspace_identity','1','1')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    let grant = CoreWorkerExecutionGrant {
+        grant_id: "fixture-grant".into(),
+        workspace_id: workspace.clone(),
+        creation_operation_id: "create".into(),
+        runtime_id: "runtime".into(),
+        worker_id: uuid::Uuid::now_v7().to_string(),
+        profile: "builtin:coder".into(),
+        profile_digest: "fixture-profile".into(),
+        assignment: PermissionAssignment {
+            grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                namespace: NamespaceId::parse("ticket").unwrap(),
+                keys: [
+                    "ticket.implementation_result.read",
+                    "ticket.implementation_result.write",
+                ]
+                .map(|key| PermissionKey::parse(key).unwrap())
+                .into(),
+            })],
+            ..Default::default()
+        },
+        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+        issuance_ceiling: None,
+        source: CoreWorkerGrantSource::Account {
+            account_id: owner.account_id.clone(),
+        },
+    };
+    store
+        .reserve_account_worker(&owner.account_id, &grant, "request", "create", None, None)
+        .await
+        .unwrap();
+    let worker = RuntimeWorkerRef::new("runtime", &grant.worker_id);
+    store
+        .register_worker(
+            &WorkerRegistryRecord {
+                workspace_id: workspace.clone(),
+                worker: worker.clone(),
+                display_name: "Fixture Worker".into(),
+                profile: Some(grant.profile.clone()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            },
+            "create",
+        )
+        .await
+        .unwrap();
+    store
+        .complete_worker_create(&workspace, &worker, "create")
+        .await
+        .unwrap();
+    let actor = TicketClassificationActor::Worker(VerifiedRuntimeRequestSource {
+        runtime_id: worker.runtime_id.clone(),
+        worker_id: Some(worker.worker_id.clone()),
+        authentication_binding_id: "binding".into(),
+        token_id_hash: None,
+    });
+    let owner = TicketClassificationActor::Account(owner);
+    let input = TicketImplementationResultRequest {
+        operation_key: "fixture-result".into(),
+        kind: TicketImplementationResultKind::Result,
+        body: "Synthetic result".into(),
+        merge_request: Some(MergeRequestReviewSubject {
+            merge_request_id: "mr".into(),
+            subject_ref: "observed".into(),
+        }),
+    };
+    let record = |ticket: String| {
+        store.record_ticket_implementation_result(&workspace, &actor, ticket, input.clone())
+    };
+    assert!(matches!(
+        store
+            .record_ticket_implementation_result(&workspace, &owner, linked.clone(), input.clone())
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        record(other.clone()).await,
+        Err(Error::InvalidInput(_))
+    ));
+    db.batch_execute("ALTER TABLE notification_decisions ADD CONSTRAINT fixture_result_failure CHECK (purpose <> 'result')").await.unwrap();
+    assert!(matches!(
+        record(linked.clone()).await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    let counts = async || {
+        let row = db
+            .query_one(
+                "SELECT (SELECT count(*) FROM ticket_implementation_results),
+                   (SELECT count(*) FROM notification_sources WHERE role='implementation_result'),
+                   (SELECT count(*) FROM notification_decisions WHERE purpose='result')",
+                &[],
+            )
+            .await
+            .unwrap();
+        std::array::from_fn::<i64, 3, _>(|index| row.get(index))
+    };
+    assert_eq!(counts().await, [0, 0, 0]);
+    db.batch_execute("ALTER TABLE notification_decisions DROP CONSTRAINT fixture_result_failure")
+        .await
+        .unwrap();
+    let (first, concurrent) = tokio::join!(record(linked.clone()), record(linked.clone()));
+    let first = first.unwrap();
+    assert_eq!(concurrent.unwrap(), first);
+    assert_eq!(counts().await, [1, 1, 1]);
+    let settled = db
+        .query_one(
+            "SELECT d.disposition,d.reason,s.facts_json
+         FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence
+         WHERE s.role='implementation_result'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.get::<_, &str>(0), "suppress");
+    assert_eq!(settled.get::<_, &str>(1), "no_recipient");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settled.get(2)).unwrap(),
+        serde_json::json!({"result_id":first.result_id,"merge_request_id":"mr"})
+    );
+    let get = |actor, ticket: String| {
+        store.read_ticket_implementation_result(&workspace, actor, ticket, first.result_id.clone())
+    };
+    assert_eq!(get(&actor, linked.clone()).await.unwrap(), first);
+    assert!(matches!(
+        get(&owner, other.clone()).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        record(other).await,
+        Err(Error::RepositoryConflict(_))
+    ));
+    db.execute(
+        "UPDATE workspace_runtime_bindings SET revoked_at='2' WHERE workspace_id=$1",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        record(linked.clone()).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        get(&actor, linked.clone()).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert_eq!(get(&owner, linked).await.unwrap(), first);
+    assert_eq!(counts().await, [1, 1, 1]);
+    fixture.stop();
 }

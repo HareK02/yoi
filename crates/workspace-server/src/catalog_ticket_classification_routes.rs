@@ -4,7 +4,8 @@
 use super::*;
 use crate::worker_source::TicketClassificationActor;
 use server_api::server_api_operations::{
-    TicketChildrenQuery, TicketGet, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
+    TicketChildrenQuery, TicketGet, TicketImplementationResult, TicketImplementationResultBrowser,
+    TicketImplementationResultGet, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
     TicketRelationQuery, TicketRelationRecord, TicketRelationRemove, TicketRelationView,
     TicketTagsSet, WorkspaceTicketTagList, WorkspaceTicketTagMutate,
 };
@@ -16,6 +17,18 @@ pub(in crate::server) fn postgres_ticket_classification_router(
     use axum::routing::{get, post, put};
     Router::new()
         .route(TicketGet::METADATA.path, get(get_ticket))
+        .route(
+            TicketImplementationResult::METADATA.path,
+            post(record_implementation_result),
+        )
+        .route(
+            TicketImplementationResultBrowser::METADATA.path,
+            post(record_implementation_result),
+        )
+        .route(
+            TicketImplementationResultGet::METADATA.path,
+            get(read_implementation_result),
+        )
         .route(WorkspaceTicketTagList::METADATA.path, get(list_tags))
         .route(WorkspaceTicketTagMutate::METADATA.path, post(mutate_tag))
         .route(TicketTagsSet::METADATA.path, put(set_tags))
@@ -307,6 +320,33 @@ async fn remove_relation(
             )
             .await
             .map(server_api::TicketRelationRecord)
+    })
+    .await
+}
+
+async fn record_implementation_result(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath((workspace, ticket)): AxumPath<(String, String)>,
+    Json(request): Json<server_api::TicketImplementationResultRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .record_ticket_implementation_result(&workspace, &actor, ticket, request)
+            .await
+    })
+    .await
+}
+
+async fn read_implementation_result(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath((workspace, ticket, result)): AxumPath<(String, String, String)>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .read_ticket_implementation_result(&workspace, &actor, ticket, result)
+            .await
     })
     .await
 }

@@ -21,6 +21,8 @@ use crate::{
     ticket_related_worker_source::RelatedWorkerAddSource,
 };
 
+#[path = "sqlite_implementation_result_validation.rs"]
+mod implementation_results;
 #[path = "sqlite_mr_import.rs"]
 mod mr_import;
 #[path = "sqlite_subject_import.rs"]
@@ -306,6 +308,7 @@ const TABLES: &[Table] = &[
     table!(merge_request_review_grants: workspace_id Text, merge_request_id Text, request_event_id Text, subject_ref Text, reviewer_runtime_id Text, reviewer_worker_id Text, capability_token ReviewCapability, issued_at Text, consumed_at Text, revoked_at Text, status Text),
     table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
     table!(merge_request_source_observations: sequence Int, workspace_id Text, merge_request_id Text, subject_ref Text, previous_subject_ref Text, observed_at Text),
+    table!(ticket_implementation_results: workspace_id Text, ticket_id Text, operation_key Text, result_id Text, runtime_id Text, worker_id Text, request_json Text, created_at Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
@@ -1060,6 +1063,7 @@ impl Snapshot {
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
         mr_import::validate(&conn)?;
+        implementation_results::validate(&conn)?;
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
@@ -1108,8 +1112,9 @@ impl Snapshot {
                 self.validate_ticket_read_shapes(tx).await?;
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
-                let has_mr_events = TABLES.iter().zip(&self.tables)
-                    .any(|(table, rows)| table.name == mr_import::THREAD_EVENTS && !rows.is_empty());
+                let has_mr_events = TABLES.iter().zip(&self.tables).any(|(table, rows)| {
+                    table.name == mr_import::THREAD_EVENTS && !rows.is_empty()
+                });
                 if has_mr_events {
                     mr_import::defer_thread_fk(tx).await?;
                 }
@@ -1119,6 +1124,7 @@ impl Snapshot {
                     let trigger = match table.name {
                         USER_NOTIFICATIONS => Some("user_notification_created"),
                         "passkey_credentials" => Some("passkey_metadata_insert"),
+                        implementation_results::RESULTS => Some("notification_implementation_result"),
                         _ => None,
                     }
                     .filter(|_| !rows.is_empty());

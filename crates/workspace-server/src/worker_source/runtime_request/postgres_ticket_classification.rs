@@ -47,6 +47,8 @@ pub(crate) fn classification_authorization_pair(input: &OperationAuthorizationRe
         PermissionResource::Ticket { .. } => matches!(
             input.operation.as_str(),
             "ticket.read"
+                | "ticket.implementation_result.read"
+                | "ticket.implementation_result.write"
                 | "ticket.tags.set"
                 | "ticket.relation.read"
                 | "ticket.relation.record"
@@ -56,6 +58,9 @@ pub(crate) fn classification_authorization_pair(input: &OperationAuthorizationRe
         _ => false,
     }
 }
+
+#[path = "postgres_ticket_implementation_result.rs"]
+mod implementation_results;
 
 impl TicketClassificationActor {
     fn worker_ref(

@@ -90,6 +90,49 @@ fn seed_mr(db: &Connection, settle_sources: bool) {
     }
 }
 
+fn seed_result(db: &Connection, subject_ref: &str) {
+    let payload = serde_json::to_string_pretty(&json!({"operation_key":"saved-result-op", "kind":"result",
+        "body":"Synthetic retained result", "merge_request":{"merge_request_id":"mr", "subject_ref":subject_ref}})).unwrap();
+    db.execute("INSERT INTO ticket_implementation_results VALUES
+        ('workspace','ticket','saved-result-op','saved-result','retired-runtime','retired-worker',?1,?2)",
+        rusqlite::params![payload, AT]).unwrap();
+}
+
+#[test]
+fn implementation_result_import_rejects_missing_evidence_or_unsettled_notification() {
+    for (subject_ref, break_source, reason) in [
+        (
+            "different-source",
+            false,
+            "missing SQLite Ticket implementation result MR evidence",
+        ),
+        (
+            "source",
+            true,
+            "unsettled SQLite Ticket implementation result notification evidence",
+        ),
+    ] {
+        let (_dir, path) = archive_with(|db| {
+            seed_mr(db, true);
+            seed_result(db, subject_ref);
+            if break_source {
+                let guard: String = db.query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='notification_decisions_no_delete'",
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
+                db.execute_batch("DROP TRIGGER notification_decisions_no_delete;
+                    DELETE FROM notification_decisions WHERE delivery_id='implementation-result:saved-result';").unwrap();
+                db.execute_batch(&guard).unwrap();
+            }
+        });
+        let err = Snapshot::read(&path)
+            .err()
+            .expect("must reject incomplete result evidence");
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
 #[test]
 fn mr_migration_refuses_unsettled_worker_sources() {
     let (_dir, path) = archive_with(|db| seed_mr(db, false));
@@ -104,7 +147,10 @@ fn mr_migration_refuses_unsettled_worker_sources() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL 17; run via nix shell .#postgresql-test"]
 async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
-    let (_dir, path) = archive_with(|db| seed_mr(db, true));
+    let (archive_dir, path) = archive_with(|db| {
+        seed_mr(db, true);
+        seed_result(db, "source");
+    });
     let bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).unwrap();
     assert_eq!(state.mr_source_next, 19);
@@ -137,6 +183,16 @@ async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    let saved = observer.query_one("SELECT r.operation_key,s.actor,d.disposition
+        FROM yoi_catalog.ticket_implementation_results r
+        JOIN yoi_catalog.notification_sources s ON (s.workspace_id,s.ticket_id,s.input_event_id)=(r.workspace_id,r.ticket_id,'implementation-result:'||r.result_id)
+        JOIN yoi_catalog.notification_decisions d ON d.source_sequence=s.sequence", &[]).await.unwrap();
+    assert_eq!(saved.get::<_, &str>(0), "saved-result-op");
+    assert_eq!(
+        saved.get::<_, &str>(1),
+        "worker:retired-runtime/retired-worker"
+    );
+    assert_eq!(saved.get::<_, &str>(2), "suppress");
     let rows = observer.query("SELECT payload_json,confirmed FROM yoi_catalog.merge_request_publications ORDER BY legacy_rowid DESC", &[]).await.unwrap();
     let receipt: Publication = serde_json::from_str(rows[0].get(0)).unwrap();
     assert!(matches!(
@@ -168,7 +224,48 @@ async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
         .unwrap_err();
     assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let account = observer
+        .query_one(
+            "SELECT u.account_id,u.user_id,u.handle,u.display_name FROM yoi_catalog.users u
+         JOIN yoi_catalog.workspaces w ON u.account_id=w.owner_account_id
+         WHERE w.workspace_id='workspace'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let actor =
+        crate::worker_source::TicketClassificationActor::Account(server_api::RequestActor {
+            account_id: account.get(0),
+            user_id: account.get(1),
+            handle: account.get(2),
+            display_name: account.get(3),
+            auth_method: server_api::ActorAuthMethod::ApiToken,
+        });
     drop(observer);
     driver.abort();
+    drop(archive_dir);
+    assert!(!path.exists());
+    fixture.restart().await;
+    let catalog = std::sync::Arc::new(
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    let retained = catalog
+        .read_ticket_implementation_result(
+            "workspace",
+            &actor,
+            "ticket".into(),
+            "saved-result".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retained.created_at, AT);
+    assert_eq!(retained.request.operation_key, "saved-result-op");
+    assert_eq!(
+        retained.request.merge_request.unwrap().subject_ref,
+        "source"
+    );
+    drop(catalog);
     fixture.stop();
 }
