@@ -42,7 +42,7 @@ const PERSONAL_SOURCES: &str = "
     WHERE s.role='conversation_user'";
 
 const CONVERSATION_POSTS: &str = "
-    SELECT e.workspace_id,e.ticket_id,e.event_index,e.event_ref,e.kind,e.author,a.value,i.value,o.value
+    SELECT e.workspace_id,e.ticket_id,e.event_index,e.event_ref,e.kind,e.author,a.value,i.value,o.value,e.at
     FROM main.typed_ticket_events e
     LEFT JOIN main.typed_ticket_event_attributes a
       ON (a.workspace_id,a.ticket_id,a.event_index)=(e.workspace_id,e.ticket_id,e.event_index)
@@ -104,6 +104,11 @@ fn validate_conversation_posts(conn: &Connection) -> Result<()> {
             return Err(invalid(
                 "conversation receipt is not on an ordinary comment",
             ));
+        }
+        // Both replay paths require the original acceptance time; a NULL in a
+        // legacy event without a conversation receipt has no such implication.
+        if row.get::<_, Option<String>>(9)?.is_none() {
+            return Err(invalid("missing original comment time"));
         }
         let actor: Option<String> = row.get(5)?;
         let author = row.get::<_, Option<String>>(6)?;
@@ -281,7 +286,7 @@ mod tests {
             CREATE TABLE typed_tickets(workspace_id TEXT, ticket_id TEXT);
             CREATE TABLE workspace_resource_keys(workspace_id TEXT, resource_kind TEXT, resource_id TEXT, resource_key TEXT);
             CREATE TABLE typed_ticket_events(workspace_id TEXT, ticket_id TEXT, event_index INTEGER, event_ref TEXT,
-                kind TEXT, author TEXT, archived INTEGER, body TEXT);
+                kind TEXT, author TEXT, archived INTEGER, body TEXT, at TEXT);
             CREATE TABLE typed_ticket_event_attributes(workspace_id TEXT, ticket_id TEXT, event_index INTEGER, key TEXT, value TEXT);
             CREATE TABLE typed_ticket_event_references(workspace_id TEXT, ticket_id TEXT, event_index INTEGER, kind TEXT, target TEXT);
             CREATE TABLE notification_sources(sequence INTEGER, workspace_id TEXT, ticket_id TEXT, input_event_id TEXT,
@@ -289,7 +294,7 @@ mod tests {
             CREATE TABLE notification_decisions(source_sequence INTEGER PRIMARY KEY, delivery_id TEXT, disposition TEXT);
             INSERT INTO typed_tickets VALUES ('w','t');
             INSERT INTO workspace_resource_keys VALUES ('w','ticket','t','T-1');
-            INSERT INTO typed_ticket_events VALUES ('w','t',3,'t:3','comment','subject:former-author',0,'edited');
+            INSERT INTO typed_ticket_events VALUES ('w','t',3,'t:3','comment','subject:former-author',0,'edited','t0');
             INSERT INTO typed_ticket_event_attributes VALUES
                 ('w','t',3,'operation_key','post-1'),
                 ('w','t',3,'conversation_author','{"kind":"subject","subject_id":"former-author"}'),
@@ -331,7 +336,7 @@ mod tests {
         conn.execute_batch("DELETE FROM user_notifications;
              DELETE FROM notification_decisions;
              DELETE FROM notification_sources;
-             INSERT INTO typed_ticket_events VALUES ('w','t',0,'t:0','comment','legacy-author',1,'old post');")
+             INSERT INTO typed_ticket_events VALUES ('w','t',0,'t:0','comment','legacy-author',1,'old post',NULL);")
             .unwrap();
         conn
     }
@@ -355,6 +360,10 @@ mod tests {
     #[test]
     fn validates_source_free_conversation_against_all_retained_post_evidence() {
         for (fault, reason) in [
+            (
+                "UPDATE typed_ticket_events SET at=NULL WHERE event_index=3",
+                "missing original comment time",
+            ),
             (
                 "DELETE FROM typed_ticket_event_references WHERE kind='reply_to'",
                 "stored conversation references differ",

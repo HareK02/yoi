@@ -15,6 +15,13 @@ use crate::{Error, Result};
 type Identity = BTreeMap<String, String>;
 type TagInput<T> = (String, String, T, Identity);
 
+fn source_identity_key(key: &str) -> bool {
+    matches!(
+        key,
+        "source_account_id" | "source_user_id" | "source_runtime_id" | "source_worker_id"
+    )
+}
+
 pub(super) fn validate(conn: &Connection) -> Result<()> {
     validate_tags(conn)?;
     validate_parents(conn)
@@ -66,12 +73,7 @@ impl Receipt<'_> {
         context: &str,
     ) -> Result<()> {
         let mut source: Identity = self.decode(context, "source_context_json")?;
-        source.retain(|key, _| {
-            matches!(
-                key.as_str(),
-                "source_account_id" | "source_user_id" | "source_runtime_id" | "source_worker_id"
-            )
-        });
+        source.retain(|key, _| source_identity_key(key));
         self.require(
             identity == &source,
             "input principal differs from saved source context",
@@ -157,6 +159,7 @@ const PARENT_TABLE: &str = "typed_ticket_parent_operations";
 const TAG_HISTORY: &str = "tag definition history: missing or inconsistent predecessor";
 const TAG_EVENT: &str = "Ticket tag event group: missing or inconsistent receipt or event";
 const PARENT_EVENT: &str = "Ticket parent event group: missing or inconsistent receipt or event";
+const EVENT_IDENTITY: &str = "replay identity differs from saved Ticket event";
 const PARENT_FINAL: &str = "missing or inconsistent final Ticket parent receipt or link";
 
 type ScopedKey = (String, String);
@@ -177,7 +180,7 @@ fn visit_events<T: DeserializeOwned + Serialize>(
     kind: &str,
     fields: (&str, &str),
     reason: &str,
-    mut visit: impl FnMut(&Receipt<'_>, &str, T, T) -> Result<()>,
+    mut visit: impl FnMut(&Receipt<'_>, &str, &Identity, T, T) -> Result<()>,
 ) -> Result<()> {
     // Keep events whose evidence is missing in the scan. Per-Ticket event_index,
     // not wall time or operation-key spelling, orders committed changes.
@@ -192,6 +195,10 @@ fn visit_events<T: DeserializeOwned + Serialize>(
            ON (e.workspace_id,e.ticket_id,e.event_index)=(a.workspace_id,a.ticket_id,a.event_index) AND a.key=?3
          WHERE e.kind=?1
          ORDER BY e.workspace_id,e.ticket_id,e.event_index",
+    )?;
+    let mut attributes = conn.prepare(
+        "SELECT key,value FROM main.typed_ticket_event_attributes
+         WHERE (workspace_id,ticket_id,event_index)=(?1,?2,?3)",
     )?;
     let mut rows = stmt.query(params![kind, fields.0, fields.1])?;
     while let Some(row) = rows.next()? {
@@ -213,9 +220,20 @@ fn visit_events<T: DeserializeOwned + Serialize>(
             return Err(receipt.invalid(reason));
         };
         receipt.require(valid_key(key), reason)?;
+        // The old operation stamped the same identity on the event and saved
+        // replay input. Do not compare other (mutable-role) context or author.
+        let mut identity = Identity::new();
+        let mut facts = attributes.query(params![workspace, ticket, index])?;
+        while let Some(fact) = facts.next()? {
+            let key: String = fact.get(0)?;
+            if source_identity_key(&key) {
+                identity.insert(key, fact.get(1)?);
+            }
+        }
         visit(
             &receipt,
             &ticket,
+            &identity,
             receipt.snapshot(&before, reason)?,
             receipt.snapshot(&after, reason)?,
         )?;
@@ -224,11 +242,13 @@ fn visit_events<T: DeserializeOwned + Serialize>(
 }
 
 struct TagDefinition {
+    identity: Identity,
     before: Option<WorkspaceTag>,
     after: WorkspaceTag,
 }
 
 struct TagSet {
+    identity: Identity,
     ticket: String,
     before: Vec<WorkspaceTag>,
     after: Vec<WorkspaceTag>,
@@ -265,7 +285,7 @@ fn validate_tags(conn: &Connection) -> Result<()> {
             "create" | "rename" | "delete" => {
                 let input: TagInput<WorkspaceTagMutation> = receipt.decode(&raw, "input_json")?;
                 receipt.input(&raw, &input, &input.3, &context)?;
-                let (operation, slot, request, _) = input;
+                let (operation, slot, request, identity) = input;
                 receipt.require(
                     operation == "mutate_workspace_tag"
                         && slot.is_empty()
@@ -320,13 +340,20 @@ fn validate_tags(conn: &Connection) -> Result<()> {
                     _ => false,
                 };
                 receipt.require(valid, "Workspace tag kind, input, and snapshots disagree")?;
-                definitions.insert(scoped(&workspace, &key), TagDefinition { before, after });
+                definitions.insert(
+                    scoped(&workspace, &key),
+                    TagDefinition {
+                        identity,
+                        before,
+                        after,
+                    },
+                );
             }
             "set_ticket_tags" => {
                 let input: TagInput<(TicketIdOrSlug, TicketTagSetRequest)> =
                     receipt.decode(&raw, "input_json")?;
                 receipt.input(&raw, &input, &input.3, &context)?;
-                let (operation, slot, (selector, request), _) = input;
+                let (operation, slot, (selector, request), identity) = input;
                 receipt.require(
                     operation == kind
                         && slot.is_empty()
@@ -354,6 +381,7 @@ fn validate_tags(conn: &Connection) -> Result<()> {
                 sets.insert(
                     scoped(&workspace, &key),
                     TagSet {
+                        identity,
                         ticket: target,
                         before,
                         after,
@@ -457,7 +485,7 @@ fn validate_tag_membership(
         "tags_changed",
         ("tags_before", "tags_after"),
         TAG_EVENT,
-        |receipt, ticket, before: Vec<WorkspaceTag>, after: Vec<WorkspaceTag>| {
+        |receipt, ticket, identity, before: Vec<WorkspaceTag>, after: Vec<WorkspaceTag>| {
             let key = scoped(receipt.workspace, receipt.key);
             let target = scoped(receipt.workspace, ticket);
             if let Some(set) = sets.get_mut(&key) {
@@ -469,6 +497,7 @@ fn validate_tag_membership(
                         && set.after == after,
                     TAG_EVENT,
                 )?;
+                receipt.require(&set.identity == identity, EVENT_IDENTITY)?;
                 set.seen = true;
             } else {
                 // A delete may emit zero or many events, at most one per Ticket.
@@ -476,7 +505,11 @@ fn validate_tag_membership(
                 let deleted = definitions
                     .get(&key)
                     .filter(|d| d.after.deleted)
-                    .and_then(|d| d.before.as_ref())
+                    .ok_or_else(|| receipt.invalid(TAG_EVENT))?;
+                receipt.require(&deleted.identity == identity, EVENT_IDENTITY)?;
+                let deleted = deleted
+                    .before
+                    .as_ref()
                     .ok_or_else(|| receipt.invalid(TAG_EVENT))?;
                 receipt.require(
                     before
@@ -552,6 +585,7 @@ fn tag_membership_mismatch(workspace: &str, ticket: &str) -> Error {
 }
 
 struct ParentChange {
+    identity: Identity,
     child: String,
     before: TicketParentObservation,
     after: TicketParentObservation,
@@ -584,7 +618,7 @@ fn validate_parents(conn: &Connection) -> Result<()> {
         let input: (TicketIdOrSlug, TicketParentSetRequest, Identity) =
             receipt.decode(&raw, "input_json")?;
         receipt.input(&raw, &input, &input.2, &row.get::<_, String>(6)?)?;
-        let (selector, request, _) = input;
+        let (selector, request, identity) = input;
         receipt.require(
             valid_key(&key)
                 && !child.is_empty()
@@ -643,6 +677,7 @@ fn validate_parents(conn: &Connection) -> Result<()> {
         operations.insert(
             scoped(&workspace, &key),
             ParentChange {
+                identity,
                 child,
                 before,
                 after: after.observation,
@@ -698,7 +733,11 @@ fn validate_parent_history(
         "parent_changed",
         ("parent_before", "parent_after"),
         PARENT_EVENT,
-        |receipt, child, before: TicketParentObservation, after: TicketParentObservation| {
+        |receipt,
+         child,
+         identity,
+         before: TicketParentObservation,
+         after: TicketParentObservation| {
             let operation = operations
                 .get_mut(&scoped(receipt.workspace, receipt.key))
                 .ok_or_else(|| receipt.invalid(PARENT_EVENT))?;
@@ -710,6 +749,7 @@ fn validate_parent_history(
                     && operation.after == after,
                 PARENT_EVENT,
             )?;
+            receipt.require(&operation.identity == identity, EVENT_IDENTITY)?;
             operation.seen = true;
             let observation = final_events
                 .entry(scoped(receipt.workspace, child))

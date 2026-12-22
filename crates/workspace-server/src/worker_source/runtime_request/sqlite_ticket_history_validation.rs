@@ -15,31 +15,32 @@ const INVALID_EDIT_POST: &str = "SELECT EXISTS (
     )
 )";
 
-const INVALID_EDIT_OUTBOX: &str = "SELECT EXISTS (
+const INVALID_CHANGED_OUTBOX: &str = "SELECT EXISTS (
     SELECT 1 FROM main.typed_ticket_service_outbox o
     LEFT JOIN main.typed_ticket_content_changes c ON c.change_id = o.domain_event_ref
+    LEFT JOIN main.typed_ticket_events e
+      ON (e.workspace_id,e.ticket_id,e.event_ref)=(o.workspace_id,o.ticket_id,o.domain_event_ref)
     WHERE o.event_type = 'changed' AND (
-        o.causation_id <> o.domain_event_ref
+        o.causation_id <> o.domain_event_ref OR o.correlation_id <> o.event_id
         OR (c.change_id IS NOT NULL AND (
             c.workspace_id <> o.workspace_id OR c.ticket_id <> o.ticket_id
             OR c.at <> o.occurred_at
         ))
-        OR (c.change_id IS NULL AND EXISTS (
-            SELECT 1 FROM main.typed_tickets t
-            WHERE t.workspace_id = o.workspace_id AND t.ticket_id = o.ticket_id
-        ) AND NOT EXISTS (
-            SELECT 1 FROM main.typed_ticket_events e
-            WHERE e.workspace_id = o.workspace_id AND e.ticket_id = o.ticket_id
-              AND e.event_ref = o.domain_event_ref
+        OR (c.change_id IS NULL AND (
+            (e.event_ref IS NULL AND EXISTS (
+                SELECT 1 FROM main.typed_tickets t
+                WHERE (t.workspace_id,t.ticket_id)=(o.workspace_id,o.ticket_id)
+            ))
+            OR (e.at IS NOT NULL AND e.at <> o.occurred_at)
         ))
     )
 )";
 
-const DUPLICATE_EDIT_OUTBOX: &str = "SELECT EXISTS (
+const DUPLICATE_CHANGED_OUTBOX: &str = "SELECT EXISTS (
     SELECT 1 FROM main.typed_ticket_service_outbox o
-    JOIN main.typed_ticket_content_changes c ON c.change_id = o.domain_event_ref
+    JOIN main.typed_tickets t ON (t.workspace_id,t.ticket_id)=(o.workspace_id,o.ticket_id)
     WHERE o.event_type = 'changed'
-    GROUP BY c.change_id HAVING count(*) > 1
+    GROUP BY o.workspace_id,o.ticket_id,o.domain_event_ref HAVING count(*) > 1
 )";
 
 pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
@@ -52,17 +53,18 @@ pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
     }
 
     // The two `changed` writers pass either an edit ID or the inserted event
-    // ref to the same outbox writer, which saves it as the cause as well. A
-    // reference must resolve within the live Ticket's history, regardless of
+    // ref to the same outbox writer (one record per write, with fixed
+    // correlation and cause). A reference must resolve within the live
+    // Ticket's history, regardless of
     // the spelling of that reference. Deleted Tickets need no surviving event
     // or edit fact; `deleted` rows use a separate deletion-operation identity.
     // Do not require the reverse: edit facts predate the outbox (no backfill),
     // and outbox retention can remove a row without removing the edit fact.
-    if conn.query_row(INVALID_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
+    if conn.query_row(INVALID_CHANGED_OUTBOX, [], |row| row.get::<_, bool>(0))? {
         return Err(reject("SQLite Ticket edit history outbox mismatch"));
     }
-    if conn.query_row(DUPLICATE_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
-        return Err(reject("duplicate SQLite Ticket edit history outbox entry"));
+    if conn.query_row(DUPLICATE_CHANGED_OUTBOX, [], |row| row.get::<_, bool>(0))? {
+        return Err(reject("duplicate SQLite Ticket changed outbox entry"));
     }
     Ok(())
 }
@@ -214,18 +216,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_retained_edit_outbox_entries() {
-        let conn = fixture();
-        edit(&conn, "edit", "comment_edit", "after", Some("t:0"));
-        for _ in 0..2 {
-            outbox(&conn, ("w", "t"), "changed", "after", "edit");
+    fn rejects_duplicate_retained_outbox_for_an_edit_or_event() {
+        for reference in ["edit", "t:0"] {
+            let conn = fixture();
+            edit(&conn, "edit", "comment_edit", "after", Some("t:0"));
+            for _ in 0..2 {
+                outbox(&conn, ("w", "t"), "changed", "after", reference);
+            }
+            assert!(
+                validate(&conn)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate")
+            );
         }
-        assert!(
-            validate(&conn)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate")
-        );
     }
 
     #[test]

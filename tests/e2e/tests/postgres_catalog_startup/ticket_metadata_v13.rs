@@ -296,6 +296,59 @@ async fn assert_invalid_ticket_facts(
             None,
             "DELETE FROM typed_ticket_parent_links WHERE last_operation_key='unlink-child'",
         ),
+        (
+            "unreplayable-conversation-time",
+            "missing original comment time",
+            None,
+            "UPDATE typed_ticket_events SET at=NULL WHERE (workspace_id,ticket_id,event_index) IN
+               (SELECT workspace_id,ticket_id,event_index FROM typed_ticket_event_attributes
+                WHERE key='operation_key' AND value='history-reply')",
+        ),
+        (
+            "historical-tag-replay-identity",
+            "replay identity differs from saved Ticket event",
+            None,
+            "UPDATE workspace_tag_operations SET input_json=json_set(input_json,'$[3]',json('{}')),
+               source_context_json='{}' WHERE operation_key='tag-both'",
+        ),
+        (
+            "historical-parent-replay-identity",
+            "replay identity differs from saved Ticket event",
+            None,
+            "UPDATE typed_ticket_parent_operations SET input_json=json_set(input_json,'$[2]',json('{}')),
+               source_context_json='{}' WHERE operation_key='link-then-detach'",
+        ),
+        (
+            "notification-creation-order",
+            "User notification creation order mismatch",
+            None,
+            "UPDATE user_notification_changes SET notification_id=CASE sequence WHEN 1 THEN 2 ELSE 1 END
+               WHERE sequence IN (1,2)",
+        ),
+        (
+            "duplicate-event-outbox",
+            "duplicate SQLite Ticket changed outbox entry",
+            None,
+            "UPDATE typed_ticket_service_outbox SET domain_event_ref=ticket_id || ':0',
+               causation_id=ticket_id || ':0', occurred_at=(SELECT at FROM typed_ticket_events e
+               WHERE (e.workspace_id,e.ticket_id,e.event_index)=(typed_ticket_service_outbox.workspace_id,
+                      typed_ticket_service_outbox.ticket_id,0))
+               WHERE domain_event_ref=(SELECT change_id FROM typed_ticket_content_changes WHERE kind='comment_edit')",
+        ),
+        (
+            "changed-event-outbox-time",
+            "outbox mismatch",
+            None,
+            "UPDATE typed_ticket_service_outbox SET occurred_at='2000-01-01T00:00:00Z'
+               WHERE sequence=2",
+        ),
+        (
+            "changed-edit-outbox-correlation",
+            "outbox mismatch",
+            None,
+            "UPDATE typed_ticket_service_outbox SET correlation_id='unrelated'
+               WHERE domain_event_ref=(SELECT change_id FROM typed_ticket_content_changes WHERE kind='comment_edit')",
+        ),
     ] {
         let fault = product.fixture.root().join(format!("{case}.db"));
         fs::copy(path, &fault).unwrap();
@@ -314,7 +367,8 @@ async fn assert_invalid_ticket_facts(
                     .unwrap();
                 definition
             });
-            assert_eq!(sqlite.execute(sql, []).unwrap(), 1, "{case}");
+            let expected_rows = if case == "notification-creation-order" { 2 } else { 1 };
+            assert_eq!(sqlite.execute(sql, []).unwrap(), expected_rows, "{case}");
             if let Some(definition) = definition {
                 sqlite.execute_batch(&definition).unwrap();
             }

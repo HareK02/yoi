@@ -724,6 +724,8 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
     // A personal delivery is already settled only when the original Inbox row
     // exists and matches the saved Ticket facts. Do not turn an unpaired
     // delivery into a new notification, even when the recipient still exists.
+    // The insert trigger records a newly allocated notification before another
+    // notification can be allocated. Read changes and deletion can leave gaps.
     let mismatch: Option<String> = conn.query_row(
         "WITH matched AS (
             SELECT n.id,s.sequence
@@ -739,8 +741,12 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
               AND json_extract(n.target_json,'$.kind')='ticket_post'
               AND json_extract(n.target_json,'$.ticket_id')=s.ticket_id
               AND json_extract(n.target_json,'$.event_ref')=e.event_ref AND n.at=e.at
-        ), change_counts AS (
-            SELECT notification_id,count(*) AS entries FROM main.user_notification_changes GROUP BY notification_id
+        ), change_history AS (
+            SELECT notification_id,count(*) AS entries,min(sequence) AS first_sequence
+            FROM main.user_notification_changes GROUP BY notification_id
+        ), creation_order AS (
+            SELECT c.first_sequence,lag(c.first_sequence) OVER (ORDER BY n.id) AS previous_first
+            FROM main.user_notifications n JOIN change_history c ON c.notification_id=n.id
         )
         SELECT CASE
           WHEN EXISTS(SELECT 1 FROM main.notification_sources s
@@ -756,9 +762,11 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
              WHERE c.sequence<=0 OR c.workspace_id<>n.workspace_id OR c.account_id<>n.account_id)
           THEN 'SQLite User notification change scope or sequence mismatch'
           WHEN EXISTS(SELECT 1 FROM main.user_notifications n
-             LEFT JOIN change_counts c ON c.notification_id=n.id
+             LEFT JOIN change_history c ON c.notification_id=n.id
              WHERE COALESCE(c.entries,0) <> CASE WHEN n.read_at IS NULL THEN 1 ELSE 2 END)
           THEN 'SQLite User notification change history mismatch'
+          WHEN EXISTS(SELECT 1 FROM creation_order WHERE first_sequence<=previous_first)
+          THEN 'SQLite User notification creation order mismatch'
         END",
         [], |row| row.get(0),
     )?;
