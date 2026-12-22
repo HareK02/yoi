@@ -67,7 +67,7 @@ fn primary_ticket(mr: &MergeRequest) -> Result<&str> {
         .ok_or_else(|| not_ready("Merge Request has no linked Ticket"))
 }
 
-/// Caller has locked the Ticket and every linked MR in ID order. `workdirs`
+/// Caller has fenced the Ticket and linked MR source groups. `workdirs`
 /// is provided only for the addressed open MR's formal handoff, not for other
 /// linked observations or a bearer submission.
 pub(super) async fn current_review_snapshot<F>(
@@ -112,12 +112,20 @@ where
                 repository,
                 digest.clone(),
                 worker_of(linked)?,
-                selector,
+                selector.clone(),
                 matching,
             )
             .await?;
             if linked.state.is_open() {
-                mr_write::record_source(tx, linked, &subject).await?;
+                mr_write::record_source_group(
+                    tx,
+                    ws,
+                    &linked.repository_id,
+                    &selector,
+                    &subject,
+                    None,
+                )
+                .await?;
             }
             subject
         };
@@ -145,20 +153,49 @@ pub(super) async fn fence_linked_mrs(
     ticket: &str,
 ) -> Result<Vec<MergeRequest>> {
     mr_write::lock_open_ticket(tx, ws, ticket).await?;
-    let rows = tx
+    // The Ticket lock fences OPEN from adding another linked MR while we
+    // choose the groups. Lock the union in one canonical MR row order, not
+    // a linked row followed by arbitrary siblings on another Ticket.
+    let groups = tx
         .query(
-            "SELECT m.merge_request_id FROM merge_requests m JOIN merge_request_ticket_relations r
-           USING(workspace_id, merge_request_id)
+            "SELECT DISTINCT m.repository_id, m.selector_from FROM merge_requests m
+         JOIN merge_request_ticket_relations r USING(workspace_id, merge_request_id)
          WHERE r.workspace_id=$1 AND r.ticket_id=$2 AND r.relation_kind='implements'
-         ORDER BY m.merge_request_id FOR NO KEY UPDATE OF m",
+           AND m.selector_from IS NOT NULL
+           AND m.lifecycle::json ->> 'kind' IN ('implementation','integration')",
             &[&ws, &ticket],
         )
         .await
         .map_err(unavailable)?;
+    let mut repos = Vec::with_capacity(groups.len());
+    let mut selectors = Vec::with_capacity(groups.len());
+    for group in groups {
+        repos.push(group.try_get::<_, String>(0).map_err(unavailable)?);
+        selectors.push(group.try_get::<_, String>(1).map_err(unavailable)?);
+    }
+    mr_write::lock_source_groups(tx, ws, &repos, &selectors).await?;
+    let rows = tx.query(
+        "WITH linked AS (
+             SELECT merge_request_id FROM merge_request_ticket_relations
+             WHERE workspace_id=$1 AND ticket_id=$2 AND relation_kind='implements'
+         ), sibling_group AS (
+             SELECT * FROM unnest($3::text[], $4::text[]) AS s(repo, selector)
+         )
+         SELECT m.merge_request_id, m.merge_request_id IN (SELECT * FROM linked) AS is_linked
+         FROM merge_requests m
+         WHERE m.workspace_id=$1 AND (m.merge_request_id IN (SELECT * FROM linked)
+           OR (m.lifecycle::json ->> 'kind' IN ('implementation','integration') AND EXISTS (
+               SELECT 1 FROM sibling_group g WHERE g.repo=m.repository_id AND g.selector=m.selector_from
+           )))
+         ORDER BY m.merge_request_id FOR NO KEY UPDATE OF m",
+        &[&ws, &ticket, &repos, &selectors],
+    ).await.map_err(unavailable)?;
     let mut records = Vec::with_capacity(rows.len());
     for row in rows {
         let id: String = row.try_get(0).map_err(unavailable)?;
-        records.push(mr_read::get(tx, ws, &id).await?);
+        if row.try_get::<_, bool>(1).map_err(unavailable)? {
+            records.push(mr_read::get(tx, ws, &id).await?);
+        }
     }
     Ok(records)
 }

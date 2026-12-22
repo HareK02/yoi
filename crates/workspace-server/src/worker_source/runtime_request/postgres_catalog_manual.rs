@@ -1,7 +1,7 @@
 //! Product orchestration for legacy manual Complete. Provider observations are
 //! outside the authority transactions and never dispatch publication.
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use chrono::Utc;
 use merge_request::{
@@ -32,7 +32,7 @@ struct ObservationPlan {
     to: String,
     // Include the latest sequence, not just the commit, to detect intervening
     // observations (even A -> B -> A) while the provider read was in flight.
-    source_heads: BTreeMap<String, Option<i64>>,
+    source_heads: mr_write::SourceHeads,
 }
 
 enum Preflight {
@@ -195,26 +195,6 @@ impl ObservationPlan {
     }
 }
 
-async fn source_heads(
-    tx: &Transaction<'_>,
-    mr: &MergeRequest,
-    from: &str,
-) -> Result<BTreeMap<String, Option<i64>>> {
-    tx.query(
-        "SELECT m.merge_request_id, (SELECT max(s.sequence) FROM merge_request_source_observations s
-                  WHERE s.workspace_id=m.workspace_id AND s.merge_request_id=m.merge_request_id)
-         FROM merge_requests m
-         WHERE m.workspace_id=$1 AND m.repository_id=$2 AND m.selector_from=$3
-           AND m.lifecycle::json ->> 'kind' IN ('implementation','integration')",
-        &[&mr.workspace_id, &mr.repository_id, &from],
-    )
-    .await
-    .map_err(unavailable)?
-    .into_iter()
-    .map(|row| Ok((row.try_get(0).map_err(unavailable)?, row.try_get(1).map_err(unavailable)?)))
-    .collect()
-}
-
 async fn capture_source(
     tx: &Transaction<'_>,
     ws: &str,
@@ -224,20 +204,7 @@ async fn capture_source(
     plan: &ObservationPlan,
     ref_seen: &str,
 ) -> Result<bool> {
-    // Preserve the passive source observation for other open MRs on this
-    // Repository selector. Take only MR locks in canonical order here; the
-    // completion transaction takes the linked Ticket before its MR.
-    let rows = tx
-        .query(
-            "SELECT merge_request_id FROM merge_requests
-             WHERE workspace_id=$1 AND (merge_request_id=$2 OR (
-                 repository_id=$3 AND selector_from=$4
-                 AND lifecycle::json ->> 'kind' IN ('implementation','integration')))
-             ORDER BY merge_request_id FOR NO KEY UPDATE",
-            &[&ws, &id, &plan.repository.repository_id, &plan.from],
-        )
-        .await
-        .map_err(unavailable)?;
+    mr_write::lock_source_group(tx, ws, &plan.repository.repository_id, &plan.from).await?;
     let current = mr_read::get(tx, ws, id).await?;
     require_owner(&current, worker, input)?;
     if mr_completion::recorded_completion(&current, &input.operation_id).is_some() {
@@ -248,23 +215,20 @@ async fn capture_source(
         return Err(not_ready("MR is not in integration"));
     }
     plan.require_current(tx, &current).await?;
-    let live = source_heads(tx, &current, &plan.from).await?;
+    let live = mr_write::source_heads(tx, ws, &current.repository_id, &plan.from).await?;
     let initial_head = live.get(id).ok_or_else(|| not_ready(SOURCE_CHANGED))?;
     if plan.source_heads.get(id) != Some(initial_head) {
         return Err(not_ready(SOURCE_CHANGED));
     }
-    for row in rows {
-        let other_id: String = row.try_get(0).map_err(unavailable)?;
-        // Do not append a late observation over one saved while we were
-        // waiting for the provider, or to an MR not in the original snapshot.
-        if live
-            .get(&other_id)
-            .is_some_and(|head| plan.source_heads.get(&other_id) == Some(head))
-        {
-            let other = mr_read::get(tx, ws, &other_id).await?;
-            mr_write::record_source(tx, &other, ref_seen).await?;
-        }
-    }
+    mr_write::record_source_group(
+        tx,
+        ws,
+        &current.repository_id,
+        &plan.from,
+        ref_seen,
+        Some(&plan.source_heads),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -320,7 +284,13 @@ impl PostgresCatalog {
                         repository: mr::repository_for_mr(tx, &current).await?,
                         config_digest,
                         to: current.selector_to.clone(),
-                        source_heads: source_heads(tx, &current, &from).await?,
+                        source_heads: mr_write::source_heads(
+                            tx,
+                            &workspace,
+                            &current.repository_id,
+                            &from,
+                        )
+                        .await?,
                         from,
                     }))
                 })

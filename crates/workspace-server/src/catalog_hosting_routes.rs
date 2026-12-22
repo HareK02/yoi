@@ -1,5 +1,7 @@
 //! Catalog HTTP boundaries common to normal startup and the migration slice.
 
+#[cfg(unix)]
+use super::catalog_worker_create::VerifiedWorkerRuntime;
 use super::*;
 #[cfg(unix)]
 use crate::hosts::WorkspaceWorkerRuntime;
@@ -135,6 +137,7 @@ pub(super) enum WorkspaceCatalogRoutes {
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
         browser_origins: Arc<[String]>,
         notification_changes: crate::user_notifications::Changes,
+        ticket_source_runtime: Option<VerifiedWorkerRuntime>,
     },
 }
 
@@ -659,13 +662,27 @@ async fn ticket_detail(
     path: ScopedRecordPath,
     request: server_api::TicketShowRequest,
 ) -> Response {
-    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+    let WorkspaceCatalogRoutes::Postgres {
+        store,
+        ticket_source_runtime,
+        ..
+    } = routes
+    else {
         return server_error_response(Error::Config(
             "PostgreSQL Ticket router has no PostgreSQL store".into(),
         ));
     };
     match store
-        .read_ticket_detail(&path.workspace_id, &actor, &path.id, request)
+        .read_ticket_detail_with_source(
+            &path.workspace_id,
+            &actor,
+            &path.id,
+            request,
+            ticket_source_runtime.as_ref().map(|native| &native.binding),
+            |repository, digest, selector| {
+                observe_ticket_source(ticket_source_runtime.as_ref(), repository, digest, selector)
+            },
+        )
         .await
     {
         Ok(detail) => api_macros::axum::json_response(StatusCode::OK, detail),
@@ -895,10 +912,58 @@ async fn query_tickets(
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(query): Json<server_api::TicketQueryRequest>,
 ) -> Response {
+    let ticket_source_runtime = match &routes {
+        WorkspaceCatalogRoutes::Postgres {
+            ticket_source_runtime,
+            ..
+        } => ticket_source_runtime.as_ref(),
+        _ => None,
+    }
+    .cloned();
     postgres_ticket_page(routes, async |store| {
-        store.query_tickets(&workspace_id, &actor, query).await
+        store
+            .query_tickets(
+                &workspace_id,
+                &actor,
+                query,
+                ticket_source_runtime.as_ref().map(|native| &native.binding),
+                |repository, digest, selector| {
+                    observe_ticket_source(
+                        ticket_source_runtime.as_ref(),
+                        repository,
+                        digest,
+                        selector,
+                    )
+                },
+            )
+            .await
     })
     .await
+}
+
+#[cfg(unix)]
+async fn observe_ticket_source(
+    native: Option<&VerifiedWorkerRuntime>,
+    repository: crate::store::RepositoryRecord,
+    digest: String,
+    selector: String,
+) -> std::result::Result<String, server_api::MergeRequestRefDiagnostic> {
+    let native = native.ok_or_else(|| server_api::MergeRequestRefDiagnostic {
+        code: "source_ref_runtime_unavailable".into(),
+        message: "No Runtime source observer is configured".into(),
+    })?;
+    let workspace = repository.workspace_id.clone();
+    let repository = super::catalog_mr_routes::configured_repository(repository);
+    super::catalog_mr_provider::observe_published_source_ref(
+        native,
+        &workspace,
+        &repository,
+        &selector,
+        &digest,
+    )
+    .await
+    .map(|observation| observation.resolved_ref)
+    .map_err(merge_ref_diagnostic)
 }
 
 #[cfg(unix)]

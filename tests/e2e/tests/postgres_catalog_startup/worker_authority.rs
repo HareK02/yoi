@@ -1172,6 +1172,10 @@ mod workdir_operations;
 mod merge_request_parity;
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "worker_authority/mr_publication_fence.rs"]
+mod mr_publication_fence;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
 fn fixture_git(repo: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(repo)

@@ -187,7 +187,6 @@ pub(super) async fn record_verified_completion(
         merged_by: b.worker.clone(),
         created_at: now,
     };
-    // The existing notification trigger captures the authoritative merge event.
     append_event(tx, ws, id, PublicationEvent::Merge(&event)).await?;
     let lifecycle = encode(&MergeRequestState::Completed {
         completion: MergeRequestCompletion::Published {
@@ -372,7 +371,7 @@ async fn append_event(
     id: &str,
     event: PublicationEvent<'_>,
 ) -> Result<()> {
-    let (kind, event_id, sequence, operation_id, at, payload) = match event {
+    let (kind, event_id, sequence, operation_id, at, payload, actor) = match event {
         PublicationEvent::Merge(e) => (
             "merge",
             &e.event_id,
@@ -380,6 +379,7 @@ async fn append_event(
             Some(e.operation_id.as_str()),
             e.created_at,
             encode(e)?,
+            Some(&e.merged_by),
         ),
         PublicationEvent::Problem(e) => (
             "comment",
@@ -388,6 +388,7 @@ async fn append_event(
             None,
             e.created_at,
             encode(e)?,
+            e.author.as_ref(),
         ),
     };
     let sequence = i64::try_from(sequence).map_err(|_| Error::DbExecutorUnavailable)?;
@@ -399,7 +400,7 @@ async fn append_event(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
         &[&ws, &id, event_id, &sequence, &kind, &payload, &operation_id, &at.to_rfc3339()],
     ).await.map_err(unavailable)?;
-    Ok(())
+    mr_write::capture_event_notification(tx, ws, id, event_id, kind, actor).await
 }
 
 async fn append_ticket_integration(

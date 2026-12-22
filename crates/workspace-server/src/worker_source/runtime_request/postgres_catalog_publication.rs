@@ -24,7 +24,7 @@ use worker_runtime::{
 use super::{
     catalog::PostgresCatalog,
     catalog_review::{ReviewSourceWorkdirs, fence_linked_mrs, review_workdirs},
-    mr, mr_completion, mr_read, unavailable, workspace_bootstrap,
+    mr, mr_completion, mr_read, mr_write, unavailable, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
@@ -327,6 +327,10 @@ impl PostgresCatalog {
             if source.selector != source_selector || !valid_value(&source.resolved_ref) {
                 return Ok(NotDispatched(NoDispatch::SourceObservationUnavailable));
             }
+            // Capture source movement even when the new ref invalidates this
+            // approved publication. The union of source siblings is fenced.
+            mr_write::record_source_group(tx, ws, &repository.repository_id,
+                current.selector_from.as_deref().unwrap_or(&source_selector), &source.resolved_ref, None).await?;
             if source.resolved_ref != approval.subject_ref {
                 return Ok(NotDispatched(NoDispatch::SourceChanged));
             }

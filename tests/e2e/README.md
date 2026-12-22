@@ -171,9 +171,8 @@ and a real local bare Git repository. The fixture registers a newly generated
 Runtime identity and creates the Worker and Repository Workdir through product
 HTTP. MR requests use the Runtime's signed Worker proof; Ticket projection uses
 the ordinary account read path. There are no preseeded MR rows or external Git
-operations. PostgreSQL runs with the shared SQLite path blocked. Until ordinary
-migrations install the MR storage, the test installs the exact unnumbered MR
-schema and notification SQL in its private cluster without changing its version.
+operations. PostgreSQL runs with the shared SQLite path blocked. The ordinary
+catalog initialization installs the MR schema and notification SQL.
 
 Use an already-built ordinary `yoi-server` with the MR routes, Git and the pinned
 PostgreSQL 17 tools on `PATH`. Select these cases with `e2e` only:
@@ -195,14 +194,13 @@ PostgreSQL 17 tools on `PATH`. Select these cases with `e2e` only:
 )
 ```
 
-The scenario verifies OPEN, the initial assignment and discussion, wrong-target
-and duplicate rejection, filtered list, summary/detail/thread, stale-owner
-rejection, exact comment replay, and two assignments competing for the same
-owner preimage. It advances only the synthetic source branch, checks the new SHA
-via MR list/show, and rereads the unchanged thread and linked Ticket evidence
-after restarting the Server. PG also verifies the single source movement and its
-notification source for the winning owner. This does not exercise formal review,
-publication, notification delivery, or legacy-data import.
+The scenarios verify OPEN, initial assignment, discussion and replay, duplicate
+and stale-owner rejection, assignment competition, provider source movement and
+per-owner notification capture. They exercise formal review, stale verdict
+cancellation, manual completion, automatic publication, limited Subject authority
+and revocation. Ticket detail and rich query distinguish live, unavailable and
+completed source evidence. The fixtures verify durable MR results and notification
+sources, not delivery, legacy-data import, or live model execution.
 
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 

@@ -3,20 +3,30 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     sync::LazyLock,
+    time::Duration,
 };
 
+use merge_request::{MergeRequest, MergeRequestError};
 use serde::Deserialize;
-use server_api::{RequestActor, TicketDetail, TicketShowRequest};
+use server_api::{MergeRequestRefDiagnostic, RequestActor, TicketDetail, TicketShowRequest};
 use ticket::{
     TicketCaseHistoryEntry, TicketConversationPrincipal, TicketError, TicketEvent,
     TicketParentLink, TicketReference, TicketRelation, TicketState, TicketTarget, WorkspaceTag,
     relation_view_from_records,
 };
+use tokio::time::{Instant, timeout_at};
 use tokio_postgres::Transaction;
 
 use super::{require_workspace_access, unavailable};
-use crate::{Error, Result, records, worker_source::PostgresCatalog};
+use crate::{
+    Error, Result,
+    authority::{TicketSourceCommitResolver, UnresolvedTicketSourceCommitResolver},
+    records,
+    store::{RepositoryRecord, WorkspaceRuntimeBinding},
+    worker_source::PostgresCatalog,
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TicketCore {
@@ -313,7 +323,16 @@ impl TicketCore {
         Ok(core)
     }
 
-    pub(super) fn into_query_detail(self) -> Result<(TicketDetail, String, Vec<TicketEvent>)> {
+    pub(super) async fn into_query_detail<F>(
+        self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        sources: &mut TicketSourceReads<'_>,
+        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+    ) -> Result<(TicketDetail, String, Vec<TicketEvent>)>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
         let body = self.initial_post.body.clone();
         let events = std::iter::once(self.initial_post.clone().into_domain(true))
             .chain(
@@ -323,7 +342,15 @@ impl TicketCore {
                     .map(|event| event.into_domain(false)),
             )
             .collect();
-        let detail = self.into_detail(TicketShowRequest::default())?;
+        let detail = self
+            .into_detail_with_sources(
+                tx,
+                workspace,
+                TicketShowRequest::default(),
+                sources,
+                observe,
+            )
+            .await?;
         Ok((detail, body, events))
     }
 }
@@ -351,6 +378,184 @@ impl StoredEvent {
     }
 }
 
+pub(super) type TicketSourceObservation = std::result::Result<String, MergeRequestRefDiagnostic>;
+
+/// Observations scoped to the authorized read transaction. Cache only the
+/// provider result; check the Ticket link and current MR for every use.
+pub(super) struct TicketSourceReads<'a> {
+    binding: Option<&'a WorkspaceRuntimeBinding>,
+    binding_is_current: Option<bool>,
+    provider_deadline: Instant,
+    config_digest: Option<String>,
+    refs: HashMap<(String, String), TicketSourceObservation>,
+}
+
+impl<'a> TicketSourceReads<'a> {
+    pub(super) fn new(binding: Option<&'a WorkspaceRuntimeBinding>, db_budget: Duration) -> Self {
+        Self {
+            binding,
+            binding_is_current: None,
+            // Reserve time for PostgreSQL rechecks and completion. Provider
+            // timeout is unavailable evidence, not a database timeout.
+            provider_deadline: Instant::now() + db_budget / 2,
+            config_digest: None,
+            refs: HashMap::new(),
+        }
+    }
+
+    async fn read<F>(
+        &mut self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        ticket_id: &str,
+        request: &MergeRequest,
+        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+    ) -> Result<Option<TicketSourceObservation>>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        use super::super::{mr, workspace_bootstrap};
+
+        let Some(selector) = request
+            .selector_from
+            .as_deref()
+            .filter(|_| request.state.is_open())
+        else {
+            // The shared interpreter handles missing selectors and terminal states.
+            return Ok(None);
+        };
+        let Some(binding) = self.binding.filter(|binding| {
+            binding.workspace_id == workspace
+                && binding.revoked_at.is_none()
+                && request
+                    .current_worker()
+                    .and_then(|event| event.worker.as_ref())
+                    .is_some_and(|worker| worker.runtime_id == binding.runtime_id)
+        }) else {
+            return Ok(None);
+        };
+        if request.workspace_id != workspace || !request.ticket_ids.iter().any(|id| id == ticket_id)
+        {
+            return Ok(Some(changed_source()));
+        }
+        let binding_is_current = match self.binding_is_current {
+            Some(current) => current,
+            None => {
+                let current = tx
+                    .query_opt(
+                        "SELECT 1 FROM workspace_runtime_bindings
+                         WHERE workspace_id=$1 AND runtime_id=$2 AND binding_id=$3
+                           AND revoked_at IS NULL AND authentication_mode='workspace_identity'
+                         FOR SHARE",
+                        &[&workspace, &binding.runtime_id, &binding.binding_id],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .is_some();
+                self.binding_is_current = Some(current);
+                current
+            }
+        };
+        if !binding_is_current {
+            return Ok(None);
+        }
+
+        let key = (request.repository_id.clone(), selector.to_owned());
+        if let Some(cached) = self.refs.get(&key) {
+            return Ok(Some(if same_mr_snapshot(tx, workspace, request).await? {
+                cached.clone()
+            } else {
+                changed_source()
+            }));
+        }
+        if Instant::now() >= self.provider_deadline {
+            return Ok(Some(source_timeout()));
+        }
+        if tx
+            .query_opt(
+                "SELECT 1 FROM repositories WHERE workspace_id=$1 AND repository_id=$2 FOR SHARE",
+                &[&workspace, &request.repository_id],
+            )
+            .await
+            .map_err(unavailable)?
+            .is_none()
+        {
+            return Ok(Some(changed_source()));
+        }
+        let repository = mr::repository_for_mr(tx, request).await?;
+        let digest = match &self.config_digest {
+            Some(digest) => digest.clone(),
+            None => {
+                let digest = workspace_bootstrap::read_config(tx, workspace)
+                    .await?
+                    .projection_digest;
+                self.config_digest = Some(digest.clone());
+                digest
+            }
+        };
+        if !same_mr_snapshot(tx, workspace, request).await? {
+            return Ok(Some(changed_source()));
+        }
+        let observation = if Instant::now() >= self.provider_deadline {
+            source_timeout()
+        } else {
+            timeout_at(
+                self.provider_deadline,
+                observe(repository, digest, selector.to_owned()),
+            )
+            .await
+            .unwrap_or_else(|_| source_timeout())
+        };
+        // Reject a response if the linked MR snapshot changed during the
+        // observation, without locking MR writers over the provider call.
+        if !same_mr_snapshot(tx, workspace, request).await? {
+            return Ok(Some(changed_source()));
+        }
+        self.refs.insert(key, observation.clone());
+        Ok(Some(observation))
+    }
+}
+
+async fn same_mr_snapshot(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    expected: &MergeRequest,
+) -> Result<bool> {
+    match super::super::mr_read::get(tx, workspace, &expected.merge_request_id).await {
+        Ok(current) => Ok(&current == expected),
+        Err(Error::MergeRequest(MergeRequestError::NotFound)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn changed_source() -> TicketSourceObservation {
+    Err(MergeRequestRefDiagnostic {
+        code: "source_ref_mr_mismatch".into(),
+        message: "The linked Merge Request changed during source observation".into(),
+    })
+}
+
+fn source_timeout() -> TicketSourceObservation {
+    Err(MergeRequestRefDiagnostic {
+        code: "source_ref_provider_timeout".into(),
+        message: "Ticket source observation exceeded the provider deadline".into(),
+    })
+}
+
+struct ObservedTicketSource(TicketSourceObservation);
+
+impl TicketSourceCommitResolver for ObservedTicketSource {
+    fn resolve_source_commit(
+        &self,
+        _ticket_id: &str,
+        _merge_request_id: &str,
+        _repository_id: &str,
+        _selector: &str,
+    ) -> TicketSourceObservation {
+        self.0.clone()
+    }
+}
+
 impl PostgresCatalog {
     pub(crate) async fn read_ticket_detail(
         &self,
@@ -359,12 +564,38 @@ impl PostgresCatalog {
         reference: &str,
         request: TicketShowRequest,
     ) -> Result<TicketDetail> {
+        self.read_ticket_detail_with_source(
+            workspace,
+            actor,
+            reference,
+            request,
+            None,
+            |_, _, _| std::future::ready(changed_source()),
+        )
+        .await
+    }
+
+    pub(crate) async fn read_ticket_detail_with_source<F>(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        reference: &str,
+        request: TicketShowRequest,
+        binding: Option<&WorkspaceRuntimeBinding>,
+        observe: impl Fn(RepositoryRecord, String, String) -> F + Sync,
+    ) -> Result<TicketDetail>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let mut sources = TicketSourceReads::new(binding, self.pool().budget);
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
                 // Materialize related facts in one statement after the authority locks.
                 let core = load_core(tx, workspace, reference).await?;
-                let mut detail = core.into_detail(request)?;
+                let mut detail = core
+                    .into_detail_with_sources(tx, workspace, request, &mut sources, &observe)
+                    .await?;
                 project_post_identities(tx, workspace, &mut detail).await?;
                 super::edit::project_editable(actor, &mut detail)?;
                 Ok(detail)
@@ -441,11 +672,43 @@ pub(super) async fn project_posts(
 }
 
 impl TicketCore {
-    pub(super) fn into_detail(self, request: TicketShowRequest) -> Result<TicketDetail> {
+    pub(super) fn into_detail(mut self, request: TicketShowRequest) -> Result<TicketDetail> {
+        let merge_requests = std::mem::take(&mut self.merge_requests)
+            .into_iter()
+            .map(|stored| Ok((stored.into_domain()?, None)))
+            .collect::<Result<Vec<_>>>()?;
+        self.project_detail(request, merge_requests)
+    }
+
+    pub(super) async fn into_detail_with_sources<F>(
+        mut self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        request: TicketShowRequest,
+        sources: &mut TicketSourceReads<'_>,
+        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+    ) -> Result<TicketDetail>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let mut merge_requests = Vec::with_capacity(self.merge_requests.len());
+        for stored in std::mem::take(&mut self.merge_requests) {
+            let (mr, repository_key) = stored.into_domain()?;
+            let source = sources.read(tx, workspace, &self.id, &mr, observe).await?;
+            merge_requests.push(((mr, repository_key), source));
+        }
+        self.project_detail(request, merge_requests)
+    }
+
+    fn project_detail(
+        self,
+        request: TicketShowRequest,
+        linked: Vec<((MergeRequest, String), Option<TicketSourceObservation>)>,
+    ) -> Result<TicketDetail> {
         use crate::authority::{
-            UnresolvedTicketSourceCommitResolver, ticket_event_detail, ticket_event_page,
-            ticket_evidence_event, ticket_evidence_summary, ticket_merge_request_summary,
-            ticket_requirement_approved, ticket_write_target_repository_keys,
+            ticket_event_detail, ticket_event_page, ticket_evidence_event, ticket_evidence_summary,
+            ticket_merge_request_summary, ticket_requirement_approved,
+            ticket_write_target_repository_keys,
         };
         let relations = self.relations();
         let content_digest = ticket::ticket_content_digest_for_parts(
@@ -470,12 +733,16 @@ impl TicketCore {
                 events.push(ticket_event_detail(sequence, &event));
             }
         }
-        let mut requests = Vec::with_capacity(self.merge_requests.len());
-        let mut merge_requests = Vec::with_capacity(self.merge_requests.len());
-        for stored in self.merge_requests {
-            let (mr, repository_key) = stored.into_domain()?;
+        let mut requests = Vec::with_capacity(linked.len());
+        let mut merge_requests = Vec::with_capacity(linked.len());
+        for ((mr, repository_key), source) in linked {
+            let observed = source.map(ObservedTicketSource);
+            let resolver = observed.as_ref().map_or(
+                &UnresolvedTicketSourceCommitResolver as &dyn TicketSourceCommitResolver,
+                |observed| observed,
+            );
             merge_requests.push(ticket_merge_request_summary(
-                &UnresolvedTicketSourceCommitResolver,
+                resolver,
                 &self.id,
                 &mr,
                 repository_key,

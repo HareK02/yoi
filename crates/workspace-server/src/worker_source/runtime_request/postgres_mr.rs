@@ -167,7 +167,12 @@ impl PostgresCatalog {
             }
             let id = repo.repository_id.clone();
             let digest = workspace_bootstrap::read_config(tx, ws).await?.projection_digest;
+            if request.selector_from.contains('\0') {
+                return Err(MergeRequestError::Validation("invalid source selector".into()).into());
+            }
+            mr_write::lock_source_group(tx, ws, &id, &request.selector_from).await?;
             let observed = observe(repo, digest, worker.clone(), workdirs).await?;
+            mr_write::record_source_group(tx, ws, &id, &request.selector_from, &observed, None).await?;
             let result = mr_write::open(tx, OpenMergeRequest {
                 merge_request_id: Uuid::now_v7().to_string(), ticket_id: ticket, repository_id: id.clone(),
                 selector_from: request.selector_from, selector_to: request.selector_to, summary: request.summary,
@@ -305,29 +310,17 @@ impl PostgresCatalog {
                 let selector = expected.selector_from.clone().ok_or_else(|| {
                     MergeRequestError::Conflict("selector_from requires repair".into())
                 })?;
-                let rows = tx
-                    .query(
-                        "SELECT merge_request_id FROM merge_requests
-                 WHERE workspace_id=$1 AND repository_id=$2 AND selector_from=$3
-                   AND lifecycle::json ->> 'kind' IN ('implementation','integration')
-                 ORDER BY merge_request_id FOR NO KEY UPDATE",
-                        &[ws, &expected.repository_id, &selector],
+                mr_write::lock_source_group(tx, ws, &expected.repository_id, &selector).await?;
+                let current = mr_read::get(tx, ws, id).await?;
+                if !current.state.is_open()
+                    || current.repository_id != expected.repository_id
+                    || current.selector_from.as_ref() != Some(&selector)
+                {
+                    return Err(MergeRequestError::Conflict(
+                        "MR is no longer open for source observation".into(),
                     )
-                    .await
-                    .map_err(unavailable)?;
-                let mut records = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let other_id: String = row.try_get(0).map_err(unavailable)?;
-                    records.push(mr_read::get(tx, ws, &other_id).await?);
+                    .into());
                 }
-                let current = records
-                    .iter()
-                    .find(|mr| &mr.merge_request_id == id)
-                    .ok_or_else(|| {
-                        MergeRequestError::Conflict(
-                            "MR is no longer open for source observation".into(),
-                        )
-                    })?;
                 if current.current_worker() != expected.current_worker()
                     || !current
                         .current_worker()
@@ -339,14 +332,20 @@ impl PostgresCatalog {
                     )
                     .into());
                 }
-                let repo = repository_for_mr(tx, current).await?;
+                let repo = repository_for_mr(tx, &current).await?;
                 let digest = workspace_bootstrap::read_config(tx, ws)
                     .await?
                     .projection_digest;
-                let (resolved, output) = observe(repo, digest, selector).await?;
-                for mr in records {
-                    mr_write::record_source(tx, &mr, &resolved).await?;
-                }
+                let (resolved, output) = observe(repo, digest, selector.clone()).await?;
+                mr_write::record_source_group(
+                    tx,
+                    ws,
+                    &current.repository_id,
+                    &selector,
+                    &resolved,
+                    None,
+                )
+                .await?;
                 Ok(output)
             })
         })

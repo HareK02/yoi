@@ -11,7 +11,7 @@ const REPOSITORY: &str = "private";
 const TARGET: &str = "refs/heads/main";
 const SOURCE: &str = "refs/heads/candidate";
 const OPEN_SUMMARY: &str = "Synthetic MR open";
-const COMMENT: &str = "Discussion from the synthetic Runtime Worker";
+const COMMENT: &str = "Discussion with NUL:\0 and the literal sequence \\u0000";
 const AUTOMATIC_MARKER: &str = "Content published by the synthetic Runtime";
 
 fn advance_source(repo: &Path, message: &str) -> String {
@@ -816,8 +816,8 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         tagged_assignment["kind"] = json!("worker_assigned");
         assert_eq!(events[3], tagged_assignment);
 
-        // Use the normal account read path for the Ticket. Its projection is
-        // evidence of the saved relation, not a live Git observation.
+        // The normal account read path projects live source evidence for
+        // open MRs without adding an event to the MR discussion.
         let projected =
             scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
         let [link] = projected["merge_requests"].as_array().unwrap().as_slice() else {
@@ -827,6 +827,8 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         assert_eq!(link["repository_key"], REPOSITORY);
         assert_eq!(link["selector_from"], SOURCE);
         assert_eq!(link["selector_to"], TARGET);
+        assert_eq!(link["current_subject_ref"], commit);
+        assert_eq!(link["source_ref_observation"], json!({"status":"observed"}));
         assert_eq!(projected["evidence"]["has_merge_request"], true);
         history
     };
@@ -985,6 +987,21 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     assert_eq!(attempt["grant"], "revoked");
     assert_eq!(attempt["verdict"], json!({"state":"not_saved"}));
     assert_eq!(attempt["next_action"], "request_fresh_review");
+    // Check the sibling before any MR or Ticket read could resolve the ref
+    // independently. The stale verdict's observation belongs to this group.
+    if let Some((db, _)) = &pg_database {
+        let counts = db.query_one(
+            "SELECT (SELECT count(*) FROM merge_request_source_observations
+                     WHERE merge_request_id=$1 AND subject_ref=$2 AND previous_subject_ref=$3),
+                    (SELECT count(*) FROM notification_sources n JOIN merge_request_source_observations s
+                       ON n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
+                     WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND n.kind='mr_source_changed'
+                       AND n.ticket_id=$4 AND n.mr_owner_operation_id=$5)",
+            &[&other_id, &revised, &moved_commit, &other_ticket["id"].as_str().unwrap(),
+              &other_before[0]["operation_id"].as_str().unwrap()],
+        ).await.unwrap();
+        assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
+    }
     let after_cancel = history().await;
     let cancel_event = review_event(
         &after_cancel,
@@ -1056,6 +1073,50 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     );
     assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
 
+    // Read via the Ticket's own routes after the verdict but before Complete.
+    let ticket_approved =
+        scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(
+        ticket_approved["merge_requests"][0]["current_subject_ref"],
+        revised
+    );
+    assert_eq!(
+        ticket_approved["merge_requests"][0]["review_status"],
+        "approved"
+    );
+    assert_eq!(
+        ticket_approved["evidence"]["approved_current_subject"],
+        true
+    );
+    let approved_query = || {
+        http.post(format!("{base}/tickets/query"))
+            .bearer_auth(token)
+            .json(&json!({"review_status":"approved"}))
+    };
+    let query_result = scenario_json(approved_query(), StatusCode::OK).await;
+    assert_eq!(query_result["items"][0]["id"], ticket_id);
+    assert_eq!(
+        query_result["items"][0]["merge_requests"],
+        ticket_approved["merge_requests"]
+    );
+
+    // A missing provider ref is neither old approval nor missing MR relation.
+    // Drop and restore only the ref of this private fixture repository.
+    fixture_git(&remote, &["update-ref", "-d", SOURCE, &revised]);
+    let unavailable = scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(
+        unavailable["merge_requests"][0]["source_ref_observation"]["status"],
+        "unavailable"
+    );
+    assert!(unavailable["merge_requests"][0]["current_subject_ref"].is_null());
+    assert_eq!(unavailable["evidence"]["has_merge_request"], true);
+    assert_eq!(unavailable["evidence"]["approved_current_subject"], false);
+    assert_eq!(
+        scenario_json(approved_query(), StatusCode::OK).await["items"],
+        json!([])
+    );
+    fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
+
     let refspec = format!("{SOURCE}:{TARGET}");
     fixture_git(
         &checkout,
@@ -1123,8 +1184,17 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         );
         assert_eq!(readback["review_attempt"]["grant"], "consumed");
     }
+    fixture_git(&remote, &["update-ref", "-d", SOURCE, &revised]);
     let ticket_readback =
         scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(
+        ticket_readback["merge_requests"][0]["current_subject_ref"],
+        revised
+    );
+    assert_eq!(
+        ticket_readback["merge_requests"][0]["source_ref_observation"],
+        json!({"status":"not_required"})
+    );
     assert_eq!(ticket_readback["merge_requests"][0]["merge_request_id"], id);
     assert_eq!(
         ticket_readback["merge_requests"][0]["state"],

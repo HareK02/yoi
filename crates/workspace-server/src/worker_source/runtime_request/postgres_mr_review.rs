@@ -457,21 +457,30 @@ async fn append_event(
         serde_json::to_string(event)
             .map_err(|error| MergeRequestError::Operation(error.to_string()).into())
     }
-    let (kind, event_id, sequence, created_at, payload) = match event {
+    let (kind, event_id, sequence, created_at, payload, actor) = match event {
         FormalEvent::Requested(e) => (
             "review_requested",
             &e.event_id,
             e.sequence,
             e.created_at,
             encode(e)?,
+            Some(&e.requested_by),
         ),
-        FormalEvent::Review(e) => ("review", &e.event_id, e.sequence, e.created_at, encode(e)?),
+        FormalEvent::Review(e) => (
+            "review",
+            &e.event_id,
+            e.sequence,
+            e.created_at,
+            encode(e)?,
+            Some(&e.reviewer),
+        ),
         FormalEvent::Cancelled(e) => (
             "review_cancelled",
             &e.event_id,
             e.sequence,
             e.created_at,
             encode(e)?,
+            None,
         ),
         FormalEvent::Revoked(e) => (
             "review_revoked",
@@ -479,6 +488,7 @@ async fn append_event(
             e.sequence,
             e.created_at,
             encode(e)?,
+            Some(&e.revoked_by),
         ),
     };
     let sequence = i64::try_from(sequence).map_err(|_| Error::DbExecutorUnavailable)?;
@@ -499,5 +509,13 @@ async fn append_event(
     .await
     .map_err(unavailable)?;
     // Like SQLite, formal thread events alone do not change MR updated_at.
-    Ok(())
+    mr_write::capture_event_notification(
+        tx,
+        &mr.workspace_id,
+        &mr.merge_request_id,
+        event_id,
+        kind,
+        actor,
+    )
+    .await
 }

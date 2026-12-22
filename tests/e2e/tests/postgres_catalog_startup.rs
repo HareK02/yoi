@@ -1309,7 +1309,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         return;
     }
     if matches!(scenario, PriorCatalog::NotificationConflictV13) {
-        // This collision is after all MR tables and before the notification triggers.
+        // Fail after the MR tables and emitter, but before the source trigger.
         db.batch_execute("CREATE FUNCTION capture_merge_request_notification() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;").await.unwrap();
         product.refused(product.serve(&config, false), "DB executor unavailable");
         assert_eq!(catalog_version(&db).await, version);
@@ -1317,6 +1317,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .query_one(
                 "SELECT to_regclass('merge_request_source_observations') IS NULL,
              to_regclass('merge_request_review_grants') IS NULL,
+             to_regprocedure('emit_merge_request_notification(text,text,text,text,text)') IS NULL,
              to_regclass('workspace_tag_operations') IS NOT NULL,
              NOT EXISTS (SELECT 1 FROM pg_constraint
                WHERE conrelid='worker_removal_operations'::regclass
@@ -1325,8 +1326,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             )
             .await
             .unwrap();
-        assert!(stage.get::<_, bool>(0) && stage.get::<_, bool>(1));
-        assert!(stage.get::<_, bool>(2) && stage.get::<_, bool>(3));
+        assert!((0..5).all(|index| stage.get::<_, bool>(index)));
         {
             assert_eq!(
                 db.query_one(
@@ -1351,9 +1351,21 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-    let installed = db.query_one("SELECT to_regclass('merge_request_thread_events') IS NOT NULL,
-        EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='merge_request_thread_events'::regclass AND tgname='notification_mr_event')", &[]).await.unwrap();
-    assert!(installed.get::<_, bool>(0) && installed.get::<_, bool>(1));
+    let installed = db
+        .query_one(
+            "SELECT to_regclass('merge_request_thread_events') IS NOT NULL,
+                    to_regprocedure('emit_merge_request_notification(text,text,text,text,text)') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgrelid=to_regclass('merge_request_source_observations')
+                          AND tgname='notification_mr_source'),
+                    NOT EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgrelid=to_regclass('merge_request_thread_events')
+                          AND tgname='notification_mr_event')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!((0..4).all(|index| installed.get::<_, bool>(index)));
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy);
     assert_eq!(snapshot_drive().await, retained_drive);

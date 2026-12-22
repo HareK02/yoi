@@ -4,10 +4,12 @@
 //! these helpers neither commit nor retry. They take the storage locks below,
 //! but the caller takes the same lock earlier if its own checks need that fence.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use merge_request::{
     CommentEvent, MergeRequest, MergeRequestAuth, MergeRequestError, OpenMergeRequest,
-    SetMergeRequestWorker, WorkerAssignedEvent,
+    SetMergeRequestWorker, WorkerAssignedEvent, WorkerIdentity,
 };
 use tokio_postgres::Transaction;
 
@@ -75,7 +77,7 @@ pub(crate) async fn open(
     )
     .await
     .map_err(unavailable)?;
-    // The event notification trigger needs the relation and current owner.
+    // The event outbox needs the relation and current owner.
     tx.execute(
         "INSERT INTO merge_request_ticket_relations
              (workspace_id,merge_request_id,ticket_id,relation_kind,created_at)
@@ -100,20 +102,102 @@ pub(crate) async fn open(
     mr_read::get(tx, ws, id).await
 }
 
-/// Capture a provider observation under the MR row lock. Source movement
-/// does not advance the MR thread or its pagination cursor.
-pub(super) async fn record_source(
+pub(super) type SourceHeads = BTreeMap<String, Option<i64>>;
+
+/// Fence observations and OPEN for the same Repository selector, including
+/// when no MR exists yet. Take all needed group locks before any MR row lock.
+/// Hash collisions can only serialize unrelated groups; sort and deduplicate
+/// the actual lock keys so even those groups cannot invert the lock order.
+pub(super) async fn lock_source_groups(
     tx: &Transaction<'_>,
-    mr: &MergeRequest,
-    subject: &str,
+    ws: &str,
+    repositories: &[String],
+    selectors: &[String],
 ) -> Result<()> {
-    let ws = &mr.workspace_id;
-    let id = &mr.merge_request_id;
+    let keys = tx.query(
+        "SELECT DISTINCT hashtextextended(json_build_array('mr-source', $1::text, repo, selector)::text, 0) AS key
+         FROM unnest($2::text[], $3::text[]) AS s(repo, selector) ORDER BY key",
+        &[&ws, &repositories, &selectors],
+    ).await.map_err(unavailable)?;
+    for row in keys {
+        let key: i64 = row.try_get(0).map_err(unavailable)?;
+        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn lock_source_group(
+    tx: &Transaction<'_>,
+    ws: &str,
+    repo: &String,
+    selector: &String,
+) -> Result<()> {
+    lock_source_groups(
+        tx,
+        ws,
+        std::slice::from_ref(repo),
+        std::slice::from_ref(selector),
+    )
+    .await?;
+    tx.query(
+        "SELECT merge_request_id FROM merge_requests
+         WHERE workspace_id=$1 AND repository_id=$2 AND selector_from=$3
+           AND lifecycle::json ->> 'kind' IN ('implementation','integration')
+         ORDER BY merge_request_id FOR NO KEY UPDATE",
+        &[&ws, repo, selector],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+pub(super) async fn source_heads(
+    tx: &Transaction<'_>,
+    ws: &str,
+    repo: &str,
+    selector: &str,
+) -> Result<SourceHeads> {
+    tx.query(
+        "SELECT m.merge_request_id, (SELECT max(s.sequence) FROM merge_request_source_observations s
+                  WHERE s.workspace_id=m.workspace_id AND s.merge_request_id=m.merge_request_id)
+         FROM merge_requests m
+         WHERE m.workspace_id=$1 AND m.repository_id=$2 AND m.selector_from=$3
+           AND m.lifecycle::json ->> 'kind' IN ('implementation','integration')
+         ORDER BY m.merge_request_id",
+        &[&ws, &repo, &selector],
+    ).await.map_err(unavailable)?.into_iter()
+      .map(|row| Ok((row.try_get(0).map_err(unavailable)?, row.try_get(1).map_err(unavailable)?)))
+      .collect()
+}
+
+/// Publish one provider observation to all fenced, currently open sibling
+/// MRs. A split observation (manual completion) uses its pre-provider heads
+/// as a CAS and skips every MR inserted or advanced in the meantime.
+pub(super) async fn record_source_group(
+    tx: &Transaction<'_>,
+    ws: &str,
+    repo: &str,
+    selector: &str,
+    subject: &str,
+    expected: Option<&SourceHeads>,
+) -> Result<()> {
+    for (id, head) in source_heads(tx, ws, repo, selector).await? {
+        if expected.is_none_or(|heads| heads.get(&id) == Some(&head)) {
+            record_source(tx, ws, &id, subject).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Source movement does not advance the MR thread or pagination cursor.
+async fn record_source(tx: &Transaction<'_>, ws: &str, id: &str, subject: &str) -> Result<()> {
     let previous: Option<String> = tx
         .query_opt(
             "SELECT subject_ref FROM merge_request_source_observations
          WHERE workspace_id=$1 AND merge_request_id=$2 ORDER BY sequence DESC LIMIT 1",
-            &[ws, id],
+            &[&ws, &id],
         )
         .await
         .map_err(unavailable)?
@@ -122,19 +206,38 @@ pub(super) async fn record_source(
         .map_err(unavailable)?;
     let previous = match previous {
         Some(previous) => Some(previous),
-        None => tx.query_opt(
-            "SELECT payload_json::jsonb ->> 'subject_ref' FROM merge_request_thread_events
-             WHERE workspace_id=$1 AND merge_request_id=$2
-               AND payload_json::jsonb ->> 'subject_ref' IS NOT NULL ORDER BY sequence DESC LIMIT 1",
-            &[ws, id],
-        ).await.map_err(unavailable)?.map(|row| row.try_get(0)).transpose().map_err(unavailable)?,
+        None => {
+            // V13 can contain retained MR history without observation rows.
+            // Decode the relevant payload in Rust; PG JSON extraction rejects
+            // escaped NUL even in unrelated free-text fields.
+            #[derive(serde::Deserialize)]
+            struct PriorSubject {
+                subject_ref: String,
+            }
+            tx.query_opt(
+                "SELECT payload_json FROM merge_request_thread_events
+                 WHERE workspace_id=$1 AND merge_request_id=$2
+                   AND kind IN ('review_requested','review','review_revoked','review_cancelled')
+                 ORDER BY sequence DESC LIMIT 1",
+                &[&ws, &id],
+            )
+            .await
+            .map_err(unavailable)?
+            .map(|row| {
+                let payload: &str = row.try_get(0).map_err(unavailable)?;
+                let prior: PriorSubject = serde_json::from_str(payload)
+                    .map_err(|error| MergeRequestError::Operation(error.to_string()))?;
+                Ok::<_, Error>(prior.subject_ref)
+            })
+            .transpose()?
+        }
     };
     if previous.as_deref() != Some(subject) {
         tx.execute(
             "INSERT INTO merge_request_source_observations
                  (workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
              VALUES ($1,$2,$3,$4,$5)",
-            &[ws, id, &subject, &previous, &Utc::now().to_rfc3339()],
+            &[&ws, &id, &subject, &previous, &Utc::now().to_rfc3339()],
         )
         .await
         .map_err(unavailable)?;
@@ -207,7 +310,7 @@ pub(crate) async fn set_worker(
     if !insert_event(tx, ws, id, Event::WorkerAssigned(&event)).await? {
         // A different MR can claim the workspace-wide key under a different
         // row lock. A fresh snapshot sees the winner and applies SQLite's
-        // assignment fingerprint check; the losing INSERT fires no trigger.
+        // assignment fingerprint check. The losing INSERT emits no outbox row.
         return assignment_replay(tx, &i)
             .await?
             .ok_or(Error::DbExecutorUnavailable);
@@ -284,7 +387,7 @@ async fn insert_new_event(
 }
 
 async fn insert_event(tx: &Transaction<'_>, ws: &str, id: &str, event: Event<'_>) -> Result<bool> {
-    let (kind, event_id, sequence, op, at, payload) = match event {
+    let (kind, event_id, sequence, op, at, payload, actor) = match event {
         Event::Comment(event) => (
             "comment",
             &event.event_id,
@@ -292,6 +395,7 @@ async fn insert_event(tx: &Transaction<'_>, ws: &str, id: &str, event: Event<'_>
             event.operation_id.as_deref(),
             event.created_at,
             serde_json::to_string(event),
+            event.author.as_ref(),
         ),
         Event::WorkerAssigned(event) => (
             "worker_assigned",
@@ -300,11 +404,12 @@ async fn insert_event(tx: &Transaction<'_>, ws: &str, id: &str, event: Event<'_>
             Some(event.operation_id.as_str()),
             event.created_at,
             serde_json::to_string(event),
+            Some(&event.assigned_by),
         ),
     };
     let payload = payload.map_err(|error| MergeRequestError::Operation(error.to_string()))?;
     let sequence = i64::try_from(sequence).map_err(|_| Error::DbExecutorUnavailable)?;
-    Ok(tx
+    let inserted = tx
         .execute(
             "INSERT INTO merge_request_thread_events
                  (workspace_id,merge_request_id,event_id,sequence,kind,payload_json,operation_id,created_at)
@@ -314,5 +419,32 @@ async fn insert_event(tx: &Transaction<'_>, ws: &str, id: &str, event: Event<'_>
         )
         .await
         .map_err(unavailable)?
-        == 1)
+        == 1;
+    if inserted {
+        capture_event_notification(tx, ws, id, event_id, kind, actor).await?;
+    }
+    Ok(inserted)
+}
+
+/// Call only after inserting a new thread event, in the same transaction and
+/// under the same write fence. The helper sees the newly saved owner on an
+/// assignment/release; a replay or losing insert must not call it.
+pub(super) async fn capture_event_notification(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+    event_id: &str,
+    kind: &str,
+    actor: Option<&WorkerIdentity>,
+) -> Result<()> {
+    let source_id = format!("mr-event:{id}:{event_id}");
+    let source_kind = format!("mr_{kind}");
+    let actor = actor.map(|worker| format!("worker:{}/{}", worker.runtime_id, worker.worker_id));
+    tx.query_one(
+        "SELECT emit_merge_request_notification($1,$2,$3,$4,$5)",
+        &[&ws, &id, &source_id, &source_kind, &actor],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
 }

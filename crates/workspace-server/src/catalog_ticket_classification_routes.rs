@@ -94,6 +94,9 @@ async fn get_ticket(
     axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath(path): AxumPath<ScopedRecordPath>,
 ) -> Response {
+    if let TicketClassificationActor::Account(account) = actor {
+        return ticket_detail(routes, account, path, Default::default()).await;
+    }
     postgres_ticket_page(routes, async |store| {
         store
             .get_ticket_for_classification(&path.workspace_id, &actor, &path.id)

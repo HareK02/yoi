@@ -3,6 +3,7 @@
 use super::*;
 use super::{
     catalog_hosting_routes::WorkspaceCatalogRoutes, catalog_worker_create::VerifiedWorkerRuntime,
+    postgres_attachment::PostgresAttachmentHost,
 };
 use crate::worker_source::{CatalogMrSnapshot, PostgresCatalog, VerifiedRuntimeRequestSource};
 use api_macros::Operation;
@@ -22,6 +23,7 @@ struct MrRoutes {
     store: Arc<PostgresCatalog>,
     audience: String,
     native: VerifiedWorkerRuntime,
+    attachments: Arc<PostgresAttachmentHost>,
 }
 
 pub(super) fn router(
@@ -29,6 +31,7 @@ pub(super) fn router(
     store: Arc<PostgresCatalog>,
     listen: std::net::SocketAddr,
     native: VerifiedWorkerRuntime,
+    attachments: Arc<PostgresAttachmentHost>,
 ) -> Router {
     Router::new()
         .route(MergeRequestOpen::METADATA.path, axum::routing::post(open))
@@ -53,6 +56,7 @@ pub(super) fn router(
             store,
             audience: format!("http://{listen}"),
             native,
+            attachments,
         })
 }
 

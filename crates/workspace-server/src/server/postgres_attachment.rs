@@ -35,6 +35,24 @@ impl PostgresAttachmentHost {
         }
     }
 
+    fn session_lock(&self, worker: &RuntimeWorkerRef) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .expect("Workdir session lock registry poisoned")
+            .entry(worker.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Fence the same connection lifetimes as the ordinary attach/detach workflow.
+    /// Publication declines rather than waiting for an in-flight attachment change.
+    pub(super) fn try_connection_use(
+        &self,
+        worker: &RuntimeWorkerRef,
+    ) -> std::result::Result<Fence, tokio::sync::TryLockError> {
+        self.session_lock(worker).try_lock_owned().map(Arc::new)
+    }
+
     fn worker(
         &self,
         workspace: &str,
@@ -433,13 +451,7 @@ impl AttachmentStages for RequestStages<'_> {
     }
 
     fn lock(&self, worker: &RuntimeWorkerRef) -> Arc<tokio::sync::Mutex<()>> {
-        self.host
-            .locks
-            .lock()
-            .expect("Workdir session lock registry poisoned")
-            .entry(worker.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.host.session_lock(worker)
     }
 
     async fn import_observation(&self, worker: &RuntimeWorkerRef, fence: &Fence) -> ApiResult<()> {

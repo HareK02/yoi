@@ -281,16 +281,16 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                let workspace_routes = WorkspaceCatalogRoutes::Postgres {
+                let mut workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials: signing_materials.clone(),
                     browser_origins: browser_origins.clone(),
                     notification_changes: Default::default(),
+                    ticket_source_runtime: None,
                 };
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
-                    .merge(workspace_routes.postgres_membership_routes())
-                    .merge(workspace_routes.postgres_ticket_routes());
+                    .merge(workspace_routes.postgres_membership_routes());
                 let listen = listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;
@@ -318,6 +318,7 @@ impl CatalogLaunch {
                         // A saved signer is not an outbound Runtime selection.
                         // Browser Drive does not require a connected Runtime.
                         let mut router = router
+                            .merge(workspace_routes.postgres_ticket_routes())
                             .merge(workspace_routes.postgres_local_runtime_trust_routes())
                             .merge(super::catalog_hosting_routes::postgres_ticket_classification_router(
                                 workspace_routes.clone(),
@@ -353,16 +354,14 @@ impl CatalogLaunch {
                     }
                     _ => return Err(unsupported_runtime_startup()),
                 };
-                let router = if let Some(native) = &creation {
-                    router.merge(super::catalog_mr_routes::router(
-                        workspace_routes.clone(),
-                        postgres.clone(),
-                        listen,
-                        native.clone(),
-                    ))
-                } else {
-                    router
-                };
+                if let WorkspaceCatalogRoutes::Postgres {
+                    ticket_source_runtime,
+                    ..
+                } = &mut workspace_routes
+                {
+                    *ticket_source_runtime = creation.clone();
+                }
+                let router = router.merge(workspace_routes.postgres_ticket_routes());
                 let runtime_detached = creation.is_none();
                 let attachments = creation.as_ref().map(|native| {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
@@ -370,6 +369,17 @@ impl CatalogLaunch {
                         native,
                     ))
                 });
+                let router = if let (Some(native), Some(attachments)) = (&creation, &attachments) {
+                    router.merge(super::catalog_mr_routes::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                        listen,
+                        native.clone(),
+                        attachments.clone(),
+                    ))
+                } else {
+                    router
+                };
                 let mut create = catalog_worker_create::PostgresWorkerCreate::new(
                     postgres.clone(),
                     creation.clone(),

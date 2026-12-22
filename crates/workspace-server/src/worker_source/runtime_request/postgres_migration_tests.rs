@@ -47,7 +47,7 @@ async fn retained_mr(db: &Client) -> (String, String, String) {
     (row.get(0), row.get(1), row.get(2))
 }
 
-async fn catalog_shape(db: &Client) -> (i32, [bool; 4]) {
+async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
     let row = db
         .query_one(
             "SELECT schema_version,
@@ -56,7 +56,10 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 4]) {
                           AND conname='worker_removal_dispatch_matches_state'),
                     to_regprocedure('yoi_catalog.merge_request_lifecycle_valid(text)') IS NOT NULL,
                     to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL,
-                    to_regprocedure('yoi_catalog.capture_merge_request_notification()') IS NOT NULL
+                    to_regprocedure('yoi_catalog.emit_merge_request_notification(text,text,text,text,text)') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgrelid=to_regclass('yoi_catalog.merge_request_source_observations')
+                          AND tgname='notification_mr_source')
              FROM catalog_identity",
             &[],
         )
@@ -87,8 +90,8 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
     for source in [None, Some(13), Some(14)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
-        let observer = PgSession::connect(&config).await.unwrap();
-        let db = &observer.client;
+        let mut observer = PgSession::connect(&config).await.unwrap();
+        let db = &mut observer.client;
         let open = |mode| PostgresCatalog::open(endpoint(&config, CATALOG_ID), mode);
         if let Some(version) = source {
             seed_supported_catalog(db, version).await;
@@ -106,7 +109,7 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
         drop(open(OpenCatalog::Existing).await.unwrap());
         assert_eq!(
             catalog_shape(db).await,
-            (15, [true; 4]),
+            (15, [true; 5]),
             "source: {source:?}"
         );
         let error = db
@@ -114,15 +117,40 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
             .await
             .unwrap_err();
         assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION));
-        db.batch_execute(
+        let tx = db.transaction().await.unwrap();
+        let payload = r#"{"author":{"runtime_id":"runtime","worker_id":"author"},"body":"before\u0000after"}"#;
+        tx.execute(
             "INSERT INTO merge_request_thread_events VALUES
-                 ('existing','mr','after',2,'comment','{}','after-op','2');
-             INSERT INTO merge_request_source_observations
+                 ('existing','mr','after',2,'comment',$1,'after-op','2')",
+            &[&payload],
+        )
+        .await
+        .unwrap();
+        // Product thread writers call this directly using the typed author.
+        tx.query_one(
+            "SELECT emit_merge_request_notification(
+                 'existing', 'mr', 'mr-event:mr:after', 'mr_comment', 'worker:runtime/author')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.batch_execute(
+            "INSERT INTO merge_request_source_observations
                  (workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
                  VALUES ('existing','mr','first',NULL,'2'), ('existing','mr','next','first','3');",
         )
         .await
         .unwrap();
+        tx.commit().await.unwrap();
+        let preserved: String = db
+            .query_one(
+                "SELECT payload_json FROM merge_request_thread_events WHERE event_id='after'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(preserved, payload);
         let observed_sequence: i64 = db
             .query_one(
                 "SELECT sequence FROM merge_request_source_observations WHERE subject_ref = 'next'",
@@ -131,16 +159,16 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
             .await
             .unwrap()
             .get(0);
-        let sources: Vec<(String, String, String)> = db
+        let sources: Vec<(String, String, String, Option<String>)> = db
             .query(
-                "SELECT ticket_id, input_event_id, kind FROM notification_sources
+                "SELECT ticket_id, input_event_id, kind, actor FROM notification_sources
                  WHERE role = 'mr_worker' ORDER BY sequence",
                 &[],
             )
             .await
             .unwrap()
             .iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
             .collect();
         assert_eq!(
             sources,
@@ -149,11 +177,13 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
                     String::from("ticket"),
                     String::from("mr-event:mr:after"),
                     String::from("mr_comment"),
+                    Some(String::from("worker:runtime/author")),
                 ),
                 (
                     String::from("ticket"),
                     format!("mr-source:mr:{observed_sequence}"),
                     String::from("mr_source_changed"),
+                    None,
                 ),
             ],
             "source: {source:?}"
@@ -185,7 +215,7 @@ async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
             result,
             Err(Error::Config(message)) if message == "unsupported PostgreSQL catalog schema version"
         ));
-        assert_eq!(catalog_shape(db).await, (version, [false; 4]));
+        assert_eq!(catalog_shape(db).await, (version, [false; 5]));
         assert_eq!(retained_mr(db).await, before);
     }
     fixture.stop();
@@ -214,7 +244,10 @@ async fn candidate_only_v14_is_not_the_adopted_catalog() {
         result,
         Err(Error::Config(message)) if message == "unsupported PostgreSQL catalog schema version"
     ));
-    assert_eq!(catalog_shape(db).await, (14, [false, true, true, true]));
+    assert_eq!(
+        catalog_shape(db).await,
+        (14, [false, true, true, true, true])
+    );
     assert_eq!(retained_mr(db).await, before);
     fixture.stop();
 }
@@ -230,12 +263,12 @@ async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
         seed_supported_catalog(db, version).await;
         seed_linked_mr(db).await;
         let before = retained_mr(db).await;
+        // A name collision after the shared emitter is installed must roll back
+        // both the MR schema and the preceding notification DDL.
         db.batch_execute(
-            "CREATE FUNCTION fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
+            "CREATE FUNCTION capture_merge_request_notification() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RETURN NULL; END;
-             $$;
-             CREATE TRIGGER notification_mr_event AFTER INSERT ON merge_request_thread_events
-                 FOR EACH ROW EXECUTE FUNCTION fixture_trigger();",
+             $$;",
         )
         .await
         .unwrap();
@@ -243,15 +276,15 @@ async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
         assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
         assert_eq!(
             catalog_shape(db).await,
-            (version, [version == 14, false, false, false])
+            (version, [version == 14, false, false, false, false])
         );
         assert_eq!(retained_mr(db).await, before);
 
-        db.batch_execute("DROP TRIGGER notification_mr_event ON merge_request_thread_events; DROP FUNCTION fixture_trigger();")
+        db.batch_execute("DROP FUNCTION capture_merge_request_notification();")
             .await
             .unwrap();
         drop(open().await.unwrap());
-        assert_eq!(catalog_shape(db).await, (15, [true; 4]));
+        assert_eq!(catalog_shape(db).await, (15, [true; 5]));
         assert_eq!(retained_mr(db).await, before);
         fixture.stop();
     }

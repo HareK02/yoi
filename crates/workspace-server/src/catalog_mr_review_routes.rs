@@ -219,8 +219,11 @@ async fn publish(
     approval: &str,
     operation: &str,
 ) -> std::result::Result<server_api::ReviewPublicationState, &'static str> {
-    use crate::worker_source::CatalogPublicationPreparation;
+    use crate::worker_source::{CatalogPublicationNoDispatch, CatalogPublicationPreparation};
     let native = routes.native.clone();
+    let attachments = routes.attachments.clone();
+    let connection_use = Arc::new(std::sync::OnceLock::new());
+    let preflight_use = connection_use.clone();
     let prepared = match routes
         .store
         .prepare_catalog_mr_publication(
@@ -230,7 +233,21 @@ async fn publish(
             operation,
             &routes.native.binding.runtime_id,
             &routes.native.binding.binding_id,
-            move |input| catalog_mr_provider::observe_publication(native, input),
+            move |input| async move {
+                // The transaction already fences the saved Worker and Workdir rows.
+                // Hand off to the same session lock used by attach/detach before
+                // inspecting the live Runtime. Never wait for it here: ordinary
+                // attachment writers take the session lock *before* PG row locks.
+                let fence = attachments.try_connection_use(&input.worker).map_err(|_| {
+                    CatalogPublicationNoDispatch::Provider(
+                        "Not dispatched: Worker connections are changing",
+                    )
+                })?;
+                preflight_use
+                    .set(fence)
+                    .map_err(|_| CatalogPublicationNoDispatch::ValidationUnavailable)?;
+                catalog_mr_provider::observe_publication(native, input).await
+            },
         )
         .await
     {
@@ -247,13 +264,28 @@ async fn publish(
         prepared.config_digest.clone(),
     )
     .map_err(|_| "Not dispatched: publication validation unavailable")?;
-    let _target = mr_publication::TargetUse::acquire(
+    let fence = connection_use
+        .get()
+        .cloned()
+        .ok_or("Not dispatched: connection fence unavailable")?;
+    drop(connection_use);
+    let target = mr_publication::TargetUse::acquire(
         ws,
         &prepared.binding.repository_id,
         &prepared.binding.target,
     )
     .map_err(|_| "Not dispatched: target lock unavailable")?;
-    catalog_mr_provider::dispatch_publication(&routes.native, request).await?;
+    // An admitted Host call can outlive the HTTP waiter. Transfer both guards
+    // to the dispatch task so dropping the waiter cannot let a detach (or a
+    // competing publication) proceed while the Runtime call is still in flight.
+    let native = routes.native.clone();
+    let _target = tokio::spawn(async move {
+        let _fence = fence;
+        catalog_mr_provider::dispatch_publication(&native, request).await?;
+        Ok::<_, &'static str>(target)
+    })
+    .await
+    .map_err(|_| "Publication unknown: executor response unavailable")??;
     let event = routes
         .store
         .record_catalog_mr_confirmed_publication(&prepared)
