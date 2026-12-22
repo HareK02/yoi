@@ -146,7 +146,7 @@ Ticket 分類の署名付き HTTP と既存 Worker クライアントは、通�
 Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
 検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
-起動試験では、対応外の旧版を変更せず拒否し、対応する最古の版と直前の採用版からの更新では Drive 履歴・採番、Ticket 履歴と操作受領票を維持したまま MR 保存を追加する。後段の通知元 DDL が失敗しても、中間の schema 更新を含めて巻き戻す。
+起動試験では、対応外の旧版を変更せず拒否し、対応する最古の版と直前の採用版からの更新で Drive 履歴・採番、Ticket 履歴と操作受領票を維持する。実装結果テーブルと通知元の確定処理を追加し、後段の DDL が失敗すれば中間の schema 更新も巻き戻す。
 旧版の `executing` Worker 除去は更新後も未送信とみなさず、復旧できない構成での起動を拒否する。検証選択（`postgres-catalog-validation`）では、空の Drive 高水位テーブルに値を補わないことも確認する。
 
 PG 17 (`nix shell .#postgresql-test`) と Git を PATH に置き、専用 checkout と出力で実行する。
@@ -205,6 +205,10 @@ source movement independently of a later MR read. Run the same binary with
 and source movement between saved approval and dispatch. The fixtures verify
 durable MR results and notification sources, not delivery, legacy-data import,
 or live model execution.
+
+### 実装結果と関連 MR の移行後の通常 HTTP 経路
+
+`product_signed_implementation_result_and_linked_mr_survive_sqlite_cutover` は、停止した合成 SQLite に確定済み結果と MR の参照を用意し、退避の取込みと独立照合後に両 SQLite ファイルを外す。移行 fixture 用の E2E features は下節と同じだが、`YOI_E2E_SERVER_BIN` には追加 feature なしの通常 Server を指定する。私有 Runtime を登録して署名付きの許可／拒否と新規結果の保存を確認し、Server 再起動後に旧・新の結果と関連 MR を通常 HTTP で照合する。旧操作の再送や配送は行わない。
 
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 
