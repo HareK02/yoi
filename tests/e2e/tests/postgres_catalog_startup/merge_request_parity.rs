@@ -12,6 +12,8 @@ const TARGET: &str = "refs/heads/main";
 const SOURCE: &str = "refs/heads/candidate";
 const OPEN_SUMMARY: &str = "Synthetic MR open";
 const COMMENT: &str = "Discussion with NUL:\0 and the literal sequence \\u0000";
+const APPROVAL_BODY: &str =
+    "Synthetic revised source approved with NUL:\0 and the literal sequence \\u0000";
 const AUTOMATIC_MARKER: &str = "Content published by the synthetic Runtime";
 
 fn advance_source(repo: &Path, message: &str) -> String {
@@ -549,6 +551,9 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         json!({"kind":"namespace","value":{"namespace":"merge_request","keys":mr_permissions}}),
         json!({"kind":"namespace","value":{"namespace":"filesystem","keys":filesystem_permissions}}),
     ];
+    if case == Scenario::Manual {
+        grants.push(json!({"kind":"namespace","value":{"namespace":"ticket","keys":["ticket.read","ticket.relation.read"]}}));
+    }
     if case == Scenario::Automatic {
         grants
             .push(json!({"kind":"namespace","value":{"namespace":"bash","keys":["bash.execute"]}}));
@@ -570,6 +575,12 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         signer: &signer,
     };
     let ticket_url = format!("{base}/tickets/{ticket_key}");
+    let signed_ticket = || {
+        scenario_json(
+            signed.request(Method::GET, &format!("/tickets/{ticket_key}"), None),
+            StatusCode::OK,
+        )
+    };
     let open_path = format!("/tickets/{ticket_key}/merge-request");
     let list =
         format!("/merge-requests?repository_key={REPOSITORY}&ticket_ref={ticket_key}&limit=1");
@@ -979,6 +990,58 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
     assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), revised);
     assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+    let sibling_source_counts = async |previous: &str, current: &str| {
+        if let Some((db, _)) = &pg_database {
+            let counts = db.query_one(
+            "SELECT (SELECT count(*) FROM merge_request_source_observations
+                     WHERE merge_request_id=$1 AND subject_ref=$2 AND previous_subject_ref=$3),
+                    (SELECT count(*) FROM notification_sources n JOIN merge_request_source_observations s
+                       ON n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
+                     WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND s.previous_subject_ref=$3 AND n.kind='mr_source_changed'
+                       AND n.ticket_id=$4 AND n.mr_owner_operation_id=$5)",
+            &[&other_id, &current, &previous, &other_ticket["id"].as_str().unwrap(),
+              &other_before[0]["operation_id"].as_str().unwrap()],
+        ).await.unwrap();
+            assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
+        }
+    };
+    // The Worker GET must both observe and save this move before any MR
+    // read or verdict reaches the Provider. Account GET and query reuse the
+    // same policy and must not duplicate either the observation or outbox.
+    let moved_ticket = signed_ticket().await;
+    assert_eq!(
+        moved_ticket["merge_requests"][0]["current_subject_ref"],
+        revised
+    );
+    assert_eq!(
+        moved_ticket["merge_requests"][0]["source_ref_observation"],
+        json!({"status":"observed"})
+    );
+    sibling_source_counts(&moved_commit, &revised).await;
+    let query_before_cancel = scenario_json(
+        http.post(format!("{base}/tickets/query"))
+            .bearer_auth(token)
+            .json(&json!({})),
+        StatusCode::OK,
+    )
+    .await;
+    let query_item = query_before_cancel["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == ticket_id)
+        .unwrap();
+    let account_ticket =
+        scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(
+        query_item["merge_requests"],
+        account_ticket["merge_requests"]
+    );
+    assert_eq!(
+        account_ticket["merge_requests"],
+        moved_ticket["merge_requests"]
+    );
+    sibling_source_counts(&moved_commit, &revised).await;
     let cancelled = stale_review
         .reject(&signed, &mr_path, "source moved before verdict")
         .await;
@@ -987,21 +1050,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     assert_eq!(attempt["grant"], "revoked");
     assert_eq!(attempt["verdict"], json!({"state":"not_saved"}));
     assert_eq!(attempt["next_action"], "request_fresh_review");
-    // Check the sibling before any MR or Ticket read could resolve the ref
-    // independently. The stale verdict's observation belongs to this group.
-    if let Some((db, _)) = &pg_database {
-        let counts = db.query_one(
-            "SELECT (SELECT count(*) FROM merge_request_source_observations
-                     WHERE merge_request_id=$1 AND subject_ref=$2 AND previous_subject_ref=$3),
-                    (SELECT count(*) FROM notification_sources n JOIN merge_request_source_observations s
-                       ON n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
-                     WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND n.kind='mr_source_changed'
-                       AND n.ticket_id=$4 AND n.mr_owner_operation_id=$5)",
-            &[&other_id, &revised, &moved_commit, &other_ticket["id"].as_str().unwrap(),
-              &other_before[0]["operation_id"].as_str().unwrap()],
-        ).await.unwrap();
-        assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
-    }
+    sibling_source_counts(&moved_commit, &revised).await;
     let after_cancel = history().await;
     let cancel_event = review_event(
         &after_cancel,
@@ -1023,13 +1072,9 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     let fresh = ReviewAttempt::launch(&signed, ticket_id, &mr_path).await;
     assert_ne!(fresh.request_event_id, stale_review.request_event_id);
     let approval = fresh
-        .submit(
-            &signed,
-            &mr_path,
-            "approve",
-            "Synthetic revised source approved",
-        )
+        .submit(&signed, &mr_path, "approve", APPROVAL_BODY)
         .await;
+    assert_eq!(approval["body"], APPROVAL_BODY);
     assert_eq!(approval["subject_ref"], revised);
     assert_eq!(approval["ticket_content_digest"], before["content_digest"]);
     assert_eq!(approval["review_attempt"]["next_action"], "do_not_resubmit");
@@ -1088,6 +1133,12 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         ticket_approved["evidence"]["approved_current_subject"],
         true
     );
+    let worker_approved = signed_ticket().await;
+    assert_eq!(
+        worker_approved["merge_requests"],
+        ticket_approved["merge_requests"]
+    );
+    assert_eq!(worker_approved["evidence"], ticket_approved["evidence"]);
     let approved_query = || {
         http.post(format!("{base}/tickets/query"))
             .bearer_auth(token)
@@ -1100,9 +1151,24 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         ticket_approved["merge_requests"]
     );
 
+    // Let rich query be the first observer of a second movement, this
+    // time after approval. Only the private fixture ref changes.
+    fixture_git(&remote, &["update-ref", SOURCE, &moved_commit, &revised]);
+    assert_eq!(
+        scenario_json(approved_query(), StatusCode::OK).await["items"],
+        json!([])
+    );
+    sibling_source_counts(&revised, &moved_commit).await;
+    let worker_moved = signed_ticket().await;
+    assert_eq!(
+        worker_moved["merge_requests"][0]["current_subject_ref"],
+        moved_commit
+    );
+    assert_eq!(worker_moved["evidence"]["approved_current_subject"], false);
+
     // A missing provider ref is neither old approval nor missing MR relation.
     // Drop and restore only the ref of this private fixture repository.
-    fixture_git(&remote, &["update-ref", "-d", SOURCE, &revised]);
+    fixture_git(&remote, &["update-ref", "-d", SOURCE, &moved_commit]);
     let unavailable = scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
     assert_eq!(
         unavailable["merge_requests"][0]["source_ref_observation"]["status"],
@@ -1111,6 +1177,10 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     assert!(unavailable["merge_requests"][0]["current_subject_ref"].is_null());
     assert_eq!(unavailable["evidence"]["has_merge_request"], true);
     assert_eq!(unavailable["evidence"]["approved_current_subject"], false);
+    assert_eq!(
+        signed_ticket().await["merge_requests"],
+        unavailable["merge_requests"]
+    );
     assert_eq!(
         scenario_json(approved_query(), StatusCode::OK).await["items"],
         json!([])
@@ -1201,6 +1271,10 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         readback["state"]
     );
     assert_eq!(ticket_readback["evidence"]["has_merge_request"], true);
+    assert_eq!(
+        signed_ticket().await["merge_requests"],
+        ticket_readback["merge_requests"]
+    );
     reviewed_restart.shutdown().unwrap();
     finish_scenario(runtime, pg_database, pg, product, &sqlite_home).await;
 }

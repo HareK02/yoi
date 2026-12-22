@@ -5,20 +5,20 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     sync::LazyLock,
-    time::Duration,
 };
 
-use merge_request::{MergeRequest, MergeRequestError};
+use merge_request::MergeRequest;
 use serde::Deserialize;
-use server_api::{MergeRequestRefDiagnostic, RequestActor, TicketDetail, TicketShowRequest};
+use server_api::{RequestActor, TicketDetail, TicketShowRequest};
 use ticket::{
     TicketCaseHistoryEntry, TicketConversationPrincipal, TicketError, TicketEvent,
     TicketParentLink, TicketReference, TicketRelation, TicketState, TicketTarget, WorkspaceTag,
     relation_view_from_records,
 };
-use tokio::time::{Instant, timeout_at};
 use tokio_postgres::Transaction;
 
+use super::super::mr_source::changed_source;
+pub(super) use super::super::mr_source::{TicketSourceObservation, TicketSourceReads};
 use super::{require_workspace_access, unavailable};
 use crate::{
     Error, Result,
@@ -378,170 +378,6 @@ impl StoredEvent {
     }
 }
 
-pub(super) type TicketSourceObservation = std::result::Result<String, MergeRequestRefDiagnostic>;
-
-/// Observations scoped to the authorized read transaction. Cache only the
-/// provider result; check the Ticket link and current MR for every use.
-pub(super) struct TicketSourceReads<'a> {
-    binding: Option<&'a WorkspaceRuntimeBinding>,
-    binding_is_current: Option<bool>,
-    provider_deadline: Instant,
-    config_digest: Option<String>,
-    refs: HashMap<(String, String), TicketSourceObservation>,
-}
-
-impl<'a> TicketSourceReads<'a> {
-    pub(super) fn new(binding: Option<&'a WorkspaceRuntimeBinding>, db_budget: Duration) -> Self {
-        Self {
-            binding,
-            binding_is_current: None,
-            // Reserve time for PostgreSQL rechecks and completion. Provider
-            // timeout is unavailable evidence, not a database timeout.
-            provider_deadline: Instant::now() + db_budget / 2,
-            config_digest: None,
-            refs: HashMap::new(),
-        }
-    }
-
-    async fn read<F>(
-        &mut self,
-        tx: &Transaction<'_>,
-        workspace: &str,
-        ticket_id: &str,
-        request: &MergeRequest,
-        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
-    ) -> Result<Option<TicketSourceObservation>>
-    where
-        F: Future<Output = TicketSourceObservation> + Send,
-    {
-        use super::super::{mr, workspace_bootstrap};
-
-        let Some(selector) = request
-            .selector_from
-            .as_deref()
-            .filter(|_| request.state.is_open())
-        else {
-            // The shared interpreter handles missing selectors and terminal states.
-            return Ok(None);
-        };
-        let Some(binding) = self.binding.filter(|binding| {
-            binding.workspace_id == workspace
-                && binding.revoked_at.is_none()
-                && request
-                    .current_worker()
-                    .and_then(|event| event.worker.as_ref())
-                    .is_some_and(|worker| worker.runtime_id == binding.runtime_id)
-        }) else {
-            return Ok(None);
-        };
-        if request.workspace_id != workspace || !request.ticket_ids.iter().any(|id| id == ticket_id)
-        {
-            return Ok(Some(changed_source()));
-        }
-        let binding_is_current = match self.binding_is_current {
-            Some(current) => current,
-            None => {
-                let current = tx
-                    .query_opt(
-                        "SELECT 1 FROM workspace_runtime_bindings
-                         WHERE workspace_id=$1 AND runtime_id=$2 AND binding_id=$3
-                           AND revoked_at IS NULL AND authentication_mode='workspace_identity'
-                         FOR SHARE",
-                        &[&workspace, &binding.runtime_id, &binding.binding_id],
-                    )
-                    .await
-                    .map_err(unavailable)?
-                    .is_some();
-                self.binding_is_current = Some(current);
-                current
-            }
-        };
-        if !binding_is_current {
-            return Ok(None);
-        }
-
-        let key = (request.repository_id.clone(), selector.to_owned());
-        if let Some(cached) = self.refs.get(&key) {
-            return Ok(Some(if same_mr_snapshot(tx, workspace, request).await? {
-                cached.clone()
-            } else {
-                changed_source()
-            }));
-        }
-        if Instant::now() >= self.provider_deadline {
-            return Ok(Some(source_timeout()));
-        }
-        if tx
-            .query_opt(
-                "SELECT 1 FROM repositories WHERE workspace_id=$1 AND repository_id=$2 FOR SHARE",
-                &[&workspace, &request.repository_id],
-            )
-            .await
-            .map_err(unavailable)?
-            .is_none()
-        {
-            return Ok(Some(changed_source()));
-        }
-        let repository = mr::repository_for_mr(tx, request).await?;
-        let digest = match &self.config_digest {
-            Some(digest) => digest.clone(),
-            None => {
-                let digest = workspace_bootstrap::read_config(tx, workspace)
-                    .await?
-                    .projection_digest;
-                self.config_digest = Some(digest.clone());
-                digest
-            }
-        };
-        if !same_mr_snapshot(tx, workspace, request).await? {
-            return Ok(Some(changed_source()));
-        }
-        let observation = if Instant::now() >= self.provider_deadline {
-            source_timeout()
-        } else {
-            timeout_at(
-                self.provider_deadline,
-                observe(repository, digest, selector.to_owned()),
-            )
-            .await
-            .unwrap_or_else(|_| source_timeout())
-        };
-        // Reject a response if the linked MR snapshot changed during the
-        // observation, without locking MR writers over the provider call.
-        if !same_mr_snapshot(tx, workspace, request).await? {
-            return Ok(Some(changed_source()));
-        }
-        self.refs.insert(key, observation.clone());
-        Ok(Some(observation))
-    }
-}
-
-async fn same_mr_snapshot(
-    tx: &Transaction<'_>,
-    workspace: &str,
-    expected: &MergeRequest,
-) -> Result<bool> {
-    match super::super::mr_read::get(tx, workspace, &expected.merge_request_id).await {
-        Ok(current) => Ok(&current == expected),
-        Err(Error::MergeRequest(MergeRequestError::NotFound)) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn changed_source() -> TicketSourceObservation {
-    Err(MergeRequestRefDiagnostic {
-        code: "source_ref_mr_mismatch".into(),
-        message: "The linked Merge Request changed during source observation".into(),
-    })
-}
-
-fn source_timeout() -> TicketSourceObservation {
-    Err(MergeRequestRefDiagnostic {
-        code: "source_ref_provider_timeout".into(),
-        message: "Ticket source observation exceeded the provider deadline".into(),
-    })
-}
-
 struct ObservedTicketSource(TicketSourceObservation);
 
 impl TicketSourceCommitResolver for ObservedTicketSource {
@@ -598,6 +434,7 @@ impl PostgresCatalog {
                     .await?;
                 project_post_identities(tx, workspace, &mut detail).await?;
                 super::edit::project_editable(actor, &mut detail)?;
+                sources.flush(tx, workspace).await?;
                 Ok(detail)
             })
             .await

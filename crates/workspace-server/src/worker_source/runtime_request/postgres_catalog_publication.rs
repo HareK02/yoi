@@ -46,14 +46,45 @@ pub(crate) struct CatalogPublicationObservation {
     pub logical_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
-/// Fresh provider refs and the live Runtime checkout selected from `workdirs`.
-/// The observer must confirm the current Worker attachment/connection and reject
-/// ambiguous checkout matches. Retained registry cleanliness is not evidence.
+/// A fresh, bound provider source observation. A moved source has no dispatch
+/// evidence: it can refresh the source group but cannot authorize publication.
 pub(crate) struct CatalogPublicationEvidence {
-    pub source: RepositoryRefObservation,
-    pub target: RepositoryRefObservation,
-    pub link: WorkerWorkdirLinkRecord,
-    pub checkout: WorkingDirectorySummary,
+    source: RepositoryRefObservation,
+    dispatch: Option<CatalogPublicationDispatchEvidence>,
+}
+
+/// Fresh target and live checkout selected from `workdirs`. The observer must
+/// confirm the current connection and reject ambiguous checkout matches.
+/// Retained registry cleanliness is not evidence.
+struct CatalogPublicationDispatchEvidence {
+    target: RepositoryRefObservation,
+    link: WorkerWorkdirLinkRecord,
+    checkout: WorkingDirectorySummary,
+}
+
+impl CatalogPublicationEvidence {
+    pub(crate) fn source_moved(source: RepositoryRefObservation) -> Self {
+        Self {
+            source,
+            dispatch: None,
+        }
+    }
+
+    pub(crate) fn with_checkout(
+        source: RepositoryRefObservation,
+        target: RepositoryRefObservation,
+        link: WorkerWorkdirLinkRecord,
+        checkout: WorkingDirectorySummary,
+    ) -> Self {
+        Self {
+            source,
+            dispatch: Some(CatalogPublicationDispatchEvidence {
+                target,
+                link,
+                checkout,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,26 +345,41 @@ impl PostgresCatalog {
                 Ok(evidence) => evidence,
                 Err(reason) => return Ok(NotDispatched(reason)),
             };
-            let CatalogPublicationEvidence { source, target, link, checkout } = evidence;
-            if !links.contains(&link) || checkout.working_directory_id != link.workdir_id {
-                return Ok(NotDispatched(NoDispatch::ConnectionChanged));
+            let CatalogPublicationEvidence { source, dispatch } = evidence;
+            if let Some(evidence) = &dispatch {
+                if !links.contains(&evidence.link)
+                    || evidence.checkout.working_directory_id != evidence.link.workdir_id
+                {
+                    return Ok(NotDispatched(NoDispatch::ConnectionChanged));
+                }
+                if evidence.target.repository_id != repository.repository_id
+                    || evidence.target.source_fingerprint != repository.source_fingerprint
+                    || evidence.checkout.repository_id != repository.repository_id
+                {
+                    return Ok(NotDispatched(NoDispatch::RepositoryMismatch));
+                }
             }
-            if [&source, &target].into_iter().any(|observation| {
-                observation.repository_id != repository.repository_id
-                    || observation.source_fingerprint != repository.source_fingerprint
-            }) || checkout.repository_id != repository.repository_id {
+            if source.repository_id != repository.repository_id
+                || source.source_fingerprint != repository.source_fingerprint
+            {
                 return Ok(NotDispatched(NoDispatch::RepositoryMismatch));
             }
             if source.selector != source_selector || !valid_value(&source.resolved_ref) {
                 return Ok(NotDispatched(NoDispatch::SourceObservationUnavailable));
             }
+            let source_matches = source.resolved_ref == approval.subject_ref;
+            if source_matches && dispatch.is_none() {
+                return Ok(NotDispatched(NoDispatch::ValidationUnavailable));
+            }
             // Capture source movement even when the new ref invalidates this
             // approved publication. The union of source siblings is fenced.
             mr_write::record_source_group(tx, ws, &repository.repository_id,
                 current.selector_from.as_deref().unwrap_or(&source_selector), &source.resolved_ref, None).await?;
-            if source.resolved_ref != approval.subject_ref {
+            let Some(CatalogPublicationDispatchEvidence { target, link, checkout }) =
+                dispatch.filter(|_| source_matches)
+            else {
                 return Ok(NotDispatched(NoDispatch::SourceChanged));
-            }
+            };
             if target.selector != target_selector || !valid_value(&target.resolved_ref) {
                 return Ok(NotDispatched(NoDispatch::TargetObservationUnavailable));
             }

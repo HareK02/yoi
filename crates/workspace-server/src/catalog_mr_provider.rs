@@ -478,7 +478,9 @@ pub(super) async fn observe_publication(
         ))
     })?;
     if source.resolved_ref != input.approved_source {
-        return Err(Failure::SourceChanged);
+        // The Runtime reply already passed the ref and Repository binding
+        // checks. Return it for fenced recording without admitting dispatch.
+        return Ok(CatalogPublicationEvidence::source_moved(source));
     }
     let runtime = native.runtime.clone();
     let workspace = ws.clone();
@@ -515,10 +517,7 @@ pub(super) async fn observe_publication(
             "Not dispatched: target observation unavailable",
         ))
     })?;
-    Ok(CatalogPublicationEvidence {
-        source,
-        target,
-        link,
-        checkout,
-    })
+    Ok(CatalogPublicationEvidence::with_checkout(
+        source, target, link, checkout,
+    ))
 }

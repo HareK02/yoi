@@ -89,6 +89,7 @@ impl PostgresCatalog {
                     page.source_truncated = row.try_get(4).map_err(unavailable)?;
                     page.scan(position, &query, &detail, &body, &events);
                 }
+                sources.flush(tx, workspace).await?;
                 Ok(page.finish(RECORD_AUTHORITY))
             })
             .await

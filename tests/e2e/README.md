@@ -198,9 +198,13 @@ The scenarios verify OPEN, initial assignment, discussion and replay, duplicate
 and stale-owner rejection, assignment competition, provider source movement and
 per-owner notification capture. They exercise formal review, stale verdict
 cancellation, manual completion, automatic publication, limited Subject authority
-and revocation. Ticket detail and rich query distinguish live, unavailable and
-completed source evidence. The fixtures verify durable MR results and notification
-sources, not delivery, legacy-data import, or live model execution.
+and revocation. Account and signed Worker Ticket detail distinguish live,
+unavailable and completed source evidence; account rich query also captures
+source movement independently of a later MR read. Run the same binary with
+`postgres_selection_publication` to cover the PostgreSQL-only response fence
+and source movement between saved approval and dispatch. The fixtures verify
+durable MR results and notification sources, not delivery, legacy-data import,
+or live model execution.
 
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 

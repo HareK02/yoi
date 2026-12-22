@@ -84,6 +84,64 @@ async fn seed_supported_catalog(db: &Client, version: i32) {
     }
 }
 
+async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
+    let rejected = [
+        (
+            "not-approved",
+            r#"{"decision":"request_changes","decision":"approve","body":"before\u0000after"}"#,
+        ),
+        (
+            "not-a-string",
+            r#"{"decision":{"decision":"approve"},"decision":"approve"}"#,
+        ),
+        (
+            "no-top-level-decision",
+            r#"{"nested":{"decision":"approve"},"ot\u0000her":"approve"}"#,
+        ),
+    ];
+    let approved = r#"{"body":"before\u0000after literal \\u0000","d\u0065cision":"\u0061pprove","decision":"request_changes","findings":[{"body":"before\u0000after"}]}"#;
+    for (sequence, (event_id, payload)) in rejected
+        .into_iter()
+        .chain([("approved", approved)])
+        .enumerate()
+    {
+        let sequence = i64::try_from(sequence).unwrap() + 3;
+        db.execute(
+            "INSERT INTO merge_request_thread_events VALUES
+                 ('existing','mr',$1,$2,'review',$3,NULL,'3')",
+            &[&event_id, &sequence, &payload],
+        )
+        .await
+        .unwrap();
+        let result = db
+            .execute(
+                "UPDATE merge_requests SET lifecycle = $1 WHERE workspace_id='existing' AND merge_request_id='mr'",
+                &[&format!(r#"{{"kind":"integration","started_by":"{event_id}"}}"#)],
+            )
+            .await;
+        if event_id == "approved" {
+            assert_eq!(result.unwrap(), 1);
+            let preserved: String = db
+                .query_one(
+                    "SELECT payload_json FROM merge_request_thread_events
+                     WHERE workspace_id='existing' AND merge_request_id='mr' AND event_id='approved'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(preserved, approved);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.code(),
+                Some(&SqlState::CHECK_VIOLATION),
+                "{event_id}: {error:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
@@ -188,6 +246,7 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
             ],
             "source: {source:?}"
         );
+        assert_lifecycle_uses_first_review_decision(db).await;
         fixture.stop();
     }
 }

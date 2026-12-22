@@ -97,9 +97,30 @@ async fn get_ticket(
     if let TicketClassificationActor::Account(account) = actor {
         return ticket_detail(routes, account, path, Default::default()).await;
     }
-    postgres_ticket_page(routes, async |store| {
+    let ticket_source_runtime = match &routes {
+        WorkspaceCatalogRoutes::Postgres {
+            ticket_source_runtime,
+            ..
+        } => ticket_source_runtime.clone(),
+        _ => None,
+    };
+    let binding = ticket_source_runtime
+        .as_ref()
+        .map(|native| native.binding.clone());
+    postgres_ticket_page(routes, async move |store| {
         store
-            .get_ticket_for_classification(&path.workspace_id, &actor, &path.id)
+            .get_ticket_for_classification(
+                &path.workspace_id,
+                &actor,
+                &path.id,
+                binding,
+                move |repository, digest, selector| {
+                    let native = ticket_source_runtime.clone();
+                    async move {
+                        observe_ticket_source(native.as_ref(), repository, digest, selector).await
+                    }
+                },
+            )
             .await
     })
     .await

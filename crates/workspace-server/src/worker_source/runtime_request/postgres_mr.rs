@@ -3,7 +3,9 @@
 use std::{future::Future, sync::Arc};
 
 use chrono::Utc;
-use merge_request::{MergeRequest, MergeRequestAuth, MergeRequestError, OpenMergeRequest};
+use merge_request::{
+    MergeRequest, MergeRequestAuth, MergeRequestError, MergeRequestReviewSubject, OpenMergeRequest,
+};
 use server_api::authorization::{OperationAuthorizationRequest, PermissionResource};
 use server_api::{OpenMergeRequestRequest, RequestActor};
 use tokio_postgres::Transaction;
@@ -11,13 +13,18 @@ use uuid::Uuid;
 use worker_runtime::identity::RuntimeWorkerRef;
 
 use super::{
-    catalog::PostgresCatalog, managed_workdirs, mr_authority::MrWorkerAuthority, mr_read, mr_write,
-    ticket_store, unavailable, workdir, workspace_bootstrap,
+    catalog::PostgresCatalog,
+    managed_workdirs,
+    mr_authority::MrWorkerAuthority,
+    mr_read,
+    mr_source::{TicketSourceObservation, TicketSourceReads},
+    mr_write, ticket_store, unavailable, workdir, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
     store::{
         RepositoryRecord, WorkdirRegistryRecord, WorkdirRegistrySource, WorkerWorkdirLinkRecord,
+        WorkspaceRuntimeBinding,
     },
     worker_source::VerifiedRuntimeRequestSource,
 };
@@ -100,7 +107,7 @@ pub(crate) struct CatalogMrSnapshot {
     pub config_digest: String,
     pub ticket_digest: Option<String>,
     pub review_grant: Option<merge_request::ReviewGrantState>,
-    pub review_links: Option<Vec<(MergeRequest, Option<RepositoryRecord>)>>,
+    pub review_linked_subjects: Option<Vec<MergeRequestReviewSubject>>,
 }
 
 pub(super) async fn repository_for_mr(
@@ -494,13 +501,19 @@ impl PostgresCatalog {
         .await
     }
 
-    pub(crate) async fn show_catalog_mr(
+    pub(crate) async fn show_catalog_mr<F>(
         self: &Arc<Self>,
         ws: &str,
         id: &str,
         actor: Option<&RequestActor>,
         source: Option<&VerifiedRuntimeRequestSource>,
-    ) -> Result<CatalogMrSnapshot> {
+        binding: WorkspaceRuntimeBinding,
+        observe: impl Fn(RepositoryRecord, String, String) -> F + Send + Sync + 'static,
+    ) -> Result<CatalogMrSnapshot>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let budget = self.pool().budget;
         let (workspace, mr_id, actor) = (ws.to_owned(), id.to_owned(), actor.cloned());
         self.with_mr_authority(ws, source, move |tx, authority| Box::pin(async move {
                 let (ws,id) = (workspace.as_str(), mr_id.as_str());
@@ -531,7 +544,7 @@ impl PostgresCatalog {
                 let config_digest = workspace_bootstrap::read_config(tx, ws)
                     .await?
                     .projection_digest;
-                let (review_grant, review_links) = if let Some(request) = review_request {
+                let (review_grant, review_linked_subjects) = if let Some(request) = review_request {
                     let status = tx.query_opt(
                         "SELECT status FROM merge_request_review_grants WHERE workspace_id=$1 AND merge_request_id=$2 AND request_event_id=$3",
                         &[&ws, &id, &request.event_id],
@@ -540,7 +553,7 @@ impl PostgresCatalog {
                     // Only the state of the known request is projected; neither the token
                     // nor its storage representation is selected.
                     (Some(merge_request::ReviewGrantState::from_stored_status(status.as_deref())),
-                     load_review_links(tx, ws, ticket, id).await.ok())
+                     observe_review_links(tx, ws, ticket, id, TicketSourceReads::new(Some(&binding), budget), &observe).await?)
                 } else {
                     (None, None)
                 };
@@ -552,7 +565,7 @@ impl PostgresCatalog {
                     config_digest,
                     ticket_digest,
                     review_grant,
-                    review_links,
+                    review_linked_subjects,
                 })
             }))
             .await
@@ -588,28 +601,48 @@ impl PostgresCatalog {
 
 /// Linked observations supply a snapshot comparison, not authority or a new
 /// source write. If any linked observation is missing, freshness is unknown.
-async fn load_review_links(
+async fn observe_review_links<F>(
     tx: &Transaction<'_>,
     ws: &str,
     ticket: &str,
     current_id: &str,
-) -> Result<Vec<(MergeRequest, Option<RepositoryRecord>)>> {
+    mut sources: TicketSourceReads<'_>,
+    observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+) -> Result<Option<Vec<MergeRequestReviewSubject>>>
+where
+    F: Future<Output = TicketSourceObservation> + Send,
+{
     let rows = tx.query(
         "SELECT merge_request_id FROM merge_request_ticket_relations
          WHERE workspace_id=$1 AND ticket_id=$2 AND relation_kind='implements' AND merge_request_id<>$3
          ORDER BY merge_request_id",
         &[&ws, &ticket, &current_id],
     ).await.map_err(unavailable)?;
-    let mut links = Vec::with_capacity(rows.len());
+    let mut subjects = Vec::with_capacity(rows.len());
+    let mut all_known = true;
     for row in rows {
         let id: String = row.try_get(0).map_err(unavailable)?;
         let linked = mr_read::get(tx, ws, &id).await?;
-        let repo = if linked.state.is_completed() {
-            None
+        let subject = if linked.state.is_completed() {
+            linked
+                .merged_result()
+                .ok()
+                .map(|result| result.approved_source_ref.clone())
         } else {
-            Some(repository_for_mr(tx, &linked).await?)
+            sources
+                .read(tx, ws, ticket, &linked, observe)
+                .await?
+                .and_then(|observation| observation.ok())
         };
-        links.push((linked, repo));
+        if let Some(subject_ref) = subject {
+            subjects.push(MergeRequestReviewSubject {
+                merge_request_id: id,
+                subject_ref,
+            });
+        } else {
+            all_known = false;
+        }
     }
-    Ok(links)
+    sources.flush(tx, ws).await?;
+    Ok(all_known.then_some(subjects))
 }

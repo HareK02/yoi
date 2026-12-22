@@ -141,15 +141,30 @@ pub(super) async fn lock_source_group(
         std::slice::from_ref(selector),
     )
     .await?;
-    tx.query(
-        "SELECT merge_request_id FROM merge_requests
-         WHERE workspace_id=$1 AND repository_id=$2 AND selector_from=$3
-           AND lifecycle::json ->> 'kind' IN ('implementation','integration')
-         ORDER BY merge_request_id FOR NO KEY UPDATE",
-        &[&ws, repo, selector],
+    lock_source_group_rows(
+        tx,
+        ws,
+        std::slice::from_ref(repo),
+        std::slice::from_ref(selector),
     )
     .await
-    .map_err(unavailable)?;
+}
+
+/// Take row locks only after all advisory group locks, in global MR ID order.
+pub(super) async fn lock_source_group_rows(
+    tx: &Transaction<'_>,
+    ws: &str,
+    repositories: &[String],
+    selectors: &[String],
+) -> Result<()> {
+    tx.query(
+        "SELECT m.merge_request_id FROM merge_requests m
+         WHERE m.workspace_id=$1 AND m.lifecycle::json ->> 'kind' IN ('implementation','integration')
+           AND EXISTS (SELECT 1 FROM unnest($2::text[], $3::text[]) AS g(repo, selector)
+                       WHERE g.repo=m.repository_id AND g.selector=m.selector_from)
+         ORDER BY m.merge_request_id FOR NO KEY UPDATE",
+        &[&ws, &repositories, &selectors],
+    ).await.map_err(unavailable)?;
     Ok(())
 }
 

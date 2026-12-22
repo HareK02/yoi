@@ -90,11 +90,19 @@ BEGIN
         SELECT 1 FROM merge_request_thread_events e
         WHERE e.workspace_id = NEW.workspace_id AND e.merge_request_id = NEW.merge_request_id
           AND e.event_id = started_by AND e.kind = 'review'
-          -- SQLite json_extract uses the first occurrence of a member.
+          -- SQLite json_extract uses the first occurrence of a member. Keep
+          -- values as JSON and convert only the first decision string to text.
+          -- Even json_each unescapes strings during parsing. Shield actual NUL
+          -- escapes (not literal backslash-u0000) in this lookup only: U+0001
+          -- cannot match either ASCII label, and the retained payload is unchanged.
           AND CASE WHEN json_typeof(e.payload_json::json) = 'object' THEN (
-              SELECT value FROM json_each_text(e.payload_json::json) WITH ORDINALITY AS d(key,value,ordinal)
-              WHERE key = 'decision' ORDER BY ordinal LIMIT 1
-          ) END = 'approve'
+              SELECT CASE WHEN json_typeof(value) = 'string' THEN value #>> '{}' END
+              FROM json_each(regexp_replace(
+                  e.payload_json COLLATE "C", $pattern$(?<!\\)((?:\\\\)*)\\u0000$pattern$,
+                  $replacement$\1\\u0001$replacement$, 'g')::json)
+                  WITH ORDINALITY AS d(key,value,ordinal)
+              WHERE key COLLATE "C" = 'decision' ORDER BY ordinal LIMIT 1
+          ) END COLLATE "C" = 'approve'
     ) THEN
         RAISE EXCEPTION 'lifecycle requires retained evidence' USING ERRCODE = '23514';
     END IF;

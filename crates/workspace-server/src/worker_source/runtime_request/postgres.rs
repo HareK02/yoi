@@ -41,6 +41,8 @@ mod mr_authority;
 mod mr_completion;
 #[path = "postgres_mr_read.rs"]
 mod mr_read;
+#[path = "postgres_mr_source.rs"]
+mod mr_source;
 pub(crate) use catalog_review::ReviewSourceWorkdirs;
 #[path = "postgres_mr_review.rs"]
 mod mr_review;

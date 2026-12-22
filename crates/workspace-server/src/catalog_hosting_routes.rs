@@ -942,7 +942,7 @@ async fn query_tickets(
 }
 
 #[cfg(unix)]
-async fn observe_ticket_source(
+pub(super) async fn observe_ticket_source(
     native: Option<&VerifiedWorkerRuntime>,
     repository: crate::store::RepositoryRecord,
     digest: String,

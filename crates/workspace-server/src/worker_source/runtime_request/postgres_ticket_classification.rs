@@ -22,9 +22,15 @@ use worker_runtime::identity::RuntimeWorkerRef;
 use super::super::{drive::WorkerPolicyEffect, unavailable};
 use super::{
     AmbiguousReference::{HideAsNotFound, ReportConflict},
-    PostgresCatalog, links, read, require_workspace_access, resolve_ticket_id,
+    PostgresCatalog, links,
+    read::{self, TicketSourceObservation, TicketSourceReads},
+    require_workspace_access, resolve_ticket_id,
 };
-use crate::{Error, Result, worker_source::TicketClassificationActor};
+use crate::{
+    Error, Result,
+    store::{RepositoryRecord, WorkspaceRuntimeBinding},
+    worker_source::TicketClassificationActor,
+};
 
 /// Existing Host preflight pairs for these routes, not a generic Ticket
 /// authorization endpoint. Effect admission still checks actual endpoints.
@@ -155,12 +161,17 @@ impl PostgresCatalog {
         }
     }
 
-    pub(crate) async fn get_ticket_for_classification(
+    pub(crate) async fn get_ticket_for_classification<F>(
         self: &Arc<Self>,
         workspace: &str,
         actor: &TicketClassificationActor,
         reference: &str,
-    ) -> Result<server_api::TicketDetail> {
+        binding: Option<WorkspaceRuntimeBinding>,
+        observe: impl Fn(RepositoryRecord, String, String) -> F + Send + Sync + 'static,
+    ) -> Result<server_api::TicketDetail>
+    where
+        F: Future<Output = TicketSourceObservation> + Send + 'static,
+    {
         if let TicketClassificationActor::Account(account) = actor {
             return self
                 .read_ticket_detail(workspace, account, reference, Default::default())
@@ -171,7 +182,7 @@ impl PostgresCatalog {
             workspace,
             actor,
             false,
-            move |_, tx, workspace, admission| {
+            move |store, tx, workspace, admission| {
                 Box::pin(async move {
                     let id = resolve_ticket_id(tx, workspace, &reference, HideAsNotFound).await?;
                     admission
@@ -191,10 +202,20 @@ impl PostgresCatalog {
                             .require(tx, workspace, &[("ticket.relation.read", Some(&parent.id))])
                             .await?;
                     }
-                    let mut detail = core.into_detail(Default::default())?;
+                    let mut sources = TicketSourceReads::new(binding.as_ref(), store.pool().budget);
+                    let mut detail = core
+                        .into_detail_with_sources(
+                            tx,
+                            workspace,
+                            Default::default(),
+                            &mut sources,
+                            &observe,
+                        )
+                        .await?;
                     read::project_post_identities(tx, workspace, &mut detail).await?;
                     // Do not project Account-only actions for a Worker.
                     detail.action_eligibility.can_set_parent = false;
+                    sources.flush(tx, workspace).await?;
                     Ok(detail)
                 })
             },

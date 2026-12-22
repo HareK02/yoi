@@ -1,11 +1,14 @@
-//! The normal PostgreSQL routes share the Coder's attachment exclusion with
-//! automatic publication, even after the validation transaction has committed.
+//! Ordinary `postgres_catalog_startup` (`e2e` only), using the product Server,
+//! isolated PostgreSQL, real Runtime, and local Git. Middleware pauses Runtime
+//! requests or replies without substituting provider evidence. This covers the
+//! Coder's connection fence through dispatch and durable source-group recording
+//! when the preflight source no longer matches the saved approval.
 
 use super::*;
 use reqwest::Method;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 
@@ -16,6 +19,9 @@ struct PublicationReply {
     worker_detail: OnceLock<String>,
     parked: AtomicBool,
     detach_observed_worker: Notify,
+    /// Armed only for the movement case, immediately before verdict submission.
+    review_ref_reads: OnceLock<AtomicUsize>,
+    dispatches: AtomicUsize,
 }
 
 impl PublicationReply {
@@ -30,8 +36,25 @@ impl PublicationReply {
                             .worker_detail
                             .get()
                             .is_some_and(|path| path == request.uri().path());
-                    let reply = next.run(request).await;
                     if publish {
+                        gate.dispatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if request.uri().path() == "/v1/repository-refs/observe"
+                        && gate
+                            .review_ref_reads
+                            .get()
+                            .is_some_and(|reads| reads.fetch_add(1, Ordering::Relaxed) == 1)
+                    {
+                        // The verdict's linked snapshot contains one MR. Its
+                        // source read is first; park the preflight's read before
+                        // Git is consulted, after the approval has committed.
+                        gate.ready.notify_one();
+                        tokio::time::timeout(WAIT, gate.release.notified())
+                            .await
+                            .unwrap();
+                    }
+                    let reply = next.run(request).await;
+                    if publish && gate.review_ref_reads.get().is_none() {
                         // Real authenticated Runtime action and Git update; delay only
                         // delivery of the result to the Backend's Host executor.
                         assert!(reply.status().is_success());
@@ -54,6 +77,21 @@ impl PublicationReply {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_selection_publication_fences_detach_until_runtime_reply() {
+    run_publication_case(PublicationCase::DetachWhileDispatched).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_selection_publication_records_moved_source_without_dispatch() {
+    run_publication_case(PublicationCase::SourceMovesAfterApproval).await;
+}
+
+#[derive(Clone, Copy)]
+enum PublicationCase {
+    DetachWhileDispatched,
+    SourceMovesAfterApproval,
+}
+
+async fn run_publication_case(case: PublicationCase) {
     const TARGET: &str = "refs/heads/main";
     const SOURCE: &str = "refs/heads/candidate";
     let mut pg = PgFixture::start().await;
@@ -115,13 +153,17 @@ async fn postgres_selection_publication_fences_detach_until_runtime_reply() {
     let workspace = created["workspace"]["workspace_id"].as_str().unwrap();
     let prefix = format!("/api/w/{workspace}");
     let base = format!("{backend}{prefix}");
-    let ticket = workspace_json(
-        http.post(format!("{base}/tickets")).bearer_auth(token).json(&json!({
-            "title":"Publication fence", "body":"Publish the isolated fixture source",
-            "kind":"task", "priority":"P2", "labels":[], "risk_flags":[],
-            "targets":[{"repository_key":"private", "access":"read_write", "ref_selector":TARGET}],
-        })), StatusCode::OK,
-    ).await;
+    let create_ticket = |title: &str| {
+        workspace_json(
+            http.post(format!("{base}/tickets")).bearer_auth(token).json(&json!({
+                "title":title, "body":"Publish the isolated fixture source",
+                "kind":"task", "priority":"P2", "labels":[], "risk_flags":[],
+                "targets":[{"repository_key":"private", "access":"read_write", "ref_selector":TARGET}],
+            })),
+            StatusCode::OK,
+        )
+    };
+    let ticket = create_ticket("Publication fence").await;
     let git_workdirs = root.join("workdirs");
     let gate = Arc::new(PublicationReply::default());
     let runtime = IsolatedWorkerRuntime::launch(
@@ -222,14 +264,33 @@ async fn postgres_selection_publication_fences_detach_until_runtime_reply() {
     let active = workspace_json(signed(Method::GET, attachments, None), StatusCode::OK).await;
     let lifetime = active["items"][0]["connection_id"].as_str().unwrap();
     assert_eq!(active["items"][0]["alias"], "checkout");
-    let ticket_key = ticket["resource_key"].as_str().unwrap();
-    let mr = workspace_json(signed(Method::POST, &format!("/tickets/{ticket_key}/merge-request"), Some(json!({
-        "repository_key":"private", "selector_from":SOURCE, "selector_to":TARGET, "summary":"Fence publication"
-    }))), StatusCode::OK).await;
-    let mr_path = format!(
-        "/merge-requests/{}",
-        mr["merge_request_id"].as_str().unwrap()
-    );
+    let open = |ticket: &Value| {
+        let ticket_key = ticket["resource_key"].as_str().unwrap();
+        workspace_json(
+            signed(
+                Method::POST,
+                &format!("/tickets/{ticket_key}/merge-request"),
+                Some(json!({
+                    "repository_key":"private", "selector_from":SOURCE, "selector_to":TARGET, "summary":"Fence publication"
+                })),
+            ),
+            StatusCode::OK,
+        )
+    };
+    let mr = open(&ticket).await;
+    let mr_id = mr["merge_request_id"].as_str().unwrap();
+    let mr_path = format!("/merge-requests/{mr_id}");
+    let sibling = match case {
+        PublicationCase::DetachWhileDispatched => None,
+        PublicationCase::SourceMovesAfterApproval => {
+            // Separate Ticket, same selector: this MR is not part of the
+            // approval snapshot but must receive its own movement notification.
+            let sibling_ticket = create_ticket("Publication source sibling").await;
+            let sibling_mr = open(&sibling_ticket).await;
+            assert_ne!(sibling_mr["merge_request_id"], mr_id);
+            Some((sibling_ticket, sibling_mr))
+        }
+    };
     let child = uuid::Uuid::now_v7().to_string();
     let capability = format!(
         "{}{}",
@@ -266,54 +327,112 @@ async fn postgres_selection_publication_fences_detach_until_runtime_reply() {
             "capability_token":capability, "decision":"approve", "body":"Publish the isolated fixture", "findings":[],
         })),
     );
+    if sibling.is_some() {
+        gate.review_ref_reads.set(AtomicUsize::new(0)).unwrap();
+    }
     let reviewing = tokio::spawn(async move { approve.send().await.unwrap() });
     tokio::time::timeout(WAIT, gate.ready.notified())
         .await
-        .expect("Runtime did not reach the publication reply gate");
-    assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), source);
-
-    let detach = signed(
-        Method::DELETE,
-        &format!("{attachments}/checkout?expected_connection_id={lifetime}"),
-        None,
-    );
-    let mut detaching = tokio::spawn(async move { detach.send().await.unwrap() });
-    tokio::time::timeout(WAIT, gate.detach_observed_worker.notified())
-        .await
-        .expect("detach did not enter the signed route's live Worker check");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(350), &mut detaching)
+        .expect("Runtime did not reach the publication gate");
+    if let Some((sibling_ticket, sibling_mr)) = sibling {
+        let saved_payload: String = db
+            .query_one(
+                "SELECT payload_json FROM yoi_catalog.merge_request_thread_events
+             WHERE workspace_id=$1 AND merge_request_id=$2 AND kind='review'",
+                &[&workspace, &mr_id],
+            )
             .await
-            .is_err(),
-        "detach settled before the publication reply was released"
-    );
-    let still_attached: bool = db.query_one(
+            .expect("approval must be committed before the preflight source read")
+            .get(0);
+        let saved: Value = serde_json::from_str(&saved_payload).unwrap();
+        assert_eq!(saved["decision"], "approve");
+        assert_eq!(saved["subject_ref"], source);
+
+        let moved = fixture_git(
+            &remote,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                &format!("{source}^{{tree}}"),
+                "-p",
+                &source,
+                "-m",
+                "Post-approval source advancement",
+            ],
+        );
+        assert_ne!(moved, source);
+        fixture_git(&remote, &["update-ref", SOURCE, &moved, &source]);
+        gate.release.notify_one();
+
+        let approval = reviewing.await.unwrap();
+        assert_eq!(approval.status(), StatusCode::OK);
+        let approval: Value = approval.json().await.unwrap();
+        assert_eq!(approval["event_id"], saved["event_id"]);
+        assert_eq!(approval["review_attempt"]["verdict"]["state"], "saved");
+        assert_eq!(approval["publication"]["state"], "unconfirmed");
+        let diagnostic = approval["publication"]["diagnostic"].as_str().unwrap();
+        assert!(
+            diagnostic.contains("Not dispatched: source changed"),
+            "{diagnostic}"
+        );
+        assert_eq!(gate.dispatches.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_before);
+
+        // Read only committed catalog facts: a Show could independently
+        // observe the moved source and hide a missing publication write.
+        for (ticket, mr) in [(&ticket, &mr), (&sibling_ticket, &sibling_mr)] {
+            assert_source_movement(&db, workspace, ticket, mr, &source, &moved).await;
+        }
+    } else {
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), source);
+
+        let detach = signed(
+            Method::DELETE,
+            &format!("{attachments}/checkout?expected_connection_id={lifetime}"),
+            None,
+        );
+        let mut detaching = tokio::spawn(async move { detach.send().await.unwrap() });
+        tokio::time::timeout(WAIT, gate.detach_observed_worker.notified())
+            .await
+            .expect("detach did not enter the signed route's live Worker check");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), &mut detaching)
+                .await
+                .is_err(),
+            "detach settled before the publication reply was released"
+        );
+        let still_attached: bool = db.query_one(
         "SELECT unlinked_at IS NULL FROM yoi_catalog.worker_workdir_links
          WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND alias='checkout' AND connection_id=$4",
         &[&workspace, &RUNTIME_ID, &worker_id, &lifetime],
     ).await.unwrap().get(0);
-    assert!(
-        still_attached,
-        "detach replaced the Coder's saved connection while awaiting the Runtime reply"
-    );
-    gate.release.notify_one();
+        assert!(
+            still_attached,
+            "detach replaced the Coder's saved connection while awaiting the Runtime reply"
+        );
+        gate.release.notify_one();
 
-    let approval = reviewing.await.unwrap();
-    assert_eq!(approval.status(), StatusCode::OK);
-    let approval: Value = approval.json().await.unwrap();
-    assert_eq!(approval["subject_ref"], source);
-    assert_eq!(
-        approval["publication"]["state"], "completed",
-        "{}",
-        approval["publication"]["diagnostic"]
-    );
-    let detached = detaching.await.unwrap();
-    assert_eq!(detached.status(), StatusCode::OK);
-    let detached: Value = detached.json().await.unwrap();
-    assert_eq!(detached["attached"], false);
-    assert_eq!(detached["connection_id"], lifetime);
-    let remaining = workspace_json(signed(Method::GET, attachments, None), StatusCode::OK).await;
-    assert_eq!(remaining["items"], json!([]));
+        let approval = reviewing.await.unwrap();
+        assert_eq!(approval.status(), StatusCode::OK);
+        let approval: Value = approval.json().await.unwrap();
+        assert_eq!(approval["subject_ref"], source);
+        assert_eq!(
+            approval["publication"]["state"], "completed",
+            "{}",
+            approval["publication"]["diagnostic"]
+        );
+        let detached = detaching.await.unwrap();
+        assert_eq!(detached.status(), StatusCode::OK);
+        let detached: Value = detached.json().await.unwrap();
+        assert_eq!(detached["attached"], false);
+        assert_eq!(detached["connection_id"], lifetime);
+        let remaining =
+            workspace_json(signed(Method::GET, attachments, None), StatusCode::OK).await;
+        assert_eq!(remaining["items"], json!([]));
+    }
 
     server.shutdown().unwrap();
     assert_no_sqlite(runtime.runtime_root.path());
@@ -322,4 +441,48 @@ async fn postgres_selection_publication_fences_detach_until_runtime_reply() {
     driver.abort();
     pg.stop();
     product.finish();
+}
+
+async fn assert_source_movement(
+    db: &tokio_postgres::Client,
+    workspace: &str,
+    ticket: &Value,
+    mr: &Value,
+    previous: &str,
+    moved: &str,
+) {
+    let mr_id = mr["merge_request_id"].as_str().unwrap();
+    let ticket_id = ticket["id"].as_str().unwrap();
+    let owner = mr["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "worker_assigned")
+        .unwrap()["operation_id"]
+        .as_str()
+        .unwrap();
+    let counts = db
+        .query_one(
+            "WITH movement AS (
+             SELECT workspace_id, merge_request_id, sequence
+             FROM yoi_catalog.merge_request_source_observations
+             WHERE workspace_id=$1 AND merge_request_id=$2
+               AND subject_ref=$3 AND previous_subject_ref=$4
+         )
+         SELECT (SELECT count(*) FROM movement),
+                (SELECT count(*) FROM movement s JOIN yoi_catalog.notification_sources n
+                 ON n.workspace_id=s.workspace_id
+                   AND n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
+                 WHERE n.kind='mr_source_changed' AND n.ticket_id=$5
+                   AND n.mr_owner_operation_id=$6)",
+            &[&workspace, &mr_id, &moved, &previous, &ticket_id, &owner],
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.get::<_, i64>(0), 1, "source observation for {mr_id}");
+    assert_eq!(
+        counts.get::<_, i64>(1),
+        1,
+        "current owner notification source for {mr_id}"
+    );
 }

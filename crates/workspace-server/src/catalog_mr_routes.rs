@@ -419,10 +419,31 @@ async fn show(
             config_digest,
             ticket_digest,
             review_grant,
-            review_links,
+            review_linked_subjects,
         } = routes
             .store
-            .show_catalog_mr(&ws, &id, caller.account.as_ref(), caller.worker.as_ref())
+            .show_catalog_mr(
+                &ws,
+                &id,
+                caller.account.as_ref(),
+                caller.worker.as_ref(),
+                routes.native.binding.clone(),
+                {
+                    let native = routes.native.clone();
+                    move |repo, digest, selector| {
+                        let native = native.clone();
+                        async move {
+                            super::catalog_hosting_routes::observe_ticket_source(
+                                Some(&native),
+                                repo,
+                                digest,
+                                selector,
+                            )
+                            .await
+                        }
+                    }
+                },
+            )
             .await?;
         let worker_assignment = mr
             .current_worker()
@@ -456,15 +477,8 @@ async fn show(
         );
         let review_attempt =
             if let (Some(grant), Some(request)) = (review_grant, mr.latest_review_request(None)) {
-                let snapshot = review_snapshot_for_view(
-                    &routes.native,
-                    &mr,
-                    &source,
-                    &config_digest,
-                    ticket_digest,
-                    review_links,
-                )
-                .await;
+                let snapshot =
+                    review_snapshot_for_view(&mr, &source, ticket_digest, review_linked_subjects);
                 Some(merge_request::ReviewAttemptStatus::for_observation(
                     &mr,
                     request,
@@ -625,48 +639,22 @@ async fn observe_ref(
         .unwrap_or_else(unknown_merge_ref_response)
 }
 
-async fn review_snapshot_for_view(
-    native: &VerifiedWorkerRuntime,
+fn review_snapshot_for_view(
     mr: &merge_request::MergeRequest,
     source: &server_api::MergeRequestRefResponse,
-    config_digest: &str,
     ticket_digest: Option<String>,
-    links: Option<
-        Vec<(
-            merge_request::MergeRequest,
-            Option<crate::store::RepositoryRecord>,
-        )>,
-    >,
+    linked_subjects: Option<Vec<merge_request::MergeRequestReviewSubject>>,
 ) -> Option<merge_request::CurrentReviewSnapshot> {
     if source.status != "known" {
         return None;
     }
     let subject_ref = source.resolved_ref.clone()?;
     let ticket_content_digest = ticket_digest?;
-    let mut subjects = vec![merge_request::MergeRequestReviewSubject {
+    let mut subjects = linked_subjects?;
+    subjects.push(merge_request::MergeRequestReviewSubject {
         merge_request_id: mr.merge_request_id.clone(),
         subject_ref: subject_ref.clone(),
-    }];
-    for (linked, repo) in links? {
-        let subject_ref = if linked.state.is_completed() {
-            linked.merged_result().ok()?.approved_source_ref.clone()
-        } else {
-            observe_ref(
-                native,
-                &mr.workspace_id,
-                &linked,
-                &configured_repository(repo?),
-                config_digest,
-                true,
-            )
-            .await
-            .resolved_ref?
-        };
-        subjects.push(merge_request::MergeRequestReviewSubject {
-            merge_request_id: linked.merge_request_id,
-            subject_ref,
-        });
-    }
+    });
     subjects.sort_by(|a, b| a.merge_request_id.cmp(&b.merge_request_id));
     Some(merge_request::CurrentReviewSnapshot {
         subject_ref,
