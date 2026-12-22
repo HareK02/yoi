@@ -164,6 +164,137 @@ async fn fixture_bearer(db: &tokio_postgres::Client, source: &Source) -> String 
     token
 }
 
+// Each control changes one fact in a copy of the same raw archive. Restore
+// the exact SQLite trigger definition where the synthetic edit needs to bypass
+// an immutability trigger, so source-schema admission is unchanged.
+async fn assert_invalid_ticket_facts(
+    path: &Path,
+    product: &Product,
+    pg: &tokio_postgres::Config,
+    db: &tokio_postgres::Client,
+    subject: &PlacedSubject,
+) {
+    for (case, expected, trigger, sql) in [
+        (
+            "edit-target",
+            "Ticket edit history post mismatch",
+            Some("typed_ticket_content_changes_no_update"),
+            "UPDATE typed_ticket_content_changes SET source_event_ref=ticket_id || ':98765'
+             WHERE kind='comment_edit'",
+        ),
+        (
+            "missing-edit-fact",
+            "Ticket edit history outbox mismatch",
+            None,
+            "DELETE FROM typed_ticket_content_changes WHERE kind='comment_edit'",
+        ),
+        (
+            "notification-target",
+            "invalid SQLite User notification target",
+            Some("user_notification_identity_immutable"),
+            "UPDATE user_notifications SET target_json=json_set(target_json,'$.unknown',1) WHERE id=2",
+        ),
+        (
+            "missing-notification-author",
+            "missing conversation author",
+            None,
+            "DELETE FROM typed_ticket_event_attributes WHERE key='conversation_author' AND event_index=2",
+        ),
+        (
+            "missing-notification-recipient",
+            "stored User mention references differ",
+            None,
+            "DELETE FROM typed_ticket_event_references WHERE kind='mention_user' AND event_index=2",
+        ),
+        (
+            "tag-result",
+            "result_json",
+            None,
+            "UPDATE workspace_tag_operations SET result_json='{}' WHERE operation_key='tag-other'",
+        ),
+        (
+            "missing-tag-receipt",
+            "missing final Workspace tag receipt",
+            None,
+            "DELETE FROM workspace_tag_operations WHERE operation_key='tag-other'",
+        ),
+        (
+            "parent-result",
+            "result_json",
+            None,
+            "UPDATE typed_ticket_parent_operations SET result_json='{}' WHERE operation_key='link-child'",
+        ),
+        (
+            "missing-parent-receipt",
+            "missing or inconsistent final Ticket parent receipt",
+            None,
+            "DELETE FROM typed_ticket_parent_operations WHERE operation_key='unlink-child'",
+        ),
+    ] {
+        let fault = product.fixture.root().join(format!("{case}.db"));
+        fs::copy(path, &fault).unwrap();
+        {
+            let sqlite = rusqlite::Connection::open(&fault).unwrap();
+            let definition = trigger.map(|name| {
+                let definition: String = sqlite
+                    .query_row(
+                        "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                sqlite
+                    .execute_batch(&format!("DROP TRIGGER {name}"))
+                    .unwrap();
+                definition
+            });
+            assert_eq!(sqlite.execute(sql, []).unwrap(), 1, "{case}");
+            if let Some(definition) = definition {
+                sqlite.execute_batch(&definition).unwrap();
+            }
+        }
+        let original = Sha256::digest(fs::read(&fault).unwrap());
+        let import = PostgresCatalog::import_synthetic_sqlite_workspace_with_subjects(
+            &fault,
+            endpoint(pg),
+            &subject.data_root,
+            &subject.native,
+        )
+        .await
+        .unwrap_err();
+        let verify = PostgresCatalog::verify_synthetic_sqlite_workspace_with_subjects(
+            &fault,
+            endpoint(pg),
+            &subject.data_root,
+            &subject.native,
+        )
+        .await
+        .unwrap_err();
+        let (
+            yoi_workspace_server::Error::Config(import),
+            yoi_workspace_server::Error::Config(verify),
+        ) = (import, verify)
+        else {
+            panic!("{case}: expected snapshot validation to reject both calls");
+        };
+        assert_eq!(import, verify, "{case}");
+        assert!(import.contains(expected), "{case}: {import}");
+        assert!(
+            db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0),
+            "{case}"
+        );
+        assert_eq!(
+            Sha256::digest(fs::read(&fault).unwrap()),
+            original,
+            "{case}"
+        );
+        eprintln!("{case}: {import}; both paths rejected the snapshot without committing a schema");
+    }
+}
+
 async fn combined(path: &Path, product: &Product, http: &Client, subject: Option<&PlacedSubject>) {
     let mixed = subject.is_some();
     let digest = Sha256::digest(fs::read(path).unwrap());
@@ -188,6 +319,7 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
             assert!(nonempty, "{table} must be in the same raw backup");
         }
         drop(sqlite);
+        assert_invalid_ticket_facts(path, product, &pg, &db, subject).await;
         // Corrupt a copy, not the original. The target relation CHECK is
         // reached after inserting Subject rows in the same transaction.
         let fault = product.fixture.root().join("bad-relationship.db");

@@ -1,0 +1,227 @@
+//! Cross-table checks for edit history in a sealed SQLite Ticket snapshot.
+
+use rusqlite::Connection;
+
+use super::reject;
+
+const INVALID_EDIT_POST: &str = "SELECT EXISTS (
+    SELECT 1 FROM main.typed_ticket_content_changes c
+    WHERE c.body_changed = 1 AND NOT EXISTS (
+        SELECT 1 FROM main.typed_ticket_events e
+        WHERE e.workspace_id = c.workspace_id AND e.ticket_id = c.ticket_id
+          AND e.event_ref = c.source_event_ref AND e.kind = 'comment'
+          AND ((c.kind = 'content_edit' AND e.event_index = -1)
+            OR (c.kind = 'comment_edit' AND e.event_index >= 0))
+    )
+)";
+
+const INVALID_EDIT_OUTBOX: &str = "SELECT EXISTS (
+    SELECT 1 FROM main.typed_ticket_service_outbox o
+    LEFT JOIN main.typed_ticket_content_changes c ON c.change_id = o.domain_event_ref
+    WHERE o.event_type = 'changed' AND (
+        (c.change_id IS NOT NULL AND (
+            c.workspace_id <> o.workspace_id OR c.ticket_id <> o.ticket_id
+            OR c.at <> o.occurred_at
+        ))
+        OR (c.change_id IS NULL AND instr(o.domain_event_ref, ':') = 0 AND EXISTS (
+            SELECT 1 FROM main.typed_tickets t
+            WHERE t.workspace_id = o.workspace_id AND t.ticket_id = o.ticket_id
+        ))
+    )
+)";
+
+const DUPLICATE_EDIT_OUTBOX: &str = "SELECT EXISTS (
+    SELECT 1 FROM main.typed_ticket_service_outbox o
+    JOIN main.typed_ticket_content_changes c ON c.change_id = o.domain_event_ref
+    WHERE o.event_type = 'changed'
+    GROUP BY c.change_id HAVING count(*) > 1
+)";
+
+pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
+    // The source schema checks the flags and requires NULL for title/targets-only
+    // edits. Body edits point to a post, not a snapshot of its text or metadata;
+    // hiding that post from the current view does not erase its earlier edits.
+    // The composite FK already checks the edit's Ticket and cascades its deletion.
+    if conn.query_row(INVALID_EDIT_POST, [], |row| row.get::<_, bool>(0))? {
+        return Err(reject("SQLite Ticket edit history post mismatch"));
+    }
+
+    // The SQLite writers use colon-free change IDs for edits and `ticket:index`
+    // refs for ordinary `changed` events. `deleted` events name a deletion
+    // operation instead. A `changed` row can also outlive a deleted Ticket and
+    // its edit facts, since the outbox intentionally has no Ticket FK.
+    // Do not require the reverse: edit facts predate the outbox (no backfill),
+    // and outbox retention can remove a row without removing the edit fact.
+    if conn.query_row(INVALID_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
+        return Err(reject("SQLite Ticket edit history outbox mismatch"));
+    }
+    if conn.query_row(DUPLICATE_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
+        return Err(reject("duplicate SQLite Ticket edit history outbox entry"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, params};
+
+    use super::validate;
+
+    fn fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(include_str!("../../../../ticket/src/current_schema.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../../../../ticket/src/content_changes.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../../../../ticket/src/service_outbox.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,
+                                       workflow_state,workflow_state_explicit) VALUES
+                 ('w','t','ticket','current title','open','task','P2','open',1),
+                 ('other-w','t','ticket','another workspace','open','task','P2','open',1),
+                 ('w','other-t','other-ticket','another ticket','open','task','P2','open',1);
+             INSERT INTO typed_ticket_events
+                 (workspace_id,ticket_id,event_index,event_ref,kind,body,archived) VALUES
+                 ('w','t',-1,'t:-1','comment','current initial body',0),
+                 ('w','t',0,'t:0','comment','current discussion body',0),
+                 ('w','t',1,'t:1','commit','not a post',0),
+                 ('w','t',2,'t:2','comment','archived post',1),
+                 ('other-w','t',3,'t:3','comment','another workspace',0),
+                 ('w','other-t',0,'other-t:0','comment','another ticket',0);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn edit(conn: &Connection, id: &str, kind: &str, at: &str, post: Option<&str>) {
+        conn.execute(
+            "INSERT INTO typed_ticket_content_changes VALUES (?1,'w','t',?2,NULL,?3,?4,?5,0,?6)",
+            params![id, kind, at, post.is_none(), post.is_some(), post],
+        )
+        .unwrap();
+    }
+
+    fn outbox(conn: &Connection, scope: (&str, &str), kind: &str, at: &str, reference: &str) {
+        let id: String = conn
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO typed_ticket_service_outbox
+                (event_id, workspace_id, ticket_id, event_type, occurred_at, domain_event_ref,
+                 content_digest, correlation_id, causation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?6)",
+            params![id, scope.0, scope.1, kind, at, reference, "a".repeat(64)],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn validates_retained_pairs_without_requiring_outbox_for_all_older_edits() {
+        let conn = fixture();
+        edit(&conn, "title-edit", "content_edit", "after", None);
+        edit(&conn, "initial-edit", "content_edit", "after", Some("t:-1"));
+        edit(
+            &conn,
+            "pre-outbox-edit",
+            "comment_edit",
+            "earliest",
+            Some("t:0"),
+        );
+        edit(&conn, "older-edit", "comment_edit", "before", Some("t:0"));
+        edit(
+            &conn,
+            "archived-edit",
+            "comment_edit",
+            "before",
+            Some("t:2"),
+        );
+        edit(&conn, "latest-edit", "comment_edit", "after", Some("t:0"));
+        outbox(&conn, ("w", "t"), "changed", "before", "older-edit");
+        for reference in ["title-edit", "initial-edit", "latest-edit", "t:0"] {
+            outbox(&conn, ("w", "t"), "changed", "after", reference);
+        }
+        validate(&conn).unwrap();
+    }
+
+    #[test]
+    fn body_edits_require_a_post_of_the_correct_kind_and_scope() {
+        for (kind, post) in [
+            ("comment_edit", "t:4"),
+            ("comment_edit", "t:3"),
+            ("comment_edit", "other-t:0"),
+            ("comment_edit", "t:1"),
+            ("comment_edit", "t:-1"),
+            ("content_edit", "t:0"),
+        ] {
+            let conn = fixture();
+            edit(&conn, "edit", kind, "after", Some(post));
+            assert!(
+                validate(&conn)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("post mismatch"),
+                "{kind} {post}"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_edit_outbox_rejects_a_missing_or_mismatched_fact() {
+        for (scope, at, reference) in [
+            (("w", "t"), "after", "missing-edit"),
+            (("other-w", "t"), "after", "edit"),
+            (("w", "other-t"), "after", "edit"),
+            (("w", "t"), "before", "edit"),
+        ] {
+            let conn = fixture();
+            edit(&conn, "edit", "comment_edit", "after", Some("t:0"));
+            outbox(&conn, scope, "changed", at, reference);
+            assert!(
+                validate(&conn)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outbox mismatch")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_retained_edit_outbox_entries() {
+        let conn = fixture();
+        edit(&conn, "edit", "comment_edit", "after", Some("t:0"));
+        for _ in 0..2 {
+            outbox(&conn, ("w", "t"), "changed", "after", "edit");
+        }
+        assert!(
+            validate(&conn)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn accepts_outbox_records_after_ticket_deletion_cascades_edit_facts() {
+        let conn = fixture();
+        edit(&conn, "edit", "comment_edit", "after", Some("t:0"));
+        outbox(&conn, ("w", "t"), "changed", "after", "edit");
+        outbox(&conn, ("w", "t"), "deleted", "later", "delete-operation");
+        conn.execute(
+            "DELETE FROM typed_tickets WHERE workspace_id='w' AND ticket_id='t'",
+            [],
+        )
+        .unwrap();
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM typed_ticket_content_changes),
+                        (SELECT count(*) FROM typed_ticket_service_outbox)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 2));
+        validate(&conn).unwrap();
+    }
+}

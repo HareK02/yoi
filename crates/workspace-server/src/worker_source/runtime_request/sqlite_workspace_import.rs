@@ -22,6 +22,12 @@ use crate::{
 
 #[path = "sqlite_subject_import.rs"]
 mod subject_import;
+#[path = "sqlite_ticket_history_validation.rs"]
+mod ticket_history;
+#[path = "sqlite_ticket_notification_validation.rs"]
+mod ticket_notifications;
+#[path = "sqlite_ticket_receipt_validation.rs"]
+mod ticket_receipts;
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
@@ -880,6 +886,9 @@ impl Snapshot {
             .collect::<Result<_>>()?;
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
+        ticket_history::validate(&conn)?;
+        ticket_notifications::validate(&conn)?;
+        ticket_receipts::validate(&conn)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next

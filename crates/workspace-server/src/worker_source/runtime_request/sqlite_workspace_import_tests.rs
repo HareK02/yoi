@@ -675,17 +675,69 @@ fn drive_audit_watermark_survives_missing_row_and_does_not_seed_an_unused_alloca
     );
 }
 
-const PERSONAL_NOTICE: &str = r#"
-    INSERT INTO notification_sources VALUES (9,'workspace','ticket','user-source','conversation_user','','comment','author',0,
-        '{"principal_kind":"user","principal_id":"recipient","conversation":{"post_ref":"ticket:0"}}');
-    INSERT INTO notification_decisions VALUES (9,'workspace','user-delivery','deliver','attention','attention',0);
-    INSERT INTO user_notifications VALUES (3,'workspace','recipient','ticket_user_mention','user-source',
-        '{"kind":"ticket_post","ticket_id":"ticket","event_ref":"ticket:0"}','t0',NULL);
-    UPDATE user_notifications SET read_at='t1' WHERE id=3;
-"#;
-const PERSONAL_POST: &str =
-    "INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
-    VALUES ('workspace','ticket',0,'ticket:0','comment','t0','Personal notice fixture')";
+fn seed_personal_notice(db: &Connection) {
+    use sha2::{Digest, Sha256};
+    use ticket::{TicketConversationComment, TicketConversationPrincipal};
+
+    let author = TicketConversationPrincipal::User {
+        account_id: "author".into(),
+    };
+    let recipient = TicketConversationPrincipal::User {
+        account_id: "recipient".into(),
+    };
+    let input = TicketConversationComment {
+        operation_key: "fixture-post".into(),
+        body: "Original personal notice fixture".into(),
+        mentions: vec![recipient.clone()],
+        reply_to: None,
+        author: Some(author.clone()),
+    };
+    let digest = |bytes: String| {
+        Sha256::digest(bytes.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let original = serde_json::to_string(&input).unwrap();
+    let source_digest =
+        digest(serde_json::to_string(&("workspace", "ticket", "ticket:0", &recipient)).unwrap());
+    let facts = serde_json::json!({
+        "principal_kind": "user", "principal_id": "recipient", "runtime_id": null,
+        "worker_id": null, "status": null, "case_state": "open", "released": false,
+        "conversation": {"post_ref": "ticket:0", "original_digest": digest(original.clone())},
+    });
+    db.execute_batch("INSERT INTO typed_ticket_events
+        (workspace_id,ticket_id,event_index,event_ref,kind,author,at,body)
+        VALUES ('workspace','ticket',0,'ticket:0','comment','user:author','t0','Personal notice fixture');
+        INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',0,0,'mention_user','recipient');")
+        .unwrap();
+    db.execute(
+        "INSERT INTO typed_ticket_event_attributes VALUES
+        ('workspace','ticket',0,'operation_key','fixture-post'),
+        ('workspace','ticket',0,'conversation_author',?1),
+        ('workspace','ticket',0,'conversation_comment_input',?2)",
+        rusqlite::params![serde_json::to_string(&author).unwrap(), original],
+    )
+    .unwrap();
+    let source = format!("conversation-user-post:{source_digest}");
+    db.execute(
+        "INSERT INTO notification_sources VALUES
+        (9,'workspace','ticket',?1,'conversation_user','','comment','user:author',0,?2)",
+        rusqlite::params![source, facts.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO notification_decisions VALUES (9,'workspace',?1,'deliver','attention','attention',0)",
+        [format!("conversation-user-notification:{source_digest}")]).unwrap();
+    db.execute(
+        r#"INSERT INTO user_notifications VALUES
+        (3,'workspace','recipient','ticket_user_mention',?1,
+        '{"kind":"ticket_post","ticket_id":"ticket","event_ref":"ticket:0"}','t0',NULL)"#,
+        [source],
+    )
+    .unwrap();
+    db.execute_batch("UPDATE user_notifications SET read_at='t1' WHERE id=3;")
+        .unwrap();
+}
 
 #[test]
 fn personal_notice_preflight_rejects_missing_receipts_and_cross_recipient_changes() {
@@ -703,7 +755,10 @@ fn personal_notice_preflight_rejects_missing_receipts_and_cross_recipient_change
             "SQLite User notification change history mismatch",
         ),
     ] {
-        let (_dir, path) = archive(&format!("{PERSONAL_POST}; {PERSONAL_NOTICE} {fault}"));
+        let (_dir, path) = archive_with(|db| {
+            seed_personal_notice(db);
+            db.execute_batch(fault).unwrap();
+        });
         let error = Snapshot::read(&path).err().expect("unsupported archive");
         assert!(error.to_string().contains(expected), "{error}");
     }
@@ -713,10 +768,10 @@ fn personal_notice_preflight_rejects_missing_receipts_and_cross_recipient_change
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     // The highest surviving Worker key is not the allocator's high-water mark.
-    let (_dir, path) = archive(&format!(
+    let (_dir, path) = archive_with(|db| {
+        seed_personal_notice(db);
+        db.execute_batch(&format!(
         "{WORKDIR_CREATE_HISTORY}
-         {PERSONAL_POST};
-         {PERSONAL_NOTICE}
          INSERT INTO user_notifications VALUES (22,'workspace','deleted-recipient','ticket_user_mention','removed-source',
            '{{}}','t0',NULL);
          UPDATE user_notifications SET read_at='t2' WHERE id=22;
@@ -725,8 +780,15 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
            VALUES ('workspace','ticket',-1,'ticket:-1','comment','current body');
          INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
          INSERT INTO typed_ticket_content_changes VALUES
-           ('body-edit','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
-           ('title-edit','workspace','ticket','content_edit',NULL,'t2',1,0,0,NULL);
+           ('00000000000000000000000000000002','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
+           ('00000000000000000000000000000003','workspace','ticket','content_edit',NULL,'t2',1,0,0,NULL);
+         INSERT INTO typed_ticket_service_outbox VALUES
+           (5,'00000000000000000000000000000004','workspace','ticket','changed','t1',
+             '00000000000000000000000000000002',printf('%064d',1),
+             '00000000000000000000000000000004','00000000000000000000000000000002'),
+           (6,'00000000000000000000000000000005','workspace','ticket','changed','t2',
+             '00000000000000000000000000000003',printf('%064d',2),
+             '00000000000000000000000000000005','00000000000000000000000000000003');
          INSERT INTO typed_ticket_artifacts VALUES ('workspace','ticket','evidence.bin',X'00FF017F');
          INSERT INTO ticket_objective_origins VALUES ('workspace','retired','ticket','O-1','done','t0','t1');
          INSERT INTO typed_ticket_legacy_workflow_snapshot VALUES ('workspace','ticket','{{\"workflow_state\":\"queued\",\"workflow_state_explicit\":true,\"status\":\"open\",\"queued_by\":null,\"queued_at\":null,\"resolution\":null}}');
@@ -743,7 +805,8 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
          VALUES ('workspace',5,'removed-runtime','removed-worker','read_only',1,'original','t0','server:worker-removal','t1'),
                 ('workspace',17,'another-removed-runtime','removed-worker','read_write',1,'original','t1','original','t2');
          DELETE FROM workspace_drive_grants WHERE grant_id=17;",
-    ));
+        )).unwrap();
+    });
     let archive_bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid source archive");
     assert_eq!(state.outbox_next, 11);
