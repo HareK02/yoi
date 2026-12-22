@@ -39,22 +39,23 @@ const RUNTIME: &str = "fixture-runtime";
 const BINDING: &str = "fixture-binding";
 const LIMIT: Duration = Duration::from_secs(5);
 
-async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
+fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
     let [Host::Unix(socket_dir)] = config.get_hosts() else {
         panic!("fixture requires a private local socket");
     };
-    let catalog = PostgresCatalog::open(
-        CatalogEndpoint {
-            socket_dir,
-            port: config.get_ports()[0],
-            database: config.get_dbname().unwrap(),
-            user: config.get_user().unwrap(),
-            catalog_id: Uuid::from_u128(314159),
-        },
-        OpenCatalog::InitializeEmpty,
-    )
-    .await
-    .unwrap();
+    CatalogEndpoint {
+        socket_dir,
+        port: config.get_ports()[0],
+        database: config.get_dbname().unwrap(),
+        user: config.get_user().unwrap(),
+        catalog_id: Uuid::from_u128(314159),
+    }
+}
+
+async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
+    let catalog = PostgresCatalog::open(endpoint(config), OpenCatalog::InitializeEmpty)
+        .await
+        .unwrap();
     let db = PgSession::connect(config).await.unwrap();
     db.client
         .batch_execute(
@@ -547,15 +548,81 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
             ScopedPermission, SubjectPermissionsUpdate, WorkerExecutionGrant,
         },
     };
-    use workspace_drive::{Mutation, RequestStatus};
+    use workspace_drive::{Mutation, NodeId, RequestStatus};
 
-    let pg = PgFixture::start().await;
-    let (mut catalog, workspace, observer) = catalog(&pg.config()).await;
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let (mut catalog, workspace, observer) = catalog(&config).await;
     let data = tempfile::tempdir().unwrap();
     let root = data.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("server/feature-storage")).unwrap();
-    catalog.bind_drive_storage(Some(root), true).await.unwrap();
+    catalog
+        .bind_drive_storage(Some(root.clone()), true)
+        .await
+        .unwrap();
     let catalog = Arc::new(catalog);
+    let owner = RequestActor {
+        account_id: OWNER.into(),
+        user_id: "fixture-user".into(),
+        handle: "test-owner".into(),
+        display_name: "Owner".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let owner_drive = catalog
+        .open_authorized_drive(&workspace, &owner)
+        .await
+        .unwrap();
+    let folder = |parent, name: &str| Mutation::CreateFolder {
+        parent,
+        name: name.into(),
+    };
+    let (allowed, other, file) = tokio::task::spawn_blocking({
+        let drive = owner_drive.clone();
+        move || {
+            let root = drive.root().unwrap().id;
+            let allowed = drive
+                .mutate("allowed-parent", "owner", folder(root, "allowed-parent"))
+                .unwrap()
+                .node
+                .id;
+            let other = drive
+                .mutate("other-parent", "owner", folder(root, "other-parent"))
+                .unwrap()
+                .node
+                .id;
+            let file = drive
+                .mutate(
+                    "existing-file",
+                    "owner",
+                    Mutation::CreateFile {
+                        parent: allowed,
+                        name: "existing.txt".into(),
+                        content_type: "text/plain".into(),
+                        bytes: b"existing content".to_vec(),
+                    },
+                )
+                .unwrap();
+            (allowed, other, file)
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(allowed, other);
+
+    // Like the HTTP mutation path, the target is the actual parent node, not
+    // the Workspace or the eventual child. Only the parent ID differs below.
+    let target = |parent: NodeId| OperationAuthorizationRequest {
+        operation: "drive.create_folder".into(),
+        resource: PermissionResource::DriveEntry {
+            workspace_id: workspace.clone(),
+            node_id: parent.get().to_string(),
+        },
+    };
+    let permitted = target(allowed);
+    let scope = ScopedPermission {
+        operation: permitted.operation,
+        resource: permitted.resource,
+    };
     let native = catalog
         .native_subjects
         .as_ref()
@@ -574,17 +641,6 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
         "created",
     )
     .await;
-    let resource = PermissionResource::Workspace {
-        workspace_id: workspace.clone(),
-    };
-    let folder = ScopedPermission {
-        operation: "drive.create_folder".into(),
-        resource: resource.clone(),
-    };
-    let rename = ScopedPermission {
-        operation: "drive.relocate".into(),
-        resource,
-    };
     let prior_change = native
         .current_subject_policy(&subject)
         .unwrap()
@@ -596,7 +652,7 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
                 operation_id: "old-policy".into(),
                 expected_change_id: prior_change,
                 execution: vec![],
-                delegation: vec![folder.clone(), rename.clone()],
+                delegation: vec![scope.clone()],
             },
         )
         .unwrap();
@@ -625,7 +681,7 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
         worker_id: "saved-child".into(),
         profile: "builtin:coder".into(),
         profile_digest: "saved-profile".into(),
-        permissions: vec![folder.clone()],
+        permissions: vec![scope],
         redelegation: vec![],
     };
     native.bind_worker_execution_grant(&saved).unwrap();
@@ -644,49 +700,77 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
         worker_id: Some(saved.worker_id.clone()),
         authentication_binding_id: BINDING.into(),
     };
-    let request = |scope: ScopedPermission| OperationAuthorizationRequest {
-        operation: scope.operation,
-        resource: scope.resource,
+    let open = |catalog: Arc<PostgresCatalog>, parent| {
+        let request = target(parent);
+        let (workspace, source) = (&workspace, &source);
+        async move {
+            catalog
+                .open_worker_drive(workspace, source, vec![request], true)
+                .await
+        }
     };
-    let owner = RequestActor {
-        account_id: OWNER.into(),
-        user_id: "fixture-user".into(),
-        handle: "test-owner".into(),
-        display_name: "Owner".into(),
-        auth_method: ActorAuthMethod::ApiToken,
+    // Submit both operations through the same storage admission and effect path.
+    // The isolated request IDs are distinct so a receipt conflict cannot mask
+    // a parent-authorization error.
+    let create = |catalog, parent, id: &'static str| {
+        let handle = open(catalog, parent);
+        async move {
+            let drive = handle.await?;
+            Ok::<_, Error>(
+                tokio::task::spawn_blocking(move || {
+                    drive.mutate(id, "saved-child", folder(parent, "child"))
+                })
+                .await
+                .unwrap()
+                .unwrap(),
+            )
+        }
     };
+    let created = create(catalog.clone(), allowed, "permitted").await.unwrap();
+    assert_eq!(created.node.parent_id, Some(allowed));
+    assert!(matches!(
+        create(catalog.clone(), other, "outside-scope").await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    drop(native);
+    drop(owner_drive);
+    drop(catalog);
+
+    // Reopen the same physical FeatureStorage and PG catalog without reissuing
+    // the saved grant. Check the original file and receipt, not just a listing.
+    let catalog = Arc::new(
+        PostgresCatalog::open_for_serve(endpoint(&config), OpenCatalog::Existing, Some(root))
+            .await
+            .unwrap(),
+    );
     let owner_drive = catalog
         .open_authorized_drive(&workspace, &owner)
         .await
         .unwrap();
-    let parent = tokio::task::spawn_blocking({
+    tokio::task::spawn_blocking({
         let drive = owner_drive.clone();
-        move || drive.root().unwrap().id
+        let (created, file) = (created.clone(), file.clone());
+        move || {
+            assert_eq!(drive.metadata(file.node.id).unwrap(), file.node);
+            let text = drive
+                .read_text(file.node.id, "existing-file", 0, 64)
+                .unwrap();
+            assert_eq!(text.text, "existing content");
+            assert!(text.eof);
+            assert_eq!(
+                drive.request_status("permitted").unwrap(),
+                RequestStatus::Committed { result: created }
+            );
+            assert_eq!(
+                drive.request_status("outside-scope").unwrap(),
+                RequestStatus::Uncommitted
+            );
+            assert!(drive.list(other, None, 10).unwrap().nodes.is_empty());
+        }
     })
     .await
     .unwrap();
-    assert!(matches!(
-        catalog
-            .open_worker_drive(&workspace, &source, vec![request(rename)], true)
-            .await,
-        Err(Error::WorkspacePermissionDenied(_))
-    ));
-    let drive = catalog
-        .open_worker_drive(&workspace, &source, vec![request(folder.clone())], true)
-        .await
-        .unwrap();
-    let change = move |name: &str| Mutation::CreateFolder {
-        parent,
-        name: name.into(),
-    };
-    let result = tokio::task::spawn_blocking({
-        let drive = drive.clone();
-        move || drive.mutate("permitted", "saved-child", change("permitted"))
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(result.node.name, "permitted");
+    let drive = open(catalog.clone(), allowed).await.unwrap();
     catalog
         .set_subject_policy(
             &workspace,
@@ -694,7 +778,7 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
             owner,
             SubjectPermissionPolicyMutation {
                 operation_id: "similar-replacement".into(),
-                expected_change_id: Some(policy.change_id.clone()),
+                expected_change_id: Some(policy.change_id),
                 action: SubjectPermissionPolicyAction::Replace {
                     execution: policy.execution,
                     delegation: policy.delegation,
@@ -704,28 +788,45 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
         .await
         .unwrap();
     assert!(matches!(
-        catalog
-            .open_worker_drive(&workspace, &source, vec![request(folder)], true)
-            .await,
+        open(catalog.clone(), allowed).await,
         Err(Error::WorkspacePermissionDenied(_))
     ));
     tokio::task::spawn_blocking(move || {
         assert!(matches!(
-            drive.mutate("revoked", "saved-child", change("revoked")),
+            drive.mutate("revoked", "saved-child", folder(allowed, "revoked")),
             Err(workspace_drive::Error::Denied)
         ));
-        assert!(matches!(
+        assert_eq!(
             owner_drive.request_status("revoked").unwrap(),
             RequestStatus::Uncommitted
-        ));
-        assert_eq!(owner_drive.list(parent, None, 10).unwrap().nodes.len(), 1);
+        );
+        assert_eq!(
+            owner_drive.request_status("permitted").unwrap(),
+            RequestStatus::Committed {
+                result: created.clone()
+            }
+        );
+        assert_eq!(
+            owner_drive.list(allowed, None, 10).unwrap().nodes,
+            vec![file.node, created.node]
+        );
     })
     .await
     .unwrap();
+    let native = catalog
+        .native_subjects
+        .as_ref()
+        .unwrap()
+        .open(&workspace)
+        .unwrap();
     assert_eq!(
         native
             .worker_execution_grant(RUNTIME, &saved.worker_id)
             .unwrap(),
         Some(saved)
     );
+    drop(native);
+    drop(catalog);
+    drop(observer);
+    pg.stop();
 }

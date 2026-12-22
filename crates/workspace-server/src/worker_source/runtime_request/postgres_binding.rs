@@ -431,7 +431,7 @@ impl PostgresCatalog {
         actor: &RequestActor,
         materials: &dyn crate::workspace_signing_identity::WorkspaceSigningMaterialStore,
     ) -> Result<MutationResult> {
-        if !super::admits_local_runtime_config(
+        if !super::admits_local_runtime_binding(
             &proposed.runtime_id,
             &proposed.base_url,
             proposed.authentication_mode.as_str(),

@@ -14,7 +14,6 @@ mod pg_fixture;
 #[path = "postgres_catalog_startup/drive_audit.rs"]
 mod drive_audit;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
 #[cfg(feature = "postgres-catalog-validation")]
@@ -31,7 +30,6 @@ mod runtime_authorization;
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/worker_authority.rs"]
 mod worker_authority;
 
@@ -704,17 +702,17 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
     ready(&first, &http).await;
     first.shutdown().unwrap();
     if selector == CatalogSelector::Product {
-        let root = product.fixture.root().join("nonexistent-drive-root");
+        let root = product.fixture.root().join("unbound-drive-root");
         let drive_config = product.fixture.root().join("drive-config.toml");
-        let mut extra: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
-        extra.insert("drive_data_root".into(), root.to_str().unwrap().into());
-        fs::write(&drive_config, extra.to_string()).unwrap();
+        fs::copy(&config, &drive_config).unwrap();
+        fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+        Product::set_drive_root(&drive_config, &root.canonicalize().unwrap());
         product.refused(
             product.serve(&drive_config, false),
-            "drive_data_root requires the validation selector",
+            "one bound physical Server data root",
         );
-        // A saved placement must not be silently ignored if the thin
-        // selector is pointed at a catalog that needs a Drive Host.
+        fs::remove_dir_all(&root).unwrap();
+        // A saved placement must not be silently ignored without its root.
         let feature = root.join("features");
         let dirs = [root.to_str().unwrap(), feature.to_str().unwrap()];
         db.execute(
@@ -725,7 +723,7 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
         .unwrap();
         product.refused(
             product.serve(&config, false),
-            "Drive placement requires a supported Host startup",
+            "one bound physical Server data root",
         );
         let placement = db
             .query_one(
@@ -919,6 +917,12 @@ async fn product_refuses_retired_v8_without_modification() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
     product_preserves_prior_catalog(10, CatalogSelector::Product).await;
+}
+
+#[cfg(feature = "postgres-catalog-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_v9_workdir_and_worker_removal_admission() {
+    product_preserves_prior_catalog(9, CatalogSelector::Validation).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
