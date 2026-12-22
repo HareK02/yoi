@@ -293,6 +293,11 @@ const TABLES: &[Table] = &[
     table!(typed_ticket_legacy_workflow_snapshot: workspace_id Text, ticket_id Text, snapshot_json Text),
     table!(typed_ticket_artifacts: workspace_id Text, ticket_id Text, relative_path Text, content Bytes),
     table!(typed_ticket_related_workers: workspace_id Text, record_id Text, ticket_id Text, runtime_id Text, worker_id Text, actor Text, at Text, provenance_json Text, operation_key Text, input_json Text, source_context_json Text),
+    // Local prerequisite for the v15 rehearsal. When composing with T-1094 #46,
+    // use one mapping for these three canonical Ticket/MR tables.
+    table!(merge_request_thread_events: workspace_id Text, merge_request_id Text, event_id Text, sequence Int, kind Text, payload_json Text, operation_id Text, created_at Text),
+    table!(merge_requests: workspace_id Text, merge_request_id Text, repository_id Text, selector_from Text, selector_to Text, created_at Text, updated_at Text, lifecycle Text),
+    table!(merge_request_ticket_relations: workspace_id Text, merge_request_id Text, ticket_id Text, relation_kind Text, created_at Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
