@@ -23,6 +23,12 @@ mod runtime_config;
 #[cfg(unix)]
 pub(super) use runtime_config::postgres_runtime_config_router;
 #[cfg(unix)]
+#[path = "catalog_ticket_classification_routes.rs"]
+mod ticket_classification;
+#[cfg(unix)]
+pub(super) use ticket_classification::postgres_ticket_classification_router;
+
+#[cfg(unix)]
 #[path = "catalog_worker_read_routes.rs"]
 mod worker_read;
 #[cfg(unix)]
@@ -299,10 +305,7 @@ impl WorkspaceCatalogRoutes {
                 TicketCreateRecord::METADATA.path,
                 axum::routing::post(create_ticket),
             )
-            .route(
-                TicketGet::METADATA.path,
-                axum::routing::get(get_ticket).patch(edit_ticket),
-            )
+            .route(TicketGet::METADATA.path, axum::routing::patch(edit_ticket))
             .route(
                 TicketRecordItemEdit::METADATA.path,
                 axum::routing::patch(edit_record_item),
@@ -479,21 +482,6 @@ async fn create_workspace(
         ),
         Err(error) => catalog_error_response(error),
     }
-}
-
-#[cfg(unix)]
-async fn get_ticket(
-    State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-) -> Response {
-    ticket_detail(
-        routes,
-        actor,
-        path,
-        server_api::TicketShowRequest::default(),
-    )
-    .await
 }
 
 #[cfg(unix)]
@@ -745,7 +733,7 @@ async fn query_tickets(
 #[cfg(unix)]
 async fn postgres_ticket_page<T: serde::Serialize>(
     routes: WorkspaceCatalogRoutes,
-    read: impl AsyncFnOnce(&crate::worker_source::PostgresCatalog) -> Result<T>,
+    read: impl AsyncFnOnce(&Arc<crate::worker_source::PostgresCatalog>) -> Result<T>,
 ) -> Response {
     let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
         return server_error_response(Error::Config(

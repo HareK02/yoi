@@ -532,3 +532,67 @@ impl PostgresCatalog {
 #[cfg(test)]
 #[path = "postgres_subject_policy_tests.rs"]
 mod tests;
+
+fn ticket_reference<'a>(
+    workspace: &str,
+    resource: &'a server_api::authorization::PermissionResource,
+) -> Option<&'a str> {
+    match resource {
+        server_api::authorization::PermissionResource::Ticket {
+            workspace_id,
+            ticket_id,
+        } if workspace_id == workspace => Some(ticket_id),
+        _ => None,
+    }
+}
+
+pub(super) fn same_ticket(
+    workspace: &str,
+    aliases: &std::collections::HashMap<String, String>,
+    granted: &server_api::authorization::PermissionResource,
+    requested: &server_api::authorization::PermissionResource,
+) -> bool {
+    let granted = ticket_reference(workspace, granted).and_then(|id| aliases.get(id));
+    let requested = ticket_reference(workspace, requested).and_then(|id| aliases.get(id));
+    granted.is_some() && granted == requested
+}
+
+pub(super) async fn ticket_ceiling_aliases(
+    tx: &impl tokio_postgres::GenericClient,
+    workspace: &str,
+    scopes: &[server_api::authorization::ScopedPermission],
+    ceiling: &[server_api::authorization::ScopedPermission],
+) -> Result<std::collections::HashMap<String, String>> {
+    let references = |scope: &server_api::authorization::ScopedPermission| {
+        ticket_reference(workspace, &scope.resource).map(str::to_owned)
+    };
+    let mut needed: Vec<_> = scopes.iter().filter_map(references).collect();
+    if needed.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    needed.extend(ceiling.iter().filter_map(references));
+    needed.sort_unstable();
+    needed.dedup();
+    // Mixed legacy grants can carry Ticket scopes. Resolve only identity
+    // metadata, with ordinary aliases taking precedence over old O-keys.
+    let rows = tx.query(
+        "SELECT reference, min(candidate.ticket_id) FROM unnest($2::text[]) AS refs(reference)
+         CROSS JOIN LATERAL (
+           WITH ordinary AS (
+             SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=reference OR slug=reference)
+             UNION SELECT resource_id FROM workspace_resource_keys
+               WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=reference
+           )
+           SELECT ticket_id FROM ordinary
+           UNION ALL SELECT ticket_id FROM ticket_objective_origins
+             WHERE workspace_id=$1 AND resource_key=reference AND NOT EXISTS (SELECT 1 FROM ordinary)
+         ) candidate GROUP BY reference HAVING count(*)=1",
+        &[&workspace, &needed],
+    )
+    .await
+    .map_err(unavailable)?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect::<std::result::Result<_, tokio_postgres::Error>>()
+        .map_err(unavailable)
+}

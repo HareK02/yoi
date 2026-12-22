@@ -78,13 +78,28 @@ pub(super) async fn require_body_operation(
         .ok_or_else(|| Error::WorkspacePermissionDenied("Subject permissions are unset".into()))?;
     let registry = subject_policy::permission_registry(tx, placement, workspace).await?;
     let host = subject_policy::configured_host(tx, workspace, registry.host()).await?;
+    let aliases = match &policy.legacy_constraints {
+        Some(constraints) => {
+            subject_policy::ticket_ceiling_aliases(
+                tx,
+                workspace,
+                std::slice::from_ref(needed),
+                &constraints.execution,
+            )
+            .await?
+        }
+        None => Default::default(),
+    };
     if canonical_allows(
         &policy,
         needed,
         false,
         subject,
         |key, assignment| key_allowed_with_host(workspace, &registry, &host, key, assignment),
-        |granted, requested| Ok(granted.covers(requested)),
+        |granted, requested| {
+            Ok(granted.covers(requested)
+                || subject_policy::same_ticket(workspace, &aliases, granted, requested))
+        },
     )? {
         Ok(())
     } else {

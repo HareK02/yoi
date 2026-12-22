@@ -4,7 +4,6 @@
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
-use ticket::{TicketError, TicketParentLink};
 use tokio_postgres::Transaction;
 
 use super::unavailable;
@@ -42,57 +41,6 @@ impl PostgresCatalog {
                 crate::server::subjektiv_worker_initialization::subject_body_connection(
                     workspace, &lease.key,
                 )
-            })
-            .await
-    }
-
-    pub(crate) async fn read_worker_ticket_parent(
-        &self,
-        workspace: &str,
-        source: &VerifiedRuntimeRequestSource,
-        ticket: &str,
-    ) -> Result<TicketParentLink> {
-        if ticket.contains('\0') {
-            return Err(TicketError::NotFound(ticket.into()).into());
-        }
-        self.pool()
-            .transact(async |tx| {
-                let grant = current_account_grant(
-                    tx,
-                    workspace,
-                    &source.runtime_id,
-                    source.worker_id.as_deref().ok_or_else(denied)?,
-                    &source.authentication_binding_id,
-                    false,
-                )
-                .await?;
-                let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
-                if !crate::server::account_grant_allows_operations(
-                    workspace,
-                    state,
-                    &grant,
-                    &["ticket.relation.read"],
-                )? {
-                    return Err(denied());
-                }
-                // This account-root grant is a key-only grant; it carries no
-                // resource scope. The actual child and parent are selected in the
-                // same Workspace in one bounded statement. Scoped/Subject grants
-                // must not be substituted for an account-root grant.
-                let row = tx
-                    .query_opt(PARENT_SQL, &[&workspace, &ticket])
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| TicketError::NotFound(ticket.to_owned()))?;
-                let link: TicketParentLink =
-                    serde_json::from_str(row.try_get(0).map_err(unavailable)?)
-                        .map_err(|_| Error::Store("invalid stored Ticket parent link".into()))?;
-                if link.observation.parent_ticket_id.as_deref()
-                    != link.parent.as_ref().map(|parent| parent.id.as_str())
-                {
-                    return Err(Error::Store("incomplete stored Ticket parent link".into()));
-                }
-                Ok(link)
             })
             .await
     }
@@ -353,8 +301,6 @@ pub(super) async fn current_core_grant(
     }
     Ok(Some(grant))
 }
-
-const PARENT_SQL: &str = include_str!("postgres_ticket_parent.sql");
 
 impl PostgresCatalog {
     pub(crate) async fn authorize_account_workdir_attach(
