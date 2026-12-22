@@ -6,6 +6,13 @@
 
 #[path = "postgres_activation.rs"]
 mod activation;
+#[path = "postgres_backend_job_receipt.rs"]
+mod backend_job_receipt;
+#[cfg(test)]
+#[path = "postgres_backend_job_tests.rs"]
+mod backend_job_tests;
+#[path = "postgres_backend_jobs.rs"]
+mod backend_jobs;
 #[path = "postgres_binding.rs"]
 mod binding;
 #[path = "postgres_catalog.rs"]

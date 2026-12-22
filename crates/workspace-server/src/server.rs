@@ -16824,7 +16824,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         post(managed_workdirs::prepare_runtime_source),
     )
     .route(
-        "/api/w/{workspace_id}/workers/self/backend-job-result",
+        backend_job_receipt::ROUTE,
         post(backend_job_receipt::submit),
     )
     .route("/api/w/{workspace_id}/subjektiv/journal/release", post(subjektiv_journal::release_route))
@@ -16848,7 +16848,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         // Job callback: require its own verified Worker and current binding,
         // without reopening admission for POST or any other Host operation.
         .route(
-            "/api/w/{workspace_id}/workers/self/backend-job-result",
+            backend_job_receipt::ROUTE,
             get(backend_job_receipt::lookup).with_state(api),
         )
         .layer(middleware::from_fn(log_failed_api_response))

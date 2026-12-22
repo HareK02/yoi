@@ -32,7 +32,7 @@ use crate::{
 // Local candidate: reserve 15 for the separate MR-storage migration. Before
 // publication, rebase on adopted v15 and replace the provisional 13/14 bridge.
 // This checkout must not be deployed with a skipped v15.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 16;
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 17;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -65,6 +65,7 @@ const LOCAL_SHARED_STORES: &str = concat!(
     "\n",
     include_str!("postgres_repository_access.sql")
 );
+pub(super) const BACKEND_JOB_SCHEMA: &str = include_str!("postgres_backend_jobs.sql");
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -485,7 +486,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        13 | 14 => (),
+        13 | 14 | 16 => (),
         _ => return Err(unsupported_version()),
     }
     // Do not repair or reinterpret a marker whose baseline tables are absent.
@@ -508,7 +509,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(LOCAL_SHARED_STORES)
+    if version < 16 {
+        tx.batch_execute(LOCAL_SHARED_STORES)
+            .await
+            .map_err(unavailable)?;
+    }
+    tx.batch_execute(BACKEND_JOB_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -628,6 +634,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(LOCAL_SHARED_STORES)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(BACKEND_JOB_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

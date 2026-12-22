@@ -404,6 +404,14 @@ impl CatalogLaunch {
                     .transpose()?;
                 let create = Arc::new(create);
                 let mut create_router = create.clone().router(workspace_routes.clone());
+                if !runtime_detached {
+                    create_router =
+                        create_router.merge(super::backend_job_receipt::postgres_lookup_router(
+                            postgres.clone(),
+                            create.clone(),
+                            listen,
+                        ));
+                }
                 let workdir_enabled = attachments.is_some();
                 if let Some(attachments) = attachments {
                     create_router = create_router.merge(

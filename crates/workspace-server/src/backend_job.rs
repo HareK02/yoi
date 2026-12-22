@@ -70,6 +70,8 @@ use crate::{Error, Result};
 pub use protocol::background_failure::{BackgroundFailure, StoredFailure};
 
 pub(crate) mod observation;
+mod record_codec;
+pub(crate) use record_codec::{decode_attempt_row, decode_job_row};
 
 /// Preserve the retained Runtime primary via its domain Storage projector.
 /// Secondary cleanup/save facts remain independent; this is not a durable write.

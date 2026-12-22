@@ -121,7 +121,7 @@ async fn authenticate(
         {
             return rejected();
         }
-        if let Err(error) = runtime.observe_drive_worker(&workspace_id, &source).await {
+        if let Err(error) = runtime.observe_runtime_worker(&workspace_id, &source).await {
             return drive::error_response(drive_grants::pre_error(error));
         }
         request.extensions_mut().insert(ServerRequestContext {
@@ -188,7 +188,7 @@ pub(super) async fn authorize_drive_operation(
         {
             return Err(denied());
         }
-        runtime.observe_drive_worker(workspace_id, source).await?;
+        runtime.observe_runtime_worker(workspace_id, source).await?;
         let runtime_source = server_api::ServerRuntimeSource {
             runtime_id: source.runtime_id.clone(),
             worker_id: source.worker_id.clone(),

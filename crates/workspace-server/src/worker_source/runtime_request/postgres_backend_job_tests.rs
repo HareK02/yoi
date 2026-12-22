@@ -1,0 +1,264 @@
+//! Store-only scenarios: synthetic immutable intent and attempt observations.
+//! No Runtime, Job execution, notification sender, or external service.
+
+use super::{
+    PgSession, backend_jobs,
+    catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+};
+use crate::{
+    Error,
+    backend_job::{BackendJobAttemptState, BackendJobLimits, BackendJobRequest},
+    worker_source::runtime_request::postgres_tests::pg_fixture::PgFixture,
+};
+use serde_json::json;
+use tokio_postgres::{Config, config::Host};
+
+const NOW: &str = "2026-01-02T03:04:05+00:00";
+const WS: &str = "job-fixture";
+
+fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
+    let [Host::Unix(socket_dir)] = config.get_hosts() else {
+        panic!("expected private socket")
+    };
+    CatalogEndpoint {
+        socket_dir,
+        port: config.get_ports()[0],
+        database: config.get_dbname().unwrap(),
+        user: config.get_user().unwrap(),
+        catalog_id: uuid::Uuid::from_u128(1),
+    }
+}
+
+async fn seeded(fixture: &PgFixture) -> (PostgresCatalog, PgSession) {
+    let config = fixture.config();
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::InitializeEmpty)
+        .await
+        .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client
+        .batch_execute(
+            "SET search_path=yoi_catalog,pg_temp;
+        INSERT INTO accounts VALUES ('fixture-owner','user','job-fixture-owner','Owner','1','1');
+        INSERT INTO workspaces VALUES ('job-fixture','Fixture','active','1','1','fixture-owner');",
+        )
+        .await
+        .unwrap();
+    (catalog, db)
+}
+
+fn intent(id: &str, resource: Option<&str>) -> BackendJobRequest {
+    BackendJobRequest {
+        job_id: id.into(),
+        purpose: "synthetic_job".into(),
+        input_ref: "synthetic-input".into(),
+        input: json!({"fixture": true}),
+        instruction: "Synthetic fixture; never executed".into(),
+        profile: "builtin:backend-job".into(),
+        grants: Default::default(),
+        serialization_key: resource.map(str::to_owned),
+        source_worker: None,
+        notification_target: None,
+        limits: BackendJobLimits {
+            max_concurrent_jobs: 1,
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn concurrent_reservation_and_dispatch_claim_keep_history_across_reopen() {
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let left = intent("job-a", Some("same-resource"));
+    let right = intent("job-b", Some("same-resource"));
+    let reserve = async |request: &BackendJobRequest| {
+        catalog
+            .pool()
+            .transact(async |tx| backend_jobs::reserve_backend_job(tx, WS, request, NOW).await)
+            .await
+    };
+    let (a, b) = tokio::join!(reserve(&left), reserve(&right));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.resource_reused, b.resource_reused);
+    assert_eq!(a.job, b.job);
+    assert_eq!(a.attempt, b.attempt);
+
+    // Exact replay is a contract test, not how an uncertain effect is checked.
+    let (same_a, same_b) = tokio::join!(reserve(&a.job.request), reserve(&a.job.request));
+    for same in [same_a.unwrap(), same_b.unwrap()] {
+        assert!(same.replayed);
+        assert_eq!(same.attempt, a.attempt);
+    }
+    let mut changed = a.job.request.clone();
+    changed.input = json!({"changed":true});
+    assert!(matches!(
+        reserve(&changed).await,
+        Err(Error::InvalidInput(_))
+    ));
+
+    let other = reserve(&intent("other", None)).await.unwrap();
+    let claim = async |attempt: &crate::backend_job::BackendJobAttemptRecord| {
+        catalog
+            .pool()
+            .transact(async |tx| {
+                backend_jobs::claim_backend_job_attempt_dispatch(
+                    tx,
+                    WS,
+                    &attempt.job_id,
+                    &attempt.attempt_id,
+                    NOW,
+                )
+                .await
+            })
+            .await
+    };
+    let (x, y) = tokio::join!(claim(&a.attempt), claim(&other.attempt));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert_ne!(x.1, y.1);
+    let admitted = if x.1 { x.0 } else { y.0 };
+    assert_eq!(admitted.attempt.state, BackendJobAttemptState::Dispatching);
+    assert_eq!(admitted.attempt.attempt, 1);
+    assert_eq!(admitted.attempt.deadline_at, a.attempt.deadline_at);
+    let saved_id = admitted.attempt.job_id.clone();
+    drop(catalog);
+    let config = fixture.config();
+    let reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let (history, reserved) = reopened
+        .pool()
+        .transact(async |tx| {
+            Ok((
+                backend_jobs::list_backend_job_attempts(tx, WS, &saved_id).await?,
+                backend_jobs::list_reserved_backend_job_attempts(tx, WS, 10).await?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(history, [admitted.attempt]);
+    assert_eq!(reserved.len(), 1);
+    assert_eq!(reserved[0].state, BackendJobAttemptState::Reserved);
+    assert_eq!(
+        db.client
+            .query_one("SELECT count(*) FROM backend_jobs", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        2
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn rejected_attempt_insert_rolls_back_job_and_upgrade_failure_preserves_v16() {
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    db.client.batch_execute("ALTER TABLE backend_job_attempts ADD CONSTRAINT injected_attempt_failure CHECK (false)").await.unwrap();
+    assert!(
+        catalog
+            .pool()
+            .transact(async |tx| {
+                backend_jobs::reserve_backend_job(tx, WS, &intent("never-stored", None), NOW).await
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.client
+            .query_one("SELECT count(*) FROM backend_jobs", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    drop(catalog);
+
+    // Restore the exact pre-Job DDL boundary in this synthetic catalog. A
+    // collision in the second table must roll the first table and marker back.
+    db.client.batch_execute("DROP TABLE backend_job_attempts, backend_jobs;
+        DROP FUNCTION backend_job_reject_identity_update(), backend_job_require_input_retirement(), backend_job_guard_attempt_evidence();
+        UPDATE catalog_identity SET schema_version=16 WHERE singleton;
+        CREATE TABLE backend_job_attempts(dummy text);").await.unwrap();
+    let config = fixture.config();
+    let open = || PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing);
+    assert!(open().await.is_err());
+    let old = db.client.query_one("SELECT schema_version, to_regclass('backend_jobs') IS NULL, (SELECT display_name FROM workspaces WHERE workspace_id=$1) FROM catalog_identity", &[&WS]).await.unwrap();
+    assert_eq!(old.get::<_, i32>(0), 16);
+    assert!(old.get::<_, bool>(1));
+    assert_eq!(old.get::<_, String>(2), "Fixture");
+    db.client
+        .batch_execute("DROP TABLE backend_job_attempts")
+        .await
+        .unwrap();
+    assert!(open().await.is_ok());
+    let row = db.client.query_one("SELECT schema_version, to_regclass('backend_jobs') IS NOT NULL, to_regclass('backend_job_attempts') IS NOT NULL FROM catalog_identity", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), super::catalog::VERSION);
+    assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn completed_receipt_read_requires_exact_worker_and_keeps_retained_result() {
+    use crate::backend_job::result_digest;
+    use worker_runtime::identity::RuntimeWorkerRef;
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let id = "completed-fixture";
+    let reserved = catalog
+        .pool()
+        .transact(async |tx| {
+            backend_jobs::reserve_backend_job(tx, WS, &intent(id, None), NOW).await
+        })
+        .await
+        .unwrap();
+    let result = json!({"private_fixture_body":["retained in storage only"]});
+    let (digest, text) =
+        result_digest(&result, reserved.job.request.limits.max_result_bytes).unwrap();
+    // Simulate a previously accepted result; neither a Job nor a Runtime is run.
+    catalog.pool().transact(async |tx| {
+        tx.batch_execute("INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+            VALUES ('job-fixture','fixture-runtime','fixture-worker','Synthetic','normal','1','1')").await.map_err(super::unavailable)?;
+        tx.execute("UPDATE backend_jobs SET state='finalizing',result_json=$3,result_digest=$4 WHERE workspace_id=$1 AND job_id=$2",
+            &[&WS,&id,&text,&digest]).await.map_err(super::unavailable)?;
+        tx.execute("UPDATE backend_job_attempts SET state='completed',runtime_id='fixture-runtime',worker_id='fixture-worker',runtime_run_id='fixture-run',result_json=$3,result_digest=$4 WHERE workspace_id=$1 AND job_id=$2",
+            &[&WS,&id,&text,&digest]).await.map_err(super::unavailable)?;
+        Ok(())
+    }).await.unwrap();
+    drop(catalog);
+    let config = fixture.config();
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let lookup = async |worker: &RuntimeWorkerRef| {
+        catalog
+            .pool()
+            .transact(async |tx| backend_jobs::read_owned_job_attempt(tx, WS, worker).await)
+            .await
+            .unwrap()
+    };
+    let exact = RuntimeWorkerRef::new("fixture-runtime", "fixture-worker");
+    let other = RuntimeWorkerRef::new("fixture-runtime", "other");
+    let wrong_runtime = RuntimeWorkerRef::new("other", "fixture-worker");
+    assert!(lookup(&other).await.is_none());
+    assert!(lookup(&wrong_runtime).await.is_none());
+    let (job, attempt) = lookup(&exact).await.unwrap();
+    assert_eq!(job.result.as_ref(), Some(&result));
+    assert_eq!(job.result_digest, attempt.result_digest);
+    assert_eq!(attempt.result_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(attempt.attempt_id, reserved.attempt.attempt_id);
+    db.client
+        .execute("DELETE FROM worker_registry WHERE workspace_id=$1", &[&WS])
+        .await
+        .unwrap();
+    assert!(lookup(&exact).await.is_none());
+    let history = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::list_backend_job_attempts(tx, WS, id).await)
+        .await
+        .unwrap();
+    assert_eq!(history, [attempt]);
+    fixture.stop();
+}

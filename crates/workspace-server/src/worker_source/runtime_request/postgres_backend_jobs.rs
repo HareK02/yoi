@@ -1,0 +1,489 @@
+//! Native catalog Job records. Callers own authorization and the transaction.
+//! These storage helpers do not allocate Workers, start Jobs, or recover effects.
+
+use tokio_postgres::{Row, Transaction};
+use worker_runtime::identity::RuntimeWorkerRef;
+
+use super::unavailable;
+use crate::{
+    Error, Result,
+    backend_job::{
+        BackendJobAttemptRecord, BackendJobAttemptState, BackendJobRecord, BackendJobRequest,
+        BackendJobReservation, BackendJobState, BackendJobWorkerBinding, attempt_id,
+        decode_attempt_row, decode_job_row,
+    },
+};
+
+const JOB_COLUMNS: &str = "j.request_json, j.intent_fingerprint, j.state, j.current_attempt,
+    j.result_json, j.result_digest, j.failure_category, j.failure_detail, j.created_at,
+    j.updated_at, j.completed_at, j.input_digest, j.input_disposition, j.failure_cause";
+const ATTEMPT_COLUMNS: &str = "a.attempt, a.input_digest, a.state, a.runtime_id, a.worker_id,
+    a.runtime_run_id, a.dispatched_at, a.deadline_at, a.result_json, a.result_digest,
+    a.failure_category, a.failure_detail, a.worker_cleanup_state,
+    a.worker_cleanup_failure_category, a.worker_cleanup_failure_detail, a.worker_cleanup_updated_at,
+    a.worker_cleanup_completed_at, a.created_at, a.updated_at, a.completed_at,
+    a.allocation_precluded_at, a.failure_cause, a.worker_cleanup_failure_cause,
+    a.result_application_disposition, a.result_application_recorded_at";
+const CURRENT_JOIN: &str = "backend_jobs j JOIN backend_job_attempts a
+    ON (a.workspace_id,a.job_id,a.attempt) = (j.workspace_id,j.job_id,j.current_attempt)";
+
+fn job_record(row: &Row, workspace: &str, job_id: &str, start: usize) -> Result<BackendJobRecord> {
+    let job = decode_job_row(
+        workspace,
+        (
+            row.try_get(start).map_err(unavailable)?,
+            row.try_get(start + 1).map_err(unavailable)?,
+            row.try_get(start + 2).map_err(unavailable)?,
+            row.try_get(start + 3).map_err(unavailable)?,
+            row.try_get(start + 4).map_err(unavailable)?,
+            row.try_get(start + 5).map_err(unavailable)?,
+            row.try_get(start + 6).map_err(unavailable)?,
+            row.try_get(start + 7).map_err(unavailable)?,
+            row.try_get(start + 8).map_err(unavailable)?,
+            row.try_get(start + 9).map_err(unavailable)?,
+            row.try_get(start + 10).map_err(unavailable)?,
+            row.try_get(start + 11).map_err(unavailable)?,
+            row.try_get(start + 12).map_err(unavailable)?,
+            row.try_get(start + 13).map_err(unavailable)?,
+        ),
+    )?;
+    if job.request.job_id != job_id {
+        return Err(Error::Store(
+            "Backend Job request identity does not match its row".into(),
+        ));
+    }
+    Ok(job)
+}
+
+fn attempt_record(row: &Row, workspace: &str, start: usize) -> Result<BackendJobAttemptRecord> {
+    let job_id: &str = row.try_get(0).map_err(unavailable)?;
+    let id: &str = row.try_get(1).map_err(unavailable)?;
+    decode_attempt_row(
+        workspace,
+        job_id,
+        id,
+        (
+            row.try_get(start).map_err(unavailable)?,
+            row.try_get(start + 1).map_err(unavailable)?,
+            row.try_get(start + 2).map_err(unavailable)?,
+            row.try_get(start + 3).map_err(unavailable)?,
+            row.try_get(start + 4).map_err(unavailable)?,
+            row.try_get(start + 5).map_err(unavailable)?,
+            row.try_get(start + 6).map_err(unavailable)?,
+            row.try_get(start + 7).map_err(unavailable)?,
+            row.try_get(start + 8).map_err(unavailable)?,
+            row.try_get(start + 9).map_err(unavailable)?,
+            row.try_get(start + 10).map_err(unavailable)?,
+            row.try_get(start + 11).map_err(unavailable)?,
+            row.try_get(start + 12).map_err(unavailable)?,
+            row.try_get(start + 13).map_err(unavailable)?,
+            row.try_get(start + 14).map_err(unavailable)?,
+            row.try_get(start + 15).map_err(unavailable)?,
+            row.try_get(start + 16).map_err(unavailable)?,
+            row.try_get(start + 17).map_err(unavailable)?,
+            row.try_get(start + 18).map_err(unavailable)?,
+            row.try_get(start + 19).map_err(unavailable)?,
+            row.try_get(start + 20).map_err(unavailable)?,
+            row.try_get(start + 21).map_err(unavailable)?,
+            row.try_get(start + 22).map_err(unavailable)?,
+            row.try_get(start + 23).map_err(unavailable)?,
+            row.try_get(start + 24).map_err(unavailable)?,
+        ),
+    )
+}
+
+fn job_and_attempt(
+    row: &Row,
+    workspace: &str,
+) -> Result<(BackendJobRecord, BackendJobAttemptRecord)> {
+    let attempt = attempt_record(row, workspace, 2 + 14)?;
+    let job = job_record(row, workspace, &attempt.job_id, 2)?;
+    if attempt.attempt_id != attempt_id(&attempt.job_id, job.current_attempt)
+        || attempt.input_digest != job.input_digest
+    {
+        return Err(Error::Store(
+            "Backend Job current attempt identity does not match its Job".into(),
+        ));
+    }
+    Ok((job, attempt))
+}
+
+async fn read_job_inner(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+    lock: bool,
+) -> Result<Option<BackendJobRecord>> {
+    if job_id.contains('\0') {
+        return Ok(None);
+    }
+    let suffix = if lock { " FOR UPDATE" } else { "" };
+    tx.query_opt(
+        &format!("SELECT {JOB_COLUMNS} FROM backend_jobs j WHERE j.workspace_id=$1 AND j.job_id=$2{suffix}"),
+        &[&workspace, &job_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| job_record(row, workspace, job_id, 0))
+    .transpose()
+}
+
+pub(super) async fn read_job(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+) -> Result<Option<BackendJobRecord>> {
+    read_job_inner(tx, workspace, job_id, false).await
+}
+
+pub(super) async fn read_attempt(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+    id: &str,
+) -> Result<Option<BackendJobAttemptRecord>> {
+    if job_id.contains('\0') || id.contains('\0') {
+        return Ok(None);
+    }
+    tx.query_opt(
+        &format!(
+            "SELECT a.job_id,a.attempt_id,{ATTEMPT_COLUMNS} FROM backend_job_attempts a
+          WHERE a.workspace_id=$1 AND a.job_id=$2 AND a.attempt_id=$3"
+        ),
+        &[&workspace, &job_id, &id],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| attempt_record(row, workspace, 2))
+    .transpose()
+}
+
+pub(super) async fn read_current_job_attempt(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+    if job_id.contains('\0') {
+        return Ok(None);
+    }
+    tx.query_opt(
+        &format!(
+            "SELECT a.job_id,a.attempt_id,{JOB_COLUMNS},{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
+          WHERE j.workspace_id=$1 AND j.job_id=$2"
+        ),
+        &[&workspace, &job_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| job_and_attempt(row, workspace))
+    .transpose()
+}
+
+/// Observes the current generic pair for a caller-proved Worker in one statement,
+/// including terminal results. This does not authorize the caller or check the
+/// deadline or result receipt; those remain with the existing receipt handler.
+pub(super) async fn read_owned_job_attempt(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+    let observed = tx.query_opt(
+        &format!("SELECT a.job_id,a.attempt_id,{JOB_COLUMNS},{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
+          JOIN worker_registry r ON (r.workspace_id,r.runtime_id,r.worker_id)=(a.workspace_id,a.runtime_id,a.worker_id)
+          WHERE j.workspace_id=$1 AND a.runtime_id=$2 AND a.worker_id=$3
+            AND a.runtime_run_id IS NOT NULL AND a.input_digest=j.input_digest
+            AND j.input_disposition='available'"),
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| job_and_attempt(row, workspace))
+    .transpose()?;
+    Ok(observed.filter(|(job, _)| job.request.grants.is_empty()))
+}
+
+/// Historical association for registry projection only, not current ownership.
+pub(super) async fn read_worker_job_binding(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<Option<BackendJobWorkerBinding>> {
+    tx.query_opt(
+        "SELECT a.job_id,a.attempt_id,j.purpose FROM backend_job_attempts a
+         JOIN backend_jobs j USING (workspace_id,job_id)
+         WHERE a.workspace_id=$1 AND a.runtime_id=$2 AND a.worker_id=$3",
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .map(|row| {
+        Ok(BackendJobWorkerBinding {
+            job_id: row.try_get(0).map_err(unavailable)?,
+            attempt_id: row.try_get(1).map_err(unavailable)?,
+            purpose: row.try_get(2).map_err(unavailable)?,
+        })
+    })
+    .transpose()
+}
+
+pub(super) async fn list_backend_job_attempts(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+) -> Result<Vec<BackendJobAttemptRecord>> {
+    if job_id.contains('\0') {
+        return Ok(Vec::new());
+    }
+    tx.query(
+        &format!(
+            "SELECT a.job_id,a.attempt_id,{ATTEMPT_COLUMNS} FROM backend_job_attempts a
+          WHERE a.workspace_id=$1 AND a.job_id=$2 ORDER BY a.attempt,a.attempt_id COLLATE \"C\""
+        ),
+        &[&workspace, &job_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .iter()
+    .map(|row| attempt_record(row, workspace, 2))
+    .collect()
+}
+
+pub(super) async fn list_reserved_backend_job_attempts(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    limit: usize,
+) -> Result<Vec<BackendJobAttemptRecord>> {
+    let limit = i64::try_from(limit)
+        .map_err(|_| Error::InvalidInput("Backend Job limit is out of range".into()))?;
+    tx.query(
+        &format!(
+            "SELECT a.job_id,a.attempt_id,{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
+          WHERE a.workspace_id=$1 AND a.state='reserved' AND j.input_disposition='available'
+          ORDER BY a.created_at COLLATE \"C\",a.attempt_id COLLATE \"C\" LIMIT $2"
+        ),
+        &[&workspace, &limit],
+    )
+    .await
+    .map_err(unavailable)?
+    .iter()
+    .map(|row| attempt_record(row, workspace, 2))
+    .collect()
+}
+
+async fn lock_namespace(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    workspace: &str,
+    key: &str,
+) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::text,$2::text,$3::text)::text,0))",
+        &[&namespace, &workspace, &key],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+fn require_generic(request: &BackendJobRequest) -> Result<()> {
+    if !request.grants.is_empty() {
+        return Err(Error::WorkspacePermissionDenied(
+            "Backend Job domain grant admission is not available for PostgreSQL storage".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn resource_owner(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    key: &str,
+) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+    // No PostgreSQL recovery fence ledger is consulted here. A terminal Job
+    // lacking the durable cleanup checkpoint on any attempt still owns its key;
+    // never infer finished execution from a terminal outcome or absent Worker.
+    tx.query_opt(
+        &format!("SELECT a.job_id,a.attempt_id,{JOB_COLUMNS},{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
+          WHERE j.workspace_id=$1 AND j.resource_key=$2 AND (
+            j.state IN ('pending','finalizing') OR EXISTS (
+              SELECT 1 FROM backend_job_attempts prior WHERE (prior.workspace_id,prior.job_id)=(j.workspace_id,j.job_id)
+                AND (prior.state NOT IN ('completed','failed') OR prior.worker_cleanup_state IS DISTINCT FROM 'completed')
+            )
+          ) ORDER BY j.created_at COLLATE \"C\",j.job_id COLLATE \"C\" LIMIT 1"),
+        &[&workspace, &key],
+    )
+    .await
+    .map_err(unavailable)?
+    .as_ref()
+    .map(|row| job_and_attempt(row, workspace))
+    .transpose()
+}
+
+/// Under READ COMMITTED, keyed transaction locks linearize same-ID replay and
+/// keyed first creation; no Workspace-wide reservation lock is taken. Keep Job
+/// ID before resource key if adding other operations that acquire both.
+pub(super) async fn reserve_backend_job(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    request: &BackendJobRequest,
+    now: &str,
+) -> Result<BackendJobReservation> {
+    let fingerprint = request.fingerprint()?; // includes common request validation
+    require_generic(request)?;
+    let request_json = serde_json::to_string(request)
+        .map_err(|e| Error::InvalidInput(format!("serialize Backend Job request: {e}")))?;
+    let deadline = chrono::DateTime::parse_from_rfc3339(now)
+        .map_err(|e| Error::InvalidInput(format!("invalid Backend Job timestamp: {e}")))?
+        .checked_add_signed(chrono::Duration::seconds(i64::from(
+            request.limits.timeout_seconds,
+        )))
+        .ok_or_else(|| Error::InvalidInput("Backend Job deadline is out of range".into()))?
+        .to_rfc3339();
+    let job_id = request.job_id.as_str();
+    lock_namespace(tx, "yoi-backend-job-id", workspace, job_id).await?;
+    if let Some((job, attempt)) = read_current_job_attempt(tx, workspace, job_id).await? {
+        require_generic(&job.request)?;
+        if job.intent_fingerprint != fingerprint {
+            return Err(Error::InvalidInput(format!(
+                "Backend Job id `{job_id}` was reused with different intent"
+            )));
+        }
+        return Ok(BackendJobReservation {
+            job,
+            attempt,
+            replayed: true,
+            resource_reused: false,
+        });
+    }
+    let resource_key = request.resource_key();
+    if let Some(key) = &resource_key {
+        lock_namespace(tx, "yoi-backend-job-resource", workspace, key).await?;
+        if let Some((job, attempt)) = resource_owner(tx, workspace, key).await? {
+            require_generic(&job.request)?;
+            return Ok(BackendJobReservation {
+                job,
+                attempt,
+                replayed: false,
+                resource_reused: true,
+            });
+        }
+    }
+    for (role, worker) in [
+        ("source", &request.source_worker),
+        ("notification target", &request.notification_target),
+    ] {
+        if let Some(worker) = worker
+            && tx.query_opt(
+                "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR KEY SHARE",
+                &[&workspace, &worker.runtime_id, &worker.worker_id],
+            ).await.map_err(unavailable)?.is_none()
+        {
+            return Err(Error::InvalidInput(format!("Backend Job {role} Worker does not belong to this Workspace")));
+        }
+    }
+    let input_digest = request.input_digest()?;
+    tx.execute(
+        "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,
+             state,current_attempt,created_at,updated_at,resource_key)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',1,$8,$8,$9)",
+        &[&workspace,&job_id,&request.purpose,&input_digest,&request.input_ref,&request_json,&fingerprint,&now,&resource_key],
+    ).await.map_err(unavailable)?;
+    let id = attempt_id(job_id, 1);
+    tx.execute(
+        "INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,created_at,updated_at)
+         VALUES ($1,$2,$3,1,$4,'reserved',$5,$6,$6)",
+        &[&workspace,&job_id,&id,&input_digest,&deadline,&now],
+    ).await.map_err(unavailable)?;
+    let (job, attempt) = read_current_job_attempt(tx, workspace, job_id)
+        .await?
+        .ok_or_else(|| Error::Store("reserved Backend Job or current attempt is missing".into()))?;
+    Ok(BackendJobReservation {
+        job,
+        attempt,
+        replayed: false,
+        resource_reused: false,
+    })
+}
+
+/// A storage-only CAS. Under READ COMMITTED every operation increasing the
+/// number of dispatching/dispatched attempts must take the same Workspace slot
+/// lock before observing the count. Do not hold it across Runtime I/O.
+pub(super) async fn claim_backend_job_attempt_dispatch(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+    id: &str,
+    now: &str,
+) -> Result<(BackendJobReservation, bool)> {
+    lock_namespace(tx, "yoi-backend-job-dispatch", workspace, "").await?;
+    let job = read_job_inner(tx, workspace, job_id, true)
+        .await?
+        .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job `{job_id}`")))?;
+    require_generic(&job.request)?;
+    let request = job.load_executable_request()?;
+    let attempt = read_attempt(tx, workspace, job_id, id)
+        .await?
+        .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job attempt `{id}`")))?;
+    if attempt.state != BackendJobAttemptState::Reserved {
+        return Ok((
+            BackendJobReservation {
+                job,
+                attempt,
+                replayed: true,
+                resource_reused: false,
+            },
+            false,
+        ));
+    }
+    if job.state != BackendJobState::Pending
+        || attempt.attempt != job.current_attempt
+        || attempt.attempt_id != attempt_id(job_id, job.current_attempt)
+        || attempt.input_digest != job.input_digest
+    {
+        return Err(Error::InvalidInput(
+            "Backend Job attempt is stale for dispatch".into(),
+        ));
+    }
+    let active: i64 = tx.query_one(
+        "SELECT count(*) FROM backend_job_attempts WHERE workspace_id=$1 AND state IN ('dispatching','dispatched')",
+        &[&workspace],
+    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+    if active >= i64::from(request.limits.max_concurrent_jobs) {
+        return Ok((
+            BackendJobReservation {
+                job,
+                attempt,
+                replayed: true,
+                resource_reused: false,
+            },
+            false,
+        ));
+    }
+    // Preserve the deadline from the original admission, even after slot waits.
+    let changed = tx.execute(
+        "UPDATE backend_job_attempts SET state='dispatching',updated_at=$4
+         WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='reserved' AND worker_id IS NULL",
+        &[&workspace,&job_id,&id,&now],
+    ).await.map_err(unavailable)?;
+    if changed != 1 {
+        return Err(Error::Store(
+            "Backend Job dispatch claim compare-and-set failed".into(),
+        ));
+    }
+    let attempt = read_attempt(tx, workspace, job_id, id)
+        .await?
+        .ok_or_else(|| Error::Store("claimed Backend Job attempt disappeared".into()))?;
+    Ok((
+        BackendJobReservation {
+            job,
+            attempt,
+            replayed: false,
+            resource_reused: false,
+        },
+        true,
+    ))
+}

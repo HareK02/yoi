@@ -4,6 +4,8 @@ use super::*;
 use crate::backend_job::BackendJobRecord;
 use job::receipt::{ResultIdentity, ResultReceipt, SubmitResult};
 
+pub(super) const ROUTE: &str = "/api/w/{workspace_id}/workers/self/backend-job-result";
+
 fn unavailable() -> Error {
     Error::WorkspacePermissionDenied("Backend Job receipt unavailable".into())
 }
@@ -56,6 +58,16 @@ impl BoundResult {
             .store
             .get_backend_job_attempt(workspace, &binding.job_id, &binding.attempt_id)?
             .ok_or_else(unavailable)?;
+        let bound = Self::from_records(worker, job, attempt)?;
+        subject_authorization::authorize_job_input(api, &bound.job.request)?;
+        Ok(bound)
+    }
+
+    fn from_records(
+        worker: RuntimeWorkerRef,
+        job: BackendJobRecord,
+        attempt: BackendJobAttemptRecord,
+    ) -> Result<Self> {
         if attempt.worker.as_ref() != Some(&worker)
             || attempt.runtime_run_id.is_none()
             || job.current_attempt != attempt.attempt
@@ -64,10 +76,9 @@ impl BoundResult {
                 .map_err(|_| unavailable())?
                 <= Utc::now()
         {
-            return Err(unavailable().into());
+            return Err(unavailable());
         }
         job.load_executable_request()?;
-        subject_authorization::authorize_job_input(api, &job.request)?;
         Ok(Self {
             worker,
             job,
@@ -214,4 +225,91 @@ pub(super) async fn lookup(
             ))
         })
         .await
+}
+
+/// Same signed, read-only receipt contract, without re-opening Job admission.
+/// Domain-scoped attempts remain unavailable until their native authority and
+/// input lifecycle are connected; a persisted row alone cannot grant access.
+#[cfg(unix)]
+pub(super) fn postgres_lookup_router(
+    catalog: Arc<crate::worker_source::PostgresCatalog>,
+    runtime: Arc<super::catalog_worker_create::PostgresWorkerCreate>,
+    listen: std::net::SocketAddr,
+) -> Router {
+    let state = (catalog, runtime, format!("http://{listen}"));
+    Router::new()
+        .route(ROUTE, get(lookup_postgres))
+        .with_state(state)
+}
+
+#[cfg(unix)]
+type PgLookupState = (
+    Arc<crate::worker_source::PostgresCatalog>,
+    Arc<super::catalog_worker_create::PostgresWorkerCreate>,
+    String,
+);
+
+#[cfg(unix)]
+async fn lookup_postgres(
+    State((catalog, runtime, audience)): State<PgLookupState>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let path = signed_request_target(request.uri()).to_owned();
+    let method = request.method().as_str().to_owned();
+    let Some(proof) = request
+        .headers()
+        .get(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return ApiError::from(unavailable()).into_response();
+    };
+    let digest = match runtime_request_body_digest(&mut request).await {
+        Ok(digest) => digest,
+        Err(response) => return response,
+    };
+    let source = match catalog
+        .verify_workspace_worker_source(&audience, &proof, &workspace_id, &method, &path, &digest)
+        .await
+    {
+        Ok(source) => source,
+        Err(error) => {
+            return runtime_request_proof_rejection(&method, &path, &workspace_id, &error);
+        }
+    };
+    let result = async move {
+        let worker = RuntimeWorkerRef::new(
+            &source.runtime_id,
+            source.worker_id.as_deref().ok_or_else(unavailable)?,
+        );
+        let headers = request.headers();
+        if (headers.contains_key("x-yoi-worker-id") || headers.contains_key("x-yoi-runtime-id"))
+            && (headers.get("x-yoi-worker-id").and_then(|h| h.to_str().ok())
+                != Some(worker.worker_id.as_str())
+                || headers
+                    .get("x-yoi-runtime-id")
+                    .and_then(|h| h.to_str().ok())
+                    != Some(worker.runtime_id.as_str()))
+        {
+            return Err(unavailable());
+        }
+        runtime
+            .observe_runtime_worker(&workspace_id, &source)
+            .await?;
+        catalog
+            .with_backend_job_receipt(&workspace_id, &source, |job, attempt| {
+                BoundResult::from_records(worker, job, attempt)?.saved()
+            })
+            .await
+    }
+    .await;
+    match result {
+        Ok(identity) => (
+            [("cache-control", "no-store")],
+            Json(ResultReceipt::Accepted { identity }),
+        )
+            .into_response(),
+        Err(error) => ApiError::from(error).into_response(),
+    }
 }

@@ -1936,7 +1936,8 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
 
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, StatusCode as Status},
+        http::{Method, Request, StatusCode as Status},
+        response::IntoResponse,
     };
     use serde_json::{Value, json};
     use server_api::WorkspacePublicIdentityBundle;
@@ -2056,6 +2057,7 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         Runtime::with_execution_backend(RuntimeOptions::default(), recorder.clone()).unwrap();
     // No local/bearer fallback: startup ping and publication must pass the
     // real Runtime HTTP Workspace capability middleware.
+    let worker_id = Uuid::now_v7().to_string();
     let runtime_app = runtime_http_router_with_workspace_auth(
         runtime,
         None,
@@ -2064,13 +2066,33 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
             runtime_id: runtime_identity.identity_id.clone(),
         },
     );
+    // The Job lookup crosses the real Backend signature and storage boundary;
+    // only the Runtime's read-only Worker observation is substituted.
+    let runtime_app = runtime_app.layer(axum::middleware::from_fn({
+        let worker_id = worker_id.clone();
+        let workspace = workspace.clone();
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let (worker_id, workspace) = (worker_id.clone(), workspace.clone());
+            async move {
+                if request.method() == Method::GET && request.uri().path() == format!("/v1/workers/{worker_id}") {
+                    return axum::Json(json!({"worker": {
+                        "worker_ref":{"worker_id":worker_id},"worker_id":worker_id,
+                        "status":"stopped","lifecycle":"stopped","execution_metadata_available":true,
+                        "workspace_id":workspace,"profile":{"kind":"builtin","value":"coder"},
+                        "profile_source":{"id":"fixture","digest":"digest","size_bytes":0,
+                            "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
+                    }})).into_response();
+                }
+                next.run(request).await
+            }
+        }
+    }));
     let mut runtime_tasks = tokio::task::JoinSet::new();
     runtime_tasks.spawn(async move { axum::serve(listener, runtime_app).await.unwrap() });
     let config = fixture.config();
     let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
         .await
         .unwrap();
-    let worker_id = Uuid::now_v7().to_string();
     // Flow resolution can run as the Worker is being created, before it has a registry row.
     catalog
         .reserve_account_worker(
@@ -2232,6 +2254,118 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
     );
     assert_eq!(recorder.0.lock().unwrap().len(), 1);
 
+    // Populate only completed catalog evidence; do not start a Job, or POST a
+    // result to get a receipt. The old client path reads a digest-only response.
+    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let runtime_id = &runtime_identity.identity_id;
+    let worker = worker_runtime::identity::RuntimeWorkerRef::new(runtime_id, &worker_id);
+    catalog
+        .register_worker(
+            &crate::store::WorkerRegistryRecord {
+                workspace_id: workspace.clone(),
+                worker: worker.clone(),
+                display_name: "Synthetic receipt Worker".into(),
+                profile: Some("builtin:coder".into()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            },
+            "flow-create",
+        )
+        .await
+        .unwrap();
+    catalog
+        .complete_worker_create(&workspace, &worker, "flow-create")
+        .await
+        .unwrap();
+    let saved = crate::backend_job::BackendJobRequest {
+        job_id: "synthetic-read-only-result".into(),
+        purpose: "synthetic_job".into(),
+        input_ref: "synthetic-input-ref".into(),
+        input: json!({"fixture-private-input":true}),
+        instruction: "Synthetic fixture; not executed".into(),
+        profile: "builtin:coder".into(),
+        grants: Default::default(),
+        serialization_key: None,
+        source_worker: None,
+        notification_target: None,
+        limits: Default::default(),
+    };
+    let attempt_id = crate::backend_job::attempt_id(&saved.job_id, 1);
+    let input_digest = saved.input_digest().unwrap();
+    let (result_digest, result_json) = crate::backend_job::result_digest(
+        &json!({"fixture-private-result":true}),
+        saved.limits.max_result_bytes,
+    )
+    .unwrap();
+    let at = chrono::Utc::now().to_rfc3339();
+    let deadline = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    db.client.execute("WITH j AS (
+        INSERT INTO yoi_catalog.backend_jobs (workspace_id, job_id, purpose, input_digest, input_ref, request_json, intent_fingerprint,
+            state,current_attempt,result_json,result_digest,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'finalizing',1,$8,$9,$10,$10) RETURNING workspace_id,job_id,input_digest)
+        INSERT INTO yoi_catalog.backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,
+           runtime_id,worker_id,runtime_run_id,deadline_at,result_json,result_digest,created_at,updated_at)
+        SELECT workspace_id,job_id,$11,1,input_digest,'completed',$12,$13,'fixture-run',$14,$8,$9,$10,$10 FROM j",
+        &[&workspace,&saved.job_id,&saved.purpose,&input_digest,&saved.input_ref,&serde_json::to_string(&saved).unwrap(),
+          &saved.fingerprint().unwrap(),&result_json,&result_digest,&at,&attempt_id,runtime_id,&worker_id,&deadline],
+    ).await.unwrap();
+    let job_path = format!("/api/w/{workspace}/workers/self/backend-job-result");
+    let lookup_job = async |hint: Option<&str>| {
+        let proof = signer
+            .issue(
+                &identity.backend_url,
+                &workspace,
+                Some(&worker_id),
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &job_path,
+                &[],
+                i64::try_from(unix_now_seconds()).unwrap(),
+                30,
+            )
+            .unwrap();
+        let mut request = Request::builder()
+            .uri(&job_path)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof);
+        if let Some(worker_hint) = hint {
+            request = request
+                .header("x-yoi-worker-id", worker_hint)
+                .header("x-yoi-runtime-id", runtime_id);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        lookup_job(Some("different-worker")).await.status(),
+        Status::FORBIDDEN
+    );
+    let response = lookup_job(None).await;
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let received: job::receipt::ResultReceipt =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        received,
+        job::receipt::ResultReceipt::Accepted {
+            identity: job::receipt::ResultIdentity {
+                workspace_id: workspace.clone(),
+                job_id: saved.job_id,
+                attempt_id,
+                input_digest,
+                submission_digest: result_digest,
+            }
+        }
+    );
+
     db.client.execute(
         "UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='fixture' WHERE workspace_id=$1 AND runtime_id=$2",
         &[&workspace, &runtime_identity.identity_id],
@@ -2240,6 +2374,7 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         resolve_with(&issue(&worker_id), selected).await.0,
         Status::UNAUTHORIZED
     );
+    assert_eq!(lookup_job(None).await.status(), Status::UNAUTHORIZED);
     drop(app);
     runtime_tasks.shutdown().await;
     fixture.stop();

@@ -219,10 +219,10 @@ impl PostgresWorkerCreate {
         }
     }
 
-    /// Observe the exact signed source in the selected Runtime before a Drive
+    /// Observe the exact signed source in the selected Runtime before a catalog
     /// effect. This is not authority: the effect must still recheck the binding,
     /// registration and grants under its publication fence.
-    pub(super) async fn observe_drive_worker(
+    pub(super) async fn observe_runtime_worker(
         &self,
         workspace: &str,
         source: &VerifiedRuntimeRequestSource,
