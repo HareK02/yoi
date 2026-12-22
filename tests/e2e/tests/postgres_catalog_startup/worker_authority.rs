@@ -1172,6 +1172,10 @@ mod workdir_operations;
 mod merge_request_parity;
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "mr_linked_review_observation.rs"]
+mod mr_linked_review_observation;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
 #[path = "worker_authority/mr_publication_fence.rs"]
 mod mr_publication_fence;
 

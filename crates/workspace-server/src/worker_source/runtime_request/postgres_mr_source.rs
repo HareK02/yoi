@@ -32,7 +32,9 @@ pub(super) struct TicketSourceReads<'a> {
 }
 
 struct PendingSource {
-    origin: MergeRequest,
+    origin_id: String,
+    ticket_id: String,
+    runtime_id: String,
     previous: mr_write::SourceHeads,
     subject: String,
 }
@@ -153,20 +155,23 @@ impl<'a> TicketSourceReads<'a> {
             .await
             .unwrap_or_else(|_| source_timeout())
         };
-        // Reject a response if the linked MR snapshot changed during the
-        // observation, without locking MR writers over the provider call.
-        if !same_mr_snapshot(tx, workspace, request).await? {
-            return Ok(Some(changed_source()));
-        }
         if let Ok(subject) = &observation {
             self.pending.insert(
                 key.clone(),
                 PendingSource {
-                    origin: request.clone(),
+                    origin_id: request.merge_request_id.clone(),
+                    ticket_id: ticket_id.to_owned(),
+                    runtime_id: binding.runtime_id.clone(),
                     previous,
                     subject: subject.clone(),
                 },
             );
+        }
+        // A display snapshot cannot use new provider evidence if the MR
+        // changed during the call. Persistence instead checks the source's
+        // authority and each group member's observation head at the fence.
+        if !same_mr_snapshot(tx, workspace, request).await? {
+            return Ok(Some(changed_source()));
         }
         self.refs.insert(key, observation.clone());
         Ok(Some(observation))
@@ -183,7 +188,10 @@ impl<'a> TicketSourceReads<'a> {
         mr_write::lock_source_groups(tx, workspace, &repositories, &selectors).await?;
         mr_write::lock_source_group_rows(tx, workspace, &repositories, &selectors).await?;
         for ((repo, selector), pending) in self.pending {
-            if same_mr_snapshot(tx, workspace, &pending.origin).await? {
+            if pending
+                .still_linked(tx, workspace, &repo, &selector)
+                .await?
+            {
                 mr_write::record_source_group(
                     tx,
                     workspace,
@@ -199,14 +207,47 @@ impl<'a> TicketSourceReads<'a> {
     }
 }
 
+impl PendingSource {
+    async fn still_linked(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        repository: &str,
+        selector: &str,
+    ) -> Result<bool> {
+        // The binding and repository were locked for share before the provider
+        // read. Recheck the origin under the source fence, but do not let
+        // comments or changes to review history discard provider evidence.
+        Ok(load_mr(tx, workspace, &self.origin_id)
+            .await?
+            .is_some_and(|current| {
+                current.state.is_open()
+                    && current.repository_id == repository
+                    && current.selector_from.as_deref() == Some(selector)
+                    && current.ticket_ids.contains(&self.ticket_id)
+                    && current
+                        .current_worker()
+                        .and_then(|event| event.worker.as_ref())
+                        .is_some_and(|worker| worker.runtime_id == self.runtime_id)
+            }))
+    }
+}
+
 async fn same_mr_snapshot(
     tx: &Transaction<'_>,
     workspace: &str,
     expected: &MergeRequest,
 ) -> Result<bool> {
-    match mr_read::get(tx, workspace, &expected.merge_request_id).await {
-        Ok(current) => Ok(&current == expected),
-        Err(Error::MergeRequest(MergeRequestError::NotFound)) => Ok(false),
+    Ok(load_mr(tx, workspace, &expected.merge_request_id)
+        .await?
+        .as_ref()
+        == Some(expected))
+}
+
+async fn load_mr(tx: &Transaction<'_>, workspace: &str, id: &str) -> Result<Option<MergeRequest>> {
+    match mr_read::get(tx, workspace, id).await {
+        Ok(current) => Ok(Some(current)),
+        Err(Error::MergeRequest(MergeRequestError::NotFound)) => Ok(None),
         Err(error) => Err(error),
     }
 }

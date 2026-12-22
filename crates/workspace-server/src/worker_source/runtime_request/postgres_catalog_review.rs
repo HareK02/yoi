@@ -400,7 +400,10 @@ impl PostgresCatalog {
                     if status.snapshot == ReviewSnapshotState::Changed
                         && status.subject_ref == snapshot.subject_ref
                     {
-                        return Err(reject_attempt(status));
+                        // No verdict or grant change is admitted. Commit the verified
+                        // linked source observations (and notification sources) before
+                        // returning the rejection. Storage failures still abort normally.
+                        return Ok(Err(status));
                     }
                 }
                 mr_review::submit_review(
@@ -422,9 +425,10 @@ impl PostgresCatalog {
                     },
                 )
                 .await
+                .map(Ok)
             })
             .await?;
-        match outcome {
+        match outcome.map_err(reject_attempt)? {
             mr_review::SubmitReviewOutcome::Saved(event) => Ok(event),
             mr_review::SubmitReviewOutcome::Cancelled(status) => Err(reject_attempt(status)),
         }

@@ -990,19 +990,33 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
     assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), revised);
     assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
-    let sibling_source_counts = async |previous: &str, current: &str| {
+    let assert_source_group_capture = async |previous: &str, current: &str| {
         if let Some((db, _)) = &pg_database {
-            let counts = db.query_one(
-            "SELECT (SELECT count(*) FROM merge_request_source_observations
-                     WHERE merge_request_id=$1 AND subject_ref=$2 AND previous_subject_ref=$3),
-                    (SELECT count(*) FROM notification_sources n JOIN merge_request_source_observations s
-                       ON n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
-                     WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND s.previous_subject_ref=$3 AND n.kind='mr_source_changed'
-                       AND n.ticket_id=$4 AND n.mr_owner_operation_id=$5)",
-            &[&other_id, &current, &previous, &other_ticket["id"].as_str().unwrap(),
-              &other_before[0]["operation_id"].as_str().unwrap()],
-        ).await.unwrap();
-            assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
+            for (mr, ticket, owner) in [
+                (id, ticket_id, &reassigned),
+                (
+                    other_id,
+                    other_ticket["id"].as_str().unwrap(),
+                    &other_before[0],
+                ),
+            ] {
+                let counts = db.query_one(
+                    "SELECT count(DISTINCT s.sequence), count(n.sequence)
+                       FROM merge_request_source_observations s
+                       LEFT JOIN notification_sources n
+                         ON n.workspace_id=s.workspace_id
+                        AND n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
+                        AND n.kind='mr_source_changed' AND n.ticket_id=$4
+                        AND n.mr_owner_operation_id=$5
+                      WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND s.previous_subject_ref=$3",
+                    &[&mr, &current, &previous, &ticket, &owner["operation_id"].as_str().unwrap()],
+                ).await.unwrap();
+                assert_eq!(
+                    (counts.get::<_, i64>(0), counts.get::<_, i64>(1)),
+                    (1, 1),
+                    "source observation and notification for {mr}"
+                );
+            }
         }
     };
     // The Worker GET must both observe and save this move before any MR
@@ -1017,7 +1031,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         moved_ticket["merge_requests"][0]["source_ref_observation"],
         json!({"status":"observed"})
     );
-    sibling_source_counts(&moved_commit, &revised).await;
+    assert_source_group_capture(&moved_commit, &revised).await;
     let query_before_cancel = scenario_json(
         http.post(format!("{base}/tickets/query"))
             .bearer_auth(token)
@@ -1041,7 +1055,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         account_ticket["merge_requests"],
         moved_ticket["merge_requests"]
     );
-    sibling_source_counts(&moved_commit, &revised).await;
+    assert_source_group_capture(&moved_commit, &revised).await;
     let cancelled = stale_review
         .reject(&signed, &mr_path, "source moved before verdict")
         .await;
@@ -1050,7 +1064,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     assert_eq!(attempt["grant"], "revoked");
     assert_eq!(attempt["verdict"], json!({"state":"not_saved"}));
     assert_eq!(attempt["next_action"], "request_fresh_review");
-    sibling_source_counts(&moved_commit, &revised).await;
+    assert_source_group_capture(&moved_commit, &revised).await;
     let after_cancel = history().await;
     let cancel_event = review_event(
         &after_cancel,
@@ -1068,6 +1082,81 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         after_cancel.as_array().unwrap().len(),
         pending.as_array().unwrap().len() + 1,
     );
+
+    let revised = if let Some((db, _)) = &pg_database {
+        let concurrent_source = advance_source(&checkout, "Observe source during MR discussion");
+        fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
+        assert_eq!(
+            fixture_git(&remote, &["rev-parse", SOURCE]),
+            concurrent_source
+        );
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+        let key: i64 = db
+            .query_one(
+                "SELECT hashtextextended(json_build_array('mr-source',workspace_id,repository_id,selector_from)::text,0)
+                 FROM merge_requests WHERE merge_request_id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        db.query_one("SELECT pg_advisory_lock($1)", &[&key])
+            .await
+            .unwrap();
+        let concurrent_discussion = async {
+            // Waiting on the source fence proves the GET has already read the
+            // provider. A normal comment changes the thread, not that source.
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    let blocked: bool = db
+                        .query_one(
+                            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                             AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    if blocked {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Ticket GET did not reach the source fence");
+            let note = json!({
+                "operation_id":"concurrent-discussion",
+                "expected_owner_operation_id":reassigned["operation_id"],
+                "body":"Discussion is independent of source observations",
+            });
+            let saved = scenario_json(
+                signed.request(Method::POST, &comments, Some(&note)),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(saved["operation_id"], note["operation_id"]);
+            assert!(
+                db.query_one("SELECT pg_advisory_unlock($1)", &[&key])
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+            );
+        };
+        let (projected, ()) = tokio::join!(
+            scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK),
+            concurrent_discussion,
+        );
+        assert_eq!(
+            projected["merge_requests"][0]["current_subject_ref"],
+            concurrent_source
+        );
+        // No further product call may observe the source before the check.
+        assert_source_group_capture(&revised, &concurrent_source).await;
+        concurrent_source
+    } else {
+        revised
+    };
 
     let fresh = ReviewAttempt::launch(&signed, ticket_id, &mr_path).await;
     assert_ne!(fresh.request_event_id, stale_review.request_event_id);
@@ -1158,7 +1247,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         scenario_json(approved_query(), StatusCode::OK).await["items"],
         json!([])
     );
-    sibling_source_counts(&revised, &moved_commit).await;
+    assert_source_group_capture(&revised, &moved_commit).await;
     let worker_moved = signed_ticket().await;
     assert_eq!(
         worker_moved["merge_requests"][0]["current_subject_ref"],
