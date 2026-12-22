@@ -21,6 +21,8 @@ use crate::{
     ticket_related_worker_source::RelatedWorkerAddSource,
 };
 
+#[path = "sqlite_mr_import.rs"]
+mod mr_import;
 #[path = "sqlite_subject_import.rs"]
 mod subject_import;
 #[path = "sqlite_ticket_history_validation.rs"]
@@ -168,11 +170,13 @@ enum Kind {
     Int32,
     Flag,
     Bool,
+    ReviewCapability,
 }
 
 #[derive(Clone, Copy)]
 enum Source {
     Table(&'static str),
+    TableWithRowid(&'static str),
     WorkspaceIdentityBindings,
     Empty,
 }
@@ -298,6 +302,10 @@ const TABLES: &[Table] = &[
     table!(merge_request_thread_events: workspace_id Text, merge_request_id Text, event_id Text, sequence Int, kind Text, payload_json Text, operation_id Text, created_at Text),
     table!(merge_requests: workspace_id Text, merge_request_id Text, repository_id Text, selector_from Text, selector_to Text, created_at Text, updated_at Text, lifecycle Text),
     table!(merge_request_ticket_relations: workspace_id Text, merge_request_id Text, ticket_id Text, relation_kind Text, created_at Text),
+    table!(merge_request_reviewer_child_sessions: workspace_id Text, child_session_id Text, parent_runtime_id Text, parent_worker_id Text, reviewer_profile Text, registered_at Text, status Text),
+    table!(merge_request_review_grants: workspace_id Text, merge_request_id Text, request_event_id Text, subject_ref Text, reviewer_runtime_id Text, reviewer_worker_id Text, capability_token ReviewCapability, issued_at Text, consumed_at Text, revoked_at Text, status Text),
+    table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
+    table!(merge_request_source_observations: sequence Int, workspace_id Text, merge_request_id Text, subject_ref Text, previous_subject_ref Text, observed_at Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
@@ -349,20 +357,28 @@ impl Table {
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
         let sql = match self.source {
-            Source::Table(name) => {
+            Source::Table(name) | Source::TableWithRowid(name) => {
                 let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
                 let actual = shape
                     .query_map([name], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                let source_column = |column: &'static str| match (self.source, name, column) {
+                    (_, "merge_requests", "lifecycle") => "state",
+                    (Source::TableWithRowid(_), _, "legacy_rowid") => "_rowid_",
+                    _ => column,
+                };
                 let declared = self
                     .columns
                     .iter()
-                    .map(|(name, _)| *name)
+                    .map(|(name, _)| source_column(name))
+                    .filter(|column| *column != "_rowid_")
                     .collect::<BTreeSet<_>>();
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
                 }
-                format!("SELECT {} FROM main.{name}", self.column_list())
+                let projection = self.columns.iter().map(|(name, _)| source_column(name))
+                    .collect::<Vec<_>>().join(",");
+                format!("SELECT {projection} FROM main.{name}")
             }
             // The old schema has no reauthorization state. Every imported
             // marker, including a revoked binding, must start quarantined.
@@ -395,6 +411,12 @@ impl Table {
                                     .to_owned(),
                             ))
                         }
+                        (Kind::ReviewCapability, ValueRef::Text(bytes)) => {
+                            // SQLite retained the token itself; the PG reader uses
+                            // the product hash for both live and terminal grants.
+                            let token = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+                            Cell::Text(Some(crate::auth::token_hash(token)))
+                        }
                         (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
@@ -425,7 +447,11 @@ impl Table {
             .join(",");
         let identity = if matches!(
             self.name,
-            OUTBOX | NOTIFICATION_SOURCE | USER_NOTIFICATIONS | USER_NOTIFICATION_CHANGES
+            OUTBOX
+                | NOTIFICATION_SOURCE
+                | USER_NOTIFICATIONS
+                | USER_NOTIFICATION_CHANGES
+                | mr_import::SOURCE_OBSERVATIONS
         ) {
             " OVERRIDING SYSTEM VALUE"
         } else {
@@ -466,7 +492,7 @@ impl Table {
                 .enumerate()
                 .map(|(i, (_, kind))| {
                     Ok(match kind {
-                        Kind::Text => Cell::Text(row.try_get(i)?),
+                        Kind::Text | Kind::ReviewCapability => Cell::Text(row.try_get(i)?),
                         Kind::Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
                         Kind::Int32 => Cell::Int32(row.try_get(i)?),
@@ -911,6 +937,7 @@ struct Snapshot {
     user_notification_next: i64,
     user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
+    mr_source_next: i64,
 }
 
 impl Snapshot {
@@ -935,7 +962,7 @@ impl Snapshot {
             .iter()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
-                Source::Table(name) => Some(name),
+                Source::Table(name) | Source::TableWithRowid(name) => Some(name),
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
             })
             .collect::<Vec<_>>();
@@ -948,6 +975,7 @@ impl Snapshot {
                 NOTIFICATION_SOURCE,
                 USER_NOTIFICATIONS,
                 USER_NOTIFICATION_CHANGES,
+                mr_import::SOURCE_OBSERVATIONS,
             ],
         )?;
         for (sql, reason) in [
@@ -995,7 +1023,7 @@ impl Snapshot {
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
                     WHERE s.sequence <= 0 OR s.ticket_id IS NULL
-                       OR s.role IN ('backend_job','worker_lifecycle','mr_worker'))",
+                       OR s.role IN ('backend_job','worker_lifecycle'))",
                 "unsupported non-Ticket or nonpositive notification source",
             ),
             (
@@ -1031,6 +1059,7 @@ impl Snapshot {
             .iter()
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
+        mr_import::validate(&conn)?;
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
@@ -1062,6 +1091,7 @@ impl Snapshot {
             user_notification_next: watermark(USER_NOTIFICATIONS)?.unwrap_or(0) + 1,
             user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
+            mr_source_next: watermark(mr_import::SOURCE_OBSERVATIONS)?.unwrap_or(0) + 1,
         })
     }
 
@@ -1078,6 +1108,11 @@ impl Snapshot {
                 self.validate_ticket_read_shapes(tx).await?;
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
+                let has_mr_events = TABLES.iter().zip(&self.tables)
+                    .any(|(table, rows)| table.name == mr_import::THREAD_EVENTS && !rows.is_empty());
+                if has_mr_events {
+                    mr_import::defer_thread_fk(tx).await?;
+                }
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
                     // On the fresh, uncommitted catalog, preserve saved dependent
                     // rows instead of creating notification changes or key references.
@@ -1095,7 +1130,7 @@ impl Snapshot {
                         .await
                         .map_err(unavailable)?;
                     }
-                    table.insert(tx, rows).await?;
+                    mr_import::insert_table(tx, table, rows).await?;
                     if let Some(trigger) = trigger {
                         tx.batch_execute(&format!(
                             "ALTER TABLE yoi_catalog.{} ENABLE TRIGGER {trigger}",
@@ -1105,6 +1140,9 @@ impl Snapshot {
                         .map_err(unavailable)?;
                     }
                 }
+                if has_mr_events {
+                    mr_import::restore_thread_fk(tx).await?;
+                }
                 if has_ticket_operations {
                     for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations)
                     {
@@ -1113,7 +1151,7 @@ impl Snapshot {
                 }
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
-                for (sequence, next, _) in self.ticket_allocators() {
+                for (sequence, next, _) in self.allocators() {
                     tx.batch_execute(&format!("ALTER SEQUENCE {sequence} RESTART WITH {next}"))
                         .await
                         .map_err(unavailable)?;
@@ -1189,7 +1227,7 @@ impl Snapshot {
                 table.reconcile(tx, rows).await?;
             }
         }
-        for (sequence, expected_next, name) in self.ticket_allocators() {
+        for (sequence, expected_next, name) in self.allocators() {
             let row = tx
                 .query_one(&format!("SELECT last_value,is_called FROM {sequence}"), &[])
                 .await
@@ -1220,7 +1258,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn ticket_allocators(&self) -> [(&'static str, i64, &'static str); 4] {
+    fn allocators(&self) -> [(&'static str, i64, &'static str); 5] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
             (
@@ -1237,6 +1275,11 @@ impl Snapshot {
                 USER_NOTIFICATION_CHANGE_SEQUENCE,
                 self.user_notification_change_next,
                 "User notification change",
+            ),
+            (
+                mr_import::SOURCE_SEQUENCE,
+                self.mr_source_next,
+                "MR source observation",
             ),
         ]
     }

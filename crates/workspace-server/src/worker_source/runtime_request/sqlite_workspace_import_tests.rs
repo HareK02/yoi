@@ -1123,3 +1123,6 @@ mod subject_tests;
 
 #[path = "sqlite_remaining_import_tests.rs"]
 mod remaining_tests;
+
+#[path = "sqlite_mr_import_tests.rs"]
+mod mr_import_tests;

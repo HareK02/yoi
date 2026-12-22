@@ -88,32 +88,6 @@ fn remaining_preflight_preserves_fences_instead_of_repairing_history() {
             .expect("must reject the archive");
         assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
-    let (_dir, path) = archive_with(|db| {
-        db.execute_batch(&format!(r#"
-            INSERT INTO repositories (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
-                VALUES ('workspace','repo','main','git','fixture','{NOW}','{NOW}','local_path','/fixture','fp-source');
-            INSERT INTO merge_requests VALUES ('workspace','mr','repo','feature','develop','{NOW}','{NOW}',
-                '{{"kind":"implementation"}}');
-            INSERT INTO merge_request_thread_events VALUES ('workspace','mr','old-comment',1,'comment',
-                '{{"event_id":"old-comment","sequence":1,"body":"saved","author":null,"created_at":"{NOW}"}}',NULL,'{NOW}');
-            INSERT INTO merge_request_ticket_relations VALUES ('workspace','mr','ticket','implements','{NOW}');
-        "#)).unwrap();
-    });
-    let error = Snapshot::read(&path)
-        .err()
-        .expect("MR history remains excluded")
-        .to_string();
-    for table in [
-        "merge_requests",
-        "merge_request_thread_events",
-        "merge_request_ticket_relations",
-    ] {
-        assert!(
-            error.contains(&format!("unsupported nonempty SQLite table: {table}")),
-            "{error}"
-        );
-    }
-
     let host = tempfile::tempdir().unwrap();
     let (_dir, path) = archive_with(|db| seed_plugins(db, host.path(), "released"));
     let error = Snapshot::read(&path)
