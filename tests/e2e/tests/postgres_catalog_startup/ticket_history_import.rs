@@ -75,7 +75,20 @@ async fn mention(http: &Client, url: &str, token: &str, recipient: &str, key: &s
     .await
 }
 
-async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> History {
+pub(super) async fn legacy_combined_archive(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+) -> PathBuf {
+    legacy_history(product, legacy, http, true).await.archive
+}
+
+async fn legacy_history(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    include_metadata: bool,
+) -> History {
     let home = legacy.fixture.root().join("ticket-history-source");
     let owner = bootstrap_owner(product, legacy, &home);
     let token = text(&owner["access_token"]);
@@ -263,16 +276,20 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
     .await;
     assert_eq!(incremental["items"], json!([read_receipt]));
 
+    if include_metadata {
+        for title in ["Classification parent", "Detached child"] {
+            create_ticket(http, &collection, token, title, "Mixed history", "open").await;
+        }
+        ticket_metadata_import::populate_metadata(http, &old.url, workspace, token).await;
+    }
     old.fence(false).await;
-    let archive = legacy
-        .fixture
-        .root()
-        .join("ticket-personal-notifications.db");
-    backup(
-        &legacy_db(&home),
-        &archive,
-        "ticket-personal-notifications.db",
-    );
+    let name = if include_metadata {
+        "ticket-combined.db"
+    } else {
+        "ticket-personal-notifications.db"
+    };
+    let archive = legacy.fixture.root().join(name);
+    backup(&legacy_db(&home), &archive, name);
     fs::rename(
         &home,
         legacy.fixture.root().join("parked-ticket-history-source"),
@@ -492,7 +509,7 @@ async fn legacy_ticket_history_and_personal_notifications_migrate_together() {
         }
         let http = Client::builder().timeout(WAIT).no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).build().unwrap();
-        let source = legacy_history(&sqlite_product, &legacy, &http).await;
+        let source = legacy_history(&sqlite_product, &legacy, &http, false).await;
         let digest = Sha256::digest(fs::read(&source.archive).unwrap());
         let changes = sqlite_changes(&source);
         assert_eq!(changes.len(), 3);

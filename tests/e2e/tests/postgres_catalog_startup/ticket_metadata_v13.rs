@@ -1,0 +1,450 @@
+//! Fresh-v13 rehearsal only. Do not turn this into an upgrade or cutover test.
+use super::super::super::{CURRENT_CATALOG_VERSION, catalog_version};
+use super::*;
+
+fn client() -> Client {
+    Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap()
+}
+
+const TABLES: [(&str, i64); 6] = [
+    ("workspace_tags", 3),
+    ("typed_ticket_tags", 1),
+    ("typed_ticket_parent_links", 2),
+    ("typed_ticket_relations", 1),
+    ("workspace_tag_operations", 8),
+    ("typed_ticket_parent_operations", 3),
+];
+
+// The importer's fresh-connection verifier checks all values (including exact
+// JSON receipt bytes); these independent oracles also pin nonempty coverage.
+struct Source {
+    workspace: String,
+    account: String,
+    user: String,
+    tag: Value,
+    tag_result: Value,
+    parent: Value,
+    parent_result: Value,
+    next_ticket: i64,
+}
+
+impl Source {
+    fn read(path: &Path, mixed: bool) -> Self {
+        let db = checked_sqlite(path);
+        for (table, count) in TABLES {
+            let actual: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(actual, count, "{table}");
+        }
+        if mixed {
+            for table in [
+                "typed_ticket_event_references",
+                "typed_ticket_content_changes",
+                "typed_ticket_related_workers",
+                "notification_sources",
+                "notification_decisions",
+                "user_notifications",
+                "user_notification_changes",
+            ] {
+                let exists: bool = db
+                    .query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert!(exists, "{table} must be part of the same raw backup");
+            }
+        }
+        let (workspace, account, user) = db
+            .query_row(
+                "SELECT w.workspace_id,u.account_id,u.user_id
+            FROM workspaces w JOIN users u ON u.account_id=w.owner_account_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let receipt = |table: &str, key: &str| {
+            let (input, result, context): (String, String, String) = db
+                .query_row(
+                    &format!("SELECT input_json,result_json,source_context_json FROM {table} WHERE operation_key=?1"),
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let context: Value = serde_json::from_str(&context).unwrap();
+            assert_eq!(context["source_account_id"], account);
+            assert_eq!(context["source_user_id"], user);
+            (
+                serde_json::from_str::<Value>(&input).unwrap(),
+                serde_json::from_str::<Value>(&result).unwrap(),
+            )
+        };
+        let (tag, tag_result) = receipt("workspace_tag_operations", "tag-both");
+        let (parent, parent_result) = receipt("typed_ticket_parent_operations", "link-then-detach");
+        assert_eq!(tag[2][0]["Query"], "T-1");
+        assert_eq!(parent[0]["Query"], "T-3");
+        let next_ticket = db.query_row("SELECT next_sequence FROM workspace_resource_key_counters WHERE resource_kind='ticket'",[],|r|r.get(0)).unwrap();
+        Self {
+            workspace,
+            account,
+            user,
+            tag: tag[2][1].clone(),
+            tag_result,
+            parent: parent[1].clone(),
+            parent_result,
+            next_ticket,
+        }
+    }
+
+    async fn observe(&self, db: &tokio_postgres::Client) -> Value {
+        // Observe application facts, not connection timestamps or API-token use.
+        let row = db.query_one("SELECT jsonb_build_object(
+            'tag_ops',(SELECT jsonb_agg(to_jsonb(r) ORDER BY operation_key) FROM yoi_catalog.workspace_tag_operations r WHERE workspace_id=$1),
+            'parent_ops',(SELECT jsonb_agg(to_jsonb(r) ORDER BY operation_key) FROM yoi_catalog.typed_ticket_parent_operations r WHERE workspace_id=$1),
+            'tags',(SELECT jsonb_agg(to_jsonb(r) ORDER BY tag_id) FROM yoi_catalog.workspace_tags r WHERE workspace_id=$1),
+            'links',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id) FROM yoi_catalog.typed_ticket_parent_links r WHERE workspace_id=$1),
+            'membership',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id,tag_id) FROM yoi_catalog.typed_ticket_tags r WHERE workspace_id=$1),
+            'relations',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id,kind,target) FROM yoi_catalog.typed_ticket_relations r WHERE workspace_id=$1),
+            'events',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id,event_index) FROM yoi_catalog.typed_ticket_events r WHERE workspace_id=$1),
+            'event_attrs',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id,event_index,key) FROM yoi_catalog.typed_ticket_event_attributes r WHERE workspace_id=$1),
+            'outbox_next',(SELECT jsonb_build_array(last_value,is_called) FROM yoi_catalog.typed_ticket_service_outbox_sequence_seq),
+            'outbox',(SELECT jsonb_agg(to_jsonb(r) ORDER BY sequence) FROM yoi_catalog.typed_ticket_service_outbox r WHERE workspace_id=$1),
+            'allocators',(SELECT jsonb_agg(to_jsonb(r) ORDER BY resource_kind) FROM yoi_catalog.workspace_resource_key_counters r WHERE workspace_id=$1))::text", &[&self.workspace]).await.unwrap();
+        serde_json::from_str(row.get(0)).unwrap()
+    }
+
+    async fn observe_preserved_history(&self, db: &tokio_postgres::Client) -> Value {
+        let row = db.query_one("SELECT jsonb_build_object(
+            'refs',(SELECT jsonb_agg(to_jsonb(r) ORDER BY ticket_id,event_index,ordinal) FROM yoi_catalog.typed_ticket_event_references r WHERE workspace_id=$1),
+            'edits',(SELECT jsonb_agg(to_jsonb(r) ORDER BY change_id) FROM yoi_catalog.typed_ticket_content_changes r WHERE workspace_id=$1),
+            'participation',(SELECT jsonb_agg(to_jsonb(r) ORDER BY record_id) FROM yoi_catalog.typed_ticket_related_workers r WHERE workspace_id=$1),
+            'sources',(SELECT jsonb_agg(to_jsonb(r) ORDER BY sequence) FROM yoi_catalog.notification_sources r WHERE workspace_id=$1),
+            'decisions',(SELECT jsonb_agg(to_jsonb(r) ORDER BY source_sequence) FROM yoi_catalog.notification_decisions r WHERE workspace_id=$1),
+            'notifications',(SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM yoi_catalog.user_notifications r WHERE workspace_id=$1),
+            'notification_changes',(SELECT jsonb_agg(to_jsonb(r) ORDER BY sequence) FROM yoi_catalog.user_notification_changes r WHERE workspace_id=$1),
+            'notification_next',(SELECT jsonb_build_array(n.last_value,n.is_called,c.last_value,c.is_called,s.last_value,s.is_called)
+                FROM yoi_catalog.user_notifications_id_seq n,yoi_catalog.user_notification_changes_sequence_seq c,yoi_catalog.notification_sources_sequence_seq s))::text", &[&self.workspace]).await.unwrap();
+        serde_json::from_str(row.get(0)).unwrap()
+    }
+}
+
+// Archived setup credentials can expire and their plaintext is not retained.
+// Seed only a fresh short-lived fixture credential for the existing synthetic
+// actor on this owned PG database, after the independent import comparison.
+// Do not alter old credentials, role grants, or the input archive.
+async fn fixture_bearer(db: &tokio_postgres::Client, source: &Source) -> String {
+    let token = mint_secret("yoi_api");
+    let now = chrono::Utc::now();
+    let expires = now + chrono::Duration::minutes(5);
+    let inserted = db
+        .execute(
+            "INSERT INTO yoi_catalog.api_tokens
+        (token_id,token_hash,user_id,label,created_at,expires_at)
+        SELECT $1,$2,user_id,'synthetic v13 replay', $5,$6
+        FROM yoi_catalog.users WHERE user_id=$3 AND account_id=$4",
+            &[
+                &new_id("api-token"),
+                &token_hash(&token),
+                &source.user,
+                &source.account,
+                &now.to_rfc3339(),
+                &expires.to_rfc3339(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, 1);
+    token
+}
+
+async fn combined(path: &Path, product: &Product, http: &Client, mixed: bool) {
+    let digest = Sha256::digest(fs::read(path).unwrap());
+    let source = Source::read(path, mixed);
+    let mut cluster = PgFixture::start().await;
+    let pg = cluster.config();
+    let (db, connection) = pg.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    if mixed {
+        // Separate fault input: corrupt a late FK/check, not the raw archive.
+        let fault = product.fixture.root().join("bad-relationship.db");
+        fs::copy(path, &fault).unwrap();
+        assert_eq!(
+            rusqlite::Connection::open(&fault)
+                .unwrap()
+                .execute("UPDATE typed_ticket_relations SET kind='unsupported'", [])
+                .unwrap(),
+            1
+        );
+        let rejected = PostgresCatalog::import_synthetic_sqlite_workspace(&fault, endpoint(&pg))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rejected,
+            yoi_workspace_server::Error::DbExecutorUnavailable
+        ));
+        assert!(
+            db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        eprintln!(
+            "mixed fault control: PG relation CHECK rejected the row; no schema or partial writes survived"
+        );
+    }
+    PostgresCatalog::import_synthetic_sqlite_workspace(path, endpoint(&pg))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(path, endpoint(&pg))
+        .await
+        .unwrap();
+    assert_eq!(catalog_version(&db).await, 13);
+    for (table, count) in TABLES {
+        assert_eq!(
+            db.query_one(&format!("SELECT count(*) FROM yoi_catalog.{table}"), &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            count,
+            "{table}"
+        );
+    }
+    let outbox = db
+        .query_one(
+            "SELECT last_value,is_called FROM yoi_catalog.typed_ticket_service_outbox_sequence_seq",
+            &[],
+        )
+        .await
+        .unwrap();
+    let old_outbox_next: i64 = checked_sqlite(path)
+        .query_row(
+            "SELECT seq+1 FROM sqlite_sequence WHERE name='typed_ticket_service_outbox'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        (outbox.get::<_, i64>(0), outbox.get::<_, bool>(1)),
+        (old_outbox_next, false)
+    );
+    let original = source.observe(&db).await;
+    let preserved = source.observe_preserved_history(&db).await;
+    eprintln!(
+        "v13 empty database: six tables, exact receipts and allocator reconciled on separate connections"
+    );
+
+    let cfg = product.config("ticket-metadata-v13.toml", &pg, CATALOG_ID);
+    let token = fixture_bearer(&db, &source).await;
+    let outsider = product.hosting_admin(&cfg, "outside-metadata");
+    let outsider = outsider["access_token"].as_str().unwrap();
+    let first = Listener::ready(product.serve(&cfg, false), http).await;
+    let first_collection = ticket_collection(&first.url, &source.workspace);
+    let detail = workspace_json(
+        http.get(format!("{first_collection}/T-1"))
+            .bearer_auth(&token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["parent_link"]["parent"]["resource_key"], "T-2");
+    first.fence(false).await;
+    let restarted = Listener::ready(product.serve(&cfg, false), http).await;
+    let collection = ticket_collection(&restarted.url, &source.workspace);
+    let get = |key| http.get(format!("{collection}/{key}")).bearer_auth(&token);
+    let child = workspace_json(get("T-1"), StatusCode::OK).await;
+    let detached = workspace_json(get("T-3"), StatusCode::OK).await;
+    assert_eq!(
+        child["parent_link"]["observation"],
+        detail["parent_link"]["observation"]
+    );
+    assert_eq!(child["tags"][0]["name"], "予行済");
+    assert_eq!(child["relations"]["outgoing"][0]["kind"], "depends_on");
+    assert_eq!(
+        detached["parent_link"]["observation"],
+        json!({"parent_ticket_id":null,"last_operation_key":"unlink-child"})
+    );
+    let children = workspace_json(get("T-2/children"), StatusCode::OK).await;
+    assert_eq!(children["items"][0]["resource_key"], "T-1");
+    assert_denied_reads(http, &collection, "T-1", outsider).await;
+    assert_eq!(source.observe(&db).await, original);
+
+    let tag = |body: &Value| {
+        http.put(format!("{collection}/T-1/tags"))
+            .bearer_auth(&token)
+            .json(body)
+    };
+    let parent = |body: &Value| {
+        http.put(format!("{collection}/T-3/parent"))
+            .bearer_auth(&token)
+            .json(body)
+    };
+    let replay_tag = workspace_json(tag(&source.tag), StatusCode::OK).await;
+    let replay_parent = workspace_json(parent(&source.parent), StatusCode::OK).await;
+    assert_eq!(replay_tag, source.tag_result);
+    assert_eq!(replay_parent, source.parent_result);
+    let mut changed = source.tag.clone();
+    changed["tag_ids"] = json!([]);
+    denied(tag(&changed), StatusCode::CONFLICT).await;
+    let mut changed = source.parent.clone();
+    changed["parent"] = Value::Null;
+    denied(parent(&changed), StatusCode::CONFLICT).await;
+    let mut stale = source.parent.clone();
+    stale["operation_key"] = json!("stale-parent-import");
+    denied(parent(&stale), StatusCode::CONFLICT).await;
+    denied(
+        tag(&json!({"operation_key":"stale-tag-import","expected_tag_ids":[],"tag_ids":[]})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(source.observe(&db).await, original);
+    eprintln!(
+        "restart: one intentional exact replay per saved receipt, changed inputs/stale CAS rejected, no Ticket fact changed"
+    );
+
+    let old_tag = &child["tags"][0];
+    let tag_catalog = format!("{}/api/w/{}/ticket-tags", restarted.url, source.workspace);
+    let mutate = |body: Value| http.post(&tag_catalog).bearer_auth(&token).json(&body);
+    let renamed = workspace_json(mutate(json!({"operation_key":"pg-rename","action":{"kind":"rename","tag_id":old_tag["id"],"name":"After import","expected_last_operation_key":old_tag["last_operation_key"]}})),StatusCode::OK).await;
+    assert_eq!(renamed["id"], old_tag["id"]);
+    workspace_json(
+        tag(&json!({"operation_key":"pg-detach","expected_tag_ids":[old_tag["id"]],"tag_ids":[]})),
+        StatusCode::OK,
+    )
+    .await;
+    workspace_json(mutate(json!({"operation_key":"pg-delete","action":{"kind":"delete","tag_id":old_tag["id"],"expected_last_operation_key":"pg-rename"}})),StatusCode::OK).await;
+    let replacement = workspace_json(
+        mutate(
+            json!({"operation_key":"pg-recreate","action":{"kind":"create","name":"After import"}}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(replacement["id"], old_tag["id"]);
+    workspace_json(tag(&json!({"operation_key":"pg-attach","expected_tag_ids":[],"tag_ids":[replacement["id"]]})),StatusCode::OK).await;
+    let linked = workspace_json(parent(&json!({"operation_key":"pg-link","expected":detached["parent_link"]["observation"],"parent":"T-2"})),StatusCode::OK).await;
+    let cleared = workspace_json(
+        parent(
+            &json!({"operation_key":"pg-unlink","expected":linked["observation"],"parent":null}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        cleared["observation"],
+        json!({"parent_ticket_id":null,"last_operation_key":"pg-unlink"})
+    );
+    let relations = format!("{collection}/T-1/relations");
+    workspace_json(
+        http.delete(&relations)
+            .bearer_auth(&token)
+            .json(&json!({"kind":"depends_on","target":"T-2"})),
+        StatusCode::OK,
+    )
+    .await;
+    workspace_json(
+        http.post(&relations)
+            .bearer_auth(&token)
+            .json(&json!({"kind":"related","target":"T-3","note":"After import"})),
+        StatusCode::OK,
+    )
+    .await;
+    let renewed = workspace_json(get("T-1"), StatusCode::OK).await;
+    assert_eq!(renewed["tags"], json!([replacement]));
+    assert_eq!(
+        renewed["relations"]["outgoing"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(renewed["relations"]["outgoing"][0]["kind"], "related");
+    let next = create_ticket(
+        http,
+        &collection,
+        &token,
+        "After six-table import",
+        "Fresh allocation",
+        "open",
+    )
+    .await;
+    assert_eq!(next["resource_key"], format!("T-{}", source.next_ticket));
+    let after = source.observe(&db).await;
+    for (key, added) in [("tag_ops", 5), ("parent_ops", 2)] {
+        let before = original[key].as_array().unwrap();
+        let rows = after[key].as_array().unwrap();
+        assert_eq!(rows.len(), before.len() + added);
+        assert!(before.iter().all(|r| rows.contains(r)), "immutable {key}");
+    }
+    for key in ["events", "event_attrs", "outbox"] {
+        let before = original[key].as_array().unwrap();
+        let rows = after[key].as_array().unwrap();
+        assert!(
+            before.iter().all(|r| rows.contains(r)),
+            "preserve old {key}"
+        );
+    }
+    let outbox = after["outbox"].as_array().unwrap();
+    let old_outbox = original["outbox"].as_array().unwrap();
+    assert_eq!(&outbox[..old_outbox.len()], old_outbox);
+    assert_eq!(outbox[old_outbox.len()]["sequence"], old_outbox_next);
+    assert_eq!(source.observe_preserved_history(&db).await, preserved);
+    eprintln!(
+        "fresh PG tag/link/relation changes and next Ticket succeeded; historic receipts and mixed data remained intact"
+    );
+    restarted.fence(false).await;
+    assert_eq!(Sha256::digest(fs::read(path).unwrap()), digest);
+    drop(db);
+    driver.await.unwrap().unwrap();
+    cluster.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires v13 and a sealed #33 synthetic archive; never select an existing database"]
+async fn v13_retained_six_table_archive() {
+    assert_eq!(CURRENT_CATALOG_VERSION, 13);
+    let path = PathBuf::from(
+        std::env::var_os("YOI_E2E_TICKET_RAW_ARCHIVE").expect("supply the preserved #33 backup"),
+    );
+    assert_eq!(
+        Sha256::digest(fs::read(&path).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "113324cff9ed5abb9bab5ae081171731241b781e05876ef8b797db94891af8bf"
+    );
+    tokio::time::timeout(Duration::from_secs(105), async {
+        let product = Product::new();
+        combined(&path, &product, &client(), false).await;
+        product.finish();
+    })
+    .await
+    .expect("retained archive rehearsal deadline exceeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires v13 fresh initialization and a legacy SQLite Server binary"]
+async fn v13_synthetic_metadata_history_and_notifications() {
+    assert_eq!(CURRENT_CATALOG_VERSION, 13);
+    tokio::time::timeout(Duration::from_secs(140), async {
+        let product = Product::new();
+        let mut old = Product::new();
+        old.binary = fs::canonicalize(
+            std::env::var_os("YOI_E2E_TICKET_LEGACY_SERVER_BIN")
+                .expect("supply the old product binary"),
+        )
+        .unwrap();
+        let legacy = Legacy::new();
+        let http = client();
+        let path =
+            super::super::ticket_history_import::legacy_combined_archive(&old, &legacy, &http)
+                .await;
+        combined(&path, &product, &http, true).await;
+        product.finish();
+        old.finish();
+        legacy.fixture.cleanup().unwrap();
+    })
+    .await
+    .expect("synthetic mixed archive rehearsal deadline exceeded");
+}

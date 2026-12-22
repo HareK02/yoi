@@ -3,6 +3,9 @@
 use super::*;
 use rusqlite::params;
 
+#[path = "ticket_metadata_v13.rs"]
+mod ticket_metadata_v13;
+
 pub(super) fn backup(source: &Path, archive: &Path, evidence_name: &str) {
     let source = checked_sqlite(source);
     let mut target = rusqlite::Connection::open(archive).unwrap();
@@ -58,7 +61,34 @@ async fn legacy_backup(product: &Product, legacy: &Legacy, http: &Client) -> Pat
         )
         .await;
     }
-    let tags = format!("{}/api/w/{id}/ticket-tags", old.url);
+    populate_metadata(http, &old.url, id, token).await;
+
+    old.fence(false).await;
+    let archive = legacy.fixture.root().join("ticket-raw.db");
+    backup(&legacy_db(&home), &archive, "ticket-raw.db");
+    let db = checked_sqlite(&archive);
+    for (table, count) in [
+        ("workspace_tags", 3),
+        ("typed_ticket_tags", 1),
+        ("typed_ticket_parent_links", 2),
+        ("typed_ticket_relations", 1),
+        ("workspace_tag_operations", 8),
+        ("typed_ticket_parent_operations", 3),
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            count,
+            "{table}"
+        );
+    }
+    archive
+}
+
+pub(super) async fn populate_metadata(http: &Client, url: &str, id: &str, token: &str) {
+    let collection = ticket_collection(url, id);
+    let tags = format!("{url}/api/w/{id}/ticket-tags");
     let make = |key: &str, name: &str| {
         http.post(&tags).bearer_auth(token).json(&json!({
             "operation_key":key,"action":{"kind":"create","name":name}
@@ -148,28 +178,6 @@ async fn legacy_backup(product: &Product, legacy: &Legacy, http: &Client) -> Pat
         StatusCode::OK,
     )
     .await;
-
-    old.fence(false).await;
-    let archive = legacy.fixture.root().join("ticket-raw.db");
-    backup(&legacy_db(&home), &archive, "ticket-raw.db");
-    let db = checked_sqlite(&archive);
-    for (table, count) in [
-        ("workspace_tags", 3),
-        ("typed_ticket_tags", 1),
-        ("typed_ticket_parent_links", 2),
-        ("typed_ticket_relations", 1),
-        ("workspace_tag_operations", 8),
-        ("typed_ticket_parent_operations", 3),
-    ] {
-        assert_eq!(
-            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            count,
-            "{table}"
-        );
-    }
-    archive
 }
 
 // An independent control, not a filtered copy of the product backup. Never
@@ -259,10 +267,14 @@ async fn ticket_metadata_import_preserves_projections_and_refuses_missing_receip
         let pg = cluster.config();
         let (observer, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
-        let error = PostgresCatalog::import_synthetic_sqlite_workspace(&raw, endpoint(&pg)).await.unwrap_err();
-        assert!(error.to_string().contains("Ticket operation receipt tables are not both installed"));
-        assert!(observer.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[]).await.unwrap().get::<_, bool>(0));
-        eprintln!("Raw backup: all six nonempty tables; missing receipt storage rejected and initialization rolled back");
+        // Empty-catalog rejection for the saved receipt pair applies only
+        // to the older catalog. The v13 tests own its new import path.
+        if super::super::CURRENT_CATALOG_VERSION < 13 {
+            let error = PostgresCatalog::import_synthetic_sqlite_workspace(&raw, endpoint(&pg)).await.unwrap_err();
+            assert!(error.to_string().contains("Ticket operation receipt tables are not both installed"));
+            assert!(observer.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[]).await.unwrap().get::<_, bool>(0));
+            eprintln!("Raw backup: all six nonempty tables; missing receipt storage rejected and initialization rolled back");
+        }
 
         // A distinct damaged specimen reaches the PG relation CHECK after the
         // importer has begun writing. The unknown kind must not be normalized.
