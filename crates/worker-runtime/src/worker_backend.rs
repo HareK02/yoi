@@ -8102,6 +8102,19 @@ where
         materializer.cleanup_working_directory(working_directory_id)
     }
 
+    fn discard_partial_working_directory(
+        &self,
+        working_directory_id: &str,
+    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
+        let Some(materializer) = self.working_directory_materializer.as_ref() else {
+            return Err(WorkingDirectoryDiagnostic::rejected(
+                "working_directory_materializer_unavailable",
+                "working directory cleanup requested, but no materializer is configured for this runtime backend",
+            ));
+        };
+        materializer.discard_partial_working_directory(working_directory_id)
+    }
+
     fn spawn_worker(&self, request: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
         let operation_lock = match self.worker_lock(&request.worker_ref) {
             Ok(lock) => lock,
@@ -18060,9 +18073,6 @@ mod tests {
             .create(&working_directory_request(repo.path()))
             .unwrap();
         let id = binding.working_directory.id.clone();
-        fail_workdir_cleanup_once(&materializer, &id);
-        // The cleanup owner has legitimately reattached to preserve these changes.
-        fs::write(binding.root.join("README.md"), "owner recovery in progress").unwrap();
         let observed = Arc::new(Mutex::new(Vec::new()));
         let factory = || MockFactory {
             client: MockClient::new(simple_text_events()),
@@ -18086,7 +18096,7 @@ mod tests {
         request.workdir_attachments = vec![WorkingDirectoryAttachmentClaim {
             provider: Default::default(),
             alias: WorkdirAttachmentAlias::new("checkout").unwrap(),
-            working_directory_id: id,
+            working_directory_id: id.clone(),
             relative_cwd: None,
             capabilities: WorkdirSessionCapabilities::ALL,
         }];
@@ -18108,7 +18118,11 @@ mod tests {
         };
         drop(runtime);
         drop(backend);
-        // A fresh backend/materializer loads the durable pending identity evidence.
+        // Interrupt deletion after normal work has stopped, not before a real
+        // session activates (which now leaves the pending state).
+        fail_workdir_cleanup_once(&RuntimeGitMaterializer::new(&workdirs), &id);
+        fs::write(binding.root.join("README.md"), "owner recovery in progress").unwrap();
+        // A fresh backend/materializer reads the existing materialization record.
         let restarted = WorkerRuntimeExecutionBackend::new(factory())
             .unwrap()
             .with_working_directory_materializer(RuntimeGitMaterializer::new(&workdirs));
@@ -18124,7 +18138,7 @@ mod tests {
         assert_eq!(
             persisted_files(&root.path().join("workdirs")),
             before,
-            "preflight must not rewrite removal or Git authority"
+            "preflight must not rewrite the materialization record or Git state"
         );
         let restored = match backend.restore_worker(request.clone()) {
             WorkerExecutionSpawnResult::Connected {
@@ -18134,14 +18148,16 @@ mod tests {
             other => panic!("cleanup-owner restore failed: {other:?}"),
         };
         assert_eq!(restored.len(), 1);
+        // Lazy restore projects the previously saved attachment, without
+        // opening its checkout. The current provider state remains pending.
+        let id = &restored[0].working_directory.summary.working_directory_id;
+        let materializer = backend.working_directory_materializer.as_ref().unwrap();
+        let observed_status = materializer.working_directory_status(id).unwrap().summary;
         assert_eq!(
-            restored[0].working_directory.summary.status,
+            observed_status.status,
             WorkingDirectoryStatusKind::CleanupPending
         );
-        assert_eq!(
-            restored[0].working_directory.summary.cleanliness.as_deref(),
-            Some("dirty")
-        );
+        assert_eq!(observed_status.cleanliness.as_deref(), Some("unknown"));
         assert_eq!(observed.lock().unwrap().as_slice(), &[checkout.clone()]);
         assert_eq!(
             fs::read_to_string(checkout.join("README.md")).unwrap(),

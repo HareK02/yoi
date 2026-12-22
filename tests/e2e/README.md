@@ -131,6 +131,34 @@ cargo test -p yoi-e2e --features e2e --test worker_environment
 cargo test -p yoi-e2e --features e2e --test panel --test rewind
 ```
 
+## 通常ビルドの明示 PostgreSQL 選択 (T-1093 #76・#78)
+
+通常の `yoi-server serve --postgres-catalog <CATALOG.toml> --listen <LOOPBACK>` と
+`yoi-server hosting-admin --postgres-catalog <CATALOG.toml> --handle <HANDLE>` は、同じ専用 PG カタログを選ぶ。
+設定の必須キーは `socket_dir`（絶対パスの私有 Unix ソケットディレクトリ）、`port`（ソケットのポート番号）、
+`database`、`user`、`catalog_id`（nil 以外の UUID）。`signing_material_dir` を指定する場合は設定ディレクトリ配下の絶対パスとする。
+空の専用 DB を別途用意した場合に限り、初回の `serve` で `--initialize-empty-catalog` を明示する。
+再開と `hosting-admin` は既設カタログのみ。明示選択しない場合の SQLite 設定は変わらず、PG エラー時に SQLite で補完しない。
+
+通常 PG 構成は loopback 限定。Workspace owner が正規ルートで登録した鍵による署名付き要求と、明示した `runtime_endpoint` による Runtime 接続を検証する。endpoint の設定だけでは登録を作らない。Worker/Workdir の継続・除去復旧では、不明な操作を再送しないことを確認する。
+同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
+Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
+検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
+起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
+
+PG 17 (`nix shell .#postgresql-test`) を PATH に置き、専用 checkout と出力で実行する。
+共有 SQLite のデータ位置にはファイルを置き、DB を作成・参照できないようにする。
+任意の稼働 DB は使わず、suite が合成クラスタと子プロセスを作成・回収する。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/t1093-pg-product"
+export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+timeout -k 15s 25m cargo build --offline --locked -p yoi-workspace-server --bin yoi-server
+YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
+  timeout -k 15s 25m cargo test --offline --locked -p yoi-e2e --features e2e \
+  --test postgres_catalog_startup postgres_selection_ -- --test-threads=1
+```
+
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 
 これは Workspace 作成前の**合成管理者**を対象とする停止手順の検証であり、運用用の移行・自動切替ではない。製品 Server を opt-in の既存 PG カタログ構成で起動する。専用 checkout で CPU・利用可能メモリ・ディスク空き・並行ビルドを確認し、余力がなければ開始しない。パッケージ取得や既設 DB は使わず、固定の PostgreSQL 17 (`nix shell .#postgresql-test`) を PATH に用意する。出力はこの予行専用（`target/t1094-recovery`）、Cargo は 2 job、テストは直列に制限する。
@@ -233,3 +261,9 @@ Runtime を使った詳細へのアクセスは許可しない。処理済み削
 `sqlite_workspace_import::workdir_six_tables_preserve_saved_authority_boundaries` は別の合成試料で
 6表すべてを非空にし、接続 ID・取消済み grant・解放履歴・占有・未確定の管理操作を照合する。
 これらは実 Runtime の復元、実データの変換、または本番切替の証明ではない。
+
+## 旧 Drive grant を含む退避の切替・論理復旧 (T-1094 #23/#34)
+
+`legacy_drive_import::` は旧製品 `6d5912b5e` の通常 API で合成 Workspace・Worker・ファイルを作り、旧式 Drive grant を発行・取消する。この旧製品は SQLite 154。旧 listener を止め、合成ライブ DB のみを採用版の通常の SQLite `migrate` で 157 へ更新する。更新後の読み取り専用 preflight を通った DB を Backup API で退避し、その退避の行・ledger は更新・加工しない。旧 grant の `revoked=false` も監査上の元の値であり、現在の Worker や Subject に操作を許可しない。採番は現存最大 ID から推定せず、旧 `sqlite_sequence` の有無と値をそのまま保存する。PG での grant 発行には使用しない。
+
+前節と同じ隔離環境・feature・低並列設定で、`YOI_E2E_SERVER_BIN` に新製品、`YOI_E2E_LEGACY_DRIVE_SERVER_BIN` に上記旧版の別ビルドを指定する。`pg_dump` / `pg_restore` を含む固定 PG 配布を PATH に用意し、`--test postgres_catalog_startup legacy_drive_import:: -- --ignored --test-threads=1 --nocapture` を有限時間で実行する。別接続照合・物理配置の検証後に共有 SQLite だけを別の位置に保全し、旧専用ストアと blob を同じ位置に残す。PG の再起動と空クラスタへの論理復元では、旧 API の監査結果、Drive の node・受領票・ファイル内容を正規の読取経路で確認する。これは合成環境の論理復旧であり、専用ストア自体の障害復旧や実稼働の切替を立証しない。

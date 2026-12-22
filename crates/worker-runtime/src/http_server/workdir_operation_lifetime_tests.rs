@@ -348,3 +348,58 @@ async fn running_http_command_blocks_cleanup_but_completion_releases_live_sessio
     );
     fixture.assert_stale_stat_rejected().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_discard_routes_through_authenticated_runtime_and_real_materializer() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(false).await;
+    let record = fixture
+        .checkout
+        .parent()
+        .unwrap()
+        .join("materialization.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    // Reconstruct the old on-disk partial state; do not call the implementation
+    // to set up the condition this HTTP entry is expected to resolve.
+    value["working_directory"]["status"] = "cleanup_pending".into();
+    std::fs::write(&record, serde_json::to_vec(&value).unwrap()).unwrap();
+    std::fs::remove_dir_all(fixture.checkout.join(".git")).unwrap();
+    std::fs::remove_file(fixture.checkout.join("README.md")).unwrap();
+    let generated = fixture.checkout.join("target/generated");
+    std::fs::create_dir_all(&generated).unwrap();
+    std::fs::write(generated.join("residue"), "test output").unwrap();
+    std::fs::set_permissions(&generated, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let path = format!("/v1/working-directories/{}", fixture.working_directory_id);
+    let ordinary = bounded(fixture.router.clone().oneshot(request("DELETE", &path, "")))
+        .await
+        .unwrap();
+    assert_eq!(ordinary.status(), StatusCode::CONFLICT);
+    assert!(generated.join("residue").exists());
+    let confirmed_path = format!("{path}?discard_partial=true");
+    let mut denied = request("DELETE", &confirmed_path, "");
+    denied.headers_mut().remove("authorization");
+    let denied = bounded(fixture.router.clone().oneshot(denied))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert!(generated.join("residue").exists());
+    let confirmed = bounded(
+        fixture
+            .router
+            .clone()
+            .oneshot(request("DELETE", &confirmed_path, "")),
+    )
+    .await
+    .unwrap();
+    let status = confirmed.status();
+    let body = to_bytes(confirmed.into_body(), 256 * 1024).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let removed: RuntimeHttpWorkingDirectoryResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        removed.working_directory.summary.status,
+        WorkingDirectoryStatusKind::NotFound
+    );
+    assert!(!record.exists());
+    assert!(!fixture.checkout.exists());
+}

@@ -27,22 +27,25 @@ async fn workdir_cleanup_waits_past_ordinary_request_timeout_for_provider_confir
     let provider_release = release.clone();
     let app = Router::new().route(
         "/v1/working-directories/workdir-test",
-        delete(move |headers: axum::http::HeaderMap| async move {
-            assert_eq!(headers[AUTHORIZATION], "Bearer secret-token");
-            assert_eq!(headers["x-yoi-workspace-id"], "workspace-test");
-            provider_entered.notify_one();
-            // The fixture's deadline only bounds test failure/teardown. Completion
-            // is controlled by the test after an ordinary request has timed out.
-            let _ = timeout(Duration::from_secs(5), provider_release.notified()).await;
-            Json(json!({
-                "working_directory": { "summary": {
-                    "working_directory_id": "workdir-test",
-                    "repository_id": "main",
-                    "materializer_kind": "runtime_git_clone",
-                    "status": "not_found"
-                }}
-            }))
-        })
+        delete(
+            move |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                assert_eq!(uri.query(), None);
+                assert_eq!(headers[AUTHORIZATION], "Bearer secret-token");
+                assert_eq!(headers["x-yoi-workspace-id"], "workspace-test");
+                provider_entered.notify_one();
+                // The fixture's deadline only bounds test failure/teardown. Completion
+                // is controlled by the test after an ordinary request has timed out.
+                let _ = timeout(Duration::from_secs(5), provider_release.notified()).await;
+                Json(json!({
+                    "working_directory": { "summary": {
+                        "working_directory_id": "workdir-test",
+                        "repository_id": "main",
+                        "materializer_kind": "runtime_git_clone",
+                        "status": "not_found"
+                    }}
+                }))
+            },
+        )
         .get(|| async {
             let _ = timeout(Duration::from_secs(5), std::future::pending::<()>()).await;
             Json(json!({}))
@@ -52,7 +55,7 @@ async fn workdir_cleanup_waits_past_ordinary_request_timeout_for_provider_confir
     server.spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cleanup_runtime = runtime.clone();
     let cleanup = tokio::task::spawn_blocking(move || {
-        cleanup_runtime.cleanup_working_directory("workdir-test")
+        cleanup_runtime.cleanup_working_directory("workdir-test", false)
     });
     timeout(Duration::from_secs(5), entered.notified())
         .await
@@ -92,4 +95,51 @@ async fn workdir_cleanup_waits_past_ordinary_request_timeout_for_provider_confir
         summary.status,
         workdir::workspace::WorkingDirectoryStatusKind::NotFound
     );
+}
+
+#[tokio::test]
+async fn workdir_cleanup_transmits_explicit_discard_partial_query() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let runtime = RemoteWorkerRuntime::new(
+        RemoteRuntimeConfig::new(
+            "runtime-test",
+            "Test Runtime",
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("secret-token".into()),
+        ),
+        "workspace-test".into(),
+        "http://127.0.0.1:1".into(),
+    )
+    .unwrap();
+    let app = Router::new().route(
+        "/v1/working-directories/workdir-test",
+        delete(
+            |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                assert_eq!(headers[AUTHORIZATION], "Bearer secret-token");
+                assert_eq!(headers["x-yoi-workspace-id"], "workspace-test");
+                assert_eq!(uri.query(), Some("discard_partial=true"));
+                Json(json!({
+                    "working_directory": { "summary": {
+                        "working_directory_id": "workdir-test",
+                        "repository_id": "main",
+                        "materializer_kind": "runtime_git_clone",
+                        "status": "not_found"
+                    }}
+                }))
+            },
+        ),
+    );
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            runtime.cleanup_working_directory("workdir-test", true)
+        }),
+    )
+    .await
+    .expect("cleanup receives mock provider confirmation")
+    .unwrap();
+    server.shutdown().await;
+    assert_eq!(result.state, InternalWorkerOperationState::Accepted);
 }

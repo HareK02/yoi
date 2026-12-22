@@ -111,4 +111,4 @@ required-features = ["e2e", "fixture-support"]
 [[test]]
 name = "postgres_catalog_startup"
 path = "tests/postgres_catalog_startup.rs"
-required-features = ["e2e", "postgres-catalog-validation"]
+required-features = ["e2e"]

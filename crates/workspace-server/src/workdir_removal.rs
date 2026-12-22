@@ -135,25 +135,86 @@ pub fn workdir_removal_request_id(
     Ok(format!("wdr_{}", &hex_sha256(&bytes)[..32]))
 }
 
+fn workdir_removal_request_fingerprint(
+    workspace_id: &str,
+    workdir_id: &str,
+    source: &WorkdirRegistrySource,
+    materialization_fingerprint: &str,
+    source_actor: &str,
+    reason: &str,
+    discard_partial: bool,
+) -> String {
+    let mut input = vec![
+        serde_json::json!(workspace_id),
+        serde_json::json!(workdir_id),
+        serde_json::json!(source),
+        serde_json::json!(materialization_fingerprint),
+        serde_json::json!(source_actor),
+        serde_json::json!(reason),
+    ];
+    // Keep the ordinary fingerprint stable for existing operations. The opt-in
+    // extends the fingerprint input without changing the operation-ID namespace.
+    if discard_partial {
+        input.push(serde_json::json!("discard_partial"));
+    }
+    hex_sha256(&serde_json::to_vec(&input).expect("Workdir removal request is serializable"))
+}
+
+impl WorkdirRemovalOperation {
+    pub(crate) fn matches_request(
+        &self,
+        workdir_id: &str,
+        source_actor: &str,
+        reason: &str,
+        discard_partial: bool,
+    ) -> bool {
+        self.working_directory_id == workdir_id
+            && self.source_actor == source_actor
+            && self.reason == reason
+            && self.request_fingerprint
+                == workdir_removal_request_fingerprint(
+                    &self.workspace_id,
+                    workdir_id,
+                    &WorkdirRegistrySource::Repository {
+                        runtime_id: self.runtime_id.clone(),
+                        repository_id: self.repository_id.clone(),
+                    },
+                    &self.materialization_fingerprint,
+                    source_actor,
+                    reason,
+                    discard_partial,
+                )
+    }
+}
+
 pub fn workdir_removal_intent(
     record: &WorkdirRegistryRecord,
     source_actor: &str,
     reason: &str,
     request_id: &str,
 ) -> Result<WorkdirRemovalIntent> {
+    workdir_removal_intent_with_mode(record, source_actor, reason, request_id, false)
+}
+
+pub(crate) fn workdir_removal_intent_with_mode(
+    record: &WorkdirRegistryRecord,
+    source_actor: &str,
+    reason: &str,
+    request_id: &str,
+    discard_partial: bool,
+) -> Result<WorkdirRemovalIntent> {
     validate_bounded("source actor", source_actor, MAX_ACTOR_BYTES)?;
     validate_bounded("reason", reason, MAX_REASON_BYTES)?;
     let materialization_fingerprint = workdir_materialization_fingerprint(record);
-    let fingerprint_bytes = serde_json::to_vec(&serde_json::json!([
-        record.workspace_id,
-        record.workdir_id,
-        record.source,
-        materialization_fingerprint,
+    let request_fingerprint = workdir_removal_request_fingerprint(
+        &record.workspace_id,
+        &record.workdir_id,
+        &record.source,
+        &materialization_fingerprint,
         source_actor,
         reason,
-    ]))
-    .map_err(|error| Error::Store(format!("Workdir removal fingerprint failed: {error}")))?;
-    let request_fingerprint = hex_sha256(&fingerprint_bytes);
+        discard_partial,
+    );
     let WorkdirRegistrySource::Repository {
         runtime_id,
         repository_id,
@@ -181,6 +242,14 @@ impl SqliteWorkspaceStore {
         &self,
         intent: &WorkdirRemovalIntent,
     ) -> Result<WorkdirRemovalOperation> {
+        self.reserve_workdir_removal_with_status(intent)
+            .map(WorkdirRemovalReservation::into_operation)
+    }
+
+    pub(crate) fn reserve_workdir_removal_with_status(
+        &self,
+        intent: &WorkdirRemovalIntent,
+    ) -> Result<WorkdirRemovalReservation> {
         validate_intent(intent)?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -199,7 +268,7 @@ impl SqliteWorkspaceStore {
                     )));
                 }
                 tx.commit()?;
-                return Ok(existing);
+                return Ok(WorkdirRemovalReservation::Observed(existing));
             }
             crate::store::managed_workdirs::require_managed_workdir_admission_on(
                 &tx,
@@ -260,7 +329,7 @@ impl SqliteWorkspaceStore {
             let operation = load_operation(&tx, &intent.workspace_id, &intent.operation_id)?
                 .ok_or_else(|| Error::Store("reserved Workdir removal operation is missing".to_string()))?;
             tx.commit()?;
-            Ok(operation)
+            Ok(WorkdirRemovalReservation::Inserted(operation))
         })
     }
 

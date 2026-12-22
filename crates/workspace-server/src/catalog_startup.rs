@@ -74,14 +74,19 @@ enum CatalogBackend {
         template: Box<ServerConfig>,
         store: Arc<dyn ControlPlaneStore>,
     },
-    // Compiled as product logic, but ordinary binaries cannot select it yet.
     #[cfg(unix)]
-    #[cfg_attr(not(feature = "postgres-catalog-validation"), allow(dead_code))]
     Postgres {
         store: Arc<crate::worker_source::PostgresCatalog>,
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
-        isolated_runtime: Option<std::net::SocketAddr>,
+        runtime: PostgresRuntime,
     },
+}
+
+#[cfg(unix)]
+enum PostgresRuntime {
+    Product(Option<std::net::SocketAddr>),
+    #[cfg_attr(not(feature = "postgres-catalog-validation"), allow(dead_code))]
+    Validation(Option<std::net::SocketAddr>),
 }
 
 pub(super) enum CatalogServices {
@@ -161,23 +166,51 @@ impl CatalogLaunch {
         })
     }
 
+    #[cfg(unix)]
+    pub fn postgres(
+        catalog: crate::worker_source::PostgresCatalog,
+        signing_material_dir: PathBuf,
+        runtime_endpoint: Option<std::net::SocketAddr>,
+    ) -> Self {
+        Self::with_postgres(
+            catalog.with_local_runtime_bindings_only(),
+            signing_material_dir,
+            PostgresRuntime::Product(runtime_endpoint),
+        )
+    }
+
     #[cfg(all(unix, feature = "postgres-catalog-validation"))]
     pub fn isolated_postgres(
         catalog: crate::worker_source::PostgresCatalog,
         signing_material_dir: PathBuf,
         isolated_runtime: Option<std::net::SocketAddr>,
     ) -> Self {
+        Self::with_postgres(
+            catalog,
+            signing_material_dir,
+            PostgresRuntime::Validation(isolated_runtime),
+        )
+    }
+
+    #[cfg(unix)]
+    fn with_postgres(
+        catalog: crate::worker_source::PostgresCatalog,
+        signing_material_dir: PathBuf,
+        runtime: PostgresRuntime,
+    ) -> Self {
         Self(CatalogBackend::Postgres {
             store: Arc::new(catalog),
             signing_materials: Arc::new(FsWorkspaceSigningMaterialStore::new(signing_material_dir)),
-            isolated_runtime,
+            runtime,
         })
     }
 
     pub(super) async fn prepare(
         self,
-        _listen: Option<std::net::SocketAddr>,
+        listen: Option<std::net::SocketAddr>,
     ) -> Result<(Router, CatalogServices)> {
+        #[cfg(not(unix))]
+        let _ = listen;
         let store = match &self.0 {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
@@ -218,7 +251,7 @@ impl CatalogLaunch {
             CatalogBackend::Postgres {
                 store: postgres,
                 signing_materials,
-                isolated_runtime,
+                runtime,
             } => {
                 let operations = store.deletions().await.map_err(|error| {
                     Error::Config(format!(
@@ -230,32 +263,73 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                let listen = _listen.ok_or_else(|| {
-                    Error::Config("PostgreSQL catalog requires a listening address".into())
-                })?;
-                let (creation, observation_source) = match (sources.as_slice(), isolated_runtime) {
-                    ([], None) => (None, None),
-                    ([source], Some(endpoint)) if endpoint.ip().is_loopback() && endpoint.port() != 0
-                        && source.base_url == format!("http://{endpoint}") => {
-                        let (runtime, source) = verify_isolated_runtime(
-                            &postgres, &signing_materials, listen, source.clone(),
-                        ).await?;
-                        (Some(runtime), Some(source))
-                    }
-                    _ => return Err(Error::Config(
-                        "PostgreSQL Workspace Runtime startup is not available for this binding configuration".into(),
-                    )),
-                };
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
-                    signing_materials,
+                    signing_materials: signing_materials.clone(),
+                };
+                let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
+                    .merge(workspace_routes.clone().router())
+                    .merge(workspace_routes.postgres_membership_routes())
+                    .merge(workspace_routes.postgres_ticket_routes());
+                let listen = listen.ok_or_else(|| {
+                    Error::Config("PostgreSQL catalog requires a listening address".into())
+                })?;
+                let router = router.merge(
+                    super::catalog_hosting_routes::postgres_runtime_config_router(
+                        postgres.clone(),
+                        listen,
+                    ),
+                );
+                let (product, endpoint) = match runtime {
+                    PostgresRuntime::Product(endpoint) => (true, endpoint),
+                    PostgresRuntime::Validation(endpoint) => (false, endpoint),
+                };
+                if product {
+                    if sources.iter().any(|source| {
+                        !crate::hosts::is_local_catalog_runtime_origin(&source.base_url)
+                    }) {
+                        return Err(unsupported_runtime_startup());
+                    }
+                    // An executing Worker removal cannot be reconciled here.
+                    postgres
+                        .require_no_unsettled_runtime_recovery(endpoint.is_none())
+                        .await?;
+                    if endpoint.is_none() {
+                        // A saved signer is not an outbound Runtime selection.
+                        // Browser Drive does not require a connected Runtime.
+                        let mut router =
+                            router.merge(workspace_routes.postgres_local_runtime_trust_routes());
+                        if postgres.has_drive_storage() {
+                            let detached =
+                                Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
+                                    postgres.clone(),
+                                    None,
+                                ));
+                            router = router
+                                .merge(workspace_routes.postgres_drive_routes(listen, detached));
+                        }
+                        return Ok((router, CatalogServices::Postgres(None)));
+                    }
+                }
+                let (creation, observation_source) = match (sources.as_slice(), endpoint) {
+                    ([], None) => (None, None),
+                    ([source], Some(endpoint))
+                        if endpoint.ip().is_loopback()
+                            && endpoint.port() != 0
+                            && source.base_url == format!("http://{endpoint}") =>
+                    {
+                        let (runtime, source) = verify_local_runtime(
+                            &postgres,
+                            &signing_materials,
+                            listen,
+                            source.clone(),
+                        )
+                        .await?;
+                        (Some(runtime), Some(source))
+                    }
+                    _ => return Err(unsupported_runtime_startup()),
                 };
                 let runtime_detached = creation.is_none();
-                let body_router = super::catalog_subject_body::PostgresSubjectBody::new(
-                    postgres.clone(),
-                    creation.clone(),
-                )
-                .router(workspace_routes.clone());
                 let attachments = creation.as_ref().map(|native| {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
                         postgres.clone(),
@@ -267,6 +341,11 @@ impl CatalogLaunch {
                     creation.clone(),
                 );
                 create.recover_workdir_removals().await?;
+                if product {
+                    // Common recovery is bounded and best-effort. Unresolved,
+                    // foreign, or excess pending removals prevent readiness.
+                    postgres.require_no_unsettled_runtime_recovery(true).await?;
+                }
                 let observation_task = observation_source
                     .map(|source| create.start_worker_observations(source))
                     .transpose()?;
@@ -282,27 +361,35 @@ impl CatalogLaunch {
                         ),
                     );
                 }
-                Ok((
-                    catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
-                        .merge(create_router)
-                        .merge(body_router)
-                        .merge(workspace_routes.clone().router())
-                        .merge(workspace_routes.postgres_membership_routes())
-                        .merge(workspace_routes.postgres_drive_routes(listen, create.clone()))
-                        .merge(workspace_routes.postgres_subject_policy_routes(creation))
-                        .merge(workspace_routes.postgres_runtime_trust_routes(runtime_detached))
-                        .merge(workspace_routes.postgres_ticket_routes())
-                        .merge(super::catalog_hosting_routes::postgres_worker_read_router(
-                            postgres.clone(),
-                            listen,
-                            workdir_enabled,
-                            create,
-                        ))
+                let mut router = router.merge(create_router).merge(
+                    super::catalog_hosting_routes::postgres_worker_read_router(
+                        postgres.clone(),
+                        listen,
+                        workdir_enabled,
+                        create.clone(),
+                    ),
+                );
+                if postgres.has_drive_storage() || !product {
+                    router = router.merge(workspace_routes.postgres_drive_routes(listen, create));
+                }
+                // Historical reauthorization and unrelated Subject lifecycle
+                // routes are not part of normal PG Runtime attachment.
+                if !product {
+                    router = router
                         .merge(
-                            super::catalog_hosting_routes::postgres_runtime_config_router(
-                                postgres, listen,
-                            ),
-                        ),
+                            super::catalog_subject_body::PostgresSubjectBody::new(
+                                postgres,
+                                creation.clone(),
+                            )
+                            .router(workspace_routes.clone()),
+                        )
+                        .merge(workspace_routes.postgres_subject_policy_routes(creation));
+                }
+                Ok((
+                    router.merge(
+                        workspace_routes
+                            .postgres_runtime_trust_routes(!product && runtime_detached),
+                    ),
                     CatalogServices::Postgres(observation_task),
                 ))
             }
@@ -337,11 +424,18 @@ impl CatalogLaunch {
     }
 }
 
-/// The isolated catalog opts into an exact local endpoint. The probe uses the
-/// normal Runtime client and request permission, not a saved health response.
-/// No Worker execution or recovery is enabled by this connectivity check.
 #[cfg(unix)]
-async fn verify_isolated_runtime(
+fn unsupported_runtime_startup() -> Error {
+    Error::Config(
+        "PostgreSQL Workspace Runtime startup is not available for this binding configuration"
+            .into(),
+    )
+}
+
+/// An exact Host selection still needs a current Workspace binding and its
+/// signing identity to authorize the ordinary Runtime probe.
+#[cfg(unix)]
+async fn verify_local_runtime(
     store: &Arc<crate::worker_source::PostgresCatalog>,
     materials: &Arc<dyn WorkspaceSigningMaterialStore>,
     listen: std::net::SocketAddr,

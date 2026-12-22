@@ -578,6 +578,7 @@ impl Fixture {
                 "account:close-test",
                 "remove normally after session close",
                 &uuid::Uuid::now_v7().to_string(),
+                false,
             )
         })
         .await
@@ -1294,11 +1295,12 @@ async fn management_failure_crosses_signed_runtime_http_and_remote_without_losin
     let registry = fixture.api().runtime.clone();
     let runtime = fixture.runtime_id.clone();
     let id = fixture.workdir_id.clone();
-    let rejected =
-        tokio::task::spawn_blocking(move || registry.cleanup_working_directory(&runtime, &id))
-            .await
-            .unwrap()
-            .unwrap();
+    let rejected = tokio::task::spawn_blocking(move || {
+        registry.cleanup_working_directory(&runtime, &id, false)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(rejected.state, InternalWorkerOperationState::Rejected);
     let diagnostic = rejected
         .diagnostics
@@ -1680,6 +1682,7 @@ async fn removing_one_worker_keeps_another_workers_attachment_and_runtime_sessio
             "account:close-test",
             "remove independent fixture",
             &uuid::Uuid::now_v7().to_string(),
+            false,
         )
     })
     .await
@@ -1863,7 +1866,7 @@ async fn abandoned_close_failure_preserves_session_cause_and_never_dispatches_di
     let workdir_id = fixture.workdir_id.clone();
     let result = tokio::task::spawn_blocking(move || {
         api.runtime
-            .cleanup_working_directory(&runtime_id, &workdir_id)
+            .cleanup_working_directory(&runtime_id, &workdir_id, false)
     })
     .await
     .unwrap()

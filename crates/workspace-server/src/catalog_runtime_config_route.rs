@@ -1,4 +1,4 @@
-//! The existing Runtime Config operation on the isolated PostgreSQL catalog.
+//! The existing signed Runtime Config operation on a PostgreSQL catalog.
 
 use super::*;
 use axum::extract::Query;

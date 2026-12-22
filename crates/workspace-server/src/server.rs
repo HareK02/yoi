@@ -28254,6 +28254,7 @@ async fn cleanup_runtime_working_directory(
                 &source_actor,
                 &request.reason,
                 &request.operation_id,
+                request.discard_partial,
             )
             .map_err(ApiError::from)
         })
@@ -30025,6 +30026,7 @@ async fn cleanup_working_directory(
                 &source_actor,
                 &request.reason,
                 &request.operation_id,
+                request.discard_partial,
             )
             .map_err(ApiError::from)
         })
@@ -30882,6 +30884,7 @@ trait WorkdirRemovalRuntimeProvider: Send + Sync {
         &self,
         runtime_id: &str,
         working_directory_id: &str,
+        discard_partial: bool,
     ) -> std::result::Result<crate::hosts::RuntimeWorkingDirectoryResult, RuntimeRegistryError>;
 }
 
@@ -30899,9 +30902,10 @@ impl WorkdirRemovalRuntimeProvider for RuntimeRegistry {
         &self,
         runtime_id: &str,
         working_directory_id: &str,
+        discard_partial: bool,
     ) -> std::result::Result<crate::hosts::RuntimeWorkingDirectoryResult, RuntimeRegistryError>
     {
-        self.cleanup_working_directory(runtime_id, working_directory_id)
+        self.cleanup_working_directory(runtime_id, working_directory_id, discard_partial)
     }
 }
 
@@ -30949,8 +30953,7 @@ fn run_workdir_removal(
 
 enum WorkdirRemovalExecution {
     Request,
-    #[cfg(unix)]
-    NewReservation,
+    NewReservation { discard_partial: bool },
     Recovery,
 }
 
@@ -30991,9 +30994,8 @@ fn run_workdir_removal_on(
         ) {
             // The claim was definitely refused. Only the reservation inserted
             // by this request may be finished with the original, unclaimed CAS.
-            #[cfg(unix)]
             Err(error @ Error::WorkspacePermissionDenied(_))
-                if matches!(execution, WorkdirRemovalExecution::NewReservation)
+                if matches!(execution, WorkdirRemovalExecution::NewReservation { .. })
                     && operation.attempt_owner.is_none() =>
             {
                 return Err(finish_refused_workdir_removal(store, &operation, error));
@@ -31109,7 +31111,17 @@ fn run_workdir_removal_on(
         }
         Err(error) => return Err(error),
     }
-    let deleted = provider.cleanup_workdir(&operation.runtime_id, &operation.working_directory_id);
+    let discard_partial = matches!(
+        execution,
+        WorkdirRemovalExecution::NewReservation {
+            discard_partial: true
+        }
+    );
+    let deleted = provider.cleanup_workdir(
+        &operation.runtime_id,
+        &operation.working_directory_id,
+        discard_partial,
+    );
     let deleted = match deleted {
         Ok(deleted) => deleted,
         // A failed call after dispatch is not an authoritative rejection, even
@@ -31200,6 +31212,7 @@ fn reserve_requested_workdir_removal(
         source_actor,
         reason,
         request_id,
+        false,
     )
     .map(WorkdirRemovalReservation::into_operation)
 }
@@ -31211,14 +31224,12 @@ fn reserve_requested_workdir_removal_on(
     source_actor: &str,
     reason: &str,
     request_id: &str,
+    discard_partial: bool,
 ) -> Result<WorkdirRemovalReservation> {
     let operation_id =
         crate::workdir_removal::workdir_removal_request_id(workspace, source_actor, request_id)?;
     if let Some(existing) = store.get_workdir_removal_operation(workspace, &operation_id)? {
-        if existing.working_directory_id != working_directory_id
-            || existing.source_actor != source_actor
-            || existing.reason != reason
-        {
+        if !existing.matches_request(working_directory_id, source_actor, reason, discard_partial) {
             return Err(Error::WorkdirAttachmentConflict(
                 "Workdir removal request ID was reused with different input".into(),
             ));
@@ -31233,7 +31244,13 @@ fn reserve_requested_workdir_removal_on(
                 Error::InvalidInput(format!("Unknown Workdir \x60{working_directory_id}\x60"))
             });
     };
-    let intent = workdir_removal_intent(&workdir, source_actor, reason, request_id)?;
+    let intent = crate::workdir_removal::workdir_removal_intent_with_mode(
+        &workdir,
+        source_actor,
+        reason,
+        request_id,
+        discard_partial,
+    )?;
     store.reserve_workdir_removal_operation(&intent)
 }
 
@@ -31247,27 +31264,60 @@ fn validate_workdir_removal_reason(reason: &str) -> Result<&str> {
     Ok(reason)
 }
 
+// Only the request that committed a fresh reservation may send DELETE. An
+// observed operation (even unstarted) can only be reconciled, never dispatched.
+fn run_requested_workdir_removal(
+    store: &WorkdirRemovalStorage<'_>,
+    owner: WorkdirRemovalAttemptOwner,
+    reservation: WorkdirRemovalReservation,
+    discard_partial: bool,
+    provider: &dyn WorkdirRemovalRuntimeProvider,
+) -> Result<WorkdirRemovalOperation> {
+    let (operation, execution) = match reservation {
+        WorkdirRemovalReservation::Inserted(operation) => (
+            operation,
+            WorkdirRemovalExecution::NewReservation { discard_partial },
+        ),
+        WorkdirRemovalReservation::Observed(operation) => {
+            (operation, WorkdirRemovalExecution::Recovery)
+        }
+    };
+    run_workdir_removal_on(store, owner, operation, execution, provider, |operation| {
+        store.commit_workdir_removal_removed(operation)
+    })
+}
+
 fn execute_workdir_removal(
     api: &WorkspaceApi,
     working_directory_id: &str,
     source_actor: &str,
     reason: &str,
     request_id: &str,
+    discard_partial: bool,
 ) -> Result<WorkingDirectoryRemovalResponse> {
     let reason = validate_workdir_removal_reason(reason)?;
     let lock = workdir_removal_execution_lock(api, working_directory_id)?;
     let _guard = lock
         .lock()
         .map_err(|_| Error::Store("Workdir removal lock was poisoned".into()))?;
-    let operation = reserve_requested_workdir_removal(
-        api,
+    let store = WorkdirRemovalStorage::Sqlite(&api.config_store);
+    let reservation = reserve_requested_workdir_removal_on(
+        &store,
+        api.workspace_id(),
         working_directory_id,
         source_actor,
         reason,
         request_id,
+        discard_partial,
     )?;
-    execute_reserved_workdir_removal(api, operation, false)
-        .map(|operation| workdir_removal_response(&operation))
+    run_requested_workdir_removal(
+        &store,
+        api.workdir_remove_attempt_owner,
+        reservation,
+        discard_partial,
+        api.runtime.as_ref(),
+    )
+    .map(|operation| workdir_removal_response(&operation))
 }
 
 fn execute_workdir_removal_for_workspace_deletion(
@@ -35759,7 +35809,7 @@ fn finalize_spawn_compensation_after_worker_delete(
             api,
             workdir_id,
             "backend:worker_spawn_compensation",
-            "remove Workdir created by rejected Worker spawn", &uuid::Uuid::now_v7().to_string(),) {
+            "remove Workdir created by rejected Worker spawn", &uuid::Uuid::now_v7().to_string(), false,) {
             Ok(result) if result.disposition == WorkingDirectoryRemovalDisposition::Removed => {}
             Ok(result) => diagnostics.push(spawn_compensation_diagnostic(
                 "worker_spawn_compensation_workdir_cleanup_failed",
@@ -35795,7 +35845,7 @@ fn cleanup_spawn_created_workdirs(
             api,
             workdir_id,
             "backend:worker_spawn_compensation",
-            "remove Workdir created before rejected Worker spawn", &uuid::Uuid::now_v7().to_string(),) {
+            "remove Workdir created before rejected Worker spawn", &uuid::Uuid::now_v7().to_string(), false,) {
             Ok(result) if result.disposition == WorkingDirectoryRemovalDisposition::Removed => {}
             Ok(result) => diagnostics.push(spawn_compensation_diagnostic(
                 "worker_spawn_compensation_workdir_cleanup_failed",
@@ -44114,6 +44164,7 @@ mod tests {
         fn cleanup_working_directory(
             &self,
             _working_directory_id: &str,
+            _discard_partial: bool,
         ) -> crate::hosts::RuntimeWorkingDirectoryResult {
             crate::hosts::RuntimeWorkingDirectoryResult {
                 state: InternalWorkerOperationState::Accepted,
@@ -65218,6 +65269,7 @@ mod tests {
             >,
         >,
         cleanup_calls: std::sync::atomic::AtomicUsize,
+        discard_partial_calls: Mutex<Vec<bool>>,
         observation_delay: std::time::Duration,
     }
 
@@ -65230,6 +65282,7 @@ mod tests {
                 observation: Mutex::new(Some(Ok(observation))),
                 cleanup: Mutex::new(Some(Ok(cleanup))),
                 cleanup_calls: std::sync::atomic::AtomicUsize::new(0),
+                discard_partial_calls: Mutex::new(Vec::new()),
                 observation_delay: std::time::Duration::ZERO,
             }
         }
@@ -65263,8 +65316,13 @@ mod tests {
             &self,
             _runtime_id: &str,
             _working_directory_id: &str,
+            discard_partial: bool,
         ) -> std::result::Result<crate::hosts::RuntimeWorkingDirectoryResult, RuntimeRegistryError>
         {
+            self.discard_partial_calls
+                .lock()
+                .unwrap()
+                .push(discard_partial);
             self.cleanup_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -65336,6 +65394,91 @@ mod tests {
             .reserve_workdir_removal_operation(&intent)
             .unwrap();
         (operation, summary)
+    }
+
+    #[tokio::test]
+    async fn workdir_removal_opt_in_is_bound_to_request_and_only_a_fresh_reservation_can_dispatch()
+    {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        let workdir = "opt-in-workdir";
+        seed_cleanup_workdir(&api, workdir, "present", "clean");
+        let store = WorkdirRemovalStorage::Sqlite(&api.config_store);
+        let mut summary = runtime_workdir_summary_from_record(
+            &api.store
+                .get_workdir_registry(api.workspace_id(), workdir)
+                .unwrap()
+                .unwrap(),
+        );
+        summary.cleanliness = None;
+        let reserve = |id, discard_partial| {
+            reserve_requested_workdir_removal_on(
+                &store,
+                api.workspace_id(),
+                workdir,
+                "account:owner",
+                "discard partial checkout",
+                id,
+                discard_partial,
+            )
+        };
+        let run = |reservation, discard_partial, provider: &FakeWorkdirRemovalProvider| {
+            run_requested_workdir_removal(
+                &store,
+                api.workdir_remove_attempt_owner,
+                reservation,
+                discard_partial,
+                provider,
+            )
+            .unwrap()
+        };
+        let provider = FakeWorkdirRemovalProvider::new(
+            workdir_removal_result(
+                InternalWorkerOperationState::Accepted,
+                Some(summary.clone()),
+                vec![],
+            ),
+            confirmed_workdir_cleanup_result(),
+        );
+
+        // Simulate process interruption after the insert was committed but before any attempt.
+        let reserved = reserve("interrupted", true).unwrap();
+        assert!(matches!(reserved, WorkdirRemovalReservation::Inserted(_)));
+        assert!(matches!(
+            reserve("interrupted", false),
+            Err(Error::WorkdirAttachmentConflict(_))
+        ));
+        let interrupted = run(reserve("interrupted", true).unwrap(), true, &provider);
+        assert_eq!(
+            interrupted.failure_category.as_deref(),
+            Some("request_interrupted")
+        );
+        assert_eq!(provider.cleanup_calls(), 0);
+
+        // Known dirty files are still retained, even with explicit consent for a partial checkout.
+        let mut dirty = summary;
+        dirty.cleanliness = Some("dirty".into());
+        let dirty_provider = FakeWorkdirRemovalProvider::new(
+            workdir_removal_result(InternalWorkerOperationState::Accepted, Some(dirty), vec![]),
+            confirmed_workdir_cleanup_result(),
+        );
+        let retained = run(reserve("dirty", true).unwrap(), true, &dirty_provider);
+        assert_eq!(
+            retained.disposition,
+            Some(WorkdirRemovalDisposition::Retained)
+        );
+        assert_eq!(dirty_provider.cleanup_calls(), 0);
+
+        let fresh = run(reserve("fresh", true).unwrap(), true, &provider);
+        assert_eq!(fresh.disposition, Some(WorkdirRemovalDisposition::Removed));
+        assert_eq!(*provider.discard_partial_calls.lock().unwrap(), vec![true]);
+        let replay = run(reserve("fresh", true).unwrap(), true, &provider);
+        assert_eq!(replay, fresh);
+        assert_eq!(provider.cleanup_calls(), 1);
+        assert!(matches!(
+            reserve("fresh", false),
+            Err(Error::WorkdirAttachmentConflict(_))
+        ));
     }
 
     #[tokio::test]
@@ -65435,6 +65578,7 @@ mod tests {
             &failed.source_actor,
             &failed.reason,
             "another-explicit-request",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -66246,6 +66390,7 @@ mod tests {
                 "account:owner",
                 "remove stale clean Workdir",
                 id,
+                false,
             )
             .unwrap()
         };
@@ -66288,7 +66433,8 @@ mod tests {
                 "missing-clean-workdir",
                 "account:owner",
                 "different reason",
-                "request-1"
+                "request-1",
+                false,
             )
             .is_err()
         );
@@ -66309,6 +66455,7 @@ mod tests {
             "account:owner",
             "remove occupied Workdir",
             &uuid::Uuid::now_v7().to_string(),
+            false,
         )
         .unwrap();
         assert_eq!(

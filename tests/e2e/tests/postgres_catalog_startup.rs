@@ -1,25 +1,32 @@
 //! Real yoi-server processes, not an in-process router or fixture HTTP service.
-//! Supply the already built validation binary in YOI_E2E_SERVER_BIN and run
-//! with the pinned local PostgreSQL distribution on PATH. No implicit build.
+//! Supply an already built yoi-server in YOI_E2E_SERVER_BIN and the pinned local
+//! PostgreSQL distribution on PATH. With only `e2e`, use the normal server
+//! binary; for validation tests also enable `postgres-catalog-validation` in
+//! both builds. The import/backup rehearsals additionally need `fixture-support`.
+//! No implicit build.
 
 #![cfg(unix)]
 
 #[path = "../../../crates/workspace-server/src/worker_source/runtime_request/pg_fixture.rs"]
 mod pg_fixture;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/drive_audit.rs"]
 mod drive_audit;
 
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/subject_body_start.rs"]
 mod subject_body_start;
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/subject_policy_view.rs"]
 mod subject_policy_view;
 
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
 
@@ -41,23 +48,47 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 11;
+const CURRENT_CATALOG_VERSION: i32 = 12;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
+const PENDING_REMOVAL: &str =
+    "PostgreSQL Runtime recovery is not available for pending removal operations";
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogSelector {
+    Product,
+    #[cfg(feature = "postgres-catalog-validation")]
+    Validation,
+}
+
+impl CatalogSelector {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Product => "--postgres-catalog",
+            #[cfg(feature = "postgres-catalog-validation")]
+            Self::Validation => "--catalog-validation",
+        }
+    }
+}
+
 struct Product {
+    selector: CatalogSelector,
     fixture: ProcessFixture,
     binary: PathBuf,
     sqlite_barrier: PathBuf,
 }
 
 impl Product {
+    #[cfg(feature = "postgres-catalog-validation")]
     fn new() -> Self {
+        Self::with_selector(CatalogSelector::Validation)
+    }
+
+    fn with_selector(selector: CatalogSelector) -> Self {
         let fixture = ProcessFixture::new("pg-catalog").unwrap();
         let binary = fs::canonicalize(
-            std::env::var_os("YOI_E2E_SERVER_BIN")
-                .expect("supply an existing yoi-server validation binary"),
+            std::env::var_os("YOI_E2E_SERVER_BIN").expect("supply an existing yoi-server binary"),
         )
         .unwrap();
         // A regular file where XDG_DATA_HOME must be a directory. Neither an
@@ -65,6 +96,7 @@ impl Product {
         let sqlite_barrier = fixture.root().join("not-a-data-directory");
         fs::write(&sqlite_barrier, b"no shared SQLite").unwrap();
         Self {
+            selector,
             fixture,
             binary,
             sqlite_barrier,
@@ -132,7 +164,7 @@ impl Product {
             "serve",
             "--listen",
             "127.0.0.1:0",
-            "--catalog-validation",
+            self.selector.flag(),
             config.to_str().unwrap(),
         ];
         if initialize {
@@ -145,7 +177,7 @@ impl Product {
         let output = self
             .command(&[
                 "hosting-admin",
-                "--catalog-validation",
+                self.selector.flag(),
                 config.to_str().unwrap(),
                 "--handle",
                 handle,
@@ -215,6 +247,7 @@ async fn workspace_json(request: RequestBuilder, expected_status: StatusCode) ->
     response.json().await.unwrap()
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 async fn assert_workspace_catalog(http: &Client, url: &str, token: &str, expected: &[&Value]) {
     let body = workspace_json(
         http.get(format!("{url}{WORKSPACES}")).bearer_auth(token),
@@ -238,13 +271,23 @@ async fn last_used(db: &tokio_postgres::Client, hash: &str) -> Option<String> {
     .get(0)
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
+    bootstrap_and_restart_authenticate_against_one_catalog(CatalogSelector::Validation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_bootstraps_and_authenticates_after_restart() {
+    bootstrap_and_restart_authenticate_against_one_catalog(CatalogSelector::Product).await;
+}
+
+async fn bootstrap_and_restart_authenticate_against_one_catalog(selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    let product = Product::new();
+    let product = Product::with_selector(selector);
     let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
     let path = config.to_str().unwrap();
     let http = Client::builder()
@@ -258,7 +301,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     product.refused(
         product.command(&[
             "hosting-admin",
-            "--catalog-validation",
+            selector.flag(),
             path,
             "--handle",
             "first-admin",
@@ -374,6 +417,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     product.finish();
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_creates_and_lists_workspaces_across_restart() {
     let mut pg = PgFixture::start().await;
@@ -557,13 +601,23 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     product.finish();
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
+    refuses_wrong_endpoint_version_and_unexecutable_recovery(CatalogSelector::Validation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
+    refuses_wrong_endpoint_version_and_unexecutable_recovery(CatalogSelector::Product).await;
+}
+
+async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    let product = Product::new();
+    let product = Product::with_selector(selector);
     let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
     let path = config.to_str().unwrap();
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
@@ -571,23 +625,120 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
     fs::write(&malformed, "database = 42").unwrap();
     product.refused(
         product.serve(&malformed, true),
-        "invalid catalog validation configuration",
+        "invalid PostgreSQL catalog configuration",
     );
     product.refused(
         product.command(&[
             "serve",
             "--listen",
             "0.0.0.0:0",
-            "--catalog-validation",
+            selector.flag(),
             path,
             "--initialize-empty-catalog",
         ]),
         "loopback",
     );
 
+    if selector == CatalogSelector::Product {
+        let isolated = product.fixture.root().join("isolated.toml");
+        let base = fs::read_to_string(&config).unwrap();
+        fs::write(
+            &isolated,
+            format!("{base}\nisolated_runtime = '127.0.0.1:12345'\n"),
+        )
+        .unwrap();
+        product.refused(
+            product.serve(&isolated, true),
+            "isolated_runtime requires the validation selector",
+        );
+        product.refused(
+            product.command(&[
+                "hosting-admin",
+                selector.flag(),
+                isolated.to_str().unwrap(),
+                "--handle",
+                "not-created",
+                "--create-user",
+            ]),
+            "isolated_runtime requires the validation selector",
+        );
+        product.refused(
+            product.command(&[
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                selector.flag(),
+                path,
+                "--config",
+                malformed.to_str().unwrap(),
+                "--initialize-empty-catalog",
+            ]),
+            "--config cannot be combined with PostgreSQL selection",
+        );
+        let sqlite = product.fixture.root().join("conflicting.db");
+        product.refused(
+            product.command(&[
+                "hosting-admin",
+                "--handle",
+                "not-created",
+                "--create-user",
+                selector.flag(),
+                path,
+                "--database",
+                sqlite.to_str().unwrap(),
+            ]),
+            "--database cannot be combined with PostgreSQL selection",
+        );
+        assert!(!sqlite.exists());
+        assert!(
+            db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+    }
+
     let first = product.serve(&config, true);
     ready(&first, &http).await;
     first.shutdown().unwrap();
+    if selector == CatalogSelector::Product {
+        let root = product.fixture.root().join("unbound-drive-root");
+        let drive_config = product.fixture.root().join("drive-config.toml");
+        fs::copy(&config, &drive_config).unwrap();
+        fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+        Product::set_drive_root(&drive_config, &root.canonicalize().unwrap());
+        product.refused(
+            product.serve(&drive_config, false),
+            "one bound physical Server data root",
+        );
+        fs::remove_dir_all(&root).unwrap();
+        // A saved placement must not be silently ignored without its root.
+        let feature = root.join("features");
+        let dirs = [root.to_str().unwrap(), feature.to_str().unwrap()];
+        db.execute(
+            "INSERT INTO yoi_catalog.drive_storage_placement VALUES(TRUE,$1,$2)",
+            &[&dirs[0], &dirs[1]],
+        )
+        .await
+        .unwrap();
+        product.refused(
+            product.serve(&config, false),
+            "one bound physical Server data root",
+        );
+        let placement = db
+            .query_one(
+                "SELECT data_directory, feature_directory FROM yoi_catalog.drive_storage_placement",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(placement.get::<_, &str>(0), dirs[0]);
+        assert_eq!(placement.get::<_, &str>(1), dirs[1]);
+        assert!(!root.exists());
+        db.batch_execute("DELETE FROM yoi_catalog.drive_storage_placement")
+            .await
+            .unwrap();
+    }
     product.refused(product.serve(&config, true), "empty dedicated database");
     let wrong_id = product.config(
         "wrong-id.toml",
@@ -644,7 +795,7 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
     product.refused(
         product.command(&[
             "hosting-admin",
-            "--catalog-validation",
+            selector.flag(),
             path,
             "--handle",
             "not-created",
@@ -692,6 +843,33 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
     )
     .await
     .unwrap();
+    if selector == CatalogSelector::Product {
+        db.batch_execute(
+            "INSERT INTO yoi_catalog.workdir_removal_operations
+             (workspace_id,operation_id,request_fingerprint,workdir_id,runtime_id,repository_id,
+              materialization_fingerprint,source_actor,reason,state,retryable,created_at,updated_at)
+             VALUES ('workspace','workdir-removal','request','workdir','runtime','repo',
+                     'materialization','owner','fixture','pending',TRUE,'1','1');",
+        )
+        .await
+        .unwrap();
+        let snapshot = async || {
+            db.query_one(
+                "SELECT to_jsonb(o)::text FROM yoi_catalog.workdir_removal_operations o
+                 WHERE operation_id = 'workdir-removal'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+        };
+        let pending = snapshot().await;
+        product.refused(product.serve(&config, false), PENDING_REMOVAL);
+        assert_eq!(snapshot().await, pending);
+        db.batch_execute("DELETE FROM yoi_catalog.workdir_removal_operations WHERE operation_id = 'workdir-removal'")
+            .await
+            .unwrap();
+    }
     // A populated catalog must scan runtime bindings. Restore that table before
     // breaking the deletion scan so each refusal identifies its own cause.
     db.batch_execute(
@@ -730,27 +908,41 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
     .get(0)
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_refuses_retired_v8_without_modification() {
-    product_preserves_prior_catalog(8).await;
+    product_preserves_prior_catalog(8, CatalogSelector::Validation).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
+    product_preserves_prior_catalog(10, CatalogSelector::Product).await;
+}
+
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_preserves_v9_workdir_and_worker_removal_admission() {
-    product_preserves_prior_catalog(9).await;
+    product_preserves_prior_catalog(9, CatalogSelector::Validation).await;
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_preserves_v10_retirement_and_workdir() {
-    product_preserves_prior_catalog(10).await;
+    product_preserves_prior_catalog(10, CatalogSelector::Validation).await;
 }
 
-async fn product_preserves_prior_catalog(version: i32) {
+#[cfg(feature = "postgres-catalog-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_upgrades_v11_without_inventing_a_drive_watermark() {
+    product_preserves_prior_catalog(11, CatalogSelector::Validation).await;
+}
+
+async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    let product = Product::new();
+    let product = Product::with_selector(selector);
     let config = product.config("prior-catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
 
@@ -864,6 +1056,28 @@ async fn product_preserves_prior_catalog(version: i32) {
     if version >= 10 {
         db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
     }
+    let snapshot_drive = async || {
+        db.query_one(
+            "SELECT to_jsonb(g)::text FROM workspace_drive_grants g WHERE grant_id=17",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained_drive = if version >= 11 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+            "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
+        )).await.unwrap();
+        Some(snapshot_drive().await)
+    } else {
+        None
+    };
     let snapshot_workdir = async || {
         db.query_one(
             "SELECT to_jsonb(w)::text FROM workdir_registry w WHERE workdir_id='retained-workdir'",
@@ -986,37 +1200,36 @@ async fn product_preserves_prior_catalog(version: i32) {
         product.finish();
         return;
     }
-    if version == 8 {
-        // Failed Drive DDL must also roll back the newly installed Workdir schema.
-        db.batch_execute("CREATE TABLE workspace_drive_grants (injected_fault BOOL)")
-            .await
-            .unwrap();
-        product.refused(product.serve(&config, false), "DB executor unavailable");
-        let row = db
-            .query_one(
-                "SELECT is_nullable,
-                to_regclass('yoi_catalog.subject_permission_operations') IS NULL,
-                to_regclass('yoi_catalog.workdir_registry') IS NULL
-            FROM information_schema.columns WHERE table_schema='yoi_catalog'
-              AND table_name='core_worker_launch_bindings' AND column_name='runtime_binding_id'",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.get::<_, &str>(0), "YES");
-        assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
-        assert_eq!(catalog_version(&db).await, version);
-        assert_eq!(snapshot_admin().await, before);
-        assert_eq!(snapshot_launch().await, *retained_launch.as_ref().unwrap());
-        db.batch_execute("DROP TABLE workspace_drive_grants")
-            .await
-            .unwrap();
+    if selector == CatalogSelector::Product {
+        // The upgrade preserves the admitted operation, but detached startup
+        // cannot resume it or begin serving requests.
+        product.refused(product.serve(&config, false), PENDING_REMOVAL);
+        assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+        assert_eq!(Some(snapshot_removal().await), retained_removal);
+        assert!(last_used(&db, &hash).await.is_none());
+        drop(db);
+        driver.abort();
+        pg.stop();
+        product.finish();
+        return;
     }
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy.unwrap());
+    if let Some(expected) = retained_drive {
+        assert_eq!(snapshot_drive().await, expected);
+    }
+    assert!(
+        db.query_one(
+            "SELECT NOT EXISTS (SELECT 1 FROM legacy_drive_grant_allocator)",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
     if let Some(expected) = retained_workdir {
         assert_eq!(snapshot_workdir().await, expected);
     }
@@ -1093,13 +1306,23 @@ async fn product_preserves_prior_catalog(version: i32) {
 }
 
 // Use the normal create and detail routes across a product process restart.
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
+    ticket_create_and_read_after_restart(CatalogSelector::Validation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_creates_edits_and_reopens_ticket_without_shared_sqlite() {
+    ticket_create_and_read_after_restart(CatalogSelector::Product).await;
+}
+
+async fn ticket_create_and_read_after_restart(selector: CatalogSelector) {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    let product = Product::new();
+    let product = Product::with_selector(selector);
     let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let first = product.serve(&config, true);
@@ -1582,6 +1805,70 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     .await;
     assert_eq!(next["resource_key"], "T-2");
 
+    if selector == CatalogSelector::Product {
+        // Registering a signing key must not expose Runtime enrollment, even
+        // to an authenticated Workspace owner.
+        for request in [
+            http.post(format!("{url}/api/w/{a}/runtime-enrollment"))
+                .json(&json!({})),
+            http.get(format!("{url}/api/w/{a}/runtime-enrollments")),
+        ] {
+            let response = request.bearer_auth(owner_token).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        let detail = format!("{url}/api/w/{a}/tickets/T-2");
+        let edited = workspace_json(
+            http.patch(&detail).bearer_auth(owner_token).json(&json!({
+                "old_string": "First post", "new_string": "Updated product requirements",
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            edited["initial_post"]["body"],
+            "Updated product requirements"
+        );
+        assert_eq!(edited["state"], "closed");
+        assert!(edited["closure_operation_key"].is_string());
+        let reopened = workspace_json(
+            http.post(format!("{url}/workspaces/{a}/tickets/T-2/case"))
+                .bearer_auth(owner_token)
+                .json(&json!({
+                    "expected_content_digest": edited["content_digest"],
+                    "expected_state": edited["state"],
+                    "expected_closure_operation_key": edited["closure_operation_key"],
+                    "operation_key": "product-reopen",
+                    "action": {"action": "reopen"},
+                    "explanation": "Continue with the updated requirements",
+                })),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(reopened["workflow_state"], "open");
+        restarted.shutdown().unwrap();
+        let restarted = product.serve(&config, false);
+        let url = ready(&restarted, &http).await;
+        let saved = workspace_json(
+            http.get(format!("{url}/api/w/{a}/tickets/T-2"))
+                .bearer_auth(owner_token),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(saved["state"], "open");
+        assert_eq!(saved["current_closure"], Value::Null);
+        assert_eq!(
+            saved["initial_post"]["body"],
+            "Updated product requirements"
+        );
+        restarted.shutdown().unwrap();
+        drop(db);
+        driver.abort();
+        pg.stop();
+        product.finish();
+        return;
+    }
+
     restarted.shutdown().unwrap();
     drop(db);
     driver.abort();
@@ -1591,6 +1878,7 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
 
 // Membership writes go through the public endpoints; Ticket and Workspace catalog
 // reads observe the resulting permissions without an intervening process restart.
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_workspace_membership_over_http_without_shared_sqlite() {
     let mut pg = PgFixture::start().await;
@@ -1833,22 +2121,23 @@ async fn product_workspace_membership_over_http_without_shared_sqlite() {
     product.finish();
 }
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/recovery.rs"]
 mod recovery;
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/workspace_import.rs"]
 mod workspace_import;
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/workdir_import.rs"]
 mod workdir_import;
 
-#[cfg(feature = "fixture-support")]
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/database_recovery.rs"]
 mod database_recovery;
 
 // The same public routes used by the scoped clients, on fresh product processes.
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite() {
     let mut pg = PgFixture::start().await;
@@ -2233,8 +2522,14 @@ async fn product_ticket_collection_pages_survive_restart_without_shared_sqlite()
     product.finish();
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/worker_retention.rs"]
 mod worker_retention;
 
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/legacy_retirement_import.rs"]
 mod legacy_retirement_import;
+
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[path = "postgres_catalog_startup/legacy_drive_import.rs"]
+mod legacy_drive_import;

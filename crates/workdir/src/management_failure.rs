@@ -114,9 +114,9 @@ reasons! {
     CleanupPermissionDenied => ("working_directory_cleanup_permission_denied", Authorization, 403, "filesystem permissions denied removal"),
     CleanupResourceBusy => ("working_directory_cleanup_resource_busy", Conflict, 409, "a filesystem resource is in use or changed during removal"),
     CleanupStorageUnavailable => ("working_directory_cleanup_storage_unavailable", Dependency, 503, "cleanup storage is unavailable"),
-    CleanupOwnershipUnknown => ("working_directory_cleanup_ownership_unknown", Conflict, 409, "the remaining directory cannot be matched to Runtime removal authority"),
+    CleanupOwnershipUnknown => ("working_directory_cleanup_ownership_unknown", Conflict, 409, "the remaining directory cannot be matched to its Runtime materialization record"),
     CleanupChangesPresent => ("working_directory_cleanup_changes_present", Conflict, 409, "new or changed content remains and must be preserved or resolved before normal removal"),
-    CleanupChangesUnknown => ("working_directory_cleanup_changes_unknown", Conflict, 409, "Remaining entries cannot be authorized from saved entry metadata and a usable clean checkout. Preserve residual content outside this Workdir and restore the same usable checkout, or ask its owner to remove verified residual content before retrying. Do not edit removal metadata."),
+    CleanupChangesUnknown => ("working_directory_cleanup_changes_unknown", Conflict, 409, "Remaining content could not be verified with current Git and the managed layout. Preserve any remaining work and restore a clean checkout, or explicitly confirm discard of managed partial residue if Git metadata is missing or only ignored output remains. Do not edit the materialization record."),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

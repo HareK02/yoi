@@ -69,7 +69,18 @@ impl Legacy {
     }
 
     pub(super) async fn serve(&self, product: &Product, home: &Path, http: &Client) -> Listener {
-        Listener::ready(
+        self.serve_with_marker(product, home, http, "catalog listening on ")
+            .await
+    }
+
+    pub(super) async fn serve_with_marker(
+        &self,
+        product: &Product,
+        home: &Path,
+        http: &Client,
+        marker: &str,
+    ) -> Listener {
+        Listener::ready_with_marker(
             self.command(
                 product,
                 home,
@@ -82,6 +93,7 @@ impl Legacy {
                 ],
             ),
             http,
+            marker,
         )
         .await
     }
@@ -95,8 +107,12 @@ pub(super) struct Listener {
 
 impl Listener {
     pub(super) async fn ready(child: ProductCliProcess, http: &Client) -> Self {
+        Self::ready_with_marker(child, http, "catalog listening on ").await
+    }
+
+    async fn ready_with_marker(child: ProductCliProcess, http: &Client, marker: &str) -> Self {
         let address: SocketAddr = child
-            .wait_for_address("catalog listening on ", WAIT)
+            .wait_for_address(marker, WAIT)
             .unwrap()
             .parse()
             .unwrap();

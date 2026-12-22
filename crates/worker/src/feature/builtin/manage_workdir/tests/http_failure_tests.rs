@@ -1398,6 +1398,7 @@ fn missing_or_undecodable_removal_receipt_only_directs_authorized_observation() 
                 WorkdirDeleteInput {
                     working_directory_id: "wd".into(),
                     reason: "done".into(),
+                    discard_partial: false,
                 },
                 "original".into(),
             )
