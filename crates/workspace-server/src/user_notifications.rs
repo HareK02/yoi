@@ -20,6 +20,88 @@ pub(crate) enum Target {
     },
 }
 
+/// Process-local invalidations only. The committed HTTP feed is the source of
+/// truth for reconnect/lag recovery. Only an active recipient has a lane;
+/// unrelated Workspaces/accounts cannot receive a hint or exhaust its queue.
+#[derive(Clone, Default)]
+pub(crate) struct Changes(std::sync::Arc<std::sync::Mutex<Lanes>>);
+
+type Recipient = (String, String);
+type Lanes = std::collections::HashMap<Recipient, tokio::sync::broadcast::Sender<()>>;
+
+pub(crate) struct ChangeSubscription {
+    changes: Changes,
+    recipient: Recipient,
+    receiver: Option<tokio::sync::broadcast::Receiver<()>>,
+}
+
+impl ChangeSubscription {
+    pub(crate) async fn recv(
+        &mut self,
+    ) -> std::result::Result<(), tokio::sync::broadcast::error::RecvError> {
+        self.receiver
+            .as_mut()
+            .expect("active notification receiver")
+            .recv()
+            .await
+    }
+}
+
+impl Drop for ChangeSubscription {
+    fn drop(&mut self) {
+        let mut lanes = self.changes.0.lock().expect("notification lane lock");
+        drop(self.receiver.take());
+        if lanes
+            .get(&self.recipient)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            lanes.remove(&self.recipient);
+        }
+    }
+}
+
+impl Changes {
+    pub(crate) fn publish(&self, workspace: &str, account: &str) {
+        let recipient = (workspace.into(), account.into());
+        if let Some(sender) = self
+            .0
+            .lock()
+            .expect("notification lane lock")
+            .get(&recipient)
+        {
+            let _ = sender.send(());
+        }
+    }
+
+    pub(crate) fn publish_user_mentions(
+        &self,
+        workspace: &str,
+        mentions: &[ticket::TicketConversationPrincipal],
+    ) {
+        for principal in mentions {
+            if let ticket::TicketConversationPrincipal::User { account_id } = principal {
+                self.publish(workspace, account_id);
+            }
+        }
+    }
+
+    pub(crate) fn subscribe(&self, workspace: &str, account: &str) -> ChangeSubscription {
+        let recipient = (workspace.into(), account.into());
+        let receiver = self
+            .0
+            .lock()
+            .expect("notification lane lock")
+            .entry(recipient.clone())
+            .or_insert_with(|| tokio::sync::broadcast::channel(128).0)
+            .subscribe();
+        ChangeSubscription {
+            changes: self.clone(),
+            recipient,
+            receiver: Some(receiver),
+        }
+    }
+}
+
 pub(crate) fn capture(
     conn: &Connection,
     workspace: &str,

@@ -1,5 +1,5 @@
 //! Real catalog and HTTP routes for conversation posts and personal notifications.
-//! SQLite also exercises the production subscription route; PostgreSQL covers HTTP only.
+//! Both catalogs exercise the production HTTP and WebSocket subscription routes.
 //! User-only mentions need no Subject delivery or Runtime execution.
 use axum::{
     Router,
@@ -161,11 +161,14 @@ impl Fixture {
         }
     }
 
-    async fn socket_server(&self) -> Option<(String, Server)> {
+    async fn socket_server(&self) -> (String, Option<Server>) {
         match &self.backend {
-            Backend::Sqlite(sqlite) => Some(socket_server(sqlite).await),
+            Backend::Sqlite(sqlite) => {
+                let (url, server) = socket_server(sqlite).await;
+                (url, Some(server))
+            }
             #[cfg(all(unix, feature = "postgres-catalog-validation"))]
-            Backend::Postgres(_) => None,
+            Backend::Postgres(postgres) => (postgres.ws_url(W), None),
         }
     }
 
@@ -279,13 +282,20 @@ impl Fixture {
         }
     }
 
-    async fn reopen(&mut self) {
+    async fn reopen_with_subscription(&mut self, socket: Socket) -> Socket {
         match &mut self.backend {
-            // Keep the live SQLite subscriptions to check that opening the same
-            // database does not send another invalidation.
-            Backend::Sqlite(sqlite) => drop(SqliteWorkspaceStore::open(&sqlite.path).unwrap()),
+            Backend::Sqlite(sqlite) => {
+                drop(SqliteWorkspaceStore::open(&sqlite.path).unwrap());
+                socket
+            }
             #[cfg(all(unix, feature = "postgres-catalog-validation"))]
-            Backend::Postgres(postgres) => postgres.reopen().await,
+            Backend::Postgres(postgres) => {
+                // The production listener is restarted; its old socket cannot
+                // be used to assert quiet on the new listener.
+                drop(socket);
+                postgres.reopen().await;
+                subscribe(&postgres.ws_url(W), &self.member).await
+            }
         }
     }
 
@@ -341,25 +351,34 @@ async fn socket_server(f: &SqliteFixture) -> (String, Server) {
         })),
     )
 }
+const WS_LIMIT: Duration = Duration::from_secs(5);
+
 async fn next(s: &mut Socket) -> SubscriptionFramePayload {
-    loop {
-        let m = tokio::time::timeout(Duration::from_secs(5), s.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if let Message::Text(t) = m {
-            let f: SubscriptionFrame = serde_json::from_str(&t).unwrap();
-            f.validate().unwrap();
-            return f.payload;
+    tokio::time::timeout(WS_LIMIT, async {
+        loop {
+            if let Message::Text(t) = s.next().await.unwrap().unwrap() {
+                let f: SubscriptionFrame = serde_json::from_str(&t).unwrap();
+                f.validate().unwrap();
+                return f.payload;
+            }
         }
-    }
+    })
+    .await
+    .expect("timed out waiting for a subscription frame")
 }
+
 async fn subscribe(url: &str, token: &str) -> Socket {
     let mut r = url.into_client_request().unwrap();
     r.headers_mut()
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let (mut s, _) = connect_async(r).await.unwrap();
+    subscribe_request(r).await
+}
+
+async fn subscribe_request(r: tokio_tungstenite::tungstenite::http::Request<()>) -> Socket {
+    let (mut s, _) = tokio::time::timeout(WS_LIMIT, connect_async(r))
+        .await
+        .expect("timed out connecting subscription socket")
+        .unwrap();
     let f = SubscriptionFrame::new(SubscriptionFramePayload::Request(
         SubscriptionRequest::SubscribeEvents {
             request_id: SubscriptionRequestId::new("personal").unwrap(),
@@ -378,33 +397,19 @@ async fn subscribe(url: &str, token: &str) -> Socket {
     ));
     s
 }
-async fn invalidated(s: &mut Option<Socket>) {
-    if let Some(s) = s {
-        assert!(matches!(
-            next(s).await,
-            SubscriptionFramePayload::Event(SubscriptionEvent::Event {
-                payload: SubscriptionEventPayload::UserNotificationsChanged,
-                ..
-            })
-        ));
-    }
+async fn invalidated(s: &mut Socket) {
+    assert!(matches!(
+        next(s).await,
+        SubscriptionFramePayload::Event(SubscriptionEvent::Event {
+            payload: SubscriptionEventPayload::UserNotificationsChanged,
+            ..
+        })
+    ));
 }
 
-async fn expect_quiet(s: &mut Option<Socket>, reason: &str) {
-    if let Some(s) = s {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), s.next())
-                .await
-                .is_err(),
-            "{reason}"
-        );
-    }
-}
-
-async fn maybe_subscribe(url: Option<&str>, token: &str) -> Option<Socket> {
-    match url {
-        Some(url) => Some(subscribe(url, token).await),
-        None => None,
+async fn expect_quiet(s: &mut Socket, reason: &str) {
+    if let Ok(message) = tokio::time::timeout(Duration::from_millis(40), s.next()).await {
+        panic!("{reason}: unexpected message or disconnect: {message:?}");
     }
 }
 
@@ -425,13 +430,146 @@ async fn postgres_personal_post_feed_paging_and_current_visibility() {
     .await;
 }
 
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+fn browser_ws_request(
+    url: &str,
+    origins: &[&str],
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("cookie", postgres::browser_cookie().parse().unwrap());
+    for origin in origins {
+        request
+            .headers_mut()
+            .append("origin", origin.parse().unwrap());
+    }
+    request
+}
+
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+async fn expect_browser_ws_rejected(url: &str, origins: &[&str], expected: StatusCode) {
+    let result = tokio::time::timeout(WS_LIMIT, connect_async(browser_ws_request(url, origins)))
+        .await
+        .expect("timed out waiting for handshake rejection");
+    match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), expected.as_u16(), "{origins:?}");
+        }
+        Err(error) => panic!("expected HTTP rejection for Origin {origins:?}: {error}"),
+        Ok(_) => panic!("unexpected upgrade for Origin {origins:?}"),
+    }
+}
+
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_browser_personal_notifications_and_workspace_isolation() {
+    use postgres::{BROWSER_ORIGIN, OTHER_WORKSPACE};
+
+    let f = Fixture::new(Backend::Postgres(postgres::Postgres::new().await));
+    let Backend::Postgres(pg) = &f.backend else {
+        unreachable!();
+    };
+    let ticket = f.ticket().await;
+    let url = pg.ws_url(W);
+    for origins in [
+        &[][..],
+        &["https://unlisted.test.invalid"][..],
+        &[BROWSER_ORIGIN, BROWSER_ORIGIN][..],
+    ] {
+        expect_browser_ws_rejected(&url, origins, StatusCode::FORBIDDEN).await;
+    }
+    let mut browser = subscribe_request(browser_ws_request(&url, &[BROWSER_ORIGIN])).await;
+    // Use the same session on both sockets so only the workspace differs.
+    let mut other_workspace = subscribe_request(browser_ws_request(
+        &pg.ws_url(OTHER_WORKSPACE),
+        &[BROWSER_ORIGIN],
+    ))
+    .await;
+
+    let post = f.post(&ticket, "browser-mention", StatusCode::OK).await;
+    invalidated(&mut browser).await;
+    expect_quiet(
+        &mut other_workspace,
+        "a mention only invalidates its workspace",
+    )
+    .await;
+    let feed_path = format!("/api/w/{W}/user-notifications");
+    let mentions_path = format!("/api/w/{W}/ticket-mentions");
+    let mentions = pg
+        .browser_request("GET", &mentions_path, None, StatusCode::OK)
+        .await;
+    assert_eq!(mentions["workspace_id"], W);
+    let mentions = mentions["items"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0]["event_ref"], post["event_ref"]);
+    let ticket_ref = mentions[0]["ticket_ref"].as_str().unwrap();
+    assert!(ticket_ref.starts_with("T-"));
+    let owner_mentions = f
+        .request(
+            Some(&f.owner),
+            "GET",
+            &mentions_path,
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(owner_mentions["items"], json!([]));
+
+    let feed = pg
+        .browser_request("GET", &feed_path, None, StatusCode::OK)
+        .await;
+    let items = feed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["target"]["event_ref"], post["event_ref"]);
+    assert!(items[0]["read_at"].is_null());
+    let read_path = format!("{feed_path}/{}/read", items[0]["id"].as_str().unwrap());
+    pg.browser_request("POST", &read_path, None, StatusCode::FORBIDDEN)
+        .await;
+    expect_quiet(&mut browser, "mark-read without Origin must not fan out").await;
+    assert!(f.feed("").await["items"][0]["read_at"].is_null());
+    let read = pg
+        .browser_request("POST", &read_path, Some(BROWSER_ORIGIN), StatusCode::OK)
+        .await;
+    assert!(read["read_at"].is_string());
+    invalidated(&mut browser).await;
+    expect_quiet(
+        &mut other_workspace,
+        "mark-read only invalidates its workspace",
+    )
+    .await;
+    assert_eq!(f.feed("").await["items"], json!([read]));
+    let other_feed = format!("/api/w/{OTHER_WORKSPACE}/user-notifications");
+    assert_eq!(
+        pg.browser_request("GET", &other_feed, None, StatusCode::OK)
+            .await["items"],
+        json!([])
+    );
+
+    f.archive_post(&ticket, post["event_ref"].as_str().unwrap())
+        .await;
+    for path in [&feed_path, &mentions_path] {
+        assert_eq!(
+            pg.browser_request("GET", path, None, StatusCode::OK).await["items"],
+            json!([])
+        );
+    }
+    pg.revoke_browser_session().await;
+    pg.browser_request("GET", &feed_path, None, StatusCode::UNAUTHORIZED)
+        .await;
+    expect_browser_ws_rejected(&url, &[BROWSER_ORIGIN], StatusCode::UNAUTHORIZED).await;
+    tokio::join!(
+        expect_closed(&mut browser),
+        expect_closed(&mut other_workspace)
+    );
+}
+
 async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
     let ticket = f.ticket().await;
-    let ws = f.socket_server().await;
-    let url = ws.as_ref().map(|(url, _)| url.as_str());
-    let mut a = maybe_subscribe(url, &f.member).await;
-    let mut b = maybe_subscribe(url, &f.member).await;
-    let mut other = maybe_subscribe(url, &f.owner).await;
+    let (url, _server) = f.socket_server().await;
+    let mut a = subscribe(&url, &f.member).await;
+    let mut b = subscribe(&url, &f.member).await;
+    let mut other = subscribe(&url, &f.owner).await;
     let empty = f.feed("?limit=2").await;
     assert_eq!(empty["items"], json!([]));
     let saved = f.post(&ticket, "one", StatusCode::OK).await;
@@ -460,7 +598,7 @@ async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
         )
         .await;
     assert_eq!(post["event_ref"], saved["event_ref"]);
-    if ws.is_some() {
+    if matches!(&f.backend, Backend::Sqlite(_)) {
         // The SQLite browser contract harness consumes this synthetic snapshot.
         println!(
             "USER_NOTIFICATION_HTTP_CONTRACT={}",
@@ -504,7 +642,7 @@ async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
         ))
         .await;
     assert_eq!(read["items"], json!([r1]));
-    for socket in [&mut a, &mut b].into_iter().flatten() {
+    for socket in [&mut a, &mut b] {
         socket.close(None).await.unwrap();
     }
     let mut expected = std::collections::HashSet::new();
@@ -514,7 +652,7 @@ async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
             .await;
         expected.insert(p["event_ref"].as_str().unwrap().to_owned());
     }
-    let mut resumed = maybe_subscribe(url, &f.member).await;
+    let mut resumed = subscribe(&url, &f.member).await;
     let mut after = read["sync_cursor"].as_str().unwrap().to_owned();
     let mut seen = std::collections::HashSet::new();
     let mut pages = 0;
@@ -539,6 +677,46 @@ async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
         f.feed(&format!("?after={}", escape(&after))).await["items"],
         json!([])
     );
+    // The existing mentions endpoint pages over source facts, not read receipts.
+    // Use the same committed posts to cover the PG JSON projection and cursor.
+    let mentions = format!("/api/w/{W}/ticket-mentions");
+    let mention_page = |cursor: String| {
+        let path = format!("{mentions}?limit=2{cursor}");
+        let fixture = &f;
+        async move {
+            fixture
+                .request(
+                    Some(&fixture.member),
+                    "GET",
+                    &path,
+                    Value::Null,
+                    StatusCode::OK,
+                )
+                .await
+        }
+    };
+    let initial = mention_page(String::new()).await;
+    let next = initial["next_cursor"].as_str().unwrap();
+    let next_suffix = format!("&cursor={}", escape(next));
+    let continued = mention_page(next_suffix.clone()).await;
+    let mut observed = std::collections::HashSet::new();
+    for page in [&initial, &continued] {
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let event = item["event_ref"].as_str().unwrap();
+            assert!(expected.contains(event));
+            assert!(observed.insert(event));
+        }
+    }
+    f.request(
+        Some(&f.owner),
+        "GET",
+        &format!("{mentions}?limit=2{next_suffix}"),
+        Value::Null,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
     let latest = f.feed("?limit=2").await;
     let older = f
         .feed(&format!(
@@ -603,14 +781,16 @@ async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
         StatusCode::FORBIDDEN,
     )
     .await;
-    if let Some(resumed) = &mut resumed {
-        let closed = tokio::time::timeout(Duration::from_secs(5), resumed.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(closed, Message::Close(_)));
-    }
+    expect_closed(&mut resumed).await;
+}
+
+async fn expect_closed(socket: &mut Socket) {
+    let closed = tokio::time::timeout(WS_LIMIT, socket.next())
+        .await
+        .expect("timed out waiting for WebSocket close")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(closed, Message::Close(_)), "{closed:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -630,8 +810,8 @@ async fn postgres_personal_rollback_auth_and_reopen() {
 
 async fn personal_rollback_auth_and_reopen(mut f: Fixture) {
     let ticket = f.ticket().await;
-    let ws = f.socket_server().await;
-    let mut socket = maybe_subscribe(ws.as_ref().map(|(url, _)| url.as_str()), &f.member).await;
+    let (url, _server) = f.socket_server().await;
+    let mut socket = subscribe(&url, &f.member).await;
     let feed_path = format!("/api/w/{W}/user-notifications");
     f.request(
         None,
@@ -700,7 +880,7 @@ async fn personal_rollback_auth_and_reopen(mut f: Fixture) {
         )
         .await;
     }
-    f.reopen().await;
+    let mut socket = f.reopen_with_subscription(socket).await;
     let reopened = f.feed("").await;
     assert_eq!(reopened, initial);
     assert_eq!(reopened["items"].as_array().unwrap().len(), 1);

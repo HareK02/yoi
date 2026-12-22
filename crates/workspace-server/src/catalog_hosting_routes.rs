@@ -133,6 +133,8 @@ pub(super) enum WorkspaceCatalogRoutes {
     Postgres {
         store: Arc<crate::worker_source::PostgresCatalog>,
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
+        browser_origins: Arc<[String]>,
+        notification_changes: crate::user_notifications::Changes,
     },
 }
 
@@ -255,6 +257,7 @@ impl WorkspaceCatalogRoutes {
             Self::Postgres {
                 store,
                 signing_materials,
+                ..
             } => store
                 .create_workspace(request, actor.account_id, signing_materials.clone())
                 .await
@@ -291,9 +294,30 @@ impl WorkspaceCatalogRoutes {
             TicketEventAppend, TicketGet, TicketList, TicketPostGet, TicketQuery,
             TicketRecordItemEdit, TicketRecordPostEdit, TicketShow,
         };
-        let Self::Postgres { store, .. } = self else {
+        let Self::Postgres {
+            store,
+            notification_changes,
+            ..
+        } = self
+        else {
             unreachable!("PostgreSQL Ticket routes require a PostgreSQL catalog");
         };
+        let service = Arc::new(ServerApiContractService::PostgresUserNotifications(
+            store.clone(),
+            notification_changes.clone(),
+        ));
+        let notification_routes = server_api::server_support::websocket_route::<
+            server_api::server_api_operations::WorkspaceProtocolWebSocket,
+            _,
+            _,
+            _,
+        >(Router::new(), upgrade_catalog_notifications)
+        .with_state(self.clone())
+        .merge(user_notifications::routes(service))
+        .route_layer(middleware::from_fn_with_state(
+            self.clone(),
+            authenticate_notification_request,
+        ));
         Router::new()
             .route(TicketList::METADATA.path, axum::routing::get(list_tickets))
             .route(
@@ -335,21 +359,38 @@ impl WorkspaceCatalogRoutes {
             )
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
             .with_state(self.clone())
-            .merge(user_notifications::routes(Arc::new(
-                ServerApiContractService::PostgresUserNotifications(store.clone()),
-            )))
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 authenticate_ticket_request,
             ))
+            .merge(notification_routes)
     }
 }
 
 #[cfg(unix)]
 async fn authenticate_ticket_request(
     State(routes): State<WorkspaceCatalogRoutes>,
+    request: Request,
+    next: Next,
+) -> Response {
+    authenticate_catalog_user(routes, request, next, false).await
+}
+
+#[cfg(unix)]
+async fn authenticate_notification_request(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    request: Request,
+    next: Next,
+) -> Response {
+    authenticate_catalog_user(routes, request, next, true).await
+}
+
+#[cfg(unix)]
+async fn authenticate_catalog_user(
+    routes: WorkspaceCatalogRoutes,
     mut request: Request,
     next: Next,
+    notifications: bool,
 ) -> Response {
     let headers = request.headers();
     // A Runtime proof selects a distinct authentication path. Until Worker
@@ -365,18 +406,18 @@ async fn authenticate_ticket_request(
             "Runtime Ticket requests are not available on this PostgreSQL catalog",
         );
     }
-    let actor = match catalog_actor_for_request(&routes, request.headers(), request.method()).await
-    {
-        Ok(Some(actor)) => actor,
-        Ok(None) => {
-            return repository_api_rejection(
-                request.uri().path(),
-                StatusCode::UNAUTHORIZED,
-                "authentication required",
-            );
-        }
-        Err(rejection) => return *rejection,
-    };
+    let actor =
+        match catalog_actor_at_origin(&routes, headers, request.method(), notifications).await {
+            Ok(Some(actor)) => actor,
+            Ok(None) => {
+                return repository_api_rejection(
+                    request.uri().path(),
+                    StatusCode::UNAUTHORIZED,
+                    "authentication required",
+                );
+            }
+            Err(rejection) => return *rejection,
+        };
     let context = server_request_context(
         Some(actor.clone()),
         None,
@@ -392,6 +433,87 @@ async fn authenticate_ticket_request(
 #[cfg(unix)]
 #[derive(Clone)]
 struct CatalogTicketActor(RequestActor);
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct CatalogNotificationConnection {
+    routes: WorkspaceCatalogRoutes,
+    workspace: String,
+    account: String,
+    headers: HeaderMap,
+}
+
+#[cfg(unix)]
+impl CatalogNotificationConnection {
+    pub(crate) fn notifications(&self) -> crate::user_notifications::ChangeSubscription {
+        let WorkspaceCatalogRoutes::Postgres {
+            notification_changes,
+            ..
+        } = &self.routes
+        else {
+            unreachable!("catalog subscription requires PostgreSQL");
+        };
+        notification_changes.subscribe(&self.workspace, &self.account)
+    }
+
+    pub(crate) async fn revalidate(&self) -> Result<()> {
+        // Recheck the same credentials rather than retaining a successful
+        // upgrade as authority. A queued invalidation cannot outlive revocation.
+        let Some(actor) = self.routes.actor(&self.headers).await? else {
+            return Err(Error::WorkspacePermissionDenied(
+                "Workspace credentials were revoked".into(),
+            ));
+        };
+        if actor.account_id != self.account
+            || !notification_origin_allowed(&self.routes, &actor, &self.headers)
+        {
+            return Err(Error::WorkspacePermissionDenied(
+                "Workspace connection authorization changed".into(),
+            ));
+        }
+        let WorkspaceCatalogRoutes::Postgres { store, .. } = &self.routes else {
+            unreachable!("catalog subscription requires PostgreSQL");
+        };
+        store
+            .authorize_notification_subscription(&self.workspace, &self.account)
+            .await
+            .map_err(|error| match error {
+                Error::WorkspaceIdMismatch => {
+                    Error::WorkspacePermissionDenied("Workspace access was removed".into())
+                }
+                other => other,
+            })
+    }
+}
+
+#[cfg(unix)]
+async fn upgrade_catalog_notifications(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(workspace): AxumPath<String>,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = &routes else {
+        unreachable!("catalog upgrade requires PostgreSQL");
+    };
+    if let Err(error) = store
+        .authorize_notification_subscription(&workspace, &actor.account_id)
+        .await
+    {
+        return server_error_response(error);
+    }
+    let connection = CatalogNotificationConnection {
+        routes,
+        workspace,
+        account: actor.account_id,
+        headers,
+    };
+    ws.on_upgrade(move |socket| {
+        crate::workspace_subscription::serve_catalog_subscription(connection, socket)
+    })
+    .into_response()
+}
 
 #[cfg(unix)]
 async fn create_ticket(
@@ -448,27 +570,49 @@ pub(super) async fn catalog_actor_for_request(
     headers: &HeaderMap,
     method: &Method,
 ) -> std::result::Result<Option<RequestActor>, Box<Response>> {
+    catalog_actor_at_origin(catalog, headers, method, false).await
+}
+
+fn notification_origin_allowed(
+    catalog: &WorkspaceCatalogRoutes,
+    actor: &RequestActor,
+    headers: &HeaderMap,
+) -> bool {
+    !matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
+        || match catalog {
+            WorkspaceCatalogRoutes::Current(api) => allowed_request_origin(&api.template, headers),
+            #[cfg(unix)]
+            WorkspaceCatalogRoutes::Postgres {
+                browser_origins, ..
+            } => allowed_request_origin_from(browser_origins, headers),
+        }
+}
+
+async fn catalog_actor_at_origin(
+    catalog: &WorkspaceCatalogRoutes,
+    headers: &HeaderMap,
+    method: &Method,
+    notifications: bool,
+) -> std::result::Result<Option<RequestActor>, Box<Response>> {
     let actor = catalog
         .actor(headers)
         .await
         .map_err(|error| Box::new(server_error_response(error)))?;
-    if !method.is_safe()
-        && actor
-            .as_ref()
-            .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
+    // Enable the explicit PG origin policy only for notification operations.
+    // Other catalog mutation/upgrade capabilities are not enabled by this setting.
+    let check_origin =
+        !method.is_safe() || (notifications && headers.contains_key(axum::http::header::UPGRADE));
+    if let Some(actor) = &actor
+        && check_origin
+        && matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
+        && ((!notifications && !matches!(catalog, WorkspaceCatalogRoutes::Current(_)))
+            || !notification_origin_allowed(catalog, actor, headers))
     {
-        let origin_allowed = match catalog {
-            WorkspaceCatalogRoutes::Current(api) => allowed_request_origin(&api.template, headers),
-            // The isolated catalog has no configured browser origin. This is
-            // the same denial as an empty product origin allowlist.
-            #[cfg(unix)]
-            WorkspaceCatalogRoutes::Postgres { .. } => false,
-        };
-        if !origin_allowed {
-            return Err(Box::new(forbidden_server_response(
-                "cookie-authenticated mutations require the configured Browser origin",
-            )));
-        }
+        return Err(Box::new(forbidden_server_response(if notifications {
+            "cookie-authenticated mutations and upgrades require the configured Browser origin"
+        } else {
+            "cookie-authenticated mutations require the configured Browser origin"
+        })));
     }
     Ok(actor)
 }
@@ -630,6 +774,14 @@ async fn post_comment(
     AxumPath(path): AxumPath<ScopedRecordPath>,
     Json(request): Json<server_api::TicketConversationCommentRequest>,
 ) -> Response {
+    let WorkspaceCatalogRoutes::Postgres {
+        notification_changes,
+        ..
+    } = &routes
+    else {
+        unreachable!("catalog post requires PostgreSQL");
+    };
+    let changes = notification_changes.clone();
     postgres_ticket_page(routes, async |store| {
         store
             .post_ticket_comment(
@@ -645,7 +797,12 @@ async fn post_comment(
                 },
             )
             .await
-            .map(|(receipt, _)| server_api::TicketConversationCommentResponse(receipt))
+            .map(|(receipt, inserted)| {
+                if inserted {
+                    changes.publish_user_mentions(&path.workspace_id, &receipt.mentions);
+                }
+                server_api::TicketConversationCommentResponse(receipt)
+            })
     })
     .await
 }

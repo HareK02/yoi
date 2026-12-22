@@ -37,6 +37,7 @@ impl WorkspaceCatalogRoutes {
         let Self::Postgres {
             store,
             signing_materials,
+            ..
         } = self
         else {
             unreachable!("only the PostgreSQL catalog mounts these routes");

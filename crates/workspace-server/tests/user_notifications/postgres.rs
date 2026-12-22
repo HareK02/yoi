@@ -1,5 +1,5 @@
-//! The same HTTP scenarios against an owned PostgreSQL catalog. Only seed and
-//! fault/visibility controls bypass HTTP, all in the private fixture database.
+//! Production HTTP and WebSocket routes against an owned PostgreSQL catalog. Only
+//! seed and fault/visibility controls bypass HTTP, in the private fixture database.
 
 use std::{path::Path, time::Duration};
 
@@ -16,6 +16,14 @@ use yoi_workspace_server::{
 use super::{AT, W, pg_fixture::PgFixture, test_token};
 
 const LIMIT: Duration = Duration::from_secs(10);
+pub(super) const BROWSER_ORIGIN: &str = "https://notifications.test.invalid";
+pub(super) const OTHER_WORKSPACE: &str = "0197a949-4b6b-7f2a-9d9a-1f87e3a4c502";
+const BROWSER_SESSION_ID: &str = "fixture-member-session";
+const BROWSER_TOKEN: &str = "notification-test-browser-member";
+
+pub(super) fn browser_cookie() -> String {
+    format!("yoi_workspace_session={BROWSER_TOKEN}")
+}
 
 pub(super) struct Postgres {
     http: Option<HttpServer>,
@@ -37,7 +45,9 @@ impl HttpServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (shutdown, stopped) = oneshot::channel();
-        let launch = CatalogLaunch::postgres(catalog, signing.to_owned(), None);
+        let launch = CatalogLaunch::postgres(catalog, signing.to_owned(), None)
+            .with_browser_origins(&[BROWSER_ORIGIN.to_owned()])
+            .unwrap();
         let server = Self {
             origin,
             shutdown: Some(shutdown),
@@ -119,25 +129,37 @@ async fn seed(db: &mut Client) {
         .unwrap();
     }
     tx.execute(
-        "INSERT INTO workspaces (workspace_id,display_name,state,created_at,updated_at,owner_account_id)
-         VALUES ($1,'Notifications','active',$2,$2,'owner')",
-        &[&W, &AT],
+        "INSERT INTO browser_sessions (session_id,token_hash,user_id,created_at,expires_at)
+         VALUES ($1,$2,'member',$3,'2099-01-01T00:00:00Z')",
+        &[&BROWSER_SESSION_ID, &token_hash(BROWSER_TOKEN), &AT],
     )
     .await
     .unwrap();
-    tx.execute(
-        "INSERT INTO workspace_members (workspace_id,account_id,membership_key)
-         VALUES ($1,'member','test-membership')",
-        &[&W],
-    )
-    .await
-    .unwrap();
-    tx.execute(
-        "INSERT INTO workspace_resource_key_counters VALUES ($1,'ticket',1)",
-        &[&W],
-    )
-    .await
-    .unwrap();
+    for (workspace, membership_key) in [
+        (W, "test-membership"),
+        (OTHER_WORKSPACE, "other-membership"),
+    ] {
+        tx.execute(
+            "INSERT INTO workspaces (workspace_id,display_name,state,created_at,updated_at,owner_account_id)
+             VALUES ($1,'Notifications','active',$2,$2,'owner')",
+            &[&workspace, &AT],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO workspace_members (workspace_id,account_id,membership_key)
+             VALUES ($1,'member',$2)",
+            &[&workspace, &membership_key],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO workspace_resource_key_counters VALUES ($1,'ticket',1)",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    }
     tx.commit().await.unwrap();
 }
 
@@ -173,6 +195,12 @@ impl Postgres {
         }
     }
 
+    pub(super) fn ws_url(&self, workspace: &str) -> String {
+        let origin = &self.http.as_ref().unwrap().origin;
+        let authority = origin.strip_prefix("http://").unwrap();
+        format!("ws://{authority}/api/w/{workspace}/protocol/ws")
+    }
+
     pub(super) async fn request(
         &self,
         token: Option<&str>,
@@ -192,6 +220,52 @@ impl Postgres {
         }
         let response = request.send().await.expect("fixture HTTP request");
         (response.status(), response.bytes().await.unwrap())
+    }
+
+    pub(super) async fn browser_request(
+        &self,
+        method: &str,
+        path: &str,
+        origin: Option<&str>,
+        expected: StatusCode,
+    ) -> Value {
+        let base_url = &self.http.as_ref().unwrap().origin;
+        let mut request = self
+            .client
+            .request(method.parse().unwrap(), format!("{base_url}{path}"))
+            .header("cookie", browser_cookie());
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        if method == "POST" {
+            request = request.json(&Value::Null);
+        }
+        let response = request.send().await.expect("fixture browser HTTP request");
+        let status = response.status();
+        let bytes = response.bytes().await.unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        if status == StatusCode::OK {
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            Value::Null
+        }
+    }
+
+    pub(super) async fn revoke_browser_session(&self) {
+        let updated = self
+            .db
+            .execute(
+                "UPDATE browser_sessions SET revoked_at=$1 WHERE session_id=$2 AND revoked_at IS NULL",
+                &[&AT, &BROWSER_SESSION_ID],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
     }
 
     pub(super) async fn count(&self, query: &str) -> i64 {

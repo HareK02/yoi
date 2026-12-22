@@ -2350,7 +2350,7 @@ pub struct WorkspaceApi {
     observation_proxy: BackendObservationProxy,
     runtime_subscription_broker: RuntimeSubscriptionBroker,
     chat_changes: tokio::sync::broadcast::Sender<String>,
-    pub(crate) user_notification_changes: tokio::sync::broadcast::Sender<String>,
+    pub(crate) user_notification_changes: crate::user_notifications::Changes,
     pub(crate) worker_projection: Arc<crate::worker_projection::WorkerProjectionService>,
     resource_broker: BackendResourceBroker,
     workdir_sessions: Arc<Mutex<WorkdirSessionRegistry>>,
@@ -2402,7 +2402,10 @@ enum ServerApiContractService {
     #[cfg(unix)]
     PostgresSubjectBody(Arc<catalog_subject_body::PostgresSubjectBody>),
     #[cfg(unix)]
-    PostgresUserNotifications(Arc<crate::worker_source::PostgresCatalog>),
+    PostgresUserNotifications(
+        Arc<crate::worker_source::PostgresCatalog>,
+        crate::user_notifications::Changes,
+    ),
 }
 
 impl ServerApiContractService {
@@ -2416,7 +2419,7 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(_) => {
+            | Self::PostgresUserNotifications(..) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2440,7 +2443,7 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2456,7 +2459,7 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -5141,6 +5144,8 @@ pub async fn build_workspace_server_router(
 
 #[path = "catalog_hosting_routes.rs"]
 mod catalog_hosting_routes;
+#[cfg(unix)]
+pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
 
 #[path = "catalog_startup.rs"]
 mod catalog_startup;
@@ -5846,7 +5851,7 @@ impl WorkspaceApi {
             observation_proxy,
             runtime_subscription_broker,
             chat_changes: tokio::sync::broadcast::channel(128).0,
-            user_notification_changes: tokio::sync::broadcast::channel(128).0,
+            user_notification_changes: Default::default(),
             worker_projection,
             #[cfg(test)]
             flow_builtin_fixture: None,
@@ -8963,9 +8968,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(user_notifications::routes(service.clone()))
-        .merge(server_api::server_api_axum::ticket_mentions(
-            service.clone(),
-        ))
         .merge(server_api::server_api_axum::ticket_list(service.clone()))
         .merge(server_api::server_api_axum::ticket_create_record(
             service.clone(),
@@ -10448,7 +10450,7 @@ impl server_api::ServerApi for ServerApiContractService {
     ) -> std::result::Result<server_api::UserNotificationsResponse, server_api::RepositoryApiError>
     {
         #[cfg(unix)]
-        if let Self::PostgresUserNotifications(store) = self {
+        if let Self::PostgresUserNotifications(store, _) = self {
             let account =
                 user_notifications::actor(&context).map_err(ApiError::into_repository_api_error)?;
             return store
@@ -10468,13 +10470,17 @@ impl server_api::ServerApi for ServerApiContractService {
         notification_id: String,
     ) -> std::result::Result<server_api::UserNotification, server_api::RepositoryApiError> {
         #[cfg(unix)]
-        if let Self::PostgresUserNotifications(store) = self {
+        if let Self::PostgresUserNotifications(store, changes) = self {
             let account =
                 user_notifications::actor(&context).map_err(ApiError::into_repository_api_error)?;
-            return store
+            let (item, changed) = store
                 .mark_user_notification_read(&workspace_id, &account, &notification_id)
                 .await
-                .map_err(user_notifications::catalog_error);
+                .map_err(user_notifications::catalog_error)?;
+            if changed {
+                changes.publish(&workspace_id, &account);
+            }
+            return Ok(item);
         }
         user_notifications::read(
             self.workspace_api()?,
@@ -10493,6 +10499,10 @@ impl server_api::ServerApi for ServerApiContractService {
         query: server_api::TicketMentionsQuery,
     ) -> std::result::Result<server_api::TicketMentionsResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresUserNotifications(store, _) = self {
+            return ticket_user_mentions::read_postgres(store, context, workspace_id, query).await;
+        }
         ticket_user_mentions::read(self.workspace_api()?, context, workspace_id, query)
             .await
             .map_err(ApiError::into_repository_api_error)
@@ -33243,11 +33253,22 @@ fn auth_config_for_origin(
         public_urls,
         cookie_name,
     } = &config.auth;
+    let selected = select_browser_origin(public_urls, request_origin)?;
+    let origin = selected.origin().ascii_serialization();
+    Ok(AuthPublicConfig {
+        rp_id: selected.host_str().expect("validated host").to_owned(),
+        public_base_url: origin.clone(),
+        origin,
+        cookie_name: cookie_name.clone(),
+    })
+}
+
+fn select_browser_origin(public_urls: &[String], request_origin: Option<&str>) -> ApiResult<Url> {
     let allowed = public_urls
         .iter()
         .map(|value| normalized_browser_origin(value))
         .collect::<ApiResult<Vec<_>>>()?;
-    let selected = match request_origin {
+    match request_origin {
         Some(value) => {
             let requested = normalized_browser_origin(value)?;
             allowed
@@ -33261,23 +33282,23 @@ fn auth_config_for_origin(
             "webauthn_origin_not_allowed",
             "browser origin is not explicitly configured",
         )
-    })?;
-    let origin = selected.origin().ascii_serialization();
-    Ok(AuthPublicConfig {
-        rp_id: selected.host_str().expect("validated host").to_owned(),
-        public_base_url: origin.clone(),
-        origin,
-        cookie_name: cookie_name.clone(),
+        .into()
     })
+    .cloned()
 }
 
 fn allowed_request_origin(config: &ServerConfig, headers: &HeaderMap) -> bool {
+    let AuthConfig::Passkey { public_urls, .. } = &config.auth;
+    allowed_request_origin_from(public_urls, headers)
+}
+
+fn allowed_request_origin_from(public_urls: &[String], headers: &HeaderMap) -> bool {
     // Missing, malformed and duplicate transport headers must not select a default.
     headers.get_all(ORIGIN).iter().count() == 1
         && headers
             .get(ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|origin| auth_config_for_origin(config, Some(origin)).is_ok())
+            .is_some_and(|origin| select_browser_origin(public_urls, Some(origin)).is_ok())
 }
 
 fn auth_config_for_request(

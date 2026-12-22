@@ -7,7 +7,10 @@ use server_api::{UserNotification, UserNotificationsQuery, UserNotificationsResp
 
 pub(super) fn routes(service: Arc<ServerApiContractService>) -> Router {
     server_api::server_api_axum::user_notifications(service.clone())
-        .merge(server_api::server_api_axum::user_notification_read(service))
+        .merge(server_api::server_api_axum::user_notification_read(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::ticket_mentions(service))
 }
 
 #[cfg(unix)]
@@ -128,7 +131,7 @@ pub(super) async fn read(
     let account = actor(&context)?;
     let id = notification_id(&id)?;
     let store = api.config_store.clone();
-    let changed_account = account.clone();
+    let recipient = (workspace.clone(), account.clone());
     let (item, changed) = api.store.db_executor().run(move || store.with_conn(|conn| {
         let tx = rusqlite::Transaction::new_unchecked(conn,rusqlite::TransactionBehavior::Immediate)?;
         crate::store::require_member(&tx,&workspace,&account)?;
@@ -139,7 +142,8 @@ pub(super) async fn read(
         Ok((current,changed))
     })).await?;
     if changed {
-        let _ = api.user_notification_changes.send(changed_account);
+        api.user_notification_changes
+            .publish(&recipient.0, &recipient.1);
     }
     Ok(item)
 }
