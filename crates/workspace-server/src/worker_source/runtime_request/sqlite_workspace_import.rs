@@ -728,7 +728,7 @@ fn validate_related_workers(conn: &Connection) -> Result<()> {
 
     let mut stmt = conn.prepare(
         "SELECT workspace_id,record_id,runtime_id,worker_id,provenance_json,operation_key,
-                input_json,source_context_json,actor FROM main.typed_ticket_related_workers",
+                input_json,source_context_json,actor,ticket_id FROM main.typed_ticket_related_workers",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -772,6 +772,10 @@ fn validate_related_workers(conn: &Connection) -> Result<()> {
             return Err(invalid("invalid source context"));
         }
         let actor: String = row.get(8)?;
+        let ticket: String = row.get(9)?;
+        request
+            .validate_identity(&workspace, &ticket, &actor)
+            .map_err(|error| invalid(&format!("invalid replay identity: {error}")))?;
         if !related_worker_source_matches_actor(&context, &source, &actor) {
             return Err(invalid("saved source context differs from adding actor"));
         }

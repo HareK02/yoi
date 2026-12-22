@@ -421,6 +421,31 @@ async fn assert_invalid_ticket_facts(
                 WHERE key='operation_key' AND value='sqlite-personal-first')",
         ),
         (
+            "related-worker-control-in-adding-actor",
+            "invalid replay identity",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers
+               SET actor='worker:historical-runtime/old'||char(10)||'worker',
+                   source_context_json=json_set(source_context_json,'$.worker_id','old'||char(10)||'worker')
+               WHERE operation_key='history-related-worker-actor'",
+        ),
+        (
+            "related-worker-empty-target-worker",
+            "invalid replay identity",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET worker_id='', input_json=json_set(input_json,'$.worker_id','')
+               WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "related-worker-blank-operation-key",
+            "invalid replay identity",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET operation_key=' ',
+               input_json=json_set(input_json,'$.operation_key',' '),
+               provenance_json=json_set(provenance_json,'$.operation_key',' ')
+               WHERE operation_key='history-related-worker'",
+        ),
+        (
             "duplicate-conversation-receipt",
             "duplicate conversation replay key",
             None,
