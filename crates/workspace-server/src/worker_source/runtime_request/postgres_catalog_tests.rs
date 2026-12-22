@@ -721,38 +721,12 @@ async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v10_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
-    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
-
+async fn v11_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog,pg_temp;")
-        .await
-        .unwrap();
-    for schema in [
-        AUTHORITY_SCHEMA,
-        PROOF_SCHEMA,
-        include_str!("postgres_catalog_v1.sql"),
-        include_str!("postgres_catalog_v2.sql"),
-        include_str!("postgres_catalog_v3.sql"),
-        include_str!("postgres_catalog_v4.sql"),
-        include_str!("postgres_catalog_v5.sql"),
-        include_str!("postgres_catalog_v6.sql"),
-        include_str!("postgres_catalog_v7.sql"),
-        include_str!("postgres_catalog_v8.sql"),
-        include_str!("postgres_workdir_schema.sql"),
-        include_str!("postgres_catalog_v10.sql"),
-    ] {
-        db.batch_execute(schema).await.unwrap();
-    }
-    db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 10)",
-        &[&CATALOG_ID.to_string()],
-    )
-    .await
-    .unwrap();
+    seed_v11_catalog(db).await;
     db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v9-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
@@ -787,7 +761,7 @@ async fn v10_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
         )
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(observe().await, (10, true, false, 11, 12345, false, false));
+    assert_eq!(observe().await, (11, true, true, 11, 12345, false, false));
     db.batch_execute("DROP TABLE typed_ticket_parent_operations")
         .await
         .unwrap();
@@ -813,38 +787,12 @@ async fn v10_catalog_upgrade_rolls_back_drive_when_ticket_schema_fails() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v10_upgrade_preserves_notification_and_cursor() {
-    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
-
+async fn adopted_v11_upgrade_preserves_notification_and_cursor() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog,pg_temp;")
-        .await
-        .unwrap();
-    for schema in [
-        AUTHORITY_SCHEMA,
-        PROOF_SCHEMA,
-        include_str!("postgres_catalog_v1.sql"),
-        include_str!("postgres_catalog_v2.sql"),
-        include_str!("postgres_catalog_v3.sql"),
-        include_str!("postgres_catalog_v4.sql"),
-        include_str!("postgres_catalog_v5.sql"),
-        include_str!("postgres_catalog_v6.sql"),
-        include_str!("postgres_catalog_v7.sql"),
-        include_str!("postgres_catalog_v8.sql"),
-        include_str!("postgres_workdir_schema.sql"),
-        include_str!("postgres_catalog_v10.sql"),
-    ] {
-        db.batch_execute(schema).await.unwrap();
-    }
-    db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 10)",
-        &[&CATALOG_ID.to_string()],
-    )
-    .await
-    .unwrap();
+    seed_v11_catalog(db).await;
     db.batch_execute("INSERT INTO accounts VALUES ('owner','user','v8-owner','Owner','1','1');
         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
         INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
@@ -1033,7 +981,7 @@ async fn account_worker_reservation_registration_replacement_and_revocation() {
     fixture.stop();
 }
 
-async fn seed_v10_catalog(db: &impl GenericClient) {
+async fn seed_v11_catalog(db: &impl GenericClient) {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog,pg_temp;")
@@ -1050,21 +998,32 @@ async fn seed_v10_catalog(db: &impl GenericClient) {
         include_str!("postgres_catalog_v6.sql"),
         include_str!("postgres_catalog_v7.sql"),
         include_str!("postgres_catalog_v8.sql"),
+        include_str!("postgres_workdir_schema.sql"),
+        include_str!("postgres_catalog_v10.sql"),
+        include_str!("postgres_catalog_v11.sql"),
+        include_str!("postgres_subject_policy.sql"),
+        include_str!("postgres_feature_worker_launch.sql"),
+        include_str!("postgres_subject_lifecycle.sql"),
+        include_str!("postgres_subject_plugin_read.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    db.batch_execute(concat!(
-        include_str!("postgres_workdir_schema.sql"),
-        include_str!("postgres_catalog_v10.sql")
-    ))
-    .await
-    .unwrap();
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 10)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 11)",
         &[&CATALOG_ID.to_string()],
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn adopted_v11_upgrade_preserves_workdir_history_notification_and_cursor() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_v11_catalog(db).await;
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
@@ -1074,16 +1033,6 @@ async fn seed_v10_catalog(db: &impl GenericClient) {
     )
     .await
     .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v10_upgrade_preserves_workdir_history_notification_and_cursor() {
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    seed_v10_catalog(db).await;
     db.batch_execute(
         "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
              VALUES ('existing','owner','ticket','v9-event','{}','1');
@@ -1132,7 +1081,7 @@ async fn adopted_v10_upgrade_preserves_workdir_history_notification_and_cursor()
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, i32>(0), 10);
+    assert_eq!(row.get::<_, i32>(0), VERSION);
     assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
     fixture.stop();
 }

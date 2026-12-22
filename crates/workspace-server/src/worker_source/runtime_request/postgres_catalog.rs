@@ -470,15 +470,10 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        10..=12 => (),
+        11 | 12 => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 10 {
-        tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
-            .await
-            .map_err(unavailable)?;
-    }
-    if version < 12 {
+    if version == 11 {
         tx.batch_execute(DRIVE_AUDIT_WATERMARK_SCHEMA)
             .await
             .map_err(unavailable)?;
