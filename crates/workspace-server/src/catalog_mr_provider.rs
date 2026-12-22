@@ -250,7 +250,9 @@ pub(super) async fn require_worker_workdir_source(
             &selector,
             &resolved_ref,
             &links,
+            None,
         )
+        .map(|(link, _)| link)
     })
     .await
 }
@@ -272,7 +274,11 @@ fn resolve_source(
     selector: &str,
     resolved_ref: &str,
     links: &[(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)],
-) -> ApiResult<WorkerWorkdirLinkRecord> {
+    complete_plan: Option<Vec<LogicalWorkdirAttachment>>,
+) -> ApiResult<(
+    WorkerWorkdirLinkRecord,
+    worker_runtime::catalog::WorkingDirectorySummary,
+)> {
     let detail = current_worker(runtime, workspace_id, worker)?;
     if links.is_empty() {
         return Err(conflict(
@@ -323,6 +329,7 @@ fn resolve_source(
         }
     }
 
+    let plan = complete_plan.unwrap_or(plan);
     let generation = if candidates.iter().any(|(_, local)| !local) {
         Some(logical_generation(runtime, worker, &plan)?)
     } else {
@@ -347,7 +354,7 @@ fn resolve_source(
             resolved_ref,
         ) {
             Ok(()) => {
-                if selected.replace(*link).is_some() {
+                if selected.replace((*link, observed.summary)).is_some() {
                     return Err(conflict(
                         "merge_request_source_workdir_ambiguous: multiple exact-source connections",
                     ));
@@ -384,5 +391,134 @@ fn resolve_source(
             "merge_request_source_connection_changed: local attachment changed",
         ));
     }
-    Ok(link.clone())
+    Ok((link.0.clone(), link.1))
+}
+
+pub(super) fn publication_request(
+    native: &VerifiedWorkerRuntime,
+    repository: &ConfiguredRepository,
+    binding: &merge_request::PublicationBinding,
+    config_digest: String,
+) -> ApiResult<worker_runtime::catalog::RepositoryPublicationRequest> {
+    require_runtime(native, &binding.workspace_id)?;
+    require_uncredentialed_repository(repository)?;
+    if binding.worker.runtime_id != native.binding.runtime_id
+        || repository.id != binding.repository_id
+        || repository.source_fingerprint != binding.repository_source_fingerprint
+        || config_digest.is_empty()
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "Repository publication binding mismatch".into(),
+        )
+        .into());
+    }
+    let working = working_directory_request_from_repository(repository, Some(&binding.target));
+    Ok(worker_runtime::catalog::RepositoryPublicationRequest {
+        binding: mr_publication::runtime_binding(binding)?,
+        repository: working.repository,
+        materialization: RepositoryMaterializationContext {
+            workspace_id: binding.workspace_id.clone(),
+            runtime_id: binding.worker.runtime_id.clone(),
+            operation_id: binding.operation_id.clone(),
+            config_projection_digest: config_digest,
+            ssh: None,
+        },
+    })
+}
+
+pub(super) async fn dispatch_publication(
+    native: &VerifiedWorkerRuntime,
+    request: worker_runtime::catalog::RepositoryPublicationRequest,
+) -> std::result::Result<(), &'static str> {
+    let runtime = native.runtime.clone();
+    let expected = request.binding.clone();
+    let host = HostExecutors::shared()
+        .host()
+        .map_err(|_| "Not dispatched: Runtime executor unavailable")?;
+    let result: ApiResult<_> = RemoteWorkerRuntime::run_workdir_on_host(&host, move || {
+        Ok(mr_publication::confirm(
+            &expected,
+            runtime.publish_repository_source(request),
+        ))
+    })
+    .await;
+    result.map_err(|_| "Publication unknown: executor response unavailable")?
+}
+
+pub(super) async fn observe_publication(
+    native: VerifiedWorkerRuntime,
+    input: crate::worker_source::CatalogPublicationObservation,
+) -> std::result::Result<
+    crate::worker_source::CatalogPublicationEvidence,
+    crate::worker_source::CatalogPublicationNoDispatch,
+> {
+    use crate::worker_source::{
+        CatalogPublicationEvidence, CatalogPublicationNoDispatch as Failure,
+    };
+    let ws = &input.workspace_id;
+    require_runtime(&native, ws).map_err(|_| Failure::AuthorityUnavailable)?;
+    if input.worker.runtime_id != native.binding.runtime_id
+        || !safe_runtime_segment(&input.worker.worker_id)
+    {
+        return Err(Failure::AuthorityUnavailable);
+    }
+    let repository = super::catalog_mr_routes::configured_repository(input.repository);
+    let source = observe_published_source_ref(
+        &native,
+        ws,
+        &repository,
+        &input.source_selector,
+        &input.config_digest,
+    )
+    .await
+    .map_err(|e| {
+        Failure::Provider(mr_publication::observation_problem(
+            e,
+            "Not dispatched: source observation unavailable",
+        ))
+    })?;
+    if source.resolved_ref != input.approved_source {
+        return Err(Failure::SourceChanged);
+    }
+    let runtime = native.runtime.clone();
+    let workspace = ws.clone();
+    let repository_id = repository.id.clone();
+    let host = HostExecutors::shared()
+        .host()
+        .map_err(|_| Failure::ValidationUnavailable)?;
+    let (link, checkout) = RemoteWorkerRuntime::run_workdir_on_host(&host, move || {
+        resolve_source(
+            &runtime,
+            &workspace,
+            &input.worker,
+            &repository_id,
+            &input.source_selector,
+            &input.approved_source,
+            &input.workdirs,
+            Some(input.logical_attachments),
+        )
+    })
+    .await
+    .map_err(|e| Failure::Provider(mr_publication::workdir_problem(e)))?;
+    let target = observe_published_ref(
+        &native,
+        ws,
+        &repository,
+        &input.target,
+        &input.config_digest,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        Failure::Provider(mr_publication::observation_problem(
+            e,
+            "Not dispatched: target observation unavailable",
+        ))
+    })?;
+    Ok(CatalogPublicationEvidence {
+        source,
+        target,
+        link,
+        checkout,
+    })
 }

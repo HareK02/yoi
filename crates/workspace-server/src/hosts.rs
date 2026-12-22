@@ -7007,8 +7007,12 @@ impl RemoteWorkerRuntime {
                 Some(match &authorization.authority {
                     #[cfg(unix)]
                     WorkspaceRuntimeAuthority::Postgres(authority)
-                        if is_workdir_provider_request(method, path) =>
+                        if is_workdir_provider_request(method, path)
+                            || publication_permission.is_some() =>
                     {
+                        // Publication stays on the admitted provider Host lane and
+                        // uses the exact operation/body capability, never a cached
+                        // or general Repository write grant.
                         authority.issue_for_workdir_blocking(
                             authorization,
                             method,

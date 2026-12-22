@@ -25,8 +25,25 @@ mod membership;
 #[path = "postgres_mr.rs"]
 mod mr;
 pub(crate) use mr::CatalogMrSnapshot;
+#[path = "postgres_catalog_manual.rs"]
+mod catalog_manual;
+#[path = "postgres_catalog_publication.rs"]
+mod catalog_publication;
+pub(crate) use catalog_publication::{
+    CatalogPublicationEvidence, CatalogPublicationNoDispatch, CatalogPublicationObservation,
+    CatalogPublicationPreparation,
+};
+#[path = "postgres_catalog_review.rs"]
+mod catalog_review;
+#[path = "postgres_mr_authority.rs"]
+mod mr_authority;
+#[path = "postgres_mr_completion.rs"]
+mod mr_completion;
 #[path = "postgres_mr_read.rs"]
 mod mr_read;
+pub(crate) use catalog_review::ReviewSourceWorkdirs;
+#[path = "postgres_mr_review.rs"]
+mod mr_review;
 #[path = "postgres_mr_write.rs"]
 mod mr_write;
 #[path = "postgres_subject_body.rs"]

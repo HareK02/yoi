@@ -11,6 +11,11 @@ use server_api::server_api_operations::{
     MergeRequestWorkerSet,
 };
 
+#[path = "catalog_mr_manual_routes.rs"]
+mod manual;
+#[path = "catalog_mr_review_routes.rs"]
+mod review;
+
 #[derive(Clone)]
 struct MrRoutes {
     catalog: WorkspaceCatalogRoutes,
@@ -41,6 +46,8 @@ pub(super) fn router(
             MergeRequestWorkerSet::METADATA.path,
             axum::routing::put(assign),
         )
+        .merge(review::routes())
+        .merge(manual::routes())
         .with_state(MrRoutes {
             catalog,
             store,
@@ -55,6 +62,19 @@ struct Caller {
 }
 
 impl MrRoutes {
+    async fn worker(
+        &self,
+        ws: &str,
+        request: &mut Request,
+    ) -> std::result::Result<VerifiedRuntimeRequestSource, Response> {
+        self.caller(ws, request, true).await?.worker.ok_or_else(|| {
+            ApiError::from(Error::WorkspacePermissionDenied(
+                "signed Worker required".into(),
+            ))
+            .into_response()
+        })
+    }
+
     async fn caller(
         &self,
         ws: &str,
@@ -291,11 +311,12 @@ async fn assign(
         )
         .into()));
     };
+    let (native, target_ws) = (routes.native.clone(), ws.clone());
     response(
         routes
             .store
-            .assign_catalog_mr(&ws, &id, &source, input, async |target| {
-                catalog_mr_provider::require_assignment_target(&routes.native, &ws, target)
+            .assign_catalog_mr(&ws, &id, &source, input, async move |target| {
+                catalog_mr_provider::require_assignment_target(&native, &target_ws, target)
                     .await
                     .map_err(|e| e.error)
             })
@@ -393,6 +414,8 @@ async fn show(
             tickets: linked_tickets,
             config_digest,
             ticket_digest,
+            review_grant,
+            review_links,
         } = routes
             .store
             .show_catalog_mr(&ws, &id, caller.account.as_ref(), caller.worker.as_ref())
@@ -427,6 +450,26 @@ async fn show(
                 review: report.review.map(public_review_event),
             },
         );
+        let review_attempt =
+            if let (Some(grant), Some(request)) = (review_grant, mr.latest_review_request(None)) {
+                let snapshot = review_snapshot_for_view(
+                    &routes.native,
+                    &mr,
+                    &source,
+                    &config_digest,
+                    ticket_digest,
+                    review_links,
+                )
+                .await;
+                Some(merge_request::ReviewAttemptStatus::for_observation(
+                    &mr,
+                    request,
+                    grant,
+                    snapshot.as_ref(),
+                ))
+            } else {
+                None
+            };
         let event_page = project_merge_request_thread(&mut mr, &query);
         Ok(server_api::MergeRequestDetailResponse {
             merge_request: public_merge_request_from_record(mr, repo.repository_key),
@@ -438,7 +481,7 @@ async fn show(
             worker_assignment,
             worker_resource_key,
             event_page,
-            review_attempt: None,
+            review_attempt,
         })
     }
     .await;
@@ -478,7 +521,7 @@ async fn thread(
     response(result)
 }
 
-fn configured_repository(repo: crate::store::RepositoryRecord) -> ConfiguredRepository {
+pub(super) fn configured_repository(repo: crate::store::RepositoryRecord) -> ConfiguredRepository {
     ConfiguredRepository {
         id: repo.repository_id,
         repository_key: repo.repository_key,
@@ -506,6 +549,7 @@ async fn observe_source(
     {
         return observe_ref(&routes.native, &mr.workspace_id, mr, repo, "", true).await;
     }
+    let (native, workspace) = (routes.native.clone(), mr.workspace_id.clone());
     routes
         .store
         .capture_catalog_mr_source(
@@ -514,10 +558,10 @@ async fn observe_source(
             caller.worker.as_ref(),
             &routes.native.binding.runtime_id,
             &routes.native.binding.binding_id,
-            async |repo, digest, selector| {
+            async move |repo, digest, selector| {
                 let observation = catalog_mr_provider::observe_published_source_ref(
-                    &routes.native,
-                    &mr.workspace_id,
+                    &native,
+                    &workspace,
                     &configured_repository(repo),
                     &selector,
                     &digest,
@@ -575,4 +619,54 @@ async fn observe_ref(
     observation
         .map(merge_ref_response)
         .unwrap_or_else(unknown_merge_ref_response)
+}
+
+async fn review_snapshot_for_view(
+    native: &VerifiedWorkerRuntime,
+    mr: &merge_request::MergeRequest,
+    source: &server_api::MergeRequestRefResponse,
+    config_digest: &str,
+    ticket_digest: Option<String>,
+    links: Option<
+        Vec<(
+            merge_request::MergeRequest,
+            Option<crate::store::RepositoryRecord>,
+        )>,
+    >,
+) -> Option<merge_request::CurrentReviewSnapshot> {
+    if source.status != "known" {
+        return None;
+    }
+    let subject_ref = source.resolved_ref.clone()?;
+    let ticket_content_digest = ticket_digest?;
+    let mut subjects = vec![merge_request::MergeRequestReviewSubject {
+        merge_request_id: mr.merge_request_id.clone(),
+        subject_ref: subject_ref.clone(),
+    }];
+    for (linked, repo) in links? {
+        let subject_ref = if linked.state.is_completed() {
+            linked.merged_result().ok()?.approved_source_ref.clone()
+        } else {
+            observe_ref(
+                native,
+                &mr.workspace_id,
+                &linked,
+                &configured_repository(repo?),
+                config_digest,
+                true,
+            )
+            .await
+            .resolved_ref?
+        };
+        subjects.push(merge_request::MergeRequestReviewSubject {
+            merge_request_id: linked.merge_request_id,
+            subject_ref,
+        });
+    }
+    subjects.sort_by(|a, b| a.merge_request_id.cmp(&b.merge_request_id));
+    Some(merge_request::CurrentReviewSnapshot {
+        subject_ref,
+        ticket_content_digest,
+        ticket_merge_request_subjects: subjects,
+    })
 }

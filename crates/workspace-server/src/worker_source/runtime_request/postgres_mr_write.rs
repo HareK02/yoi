@@ -235,7 +235,7 @@ async fn assignment_replay(
     Ok(Some(i.replay(mr_id, kind, payload)?))
 }
 
-async fn next_sequence(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<u64> {
+pub(super) async fn next_sequence(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<u64> {
     let sequence: i64 = tx
         .query_one(
             "SELECT COALESCE(MAX(sequence),0)+1 FROM merge_request_thread_events
@@ -249,7 +249,12 @@ async fn next_sequence(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<u64> 
     u64::try_from(sequence).map_err(|_| Error::DbExecutorUnavailable)
 }
 
-async fn touch(tx: &Transaction<'_>, ws: &str, id: &str, now: DateTime<Utc>) -> Result<()> {
+pub(super) async fn touch(
+    tx: &Transaction<'_>,
+    ws: &str,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
     tx.execute(
         "UPDATE merge_requests SET updated_at=$3 WHERE workspace_id=$1 AND merge_request_id=$2",
         &[&ws, &id, &now.to_rfc3339()],

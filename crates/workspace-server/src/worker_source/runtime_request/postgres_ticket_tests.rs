@@ -846,3 +846,91 @@ async fn mr_catalog_adapter_open_comment_list_and_ticket_projection() {
     }).await.expect("MR adapter test watchdog expired");
     fixture.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17; run via nix shell .#postgresql-test"]
+async fn mr_catalog_formal_review_transactions() {
+    use crate::worker_source::runtime_request::postgres::{mr_read, mr_review, mr_write};
+    use merge_request::*;
+
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    timeout(Duration::from_secs(45), async {
+        let catalog = catalog(&config).await;
+        let mut db = connect(&config).await;
+        let actor = seed(&db.client).await;
+        let ticket = catalog.create_ticket(A, &actor, NewTicket::new("Review boundary")).await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        tx.batch_execute(include_str!("postgres_mr_schema.sql")).await.unwrap();
+        tx.batch_execute(include_str!("postgres_mr_notifications.sql")).await.unwrap();
+        tx.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+        VALUES($1,'review-repo','fixture','git','fixture.git',$2,$2,'local_path','fixture.git','fixture')", &[&A,&AT]).await.unwrap();
+        let now = AT.parse().unwrap();
+        let mut auth = MergeRequestAuth { workspace_id:A.into(), repository_id:"review-repo".into(), runtime_id:"fixture-runtime".into(), worker_id:"fixture-coder".into(), assignment_id:String::new() };
+        let id = "review-fixture";
+        let mr = mr_write::open(&tx, OpenMergeRequest { merge_request_id:id.into(), ticket_id:ticket.id.clone(), repository_id:auth.repository_id.clone(), selector_from:"topic".into(), selector_to:"develop".into(), summary:String::new(), auth:auth.clone(), now }, "source-a").await.unwrap();
+        auth.assignment_id = mr.current_worker().unwrap().operation_id.clone();
+        let ticket_digest = mr_ticket_digest(&tx, A, &ticket.id).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let request = |subject: &str, child: &str, credential: &str| RequestMergeRequestReview {
+            merge_request_id: id.into(), ticket_id:ticket.id.clone(), ticket_content_digest:ticket_digest.clone(),
+            ticket_merge_request_subjects:vec![MergeRequestReviewSubject { merge_request_id:id.into(), subject_ref:subject.into() }],
+            subject_ref:subject.into(), child_session_id:child.into(), capability_token:credential.into(), auth:auth.clone(), now,
+        };
+        let attest = |child: &str| RegisterReviewerChildSession {
+            workspace_id:A.into(), parent_runtime_id:auth.runtime_id.clone(), parent_worker_id:auth.worker_id.clone(),
+            child_session_id:child.into(), reviewer_profile:"builtin:reviewer".into(), now,
+        };
+        let submit = |source: &str, credential: &str| SubmitMergeRequestReview {
+            merge_request_id:id.into(), ticket_id:ticket.id.clone(), current_subject_ref:source.into(),
+            capability_token:credential.into(), decision:ReviewDecision::Approve, body:"fixture verdict".into(), findings:vec![], now,
+        };
+        let older = "synthetic-review-credential-a";
+        let fresh = "synthetic-review-credential-b";
+        let tx = db.client.transaction().await.unwrap();
+        assert!(matches!(mr_review::request_review(&tx, request("source-a", "child-a", older)).await,
+            Err(Error::MergeRequest(MergeRequestError::Unauthorized(_)))));
+        tx.rollback().await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        mr_review::register_reviewer_child_session(&tx, attest("child-a")).await.unwrap();
+        let pending = mr_review::request_review(&tx, request("source-a", "child-a", older)).await.unwrap();
+        assert!(mr_review::review_capability_status(&tx, A, "foreign-mr", older, None).await.unwrap().is_none());
+        assert_eq!(mr_review::authorize_review_submission(&tx, A, id, older).await.unwrap().subject_ref, "source-a");
+        tx.commit().await.unwrap();
+
+        let tx = db.client.transaction().await.unwrap();
+        mr_write::lock_open_ticket(&tx, A, &ticket.id).await.unwrap();
+        mr_write::lock_mr(&tx, A, id).await.unwrap();
+        let mr_review::SubmitReviewOutcome::Cancelled(cancelled) = mr_review::submit_review(&tx, A, submit("source-b", older)).await.unwrap() else { panic!("stale source saved a verdict") };
+        assert_eq!(cancelled.request_event_id, pending.request_event.event_id);
+        assert_eq!(cancelled.grant, ReviewGrantState::Revoked);
+        assert!(matches!(mr_read::get(&tx, A, id).await.unwrap().state, MergeRequestState::Implementation {}));
+        tx.commit().await.unwrap();
+
+        let tx = db.client.transaction().await.unwrap();
+        mr_review::register_reviewer_child_session(&tx, attest("child-b")).await.unwrap();
+        let requested = mr_review::request_review(&tx, request("source-b", "child-b", fresh)).await.unwrap();
+        let mr_review::SubmitReviewOutcome::Saved(saved) = mr_review::submit_review(&tx, A, submit("source-b", fresh)).await.unwrap() else { panic!("current source did not save a verdict") };
+        assert_eq!(saved.request_event_id, requested.request_event.event_id);
+        tx.commit().await.unwrap();
+
+        let tx = db.client.transaction().await.unwrap();
+        mr_write::lock_open_ticket(&tx, A, &ticket.id).await.unwrap();
+        mr_write::lock_mr(&tx, A, id).await.unwrap();
+        assert!(matches!(mr_review::submit_review(&tx, A, submit("source-b", fresh)).await,
+            Err(Error::MergeRequest(MergeRequestError::ReviewAttemptRejected(_)))));
+        let mr = mr_read::get(&tx, A, id).await.unwrap();
+        assert_eq!(mr.thread.len(), 5);
+        assert_eq!(mr.state, MergeRequestState::Integration { started_by:saved.event_id.clone() });
+        let revoked = mr_review::revoke_review(&tx, RevokeMergeRequestReview { merge_request_id:id.into(), ticket_id:ticket.id.clone(), review_event_id:saved.event_id, reason:"synthetic revocation".into(), auth, now }).await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        let mr = mr_read::get(&tx, A, id).await.unwrap();
+        assert_eq!(mr.thread.last(), Some(&MergeRequestThreadEvent::ReviewRevoked(revoked)));
+        assert!(mr.effective_review("source-b").is_none());
+        assert_eq!(mr_review::review_capability_status(&tx, A, id, fresh, None).await.unwrap().unwrap().grant, ReviewGrantState::Consumed);
+        tx.commit().await.unwrap();
+    }).await.expect("formal review storage watchdog");
+    pg.stop();
+}

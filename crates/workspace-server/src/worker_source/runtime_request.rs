@@ -637,7 +637,9 @@ mod postgres;
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
 pub(crate) use postgres::{
-    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, SubjectBodyStartAdmission,
+    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
+    CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
+    ReviewSourceWorkdirs, SubjectBodyStartAdmission,
 };
 
 #[cfg(all(test, unix))]

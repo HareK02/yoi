@@ -19592,7 +19592,9 @@ fn public_review_decision(decision: merge_request::ReviewDecision) -> server_api
     }
 }
 
-fn internal_review_decision(decision: server_api::ReviewDecision) -> merge_request::ReviewDecision {
+pub(crate) fn internal_review_decision(
+    decision: server_api::ReviewDecision,
+) -> merge_request::ReviewDecision {
     match decision {
         server_api::ReviewDecision::Approve => merge_request::ReviewDecision::Approve,
         server_api::ReviewDecision::RequestChanges => merge_request::ReviewDecision::RequestChanges,
@@ -19609,7 +19611,9 @@ fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::R
     }
 }
 
-fn internal_review_finding(finding: server_api::ReviewFinding) -> merge_request::ReviewFinding {
+pub(crate) fn internal_review_finding(
+    finding: server_api::ReviewFinding,
+) -> merge_request::ReviewFinding {
     merge_request::ReviewFinding {
         severity: finding.severity,
         code: finding.code,

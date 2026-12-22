@@ -9,6 +9,7 @@ const TARGET: &str = "refs/heads/main";
 const SOURCE: &str = "refs/heads/candidate";
 const OPEN_SUMMARY: &str = "Synthetic MR open";
 const COMMENT: &str = "Discussion from the synthetic Runtime Worker";
+const AUTOMATIC_MARKER: &str = "Content published by the synthetic Runtime";
 const MR_SCHEMA: &str = include_str!(
     "../../../../crates/workspace-server/src/worker_source/runtime_request/postgres_mr_schema.sql"
 );
@@ -118,17 +119,175 @@ impl SignedWorker<'_> {
     }
 }
 
+// Never include a capability-bearing request or response body in diagnostics.
+async fn review_response(
+    request: RequestBuilder,
+    expected: StatusCode,
+    stage: &str,
+) -> reqwest::Response {
+    let response = request
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("{stage}: HTTP transport failed"));
+    assert_eq!(response.status(), expected, "{stage}");
+    response
+}
+
+struct ReviewAttempt {
+    request_event_id: String,
+    capability: String,
+}
+
+impl ReviewAttempt {
+    async fn launch(owner: &SignedWorker<'_>, ticket: &str, mr_path: &str) -> Self {
+        // A private synthetic launch at the trusted Runtime boundary. Only the
+        // registered parent Worker can register the child and issue the grant.
+        let child = uuid::Uuid::now_v7().to_string();
+        let capability = format!(
+            "{}{}",
+            uuid::Uuid::now_v7().simple(),
+            uuid::Uuid::now_v7().simple()
+        );
+        review_response(
+            owner.request(
+                Method::POST,
+                "/internal/reviewer-child-sessions",
+                Some(&json!({"child_session_id":child})),
+            ),
+            StatusCode::NO_CONTENT,
+            "register trusted Reviewer child",
+        )
+        .await;
+        let issued = review_response(
+            owner.request(
+                Method::POST,
+                &format!("{mr_path}/review-capabilities"),
+                Some(&json!({
+                    "ticket_id":ticket,
+                    "child_session_id":child,
+                    "capability_token":capability,
+                })),
+            ),
+            StatusCode::OK,
+            "register review capability",
+        )
+        .await
+        .json::<server_api::ReviewRequestReceipt>()
+        .await
+        .expect("invalid review-request receipt");
+        assert!(!issued.request_event_id.is_empty());
+        Self {
+            request_event_id: issued.request_event_id,
+            capability,
+        }
+    }
+
+    fn verdict_request(
+        &self,
+        owner: &SignedWorker<'_>,
+        mr_path: &str,
+        decision: &str,
+        body: &str,
+    ) -> RequestBuilder {
+        owner.request(
+            Method::POST,
+            &format!("{mr_path}/reviews"),
+            Some(&json!({
+                "capability_token":self.capability,
+                "decision":decision,
+                "body":body,
+                "findings": if decision == "request_changes" {
+                    json!([{"severity":"major", "body":"Provide evidence for the synthetic change"}])
+                } else {
+                    json!([])
+                },
+            })),
+        )
+    }
+
+    async fn submit(
+        &self,
+        owner: &SignedWorker<'_>,
+        mr_path: &str,
+        decision: &str,
+        body: &str,
+    ) -> Value {
+        let receipt: Value = review_response(
+            self.verdict_request(owner, mr_path, decision, body),
+            StatusCode::OK,
+            "save Reviewer verdict",
+        )
+        .await
+        .json()
+        .await
+        .expect("invalid review-submission response");
+        assert_eq!(receipt["request_event_id"], self.request_event_id);
+        assert_eq!(receipt["decision"], decision);
+        assert_eq!(receipt["body"], body);
+        assert_eq!(receipt["reviewer"]["runtime_id"], RUNTIME_ID);
+        assert_ne!(receipt["reviewer"]["worker_id"], owner.worker);
+        assert_eq!(receipt["review_attempt"]["grant"], "consumed");
+        assert_eq!(
+            receipt["review_attempt"]["verdict"],
+            json!({"state":"saved", "event_id":receipt["event_id"], "decision":decision}),
+        );
+        receipt
+    }
+
+    async fn reject(&self, owner: &SignedWorker<'_>, mr_path: &str, stage: &str) -> Value {
+        review_response(
+            self.verdict_request(owner, mr_path, "approve", "Synthetic rejection probe"),
+            StatusCode::CONFLICT,
+            stage,
+        )
+        .await
+        .json()
+        .await
+        .expect("invalid review rejection response")
+    }
+}
+
+fn review_event<'a>(history: &'a Value, kind: &str, request_id: &str) -> &'a Value {
+    let mut events = history.as_array().unwrap().iter().filter(|event| {
+        event["kind"] == kind
+            && if kind == "review_requested" {
+                event["event_id"] == request_id
+            } else {
+                event["request_event_id"] == request_id
+            }
+    });
+    let event = events.next().expect("expected the saved review event");
+    assert!(events.next().is_none(), "duplicate review event");
+    event
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationCase {
+    Manual,
+    Automatic,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_selection_signed_merge_request_parity() {
-    run_scenario(Some(PgFixture::start().await)).await;
+    run_scenario(Some(PgFixture::start().await), PublicationCase::Manual).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_selection_signed_merge_request_parity() {
-    run_scenario(None).await;
+    run_scenario(None, PublicationCase::Manual).await;
 }
 
-async fn run_scenario(pg: Option<PgFixture>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_selection_signed_merge_request_parity_automatic() {
+    run_scenario(Some(PgFixture::start().await), PublicationCase::Automatic).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_selection_signed_merge_request_parity_automatic() {
+    run_scenario(None, PublicationCase::Automatic).await;
+}
+
+async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     let product = Product::with_selector(CatalogSelector::Product);
     let pg_config = pg.as_ref().map(PgFixture::config);
     let mut pg_database = if let Some(config) = &pg_config {
@@ -163,8 +322,9 @@ async fn run_scenario(pg: Option<PgFixture>) {
             .spawn_private_product(&product.binary, args, &sqlite_home)
             .unwrap()
     };
+    let using_postgres = pg_config.is_some();
     let serve = |listen: &str| {
-        if pg.is_some() {
+        if using_postgres {
             product.command(&[
                 "serve",
                 "--listen",
@@ -182,13 +342,13 @@ async fn run_scenario(pg: Option<PgFixture>) {
             ])
         }
     };
-    let bootstrap = if pg.is_some() {
+    let bootstrap = if using_postgres {
         product.serve(&config, true)
     } else {
         serve("127.0.0.1:0")
     };
     let backend = ready(&bootstrap, &http).await;
-    let owner = if pg.is_some() {
+    let owner = if using_postgres {
         product.hosting_admin(&config, "product-mr-owner")
     } else {
         let result = legacy_command(&[
@@ -208,6 +368,10 @@ async fn run_scenario(pg: Option<PgFixture>) {
     let target_commit = fixture_git(&repo, &["rev-parse", TARGET]);
     fixture_git(&repo, &["branch", "alternate"]);
     fixture_git(&repo, &["switch", "-c", "candidate"]);
+    if case == PublicationCase::Automatic {
+        fs::write(repo.join("marker.txt"), format!("{AUTOMATIC_MARKER}\n")).unwrap();
+        fixture_git(&repo, &["add", "--", "marker.txt"]);
+    }
     let source_commit = advance_source(&repo, "Synthetic MR source");
     assert_ne!(source_commit, target_commit);
     let remote = product.fixture.root().join("origin.git");
@@ -338,14 +502,37 @@ async fn run_scenario(pg: Option<PgFixture>) {
     // The scenario below uses the same real Runtime identity and current Worker
     // recorded by the ordinary creation route. No authority row is seeded.
     let mut payload = account_create_payload("product-mr-worker");
+    // The account create route admits full attachment capabilities for a
+    // Repository Workdir; the operation grants below are still checked.
     payload["workdir_attachments"] =
         json!([{"alias":"checkout", "working_directory_id":workdir_id}]);
-    payload["authorization"]["assignment"]["grants"] = json!([
-        {"kind":"namespace","value":{"namespace":"merge_request","keys":[
-            "merge_request.open", "merge_request.query", "merge_request.read", "merge_request.comment", "merge_request.assign"
-        ]}},
-        {"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}}
-    ]);
+    let mut mr_permissions = vec![
+        "merge_request.open",
+        "merge_request.query",
+        "merge_request.read",
+    ];
+    let mut filesystem_permissions = vec!["filesystem.read"];
+    match case {
+        PublicationCase::Manual => mr_permissions.extend([
+            "merge_request.comment",
+            "merge_request.assign",
+            "merge_request.complete",
+        ]),
+        PublicationCase::Automatic => {
+            // Automatic publication must not need a manual completion grant.
+            mr_permissions.push("merge_request.publish");
+            filesystem_permissions.push("filesystem.write");
+        }
+    }
+    let mut grants = vec![
+        json!({"kind":"namespace","value":{"namespace":"merge_request","keys":mr_permissions}}),
+        json!({"kind":"namespace","value":{"namespace":"filesystem","keys":filesystem_permissions}}),
+    ];
+    if case == PublicationCase::Automatic {
+        grants
+            .push(json!({"kind":"namespace","value":{"namespace":"bash","keys":["bash.execute"]}}));
+    }
+    payload["authorization"]["assignment"]["grants"] = json!(grants);
     let worker = scenario_json(
         http.post(format!("{base}/workers"))
             .bearer_auth(token)
@@ -397,6 +584,81 @@ async fn run_scenario(pg: Option<PgFixture>) {
     assert_eq!(opened["selector_to"], TARGET);
     assert_eq!(opened["state"], json!({"kind":"implementation"}));
     assert_eq!(opened["ticket_ids"], json!([ticket["id"]]));
+    if case == PublicationCase::Automatic {
+        // The fixture never updates the target or calls /complete in this case.
+        // An inline publication receipt alone is not proof that the ref moved.
+        let mr_path = format!("/merge-requests/{id}");
+        let review = ReviewAttempt::launch(&signed, ticket["id"].as_str().unwrap(), &mr_path).await;
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+        let approval = review
+            .submit(
+                &signed,
+                &mr_path,
+                "approve",
+                "Publish the private synthetic source",
+            )
+            .await;
+        assert_eq!(approval["subject_ref"], source_commit);
+        assert_eq!(
+            approval["publication"]["state"], "completed",
+            "automatic publication diagnostic: {}",
+            approval["publication"]["diagnostic"],
+        );
+        let merge_id = approval["publication"]["merge_event_id"].as_str().unwrap();
+        assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), source_commit);
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), source_commit);
+        assert_eq!(
+            fixture_git(&remote, &["show", &format!("{TARGET}:marker.txt")]),
+            AUTOMATIC_MARKER,
+        );
+
+        let thread_path = format!("{mr_path}/thread");
+        let read_thread = async || {
+            scenario_json(
+                signed.request(Method::GET, &thread_path, None),
+                StatusCode::OK,
+            )
+            .await
+        };
+        let history = read_thread().await;
+        let saved_review = review_event(&history, "review", &review.request_event_id);
+        assert_eq!(saved_review["event_id"], approval["event_id"]);
+        let mut merge_events = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "merge");
+        let merge = merge_events
+            .next()
+            .expect("automatic publication must save a merge event");
+        assert!(merge_events.next().is_none());
+        assert_eq!(merge["event_id"], merge_id);
+        assert_eq!(merge["approval_event_id"], approval["event_id"]);
+        assert_eq!(merge["approved_source_ref"], source_commit);
+        assert_eq!(merge["target_ref_before"], target_commit);
+        assert_eq!(merge["target_ref_after"], source_commit);
+        assert_eq!(merge["strategy"], "fast_forward");
+        assert_eq!(merge["resolution"], "none");
+
+        server.shutdown().unwrap();
+        let restarted = serve(listen);
+        assert_eq!(ready(&restarted, &http).await, backend);
+        assert_eq!(read_thread().await, history);
+        let shown =
+            scenario_json(signed.request(Method::GET, &mr_path, None), StatusCode::OK).await;
+        assert_eq!(shown["state"]["kind"], "completed");
+        assert_eq!(shown["state"]["completion"]["merge_event_id"], merge_id);
+        let projected =
+            scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+        let [link] = projected["merge_requests"].as_array().unwrap().as_slice() else {
+            panic!("expected one completed MR linked to the private Ticket");
+        };
+        assert_eq!(link["merge_request_id"], id);
+        assert_eq!(link["state"], shown["state"]);
+        restarted.shutdown().unwrap();
+        finish_scenario(runtime, pg_database, pg, product, &sqlite_home).await;
+        return;
+    }
     let [assigned, opening_note] = opened["thread"].as_array().unwrap().as_slice() else {
         panic!("expected initial assignment and opening note");
     };
@@ -537,10 +799,21 @@ async fn run_scenario(pg: Option<PgFixture>) {
     assert_eq!(observed, initial_history);
 
     server.shutdown().unwrap();
+    if let Some(pg) = pg.as_mut() {
+        let (db, driver) = pg_database.take().unwrap();
+        drop(db);
+        driver.abort();
+        pg.restart().await;
+        let (db, connection) = pg.config().connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        db.batch_execute("SET search_path = yoi_catalog, pg_catalog; SET statement_timeout = '5s'")
+            .await
+            .unwrap();
+        pg_database = Some((db, driver));
+    }
     let restarted = serve(listen);
     assert_eq!(ready(&restarted, &http).await, backend);
     assert_eq!(read_snapshot(&moved_commit).await, observed);
-    restarted.shutdown().unwrap();
     if let Some((db, _)) = &pg_database {
         let counts = db.query_one(
             "SELECT (SELECT count(*) FROM merge_request_source_observations WHERE merge_request_id=$1),
@@ -554,6 +827,282 @@ async fn run_scenario(pg: Option<PgFixture>) {
             "movement captured for current owner exactly once"
         );
     }
+    // The existing OPEN → discussion → movement → Server/PG restart checks
+    // above run before any formal review mutates the fixture.
+    fixture_git(&checkout, &["fetch", "--no-tags", "origin", SOURCE]);
+    fixture_git(&checkout, &["merge", "--ff-only", "FETCH_HEAD"]);
+    assert_eq!(fixture_git(&checkout, &["rev-parse", "HEAD"]), moved_commit);
+    assert!(fixture_git(&checkout, &["status", "--porcelain"]).is_empty());
+
+    let other_ticket = scenario_json(
+        http.post(format!("{base}/tickets"))
+            .bearer_auth(token)
+            .json(&json!({
+                "title":"Unrelated private MR Ticket", "body":"Wrong-MR authority boundary",
+                "kind":"task", "priority":"P2", "labels":[], "risk_flags":[],
+                "targets":[{"repository_key":REPOSITORY, "access":"read_write",
+                            "ref_selector":TARGET}],
+            })),
+        StatusCode::OK,
+    )
+    .await;
+    let other_open = format!(
+        "/tickets/{}/merge-request",
+        other_ticket["resource_key"].as_str().unwrap(),
+    );
+    let other = scenario_json(
+        signed.request(Method::POST, &other_open, Some(&open)),
+        StatusCode::OK,
+    )
+    .await;
+    let other_id = other["merge_request_id"].as_str().unwrap();
+    assert_ne!(other_id, id);
+    let other_path = format!("/merge-requests/{other_id}");
+    let other_history = async || {
+        scenario_json(
+            signed.request(Method::GET, &format!("{other_path}/thread"), None),
+            StatusCode::OK,
+        )
+        .await
+    };
+    let other_before = other_history().await;
+    let history =
+        async || scenario_json(signed.request(Method::GET, &thread, None), StatusCode::OK).await;
+    let mr_path = format!("/merge-requests/{id}");
+    let ticket_id = ticket["id"].as_str().unwrap();
+    let changes = ReviewAttempt::launch(&signed, ticket_id, &mr_path).await;
+    let issued = history().await;
+    assert_eq!(
+        review_event(&issued, "review_requested", &changes.request_event_id)["subject_ref"],
+        moved_commit,
+    );
+    let wrong = changes
+        .reject(&signed, &other_path, "wrong-MR Reviewer capability")
+        .await;
+    assert!(wrong.get("review_attempt").is_none());
+    assert_eq!(other_history().await, other_before);
+    assert_eq!(history().await, issued);
+    let verdict = changes
+        .submit(
+            &signed,
+            &mr_path,
+            "request_changes",
+            "Synthetic changes requested",
+        )
+        .await;
+    assert_eq!(verdict["subject_ref"], moved_commit);
+    assert_eq!(verdict["publication"]["state"], "not_requested");
+    assert_eq!(
+        verdict["review_attempt"]["next_action"],
+        "request_fresh_review"
+    );
+    let after_changes = history().await;
+    assert_eq!(
+        review_event(&after_changes, "review", &changes.request_event_id)["event_id"],
+        verdict["event_id"]
+    );
+    let consumed = changes
+        .reject(&signed, &mr_path, "consumed Reviewer capability")
+        .await;
+    assert_eq!(
+        consumed["review_attempt"]["request_event_id"],
+        changes.request_event_id
+    );
+    assert_eq!(consumed["review_attempt"]["grant"], "consumed");
+    assert_eq!(
+        consumed["review_attempt"]["verdict"],
+        verdict["review_attempt"]["verdict"]
+    );
+    assert_eq!(history().await, after_changes);
+
+    // Evidence-only rereview first: no commit, push, or new MR is needed to
+    // request an independent attempt after request_changes.
+    let stale_review = ReviewAttempt::launch(&signed, ticket_id, &mr_path).await;
+    assert_ne!(stale_review.request_event_id, changes.request_event_id);
+    let pending = history().await;
+    assert_eq!(
+        review_event(&pending, "review_requested", &stale_review.request_event_id)["subject_ref"],
+        moved_commit,
+    );
+    fs::write(
+        checkout.join("marker.txt"),
+        "Synthetic revised review subject\n",
+    )
+    .unwrap();
+    fixture_git(&checkout, &["add", "--", "marker.txt"]);
+    let revised = advance_source(&checkout, "Revise synthetic review subject");
+    assert_ne!(revised, moved_commit);
+    fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
+    assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), revised);
+    assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+    let cancelled = stale_review
+        .reject(&signed, &mr_path, "source moved before verdict")
+        .await;
+    let attempt = &cancelled["review_attempt"];
+    assert_eq!(attempt["request_event_id"], stale_review.request_event_id);
+    assert_eq!(attempt["grant"], "revoked");
+    assert_eq!(attempt["verdict"], json!({"state":"not_saved"}));
+    assert_eq!(attempt["next_action"], "request_fresh_review");
+    let after_cancel = history().await;
+    let cancel_event = review_event(
+        &after_cancel,
+        "review_cancelled",
+        &stale_review.request_event_id,
+    );
+    assert_eq!(cancel_event["subject_ref"], moved_commit);
+    assert!(
+        cancel_event["reason"]
+            .as_str()
+            .unwrap()
+            .contains(revised.as_str())
+    );
+    assert_eq!(
+        after_cancel.as_array().unwrap().len(),
+        pending.as_array().unwrap().len() + 1,
+    );
+
+    let fresh = ReviewAttempt::launch(&signed, ticket_id, &mr_path).await;
+    assert_ne!(fresh.request_event_id, stale_review.request_event_id);
+    let approval = fresh
+        .submit(
+            &signed,
+            &mr_path,
+            "approve",
+            "Synthetic revised source approved",
+        )
+        .await;
+    assert_eq!(approval["subject_ref"], revised);
+    assert_eq!(approval["ticket_content_digest"], before["content_digest"]);
+    assert_eq!(approval["review_attempt"]["next_action"], "do_not_resubmit");
+    assert_eq!(
+        approval["ticket_merge_request_subjects"],
+        json!([{"merge_request_id":id, "subject_ref":revised}]),
+    );
+    // Neither backend may dispatch automatic publication: the account-created
+    // Worker has manual completion authority but no merge_request.publish.
+    let publication = &approval["publication"];
+    assert_eq!(publication["state"], "unconfirmed");
+    assert_eq!(publication["comment_confirmed"], true);
+    let diagnostic = publication["diagnostic"].as_str().unwrap();
+    assert!(
+        diagnostic.contains("Not dispatched: authority unavailable"),
+        "automatic publication was not proven to have stopped before dispatch",
+    );
+    assert!(diagnostic.contains(approval["event_id"].as_str().unwrap()));
+    let after_non_dispatch = history().await;
+    let mut diagnostic_events = after_non_dispatch
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "comment" && event["body"] == diagnostic);
+    let retained = diagnostic_events
+        .next()
+        .expect("missing publication diagnostic in MR thread");
+    assert!(
+        diagnostic_events.next().is_none(),
+        "duplicate publication diagnostic"
+    );
+    assert!(retained["author"].is_null());
+    assert!(retained["operation_id"].is_null());
+    assert!(retained["owner_operation_id"].is_null());
+    assert!(
+        !after_non_dispatch
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "merge")
+    );
+    assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+
+    let refspec = format!("{SOURCE}:{TARGET}");
+    fixture_git(
+        &checkout,
+        &["push", "--", remote.to_str().unwrap(), &refspec],
+    );
+    assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), revised);
+    let completion = scenario_json(
+        signed.request(
+            Method::POST,
+            &format!("{mr_path}/complete"),
+            Some(&json!({
+                "operation_id":"product-mr-manual-complete",
+                "expected_owner_operation_id":reassigned["operation_id"],
+                "approval_event_id":approval["event_id"],
+                "expected_source_ref":revised,
+            })),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(completion["operation_id"], "product-mr-manual-complete");
+    assert_eq!(completion["approval_event_id"], approval["event_id"]);
+    assert_eq!(completion["approved_source_ref"], revised);
+    assert_eq!(completion["target_ref_before"], revised);
+    assert_eq!(completion["target_ref_after"], revised);
+    assert_eq!(completion["strategy"], "fast_forward");
+    assert_eq!(completion["resolution"], "none");
+    assert_eq!(completion["merged_by"], worker_identity);
+    let signed_history = history().await;
+    assert_eq!(
+        review_event(&signed_history, "review_requested", &fresh.request_event_id)["subject_ref"],
+        revised,
+    );
+    assert_eq!(
+        review_event(&signed_history, "review", &fresh.request_event_id)["event_id"],
+        approval["event_id"],
+    );
+    let mut tagged_completion = completion.clone();
+    tagged_completion["kind"] = json!("merge");
+    let saved = signed_history.as_array().unwrap();
+    assert_eq!(saved.last(), Some(&tagged_completion));
+    assert_eq!(
+        &saved[..saved.len() - 1],
+        after_non_dispatch.as_array().unwrap().as_slice()
+    );
+    assert_eq!(other_history().await, other_before);
+    restarted.shutdown().unwrap();
+    let reviewed_restart = serve(listen);
+    assert_eq!(ready(&reviewed_restart, &http).await, backend);
+    assert_eq!(history().await, signed_history);
+    let readback = scenario_json(signed.request(Method::GET, &detail, None), StatusCode::OK).await;
+    assert_eq!(readback["summary"]["review_status"], "approved");
+    assert_eq!(readback["summary"]["latest_review_subject_ref"], revised);
+    assert_eq!(readback["state"]["kind"], "completed");
+    assert_eq!(
+        readback["state"]["completion"]["merge_event_id"],
+        completion["event_id"]
+    );
+    // Some products do not project attempt metadata in Show. The saved review
+    // event and complete thread were checked on both backends above.
+    if !using_postgres {
+        assert_eq!(
+            readback["review_attempt"]["request_event_id"],
+            fresh.request_event_id
+        );
+        assert_eq!(readback["review_attempt"]["grant"], "consumed");
+    }
+    let ticket_readback =
+        scenario_json(http.get(&ticket_url).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(ticket_readback["merge_requests"][0]["merge_request_id"], id);
+    assert_eq!(
+        ticket_readback["merge_requests"][0]["state"],
+        readback["state"]
+    );
+    assert_eq!(ticket_readback["evidence"]["has_merge_request"], true);
+    reviewed_restart.shutdown().unwrap();
+    finish_scenario(runtime, pg_database, pg, product, &sqlite_home).await;
+}
+
+async fn finish_scenario(
+    runtime: IsolatedWorkerRuntime,
+    pg_database: Option<(
+        tokio_postgres::Client,
+        tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+    )>,
+    pg: Option<PgFixture>,
+    product: Product,
+    sqlite_home: &Path,
+) {
     assert_no_sqlite(runtime.runtime_root.path());
     runtime.finish().await;
     if let Some((db, driver)) = pg_database {

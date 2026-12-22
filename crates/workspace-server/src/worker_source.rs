@@ -27,7 +27,9 @@ mod runtime_request;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 #[cfg(unix)]
 pub(crate) use runtime_request::{
-    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, SubjectBodyStartAdmission,
+    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
+    CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
+    ReviewSourceWorkdirs, SubjectBodyStartAdmission,
 };
 #[cfg(unix)]
 #[doc(hidden)]

@@ -85,6 +85,47 @@ pub struct CurrentReviewSnapshot {
     pub ticket_merge_request_subjects: Vec<MergeRequestReviewSubject>,
 }
 
+impl ReviewGrantState {
+    /// Interpret the stored state without treating a missing or unknown value as authority.
+    pub fn from_stored_status(status: Option<&str>) -> Self {
+        match status {
+            Some("issued") => Self::Issued,
+            Some("consumed") => Self::Consumed,
+            Some("revoked") => Self::Revoked,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl MergeRequest {
+    /// Select the latest request, optionally restricted to an exact request ID.
+    pub fn latest_review_request(
+        &self,
+        request_event_id: Option<&str>,
+    ) -> Option<&ReviewRequestedEvent> {
+        self.thread.iter().rev().find_map(|event| match event {
+            MergeRequestThreadEvent::ReviewRequested(request)
+                if request_event_id.is_none_or(|id| id == request.event_id) =>
+            {
+                Some(request)
+            }
+            _ => None,
+        })
+    }
+
+    /// Load the request named by a previously resolved grant.
+    pub fn review_request_event(&self, request_event_id: &str) -> Option<&ReviewRequestedEvent> {
+        self.thread.iter().find_map(|event| match event {
+            MergeRequestThreadEvent::ReviewRequested(request)
+                if request.event_id == request_event_id =>
+            {
+                Some(request)
+            }
+            _ => None,
+        })
+    }
+}
+
 impl MergeRequestStore {
     /// Only call after authorizing the addressed MR read. The latest request is
     /// used for compact reads; an exact request can be reconciled without resubmit.
@@ -97,15 +138,7 @@ impl MergeRequestStore {
     ) -> Result<Option<ReviewAttemptStatus>, MergeRequestError> {
         let c = self.lock()?;
         let mr = load_mr(&c, workspace_id, merge_request_id)?.ok_or(MergeRequestError::NotFound)?;
-        let request = mr.thread.iter().rev().find_map(|event| match event {
-            MergeRequestThreadEvent::ReviewRequested(request)
-                if request_event_id.is_none_or(|id| id == request.event_id) =>
-            {
-                Some(request)
-            }
-            _ => None,
-        });
-        request
+        mr.latest_review_request(request_event_id)
             .map(|request| attempt_status(&c, &mr, request, current))
             .transpose()
     }
@@ -148,14 +181,7 @@ pub(super) fn capability_status(
     let mr = load_mr(c, workspace_id, merge_request_id)?
         .ok_or_else(|| MergeRequestError::Corrupt("review request missing".into()))?;
     let request = mr
-        .thread
-        .iter()
-        .find_map(|event| match event {
-            MergeRequestThreadEvent::ReviewRequested(request) if request.event_id == request_id => {
-                Some(request)
-            }
-            _ => None,
-        })
+        .review_request_event(&request_id)
         .ok_or_else(|| MergeRequestError::Corrupt("review request event missing".into()))?;
     attempt_status(c, &mr, request, current).map(Some)
 }
@@ -170,76 +196,87 @@ fn attempt_status(
         "SELECT status FROM merge_request_review_grants WHERE workspace_id=?1 AND merge_request_id=?2 AND request_event_id=?3",
         params![mr.workspace_id, mr.merge_request_id, request.event_id], |r| r.get(0),
     ).optional()?;
-    let grant = match status.as_deref() {
-        Some("issued") => ReviewGrantState::Issued,
-        Some("consumed") => ReviewGrantState::Consumed,
-        Some("revoked") => ReviewGrantState::Revoked,
-        _ => ReviewGrantState::Unknown,
-    };
-    let review = mr.thread.iter().find_map(|event| match event {
-        MergeRequestThreadEvent::Review(review) if review.request_event_id == request.event_id => {
-            Some(review)
-        }
-        _ => None,
-    });
-    let verdict = match review {
-        Some(review) => ReviewVerdictState::Saved {
-            event_id: review.event_id.clone(),
-            decision: review.decision,
-        },
-        None if matches!(grant, ReviewGrantState::Issued | ReviewGrantState::Revoked) => {
-            ReviewVerdictState::NotSaved
-        }
-        None => ReviewVerdictState::Unknown,
-    };
-    let cancelled = mr.thread.iter().any(|event| matches!(event,
-        MergeRequestThreadEvent::ReviewCancelled(cancelled) if cancelled.request_event_id == request.event_id));
-    let snapshot = match current {
-        Some(current) => {
-            let mut subjects = current.ticket_merge_request_subjects.clone();
-            subjects.sort_by(|a, b| a.merge_request_id.cmp(&b.merge_request_id));
-            if current.subject_ref == request.subject_ref
-                && !request.ticket_content_digest.is_empty()
-                && current.ticket_content_digest == request.ticket_content_digest
-                && subjects == request.ticket_merge_request_subjects
+    Ok(ReviewAttemptStatus::for_observation(
+        mr,
+        request,
+        ReviewGrantState::from_stored_status(status.as_deref()),
+        current,
+    ))
+}
+
+impl ReviewAttemptStatus {
+    /// Project one saved request from complete MR history and the observed grant state.
+    /// The result is not a capability check or a publication observation.
+    pub fn for_observation(
+        mr: &MergeRequest,
+        request: &ReviewRequestedEvent,
+        grant: ReviewGrantState,
+        current: Option<&CurrentReviewSnapshot>,
+    ) -> Self {
+        let review = mr.thread.iter().find_map(|event| match event {
+            MergeRequestThreadEvent::Review(review)
+                if review.request_event_id == request.event_id =>
             {
-                ReviewSnapshotState::Current
-            } else {
-                ReviewSnapshotState::Changed
+                Some(review)
             }
+            _ => None,
+        });
+        let verdict = match review {
+            Some(review) => ReviewVerdictState::Saved {
+                event_id: review.event_id.clone(),
+                decision: review.decision,
+            },
+            None if matches!(grant, ReviewGrantState::Issued | ReviewGrantState::Revoked) => {
+                ReviewVerdictState::NotSaved
+            }
+            None => ReviewVerdictState::Unknown,
+        };
+        let cancelled = mr.thread.iter().any(|event| matches!(event,
+            MergeRequestThreadEvent::ReviewCancelled(cancelled) if cancelled.request_event_id == request.event_id));
+        let snapshot = match current {
+            Some(current) => {
+                let mut subjects = current.ticket_merge_request_subjects.clone();
+                subjects.sort_by(|a, b| a.merge_request_id.cmp(&b.merge_request_id));
+                if current.subject_ref == request.subject_ref
+                    && !request.ticket_content_digest.is_empty()
+                    && current.ticket_content_digest == request.ticket_content_digest
+                    && subjects == request.ticket_merge_request_subjects
+                {
+                    ReviewSnapshotState::Current
+                } else {
+                    ReviewSnapshotState::Changed
+                }
+            }
+            None => ReviewSnapshotState::Unknown,
+        };
+        let review_revoked = review.is_some_and(|review| mr.thread.iter().any(|event| matches!(event,
+            MergeRequestThreadEvent::ReviewRevoked(revoked) if revoked.review_event_id == review.event_id)));
+        let next_action = if mr.state.is_canceled() || verdict == ReviewVerdictState::Unknown {
+            ReviewNextAction::StopAndDiagnose
+        } else if snapshot == ReviewSnapshotState::Changed || review_revoked {
+            ReviewNextAction::RequestFreshReview
+        } else if let ReviewVerdictState::Saved { decision, .. } = &verdict {
+            match decision {
+                ReviewDecision::RequestChanges => ReviewNextAction::RequestFreshReview,
+                ReviewDecision::Approve => ReviewNextAction::DoNotResubmit,
+            }
+        } else if cancelled || grant == ReviewGrantState::Revoked {
+            ReviewNextAction::RequestFreshReview
+        } else if verdict == ReviewVerdictState::NotSaved
+            && grant == ReviewGrantState::Issued
+            && snapshot == ReviewSnapshotState::Current
+        {
+            ReviewNextAction::CorrectInputOrContinueReview
+        } else {
+            ReviewNextAction::StopAndDiagnose
+        };
+        Self {
+            request_event_id: request.event_id.clone(),
+            subject_ref: request.subject_ref.clone(),
+            verdict,
+            grant,
+            snapshot,
+            next_action,
         }
-        None => ReviewSnapshotState::Unknown,
-    };
-    let review_revoked = review.is_some_and(|review| mr.thread.iter().any(|event| matches!(event,
-        MergeRequestThreadEvent::ReviewRevoked(revoked) if revoked.review_event_id == review.event_id)));
-    let next_action = if mr.state.is_canceled() || verdict == ReviewVerdictState::Unknown {
-        ReviewNextAction::StopAndDiagnose
-    } else if snapshot == ReviewSnapshotState::Changed || review_revoked {
-        ReviewNextAction::RequestFreshReview
-    } else if let ReviewVerdictState::Saved { decision, .. } = &verdict {
-        match decision {
-            ReviewDecision::RequestChanges => ReviewNextAction::RequestFreshReview,
-            ReviewDecision::Approve => ReviewNextAction::DoNotResubmit,
-        }
-    } else if cancelled
-        || snapshot == ReviewSnapshotState::Changed
-        || grant == ReviewGrantState::Revoked
-    {
-        ReviewNextAction::RequestFreshReview
-    } else if verdict == ReviewVerdictState::NotSaved
-        && grant == ReviewGrantState::Issued
-        && snapshot == ReviewSnapshotState::Current
-    {
-        ReviewNextAction::CorrectInputOrContinueReview
-    } else {
-        ReviewNextAction::StopAndDiagnose
-    };
-    Ok(ReviewAttemptStatus {
-        request_event_id: request.event_id.clone(),
-        subject_ref: request.subject_ref.clone(),
-        verdict,
-        grant,
-        snapshot,
-        next_action,
-    })
+    }
 }
