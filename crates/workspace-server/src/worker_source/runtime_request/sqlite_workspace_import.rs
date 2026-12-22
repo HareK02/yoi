@@ -25,6 +25,13 @@ mod subject_import;
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
+const NOTIFICATION_SOURCE: &str = "notification_sources";
+const USER_NOTIFICATIONS: &str = "user_notifications";
+const USER_NOTIFICATION_CHANGES: &str = "user_notification_changes";
+const USER_NOTIFICATION_SEQUENCE: &str = "yoi_catalog.user_notifications_id_seq";
+const USER_NOTIFICATION_CHANGE_SEQUENCE: &str =
+    "yoi_catalog.user_notification_changes_sequence_seq";
+const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_seq";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
 impl PostgresCatalog {
@@ -46,7 +53,7 @@ impl PostgresCatalog {
 
     /// Compare the archive with the committed catalog on a fresh read-only
     /// connection, before any product request is admitted. In addition to the
-    /// rows this checks the next outbox allocation without consuming a value.
+    /// rows this checks the next Ticket and notification IDs without consuming them.
     pub async fn verify_synthetic_sqlite_workspace(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -134,6 +141,7 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
+    Bytes,
     Int,
     Flag,
     Bool,
@@ -232,19 +240,45 @@ const TABLES: &[Table] = &[
     table!(worker_diagnostics_archives, Source::Empty; operation_id Text),
     table!(worker_tombstones, Source::Empty; operation_id Text),
     table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
+    table!(workspace_tags: workspace_id Text, tag_id Text, name Text, normalized_name Text, last_operation_key Text, deleted Bool),
+    table!(typed_ticket_tags: workspace_id Text, ticket_id Text, tag_id Text),
+    table!(typed_ticket_parent_links: workspace_id Text, ticket_id Text, parent_ticket_id Text, last_operation_key Text),
+    table!(typed_ticket_relations: workspace_id Text, ticket_id Text, kind Text, target Text, note Text, author Text, at Text),
     table!(typed_ticket_targets: workspace_id Text, ticket_id Text, ordinal Int, repository_key Text, ref_selector Text, access Text),
     table!(typed_ticket_labels: workspace_id Text, ticket_id Text, ordinal Int, label Text),
     table!(typed_ticket_risk_flags: workspace_id Text, ticket_id Text, ordinal Int, risk_flag Text),
     table!(typed_ticket_events: workspace_id Text, ticket_id Text, event_index Int, event_ref Text, kind Text, author Text, at Text, status Text, from_state Text, to_state Text, reason Text, state_field Text, heading Text, body Text, edited_at Text, edited_by Text, archived Bool),
     table!(typed_ticket_event_attributes: workspace_id Text, ticket_id Text, event_index Int, key Text, value Text),
+    // Preserve historical targets and edit facts alongside their events. In
+    // particular, source_event_ref is nullable and is not a body snapshot.
+    table!(typed_ticket_event_references: workspace_id Text, ticket_id Text, event_index Int, ordinal Int, kind Text, target Text),
+    table!(typed_ticket_content_changes: change_id Text, workspace_id Text, ticket_id Text, kind Text, actor Text, at Text, title_changed Bool, body_changed Bool, targets_changed Bool, source_event_ref Text),
     table!(typed_ticket_case_metadata: workspace_id Text, ticket_id Text, closure_operation_key Text),
     table!(typed_ticket_case_history: workspace_id Text, ticket_id Text, ordinal Int, operation_key Text, request_fingerprint Text, judgment_json Text),
+    // These are retained facts, not current workflow authority or capabilities.
+    table!(ticket_objective_origins: workspace_id Text, objective_id Text, ticket_id Text, resource_key Text, state Text, created_at Text, updated_at Text),
+    table!(typed_ticket_legacy_workflow_snapshot: workspace_id Text, ticket_id Text, snapshot_json Text),
+    table!(typed_ticket_artifacts: workspace_id Text, ticket_id Text, relative_path Text, content Bytes),
+    table!(typed_ticket_related_workers: workspace_id Text, record_id Text, ticket_id Text, runtime_id Text, worker_id Text, actor Text, at Text, provenance_json Text, operation_key Text, input_json Text, source_context_json Text),
+    table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
+    table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
+    table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
+    table!(user_notification_changes: sequence Int, notification_id Int, workspace_id Text, account_id Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
+];
+
+// These receipts are independent of the live links and may describe removed
+// membership or a superseded parent. Preserve the original replay input and
+// result text; never regenerate a receipt from the current projection.
+const TICKET_OPERATION_TABLES: &[Table] = &[
+    table!(workspace_tag_operations: workspace_id Text, operation_key Text, kind Text, target_id Text, input_json Text, source_context_json Text, before_json Text, result_json Text, at Text),
+    table!(typed_ticket_parent_operations: workspace_id Text, operation_key Text, ticket_id Text, input_json Text, before_json Text, result_json Text, source_context_json Text, at Text),
 ];
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum Cell {
     Text(Option<String>),
+    Bytes(Vec<u8>),
     Int(Option<i64>),
     Flag(i32),
     Bool(Option<bool>),
@@ -254,6 +288,7 @@ impl Cell {
     fn sql(&self) -> &(dyn ToSql + Sync) {
         match self {
             Self::Text(v) => v,
+            Self::Bytes(v) => v,
             Self::Int(v) => v,
             Self::Flag(v) => v,
             Self::Bool(v) => v,
@@ -320,6 +355,7 @@ impl Table {
                                     .to_owned(),
                             ))
                         }
+                        (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
@@ -344,7 +380,10 @@ impl Table {
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let identity = if self.name == OUTBOX {
+        let identity = if matches!(
+            self.name,
+            OUTBOX | NOTIFICATION_SOURCE | USER_NOTIFICATIONS | USER_NOTIFICATION_CHANGES
+        ) {
             " OVERRIDING SYSTEM VALUE"
         } else {
             ""
@@ -385,6 +424,7 @@ impl Table {
                 .map(|(i, (_, kind))| {
                     Ok(match kind {
                         Kind::Text => Cell::Text(row.try_get(i)?),
+                        Kind::Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
@@ -673,9 +713,58 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
 }
 
+fn validate_user_notifications(conn: &Connection) -> Result<()> {
+    // A personal delivery is already settled only when the original Inbox row
+    // exists and matches the saved Ticket facts. Do not turn an unpaired
+    // delivery into a new notification, even when the recipient still exists.
+    let mismatch: Option<String> = conn.query_row(
+        "WITH matched AS (
+            SELECT n.id,s.sequence
+            FROM main.user_notifications n
+            JOIN main.notification_sources s ON s.workspace_id=n.workspace_id AND s.input_event_id=n.source_event_id
+            JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+            JOIN main.typed_ticket_events e ON e.workspace_id=s.workspace_id AND e.ticket_id=s.ticket_id AND e.event_index=s.event_index
+            WHERE n.source_domain='ticket_user_mention' AND s.role='conversation_user'
+              AND s.kind='comment' AND s.mr_owner_operation_id='' AND d.disposition IN ('deliver','suppress')
+              AND json_extract(s.facts_json,'$.principal_kind')='user'
+              AND json_extract(s.facts_json,'$.principal_id')=n.account_id
+              AND json_extract(s.facts_json,'$.conversation.post_ref')=e.event_ref AND e.kind='comment'
+              AND json_extract(n.target_json,'$.kind')='ticket_post'
+              AND json_extract(n.target_json,'$.ticket_id')=s.ticket_id
+              AND json_extract(n.target_json,'$.event_ref')=e.event_ref AND n.at=e.at
+        ), change_counts AS (
+            SELECT notification_id,count(*) AS entries FROM main.user_notification_changes GROUP BY notification_id
+        )
+        SELECT CASE
+          WHEN EXISTS(SELECT 1 FROM main.notification_sources s
+             LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+             WHERE d.disposition IS NULL OR (d.disposition<>'suppress' AND
+                (d.disposition<>'deliver' OR s.role<>'conversation_user' OR NOT EXISTS(
+                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence))))
+          THEN 'unsupported unsettled SQLite Ticket notification; missing compatible saved User notification'
+          WHEN EXISTS(SELECT 1 FROM main.user_notifications n
+             WHERE n.id<=0 OR (SELECT count(*) FROM matched m WHERE m.id=n.id)<>1)
+          THEN 'unsupported SQLite User notification source or target'
+          WHEN EXISTS(SELECT 1 FROM main.user_notification_changes c JOIN main.user_notifications n ON n.id=c.notification_id
+             WHERE c.sequence<=0 OR c.workspace_id<>n.workspace_id OR c.account_id<>n.account_id)
+          THEN 'SQLite User notification change scope or sequence mismatch'
+          WHEN EXISTS(SELECT 1 FROM main.user_notifications n
+             LEFT JOIN change_counts c ON c.notification_id=n.id
+             WHERE COALESCE(c.entries,0) <> CASE WHEN n.read_at IS NULL THEN 1 ELSE 2 END)
+          THEN 'SQLite User notification change history mismatch'
+        END",
+        [], |row| row.get(0),
+    )?;
+    mismatch.map_or(Ok(()), |reason| Err(reject(reason)))
+}
+
 struct Snapshot {
     tables: Vec<Rows>,
+    ticket_operations: Vec<Rows>,
     outbox_next: i64,
+    notification_next: i64,
+    user_notification_next: i64,
+    user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
 }
 
@@ -691,12 +780,23 @@ impl Snapshot {
         let conn = open_archive(path)?;
         let mapped = TABLES
             .iter()
+            .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) => Some(name),
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        require_supported_inventory(&conn, &mapped, &[OUTBOX, DRIVE_GRANTS])?;
+        require_supported_inventory(
+            &conn,
+            &mapped,
+            &[
+                OUTBOX,
+                DRIVE_GRANTS,
+                NOTIFICATION_SOURCE,
+                USER_NOTIFICATIONS,
+                USER_NOTIFICATION_CHANGES,
+            ],
+        )?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
@@ -739,6 +839,18 @@ impl Snapshot {
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",
                 "unsupported Ticket outbox sequence or Workspace",
             ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
+                    WHERE s.sequence <= 0 OR s.ticket_id IS NULL
+                       OR s.role IN ('backend_job','worker_lifecycle','mr_worker'))",
+                "unsupported non-Ticket or nonpositive notification source",
+            ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM main.notification_decisions d
+                        JOIN main.notification_sources s ON s.sequence=d.source_sequence
+                        WHERE d.workspace_id<>s.workspace_id)",
+                "notification decision belongs to a different Workspace than its source",
+            ),
         ] {
             if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
                 return Err(reject(reason));
@@ -767,6 +879,7 @@ impl Snapshot {
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
         subject_import::validate(&conn, native_subjects)?;
+        validate_user_notifications(&conn)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
@@ -782,7 +895,14 @@ impl Snapshot {
         };
         Ok(Self {
             tables,
+            ticket_operations: TICKET_OPERATION_TABLES
+                .iter()
+                .map(|t| t.read(&conn))
+                .collect::<Result<_>>()?,
             outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
+            notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
+            user_notification_next: watermark(USER_NOTIFICATIONS)?.unwrap_or(0) + 1,
+            user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
         })
     }
@@ -798,17 +918,33 @@ impl Snapshot {
             .0
             .transact(async |tx| {
                 initialize_import(tx, &id).await?;
+                let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
-                    table.insert(tx, rows).await?;
+                    if table.name == USER_NOTIFICATIONS && !rows.is_empty() {
+                        // On this fresh, uncommitted catalog, import the exact
+                        // old change rows instead of generating new ones.
+                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications DISABLE TRIGGER user_notification_created")
+                            .await.map_err(unavailable)?;
+                        table.insert(tx, rows).await?;
+                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications ENABLE TRIGGER user_notification_created")
+                            .await.map_err(unavailable)?;
+                    } else {
+                        table.insert(tx, rows).await?;
+                    }
+                }
+                if has_ticket_operations {
+                    for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations)
+                    {
+                        table.insert(tx, rows).await?;
+                    }
                 }
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
-                tx.batch_execute(&format!(
-                    "ALTER SEQUENCE {OUTBOX_SEQUENCE} RESTART WITH {}",
-                    self.outbox_next
-                ))
-                .await
-                .map_err(unavailable)?;
+                for (sequence, next, _) in self.ticket_allocators() {
+                    tx.batch_execute(&format!("ALTER SEQUENCE {sequence} RESTART WITH {next}"))
+                        .await
+                        .map_err(unavailable)?;
+                }
                 if let Some(watermark) = self.drive_grant_watermark {
                     tx.execute(
                         "INSERT INTO yoi_catalog.legacy_drive_grant_allocator VALUES (TRUE, $1)",
@@ -828,19 +964,23 @@ impl Snapshot {
         for (table, rows) in TABLES.iter().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }
-        let sequence = tx
-            .query_one(
-                &format!("SELECT last_value,is_called FROM {OUTBOX_SEQUENCE}"),
-                &[],
-            )
-            .await
-            .map_err(unavailable)?;
-        let next: i64 = sequence.try_get(0).map_err(unavailable)?;
-        let called: bool = sequence.try_get(1).map_err(unavailable)?;
-        if next != self.outbox_next || called {
-            return Err(reject(
-                "PostgreSQL comparison mismatch in Ticket outbox allocator",
-            ));
+        if self.check_ticket_operation_destination(tx).await? {
+            for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations) {
+                table.reconcile(tx, rows).await?;
+            }
+        }
+        for (sequence, expected_next, name) in self.ticket_allocators() {
+            let row = tx
+                .query_one(&format!("SELECT last_value,is_called FROM {sequence}"), &[])
+                .await
+                .map_err(unavailable)?;
+            let next: i64 = row.try_get(0).map_err(unavailable)?;
+            let called: bool = row.try_get(1).map_err(unavailable)?;
+            if next != expected_next || called {
+                return Err(reject(format!(
+                    "PostgreSQL comparison mismatch in {name} allocator"
+                )));
+            }
         }
         let drive_grant_watermark = tx
             .query_opt(
@@ -858,6 +998,51 @@ impl Snapshot {
             ));
         }
         Ok(())
+    }
+
+    fn ticket_allocators(&self) -> [(&'static str, i64, &'static str); 4] {
+        [
+            (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
+            (
+                NOTIFICATION_SEQUENCE,
+                self.notification_next,
+                "notification source",
+            ),
+            (
+                USER_NOTIFICATION_SEQUENCE,
+                self.user_notification_next,
+                "User notification",
+            ),
+            (
+                USER_NOTIFICATION_CHANGE_SEQUENCE,
+                self.user_notification_change_next,
+                "User notification change",
+            ),
+        ]
+    }
+
+    // Adopted Drive v12 has neither receipt table. Require
+    // the pair before importing any part of an archive with Ticket receipts.
+    // Never infer support from a version assigned to another migration.
+    async fn check_ticket_operation_destination(&self, tx: &Transaction<'_>) -> Result<bool> {
+        let row = tx
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
+                        to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?;
+        match (
+            row.try_get(0).map_err(unavailable)?,
+            row.try_get(1).map_err(unavailable)?,
+        ) {
+            (true, true) => Ok(true),
+            (false, false) if self.ticket_operations.iter().all(Vec::is_empty) => Ok(false),
+            _ => Err(reject(
+                "PostgreSQL Ticket operation receipt tables are not both installed",
+            )),
+        }
     }
 }
 
