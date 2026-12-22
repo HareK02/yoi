@@ -22,6 +22,12 @@ mod backend_job_receipt;
 mod backend_job_recovery;
 mod backend_recording_job;
 #[cfg(unix)]
+#[path = "catalog_mr_provider.rs"]
+mod catalog_mr_provider;
+#[cfg(unix)]
+#[path = "catalog_mr_routes.rs"]
+mod catalog_mr_routes;
+#[cfg(unix)]
 #[path = "catalog_subject_body.rs"]
 mod catalog_subject_body;
 #[cfg(unix)]
@@ -19860,7 +19866,14 @@ fn public_merge_request(
         .get_repository(workspace_id, &mr.repository_id)?
         .map(|repository| repository.repository_key)
         .ok_or_else(|| ApiError::from(Error::UnknownRepository(mr.repository_id.clone())))?;
-    Ok(server_api::PublicMergeRequest {
+    Ok(public_merge_request_from_record(mr, repository_key))
+}
+
+fn public_merge_request_from_record(
+    mr: merge_request::MergeRequest,
+    repository_key: String,
+) -> server_api::PublicMergeRequest {
+    server_api::PublicMergeRequest {
         workspace_id: mr.workspace_id,
         merge_request_id: mr.merge_request_id,
         repository_key,
@@ -19875,7 +19888,7 @@ fn public_merge_request(
             .into_iter()
             .map(public_merge_request_thread_event)
             .collect(),
-    })
+    }
 }
 
 async fn scoped_list_merge_requests(

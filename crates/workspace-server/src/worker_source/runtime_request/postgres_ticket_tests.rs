@@ -790,7 +790,59 @@ async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket
         assert_eq!(detail.merge_requests.len(), 1);
         assert_eq!(detail.merge_requests[0].merge_request_id, "synthetic-mr");
         assert_eq!(detail.merge_requests[0].repository_key, "fixture");
-        assert_eq!(detail.merge_requests[0].state, merge_request::MergeRequestState::Implementation {});
+        assert_eq!(detail.merge_requests[0].state, server_api::MergeRequestState::Implementation {});
     }).await.expect("MR catalog fragment test watchdog expired");
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn mr_catalog_adapter_open_comment_list_and_ticket_projection() {
+    use crate::worker_source::runtime_request::postgres::{mr_read, mr_write};
+    use merge_request::{MergeRequestAuth, MergeRequestError, OpenMergeRequest};
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    timeout(Duration::from_secs(30), async {
+        let catalog = catalog(&config).await;
+        let mut db = connect(&config).await;
+        let actor = seed(&db.client).await;
+        let ticket = catalog.create_ticket(A, &actor, NewTicket::new("Synthetic MR")).await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        tx.batch_execute(include_str!("postgres_mr_schema.sql")).await.unwrap();
+        tx.batch_execute(include_str!("postgres_mr_notifications.sql")).await.unwrap();
+        tx.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+        VALUES($1,'synthetic-repo','fixture','git','fixture.git',$2,$2,'local_path','fixture.git','fixture')", &[&A,&AT]).await.unwrap();
+        tx.commit().await.unwrap();
+        let now = AT.parse().unwrap();
+        let auth = MergeRequestAuth { workspace_id:A.into(), repository_id:"synthetic-repo".into(), runtime_id:"fixture-runtime".into(), worker_id:"fixture-worker".into(), assignment_id:String::new() };
+        let open = |id: &str| OpenMergeRequest { merge_request_id:id.into(), ticket_id:ticket.id.clone(), repository_id:auth.repository_id.clone(), selector_from:"topic".into(), selector_to:"develop".into(), summary:"summary".into(), auth:auth.clone(), now };
+        let tx = db.client.transaction().await.unwrap();
+        let mr = mr_write::open(&tx, open("synthetic-mr"), "source-commit").await.unwrap();
+        let assignment = mr.current_worker().unwrap();
+        let mut owner = auth.clone();
+        owner.assignment_id = assignment.operation_id.clone();
+        tx.commit().await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        assert!(matches!(mr_write::open(&tx, open("duplicate"), "source-commit").await, Err(Error::MergeRequest(MergeRequestError::Conflict(_)))));
+        tx.rollback().await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        assert!(matches!(mr_write::comment(&tx, &auth, &mr.merge_request_id, "stale-op", "stale comment", now).await, Err(Error::MergeRequest(MergeRequestError::Unauthorized(_)))));
+        tx.rollback().await.unwrap();
+        let tx = db.client.transaction().await.unwrap();
+        let event = mr_write::comment(&tx, &owner, &mr.merge_request_id, "comment-op", "new comment", now).await.unwrap();
+        tx.commit().await.unwrap();
+        drop(catalog);
+        let reopened = open_catalog(&config, OpenCatalog::Existing).await;
+        let tx = db.client.transaction().await.unwrap();
+        let page = mr_read::list(&tx, A, &merge_request::MergeRequestListQuery { selector_to:Some("refs/heads/develop".into()), ticket_id:Some(ticket.id.clone()), limit:10, ..Default::default() }).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        let [last] = mr_read::thread_page(&tx, A, &mr.merge_request_id, Some(2), 10).await.unwrap().try_into().expect("one appended event");
+        assert_eq!(last, merge_request::MergeRequestThreadEvent::Comment(event));
+        let counts = tx.query_one("SELECT (SELECT count(*) FROM notification_sources WHERE role='mr_worker'),(SELECT count(*) FROM merge_request_source_observations WHERE previous_subject_ref IS NULL)", &[]).await.unwrap();
+        assert_eq!((counts.get::<_,i64>(0), counts.get::<_,i64>(1)),(3,1));
+        tx.commit().await.unwrap();
+        let ticket = reopened.read_ticket_detail(A, &actor, "T-1", server_api::TicketShowRequest {event_limit:None,event_cursor:None}).await.unwrap();
+        assert_eq!(ticket.merge_requests[0].merge_request_id, mr.merge_request_id);
+    }).await.expect("MR adapter test watchdog expired");
     fixture.stop();
 }

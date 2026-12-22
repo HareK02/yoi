@@ -37,12 +37,12 @@ mod comment;
 mod edit;
 
 #[derive(Clone, Copy)]
-enum AmbiguousReference {
+pub(super) enum AmbiguousReference {
     ReportConflict,
     HideAsNotFound,
 }
 
-async fn resolve_ticket_id(
+pub(super) async fn resolve_ticket_id(
     tx: &Transaction<'_>,
     workspace: &str,
     reference: &str,
@@ -199,7 +199,7 @@ impl PostgresCatalog {
     }
 }
 
-async fn require_workspace_access(
+pub(super) async fn require_workspace_access(
     tx: &Transaction<'_>,
     workspace: &str,
     actor: &RequestActor,
@@ -409,3 +409,13 @@ async fn record_changed(
 #[cfg(test)]
 #[path = "postgres_ticket_tests.rs"]
 mod tests;
+
+#[cfg(unix)]
+pub(super) async fn mr_ticket_digest(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+) -> Result<String> {
+    let core = read::load_core_by_id(tx, workspace, id).await?;
+    Ok(ticket::ticket_content_digest(&core.into_ticket()))
+}

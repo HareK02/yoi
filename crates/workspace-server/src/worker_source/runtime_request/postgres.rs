@@ -22,6 +22,13 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_mr.rs"]
+mod mr;
+pub(crate) use mr::CatalogMrSnapshot;
+#[path = "postgres_mr_read.rs"]
+mod mr_read;
+#[path = "postgres_mr_write.rs"]
+mod mr_write;
 #[path = "postgres_subject_body.rs"]
 mod subject_body;
 #[path = "postgres_subject_core_grant.rs"]
