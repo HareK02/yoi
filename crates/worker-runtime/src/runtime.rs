@@ -2285,7 +2285,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsMatch, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None)
+        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None, false)
             .map(|observation| observation.result)
     }
 
@@ -2295,8 +2295,27 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsMatch, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, Some(scope))
-            .map(|observation| observation.result)
+        self.observe_worker_workdir_attachments_with_scope(
+            worker_ref,
+            attachments,
+            Some(scope),
+            false,
+        )
+        .map(|observation| observation.result)
+    }
+
+    pub fn observe_managed_worker_workdir_attachments_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
+        self.observe_worker_workdir_attachments_with_scope(
+            worker_ref,
+            attachments,
+            Some(scope),
+            true,
+        )
     }
 
     fn observe_worker_workdir_attachments_with_scope(
@@ -2304,6 +2323,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         mut attachments: Vec<LogicalWorkdirAttachment>,
         scope: Option<&RuntimeWorkspaceScope>,
+        managed: bool,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
         use runtime_api::WorkerWorkdirAttachmentsMatch as Observation;
         let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
@@ -2330,6 +2350,31 @@ impl Runtime {
         if let Some(store) = state.fs_store() {
             // Read and sync without adopting canonical memory or an owner.
             consistent = store.reconcile_worker_record(&worker.persisted_record())?.1;
+        }
+        if managed {
+            let generation = worker.workdir_attachments_guard.generation.clone();
+            let logical_matches = worker.logical_workdir_attachments == attachments;
+            let current = consistent && !worker.has_pending_lifecycle_operation();
+            let canonical = worker.logical_workdir_attachments.clone();
+            let guard = worker.workdir_attachments_guard.clone();
+            let backend = state.execution_backend.clone();
+            drop(state);
+            let confirmed =
+                current && guard.managed_routes_confirmed(worker_ref, backend, &canonical);
+            return Ok(runtime_api::WorkerWorkdirAttachmentsObservation {
+                worker_ref: runtime_api::WorkerRef {
+                    worker_id: worker_ref.worker_id,
+                },
+                request,
+                result: if !confirmed {
+                    Observation::Unconfirmed
+                } else if logical_matches {
+                    Observation::Matching
+                } else {
+                    Observation::Different
+                },
+                current_generation: confirmed.then_some(generation),
+            });
         }
         let logical_matches = worker.logical_workdir_attachments == attachments;
         let generation = worker.workdir_attachments_guard.generation.clone();

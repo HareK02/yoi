@@ -2951,10 +2951,12 @@ impl WorkerRemovalService {
                 Err(error) if recovering && removal_freeze_source_absent(&error) => {
                     // Absence alone is not success. Only the exact terminal receipt
                     // can recover metadata; never close or detach by Worker ID here.
-                    let result = match runtime.reconcile_completed_worker_retention(
-                        target,
-                        prepared.runtime_request.clone(),
-                    ) {
+                    let result = match timing.measure("runtime_retention_receipt", || {
+                        runtime.reconcile_completed_worker_retention(
+                            target,
+                            prepared.runtime_request.clone(),
+                        )
+                    }) {
                         Ok(Some(result)) => result,
                         Ok(None) | Err(_) => {
                             return Ok(worker_remove_error_response(
@@ -53942,6 +53944,19 @@ mod tests {
     }
 
     impl worker_runtime::execution::WorkerExecutionBackend for DeterministicExecutionBackend {
+        fn managed_workdir_routes_match(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            canonical: &[LogicalWorkdirAttachment],
+            _: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+        ) -> std::result::Result<bool, String> {
+            if self.route_result.lock().unwrap().is_none() {
+                return Err("execution backend cannot observe managed Workdir routes".into());
+            }
+            // This fixture only models the empty set. Actual route/provider
+            // agreement is exercised through the Controller-backed fixtures.
+            Ok(canonical.is_empty())
+        }
         fn workdir_attachments_conform_to(
             &self,
             _: &worker_runtime::identity::WorkerRef,
@@ -66723,10 +66738,14 @@ mod tests {
     // The deterministic executor does not create a Worker Session aggregate.
     // Supply a real canonical source, not a fabricated inventory-only segment.
     fn seed_cleanup_retention_source(workspace: &std::path::Path, worker: &RuntimeWorkerRef) {
-        use session_store::{Store as _, WorkerMetadataStore as _};
         let worker_root = workspace
             .join(".test-embedded-runtime-store/workers")
             .join(&worker.worker_id);
+        seed_cleanup_retention_source_at_root(&worker_root, worker);
+    }
+
+    fn seed_cleanup_retention_source_at_root(worker_root: &Path, worker: &RuntimeWorkerRef) {
+        use session_store::{Store as _, WorkerMetadataStore as _};
         let session = session_store::new_session_id();
         let segment = session_store::new_segment_id();
         session_store::WorkerSessionStore::new(worker_root.join("session"))
@@ -66753,7 +66772,7 @@ mod tests {
             )),
         );
         metadata.workspace_id = Some(TEST_WORKSPACE_ID.into());
-        session_store::WorkerAggregateStore::new(&worker_root, name)
+        session_store::WorkerAggregateStore::new(worker_root, name)
             .unwrap()
             .write(&metadata)
             .unwrap();

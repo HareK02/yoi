@@ -4,6 +4,8 @@ use runtime_api::{
     WorkerWorkdirAttachmentsOperationOutcome as Outcome,
     WorkerWorkdirAttachmentsOperationReceipt as Receipt,
     WorkerWorkdirAttachmentsOperationRequest as Request,
+    WorkerWorkdirRouteSettlementDisposition as Disposition,
+    WorkerWorkdirRouteSettlementRequest as Settlement,
 };
 
 /// Attachment authority has its own incarnation fence, independent of execution
@@ -114,6 +116,35 @@ impl WorkdirAttachmentsGuard {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn managed_routes_confirmed(
+        &self,
+        worker_ref: &WorkerRef,
+        backend: Option<crate::execution::WorkerExecutionBackendRef>,
+        canonical: &[LogicalWorkdirAttachment],
+    ) -> bool {
+        let pending = match (&self.pending_route, &self.route_apply) {
+            (None, None) => None,
+            (Some(pending), None) if pending.request.expected_generation == self.generation => {
+                Some((pending, false))
+            }
+            (Some(pending), Some(receipt))
+                if receipt.request == pending.request
+                    && receipt.worker_ref.worker_id == worker_ref.worker_id
+                    && receipt.resulting_generation == self.generation
+                    && validate_request(&receipt.request).is_ok_and(|mut set| {
+                        set.sort_by(|left, right| left.alias.cmp(&right.alias));
+                        set.as_slice() == canonical
+                    }) =>
+            {
+                Some((pending, true))
+            }
+            _ => return false,
+        };
+        backend.is_some_and(|backend| {
+            backend.managed_workdir_routes_match(worker_ref, canonical, pending) == Ok(true)
+        })
     }
 
     // Reads must not change the receipt-only preconditions of apply/settle.
@@ -514,34 +545,46 @@ impl Runtime {
         &self,
         scope: &RuntimeWorkspaceScope,
         worker_ref: &WorkerRef,
-        request: Request,
+        settlement: Settlement,
     ) -> Result<(), RuntimeError> {
         let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
         let _held = operation_lock
             .lock()
             .map_err(|_| RuntimeError::StatePoisoned)?;
+        let Settlement {
+            request,
+            disposition,
+        } = settlement;
         validate_request_identity(&request)?;
         let mut state = self.lock()?;
         state.check_attachment_scope(worker_ref, Some(scope))?;
         state.refresh_uncertain_worker_write(worker_ref)?;
         state.check_attachment_scope(worker_ref, Some(scope))?;
         let worker = state.worker(worker_ref)?;
-        let applied = match worker.workdir_attachments_guard.outcome(
-            worker_ref,
-            &worker.workspace_id,
-            &request,
+        let guard = &worker.workdir_attachments_guard;
+        let applied = match (
+            disposition,
+            guard.outcome(worker_ref, &worker.workspace_id, &request),
         ) {
-            Outcome::Receipt { receipt } if receipt.request == request => true,
-            Outcome::Absent
-                if worker.workdir_attachments_guard.generation == request.expected_generation =>
+            (Disposition::Unapplied, Outcome::Absent)
+                if guard.generation == request.expected_generation =>
             {
                 false
             }
+            (
+                Disposition::Applied {
+                    resulting_generation,
+                },
+                Outcome::Receipt { receipt },
+            ) if receipt.request == request
+                && receipt.resulting_generation == resulting_generation
+                && guard.generation == resulting_generation =>
+            {
+                true
+            }
             _ => {
-                return Err(RuntimeError::ExecutionBackendUnavailable {
-                    message:
-                        "exact Workdir change outcome is unconfirmed; reservation remains held"
-                            .into(),
+                return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
+                    worker_id: worker_ref.worker_id,
                 });
             }
         };
@@ -572,6 +615,8 @@ impl Runtime {
         if let Some(pending) = &pending {
             verify_route_owner(&backend, worker_ref, pending)?;
         }
+        // The Router checks this disposition atomically with the live apply bit.
+        // In particular, an apply that failed to save cannot be cancelled here.
         backend
             .settle_reserved_workdir_change(worker_ref, &request, applied)
             .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
@@ -908,7 +953,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None)
+        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None, false)
     }
 
     pub fn observe_worker_workdir_attachments_state_scoped(
@@ -917,7 +962,12 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, Some(scope))
+        self.observe_worker_workdir_attachments_with_scope(
+            worker_ref,
+            attachments,
+            Some(scope),
+            false,
+        )
     }
 }
 

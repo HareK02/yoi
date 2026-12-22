@@ -745,7 +745,7 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
         .unwrap();
     assert_eq!(stopped.state, InternalWorkerOperationState::Accepted);
     assert_eq!(f.api.runtime.worker(old).unwrap().state, "stopped");
-    seed_worker_session_for_cleanup(f._temp.path(), old);
+    seed_cleanup_retention_source(f._temp.path(), old);
     let plan = build_runtime_cleanup_plan(&f.api, &old.runtime_id).unwrap();
     let candidate = plan
         .workers

@@ -38,6 +38,57 @@ impl WorkspaceAttachmentOpener {
         Arc::new(Self { client })
     }
 
+    /// The Backend must still own the exact active dispatch, even for a route
+    /// that needs no remote source. This does not open a provider session.
+    pub(crate) fn authorize_managed_admission(
+        &self,
+        child: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<(), WorkdirError> {
+        let workspace = self
+            .client
+            .workspace_id()
+            .ok_or_else(|| WorkdirError::Unavailable("Workspace identity is unavailable".into()))?;
+        match self.request_managed_source(workspace.as_ref(), child, false)? {
+            None => Ok(()),
+            Some(_) => Err(WorkdirError::Transport(
+                "unexpected prepared source proof".into(),
+            )),
+        }
+    }
+
+    fn request_managed_source(
+        &self,
+        workspace: &str,
+        child: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        prepare_source: bool,
+    ) -> Result<Option<server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource>, WorkdirError>
+    {
+        let response = self
+            .client
+            .execute(WorkspaceRequest::json(
+                WorkspaceRequestMethod::Post,
+                format!(
+                    "/api/w/{}/workers/self/workdir-attachments/managed-source",
+                    encode_path_segment(workspace)
+                ),
+                serde_json::to_string(
+                    &server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest {
+                        child: child.clone(),
+                        prepare_source,
+                    },
+                )
+                .map_err(|_| WorkdirError::InvalidArgument("invalid source request".into()))?,
+            ))
+            .map_err(workspace_workdir_error)?;
+        if !response.is_success() {
+            return Err(WorkdirError::Denied(
+                "managed source was not authorized for this call".into(),
+            ));
+        }
+        serde_json::from_str(&response.body)
+            .map_err(|_| WorkdirError::Transport("invalid managed Workdir admission proof".into()))
+    }
+
     /// Prepare an authenticated Runtime child through the Host's current call.
     /// This handle pins the prospective connection lifetime and cannot perform
     /// operations before the Host commits it. The Host retains the complete
@@ -61,30 +112,9 @@ impl WorkspaceAttachmentOpener {
             .ok_or_else(|| {
                 WorkdirError::InvalidArgument("disconnect has no prepared source".into())
             })?;
-        let response = self
-            .client
-            .execute(WorkspaceRequest::json(
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{}/workers/self/workdir-attachments/managed-source",
-                    encode_path_segment(workspace)
-                ),
-                serde_json::to_string(
-                    &server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest {
-                        child: reservation.request.clone(),
-                    },
-                )
-                .map_err(|_| WorkdirError::InvalidArgument("invalid source request".into()))?,
-            ))
-            .map_err(workspace_workdir_error)?;
-        if !response.is_success() {
-            return Err(WorkdirError::Denied(
-                "managed source was not authorized for this call".into(),
-            ));
-        }
-        let proof: server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource =
-            serde_json::from_str(&response.body)
-                .map_err(|_| WorkdirError::Transport("invalid prepared source proof".into()))?;
+        let proof = self
+            .request_managed_source(workspace.as_ref(), &reservation.request, true)?
+            .ok_or_else(|| WorkdirError::Transport("missing prepared source proof".into()))?;
         if proof.workspace_id != workspace
             || proof.target.runtime_id != runtime_id
             || proof.target.worker_id != worker_id

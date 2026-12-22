@@ -99,6 +99,20 @@ impl WorkerHandle {
             .map_err(|error| error.to_string())
     }
 
+    pub fn managed_workdir_routes_match(
+        &self,
+        canonical: &[(
+            workdir::WorkdirAttachmentAlias,
+            String,
+            workdir::WorkdirSessionCapabilities,
+        )],
+        pending: Option<(&str, &workdir::WorkdirAttachmentAlias, Option<u64>, bool)>,
+    ) -> Result<bool, String> {
+        self.workdir_sessions
+            .managed_routes_match(canonical, pending)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn workdir_attachments_conform_to(
         &self,
         desired: &[(workdir::WorkdirAttachmentAlias, String)],

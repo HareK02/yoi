@@ -8,6 +8,7 @@ use protocol::control_failure::RuntimeControlCause as Cause;
 use runtime_api::{
     WorkerWorkdirAttachmentsOperationObservation, WorkerWorkdirAttachmentsOperationOutcome,
     WorkerWorkdirAttachmentsOperationReceipt, WorkerWorkdirAttachmentsOperationRequest,
+    WorkerWorkdirRouteSettlementDisposition, WorkerWorkdirRouteSettlementRequest,
 };
 use server_api::worker_workdirs::{
     ChangeCause, ChangeObservation, ChangeStage, CurrentConnectionObservation,
@@ -32,6 +33,10 @@ struct RuntimeState {
     observed: Vec<WorkerWorkdirAttachmentsOperationRequest>,
     on_reserve: Option<ReserveHook>,
     lose_apply_ack: bool,
+    delay_apply_until_cancel: bool,
+    delayed_apply: Option<WorkerWorkdirAttachmentsOperationRequest>,
+    refuse_after_callback: bool,
+    skip_reservation_admission: bool,
     lose_reserve_ack: bool,
     operation_unavailable: bool,
     wrong_receipt: bool,
@@ -214,6 +219,13 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         self.inner
             .replace_worker_workdir_attachments(worker, attachments)
     }
+    fn observe_managed_worker_workdir_attachments(
+        &self,
+        worker: &str,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> host::RuntimeAttachmentObservation {
+        self.observe_worker_workdir_attachments(worker, attachments)
+    }
     fn observe_worker_workdir_attachments(
         &self,
         worker: &str,
@@ -290,16 +302,22 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
             return response;
         }
         let child = request.request.clone();
-        state.reservations.push((worker.into(), request));
+        let refuse = std::mem::take(&mut state.refuse_after_callback);
+        let not_dispatched = std::mem::take(&mut state.skip_reservation_admission);
+        if !refuse && !not_dispatched {
+            state.reservations.push((worker.into(), request));
+        }
         let on_reserve = state.on_reserve.take();
-        let lost = std::mem::take(&mut state.lose_reserve_ack);
+        let lost = std::mem::take(&mut state.lose_reserve_ack) || not_dispatched;
         drop(state);
         if let Some(callback) = on_reserve {
             callback(&child);
         }
         let mut response = self.response(
             worker,
-            if lost {
+            if refuse {
+                host::RuntimeOperationStatus::Rejected
+            } else if lost {
                 host::RuntimeOperationStatus::Unknown
             } else {
                 host::RuntimeOperationStatus::Accepted
@@ -337,7 +355,26 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
                 + 1
         );
         let mut state = self.state.lock().unwrap();
-        state.calls.push("apply");
+        if std::mem::take(&mut state.delay_apply_until_cancel) {
+            state.calls.push("apply");
+            state.delayed_apply = Some(request);
+            drop(state);
+            let mut response = self.response(worker, host::RuntimeOperationStatus::Unknown);
+            response.cause = Some(Cause::TransportFailed);
+            return host::RuntimeAttachmentOperationResponse {
+                response,
+                receipt: None,
+            };
+        }
+        let is_delayed = state.delayed_apply.as_ref() == Some(&request);
+        if is_delayed {
+            state.delayed_apply = None;
+        }
+        state.calls.push(if is_delayed {
+            "execute_delayed_apply"
+        } else {
+            "apply"
+        });
         assert!(
             state
                 .reservations
@@ -468,15 +505,43 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
     fn settle_reserved_worker_workdir_change(
         &self,
         worker: &str,
-        request: WorkerWorkdirAttachmentsOperationRequest,
+        settlement: WorkerWorkdirRouteSettlementRequest,
     ) -> host::RuntimeOperationResponse {
         self.assert_no_history();
+        let WorkerWorkdirRouteSettlementRequest {
+            request,
+            disposition,
+        } = settlement;
         let mut state = self.state.lock().unwrap();
         state.calls.push("settle");
+        if disposition == WorkerWorkdirRouteSettlementDisposition::Unapplied
+            && state.delayed_apply.as_ref() == Some(&request)
+        {
+            // Deterministic arbitration: the previously sent Apply obtains
+            // the execution-owner lock before this cancellation. No new send.
+            drop(state);
+            assert!(
+                self.apply_reserved_worker_workdir_change(worker, request.clone())
+                    .receipt
+                    .is_some()
+            );
+            state = self.state.lock().unwrap();
+        }
         let applied = state
             .receipts
             .iter()
-            .any(|(id, receipt)| id == worker && receipt.request == request);
+            .find(|(id, receipt)| id == worker && receipt.request == request)
+            .map(|(_, receipt)| &receipt.resulting_generation);
+        let matched = match &disposition {
+            WorkerWorkdirRouteSettlementDisposition::Unapplied => applied.is_none(),
+            WorkerWorkdirRouteSettlementDisposition::Applied {
+                resulting_generation,
+            } => applied == Some(resulting_generation),
+        };
+        if !matched {
+            drop(state);
+            return self.response(worker, host::RuntimeOperationStatus::Rejected);
+        }
         let Some(index) = state
             .reservations
             .iter()
@@ -485,7 +550,7 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
             drop(state);
             return self.response(worker, host::RuntimeOperationStatus::Rejected);
         };
-        if applied {
+        if applied.is_some() {
             // Settlement of an applied route must follow canonical publication.
             let links = self
                 .store
@@ -771,6 +836,15 @@ impl Fixture {
         caller: &RuntimeWorkerRef,
         child: WorkerWorkdirAttachmentsOperationRequest,
     ) -> (StatusCode, Value) {
+        self.source_callback(caller, child, true).await
+    }
+
+    async fn source_callback(
+        &self,
+        caller: &RuntimeWorkerRef,
+        child: WorkerWorkdirAttachmentsOperationRequest,
+        prepare_source: bool,
+    ) -> (StatusCode, Value) {
         request(
             &self.api,
             worker_source_request(
@@ -781,7 +855,10 @@ impl Fixture {
                     "/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments/managed-source"
                 ),
                 serde_json::to_vec(
-                    &server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest { child },
+                    &server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest {
+                        child,
+                        prepare_source,
+                    },
                 )
                 .unwrap(),
             ),
@@ -1154,6 +1231,83 @@ async fn lost_apply_ack_observes_exact_receipt_commits_and_reports_original_fail
 }
 
 #[tokio::test]
+async fn delayed_apply_wins_cancel_without_releasing_until_canonical_commit() {
+    let f = Fixture::new(true).await;
+    let mutation = f.upgrade("apply-before-cancel").await;
+    f.runtime.state.lock().unwrap().delay_apply_until_cancel = true;
+    let result = f.change(&mutation).await;
+    let failure = result.failure.unwrap();
+    assert_eq!(failure.cause, ChangeCause::Control(Cause::TransportFailed));
+    assert_eq!(
+        failure.confirmed,
+        Some(RuntimeCheckpoint::AppliedReleaseConfirmed)
+    );
+    let link = f.current_link("checkout");
+    assert_eq!(result.current_connection, confirmed(Some(link.clone())));
+    assert_eq!(
+        result.state,
+        OperationState::Applied {
+            connection: Some(link)
+        }
+    );
+    let relevant = f
+        .runtime
+        .calls()
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                *call,
+                "apply" | "observe_operation" | "settle" | "execute_delayed_apply"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        relevant,
+        [
+            "apply",
+            "observe_operation",
+            "settle",
+            "execute_delayed_apply",
+            "observe_operation",
+            "settle"
+        ]
+    );
+    assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
+}
+
+#[tokio::test]
+async fn delayed_disconnect_callback_after_absent_read_does_not_admit() {
+    let f = Fixture::new(true).await;
+    let mut mutation = f.upgrade("disconnect-admission-expired").await;
+    mutation.desired = None;
+    f.runtime.state.lock().unwrap().skip_reservation_admission = true;
+    let first = f.change(&mutation).await;
+    assert_eq!(
+        first.failure.unwrap().cause,
+        ChangeCause::Control(Cause::TransportFailed)
+    );
+    assert_eq!(
+        first.current_connection,
+        confirmed(mutation.expected_connection.clone())
+    );
+    let child = {
+        let runtime = f.runtime.state.lock().unwrap();
+        assert_eq!(runtime.observed, runtime.dispatched);
+        runtime.dispatched[0].clone()
+    };
+    let (status, body) = f.source_callback(&f.child, child.clone(), false).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        f.runtime.generation(&f.child.worker_id),
+        child.expected_generation
+    );
+    assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
+    let next = f.change(&mutation).await;
+    assert_eq!(next.current_connection, confirmed(None));
+    assert!(next.failure.is_none());
+}
+
+#[tokio::test]
 async fn lost_reserve_ack_releases_observed_unapplied_admission_and_new_dispatch_uses_fresh_nonce()
 {
     let f = Fixture::new(true).await;
@@ -1419,6 +1573,13 @@ async fn prepared_source_requires_exact_active_child_and_does_not_publish_the_li
         let (status, body) = f.source_proof(caller, request).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
     }
+    let (status, body) = f.source_callback(&f.child, child.clone(), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.is_null(),
+        "validation-only must not open a Workdir session"
+    );
+    assert!(f.api.workdir_sessions.lock().unwrap().prepared.is_empty());
     let (status, body) = f.source_proof(&f.child, child.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let proof: server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource =
@@ -1470,6 +1631,60 @@ async fn prepared_source_requires_exact_active_child_and_does_not_publish_the_li
         "a completed dispatch cannot reopen its source"
     );
     assert_eq!(f.ticket_snapshot(), before);
+}
+
+#[tokio::test]
+async fn reservation_refusal_closes_only_the_new_unpublished_source() {
+    let f = Arc::new(Fixture::new(true).await);
+    let mutation = f.upgrade("prepared-source-refused").await;
+    let before = f.current_link("checkout");
+    let (prepared_tx, started) = tokio::sync::oneshot::channel();
+    let (continue_tx, wait) = std::sync::mpsc::channel();
+    {
+        let mut runtime = f.runtime.state.lock().unwrap();
+        runtime.refuse_after_callback = true;
+        runtime.on_reserve = Some(Box::new(move |child| {
+            prepared_tx.send(child.clone()).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+        }));
+    }
+    let changing = tokio::spawn({
+        let f = f.clone();
+        async move { f.change(&mutation).await }
+    });
+    let child = tokio::time::timeout(LIMIT, started).await.unwrap().unwrap();
+    let (status, body) = f.source_proof(&f.child, child).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let proof: server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource =
+        serde_json::from_value(body).unwrap();
+    let key = (f.child.clone(), proof.connection.connection_id);
+    assert!(
+        f.api
+            .workdir_sessions
+            .lock()
+            .unwrap()
+            .prepared
+            .contains_key(&key)
+    );
+    continue_tx.send(()).unwrap();
+    let result = tokio::time::timeout(LIMIT, changing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.failure.unwrap().confirmed,
+        Some(RuntimeCheckpoint::ReservationRejected)
+    );
+    assert_eq!(f.current_link("checkout"), before);
+    assert!(
+        !f.api
+            .workdir_sessions
+            .lock()
+            .unwrap()
+            .prepared
+            .contains_key(&key)
+    );
+    assert_eq!(f.runtime.count("apply"), 0);
 }
 
 #[tokio::test]

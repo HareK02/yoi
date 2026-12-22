@@ -425,12 +425,13 @@ impl LaunchFixture {
     }
 
     pub(super) fn seed_remote_session_for_cleanup(&self, worker: &RuntimeWorkerRef) {
-        seed_worker_session_at_root(
+        seed_cleanup_retention_source_at_root(
             &self
                 ._temp
                 .path()
                 .join(".test-embedded-runtime-store/source-runtime/workers")
                 .join(&worker.worker_id),
+            worker,
         );
     }
 

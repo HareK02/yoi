@@ -217,7 +217,7 @@ struct Fixture {
     model: ProviderModel,
     _servers: Servers,
     observation_fault: RuntimeObservationFaultState,
-    source_callbacks: Arc<Mutex<Vec<StatusCode>>>,
+    source_callbacks: Arc<Mutex<Vec<(bool, StatusCode)>>>,
     _runtime_server: super::subject_authorization_tests::ConnectedRuntimeServer,
     api: WorkspaceApi,
     identity: RuntimeIdentityMaterial,
@@ -404,9 +404,24 @@ impl Fixture {
                             .unwrap()
                             .push("config_http_entered".into());
                     }
+                    let (request, prepare_source) = if managed_source {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                        let input: server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest =
+                            serde_json::from_slice(&bytes).unwrap();
+                        (
+                            Request::from_parts(parts, Body::from(bytes)),
+                            Some(input.prepare_source),
+                        )
+                    } else {
+                        (request, None)
+                    };
                     let response = next.run(request).await;
-                    if managed_source {
-                        callbacks.lock().unwrap().push(response.status());
+                    if let Some(prepare_source) = prepare_source {
+                        callbacks
+                            .lock()
+                            .unwrap()
+                            .push((prepare_source, response.status()));
                     }
                     if config {
                         observations.lock().unwrap().push(format!(
@@ -668,15 +683,13 @@ impl Fixture {
         {
             let callbacks = self.source_callbacks.lock().unwrap();
             let new_callbacks = &callbacks[before_callbacks..];
-            if workdir.is_some() {
-                assert!(
-                    !new_callbacks.is_empty()
-                        && new_callbacks.iter().all(|status| *status == StatusCode::OK),
-                    "{operation} must use the production source callback: {new_callbacks:?}"
-                );
-            } else {
-                assert!(new_callbacks.is_empty(), "detaching must not open a source");
-            }
+            assert!(
+                !new_callbacks.is_empty()
+                    && new_callbacks.iter().all(|(prepare, status)| {
+                        *status == StatusCode::OK && *prepare == workdir.is_some()
+                    }),
+                "{operation} must use the production admission callback, opening a source only for attach: {new_callbacks:?}"
+            );
         }
         assert_eq!(&self.inspect().await.connection, connection);
         connection.clone()

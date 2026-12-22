@@ -1427,6 +1427,16 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         Err("execution backend cannot revoke live Workdir attachments".into())
     }
 
+    /// Confirm the live managed routes against the Runtime canonical set and fence.
+    fn managed_workdir_routes_match(
+        &self,
+        _worker_ref: &WorkerRef,
+        _canonical: &[crate::catalog::LogicalWorkdirAttachment],
+        _pending: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+    ) -> Result<bool, String> {
+        Err("execution backend cannot observe managed live Workdir routes".into())
+    }
+
     /// Read live routes, not Runtime's saved logical attachment projection.
     fn workdir_attachments_conform_to(
         &self,
@@ -1748,6 +1758,16 @@ impl WorkerExecutionBackendRef {
     ) -> Result<(), String> {
         self.backend
             .revoke_workdir_attachments(worker_ref, operation_id, desired)
+    }
+
+    pub(crate) fn managed_workdir_routes_match(
+        &self,
+        worker_ref: &WorkerRef,
+        canonical: &[crate::catalog::LogicalWorkdirAttachment],
+        pending: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+    ) -> Result<bool, String> {
+        self.backend
+            .managed_workdir_routes_match(worker_ref, canonical, pending)
     }
 
     pub(crate) fn workdir_attachments_conform_to(

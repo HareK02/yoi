@@ -299,27 +299,8 @@ async fn assert_cleanup_retention_failure(
         .unwrap();
     let runtime_root = dir.path().join(".test-embedded-runtime-store");
     let worker_root = runtime_root.join("workers").join(&worker.worker_id);
-    seed_worker_session_at_root(&worker_root);
+    seed_cleanup_retention_source_at_root(&worker_root, &worker);
     let session_manifest = fs::read(worker_root.join("session/session.json")).unwrap();
-    let session: Value = serde_json::from_slice(&session_manifest).unwrap();
-    let session_id = session["session_id"].as_str().unwrap().parse().unwrap();
-    let segment = fs::read_dir(worker_root.join("session/segments"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find_map(|path| path.file_stem()?.to_str()?.parse().ok())
-        .unwrap();
-    let mut metadata = session_store::WorkerMetadata::new(
-        worker.worker_id.clone(),
-        Some(session_store::WorkerActiveSegmentRef::active_segment(
-            session_id, segment,
-        )),
-    );
-    metadata.workspace_id = Some(TEST_WORKSPACE_ID.into());
-    fs::write(
-        worker_root.join("metadata.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
     sync_worker_observation(&api, &api.runtime.worker(&worker).unwrap()).unwrap();
     fs::create_dir_all(runtime_root.join("retention")).unwrap();
     let operations = runtime_root.join("retention/operations");
@@ -428,6 +409,10 @@ async fn assert_cleanup_retention_failure(
     let operation_id = operation_id.unwrap();
     let receipt = operations.join(format!("{operation_id}.json"));
     assert!(!receipt.try_exists().unwrap());
+    let completed_only = matches!(
+        recovery,
+        CleanupRetentionRecovery::LostRuntimeAcknowledgement
+    );
     match recovery {
         CleanupRetentionRecovery::LostRuntimeAcknowledgement => {
             // Finish Runtime retention without committing the Server result, as with a lost ACK.
@@ -527,7 +512,11 @@ async fn assert_cleanup_retention_failure(
         "server_total",
         "journal_advance",
         "journal_validation",
-        "runtime_retention",
+        if completed_only {
+            "runtime_retention_receipt"
+        } else {
+            "runtime_retention"
+        },
         "journal_validation_and_metadata_commit",
         "after_removal",
     ] {

@@ -10108,18 +10108,22 @@ where
             }
             Err(error) => return Err(error.to_string()),
         }
-        // The Host has authorized these exact IDs/capabilities. Runtime
-        // supplies policy/cwd/resources from the actual Worker only.
+        // Every fresh admission checks the active Backend dispatch. A delayed
+        // disconnect or a Runtime-local source needs authorization too, but
+        // must not ask the Backend to open a provider session. Runtime holds its
+        // Worker operation lock across the callback and Router reserve so exact
+        // reads cannot report Absent after this dispatch has been authorized.
+        let client = execution
+            .workspace_client
+            .clone()
+            .ok_or("live Worker Workspace authorization unavailable")?;
+        let opener = crate::attached_workdir::WorkspaceAttachmentOpener::new(client.clone());
         let desired = reservation
             .request
             .logical_workdir_attachments
             .iter()
             .find(|item| item.alias == reservation.alias);
         let source = if let Some(desired) = desired {
-            let client = execution
-                .workspace_client
-                .clone()
-                .ok_or("live Worker Workspace authorization unavailable")?;
             let policy = execution
                 .workdir_source_policy
                 .as_ref()
@@ -10133,24 +10137,25 @@ where
                         Ok(previous) => previous,
                         Err(_) => return Ok(Admission::Rejected),
                     };
-                    let source =
-                        match crate::attached_workdir::WorkspaceAttachmentOpener::new(client)
-                            .prepare_managed(
-                                runtime_id,
-                                &worker_ref.worker_id.to_string(),
-                                reservation,
-                                previous_connection_id.as_deref(),
-                            ) {
-                            Ok(source) => source,
-                            Err(workdir::WorkdirError::InvalidArgument(_)) => {
-                                return Ok(Admission::Rejected);
-                            }
-                            Err(error) => return Err(error.to_string()),
-                        };
+                    let source = match opener.prepare_managed(
+                        runtime_id,
+                        &worker_ref.worker_id.to_string(),
+                        reservation,
+                        previous_connection_id.as_deref(),
+                    ) {
+                        Ok(source) => source,
+                        Err(workdir::WorkdirError::InvalidArgument(_)) => {
+                            return Ok(Admission::Rejected);
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
                     let cwd = source.environment().cwd;
                     (source, cwd)
                 }
                 RuntimeWorkdirSourcePolicy::Local { scope, cwds } => {
+                    opener
+                        .authorize_managed_admission(&reservation.request)
+                        .map_err(|error| error.to_string())?;
                     let materializer = self
                         .working_directory_materializer
                         .as_ref()
@@ -10191,6 +10196,9 @@ where
                 }
             })
         } else {
+            opener
+                .authorize_managed_admission(&reservation.request)
+                .map_err(|error| error.to_string())?;
             None
         };
         let alias = reservation.alias.clone();
@@ -10363,6 +10371,60 @@ where
                 .revoke_workdir_attachments(operation_id, desired)?;
         }
         Ok(())
+    }
+
+    fn managed_workdir_routes_match(
+        &self,
+        worker_ref: &WorkerRef,
+        canonical: &[crate::catalog::LogicalWorkdirAttachment],
+        pending: Option<(&runtime_api::WorkerWorkdirRouteReservationRequest, bool)>,
+    ) -> Result<bool, String> {
+        let lock = self.worker_lock(worker_ref)?;
+        let _guard = lock.lock().map_err(|_| "worker lock poisoned")?;
+        let workers = self
+            .workers
+            .lock()
+            .map_err(|_| "worker registry poisoned")?;
+        let execution = workers
+            .get(worker_ref)
+            .ok_or("live Controller unavailable")?;
+        if execution.shutdown_requested.load(Ordering::Acquire)
+            || execution.handle.protocol_is_closed()
+        {
+            return Err("live Controller is closing".into());
+        }
+        let exact = pending
+            .map(|(reservation, _)| serde_json::to_string(&reservation.request))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if pending.is_some_and(|(reservation, _)| {
+            reservation.expected_runtime_owner != execution.workdir_runtime_owner
+        }) {
+            return Ok(false);
+        }
+        let pending = pending
+            .zip(exact.as_deref())
+            .map(|((reservation, applied), exact)| {
+                (
+                    exact,
+                    &reservation.alias,
+                    reservation.expected_route_generation,
+                    applied,
+                )
+            });
+        let canonical = canonical
+            .iter()
+            .map(|item| {
+                (
+                    item.alias.clone(),
+                    item.working_directory_id.clone(),
+                    item.capabilities,
+                )
+            })
+            .collect::<Vec<_>>();
+        execution
+            .handle
+            .managed_workdir_routes_match(&canonical, pending)
     }
 
     fn workdir_attachments_conform_to(

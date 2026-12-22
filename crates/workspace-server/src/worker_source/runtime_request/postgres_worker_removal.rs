@@ -177,11 +177,30 @@ pub(crate) struct AccountCleanupWorker {
     pub(crate) legacy_removal_fence: bool,
 }
 
+/// Whether this exact Account removal can still freeze before retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountRemovalAdmission {
+    InitialFreeze,
+    RetryFreeze,
+    CompletedOnly,
+}
+
+impl AccountRemovalAdmission {
+    pub(crate) fn needs_freeze(self) -> bool {
+        self != Self::CompletedOnly
+    }
+
+    pub(crate) fn is_initial_freeze(self) -> bool {
+        self == Self::InitialFreeze
+    }
+}
+
 struct Removal {
     plan: WorkerRemovalPlan,
     binding: String,
     observation_fingerprint: String,
     completion_fingerprint: Option<String>,
+    admission: AccountRemovalAdmission,
 }
 
 impl Removal {
@@ -226,6 +245,18 @@ impl Removal {
             binding: get(row, "runtime_binding_id")?,
             observation_fingerprint: get(row, "worker_observation_fingerprint")?,
             completion_fingerprint: get(row, "completion_fingerprint")?,
+            admission: match get::<&str>(row, "dispatch_phase")? {
+                "initial_freeze" => AccountRemovalAdmission::InitialFreeze,
+                "retry_freeze" => AccountRemovalAdmission::RetryFreeze,
+                "retention_claimed" | "legacy_completed_only" => {
+                    AccountRemovalAdmission::CompletedOnly
+                }
+                _ => {
+                    return Err(Error::Store(
+                        "Invalid Account Worker removal dispatch phase".into(),
+                    ));
+                }
+            },
         })
     }
 
@@ -318,10 +349,9 @@ impl PostgresCatalog {
             .await
     }
 
-    /// `true` is the only fresh dispatch admission. A matching existing
-    /// operation returns `false`: read its Runtime receipt only, never dispatch.
     /// None is an expectation of absence, not a wildcard. Fresh planning needs
-    /// a positive Runtime inventory; retained execution does not use inventory.
+    /// positive Runtime inventory. A retained operation can repeat only the
+    /// exact freeze, and only while retention was never claimed.
     pub(crate) async fn admit_account_worker_removal(
         self: &std::sync::Arc<Self>,
         account: &str,
@@ -329,7 +359,7 @@ impl PostgresCatalog {
         request: &WorkerRemovalPlanRequest,
         inventory: Option<&WorkerRetentionInventory>,
         expected_operation: Option<&str>,
-    ) -> Result<(PreparedWorkerRemoval, bool)> {
+    ) -> Result<(PreparedWorkerRemoval, AccountRemovalAdmission)> {
         let catalog = self.clone();
         let account = account.to_owned();
         let binding_id = binding_id.to_owned();
@@ -357,7 +387,7 @@ impl PostgresCatalog {
         request: &WorkerRemovalPlanRequest,
         inventory: Option<&WorkerRetentionInventory>,
         expected_operation: Option<&str>,
-    ) -> Result<(PreparedWorkerRemoval, bool)> {
+    ) -> Result<(PreparedWorkerRemoval, AccountRemovalAdmission)> {
         let workspace = &request.workspace_id;
         let worker = &request.worker;
         if request.journal_erasure.is_some() {
@@ -382,9 +412,20 @@ impl PostgresCatalog {
                 {
                     return Err(conflict("Retained Worker removal changed; refresh the cleanup plan"));
                 }
-                // Another current member can reconcile the same operation,
-                // but cannot dispatch it again.
-                return Ok((saved.prepare(&launch.worker)?, false));
+                let prepared = saved.prepare(&launch.worker)?;
+                let admission = if saved.admission.is_initial_freeze() {
+                    // A retry may now send freeze. From this point even an
+                    // explicit refusal cannot exclude another freeze in flight.
+                    require_one(tx.execute(
+                        "UPDATE worker_removal_operations SET dispatch_phase='retry_freeze'
+                         WHERE operation_id=$1 AND state='executing' AND dispatch_phase='initial_freeze'",
+                        &[&saved.plan.operation_id],
+                    ).await.map_err(unavailable)?)?;
+                    AccountRemovalAdmission::RetryFreeze
+                } else {
+                    saved.admission
+                };
+                return Ok((prepared, admission));
             }
             if expected_operation.is_some() {
                 return Err(conflict("Retained Worker removal not found; refresh the cleanup plan"));
@@ -399,8 +440,8 @@ impl PostgresCatalog {
                 "INSERT INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
                 worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
                 archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,blockers_json,state,
-                reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint,legacy_launch)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20,$21)",
+                reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint,legacy_launch,dispatch_phase)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20,$21,'initial_freeze')",
                 &[&identity.operation_id,&identity.plan_id,&identity.input_fingerprint,&workspace,&worker.runtime_id,&worker.worker_id,
                   &launch.worker.updated_at,&policy.policy_id,&policy.policy_digest,&sess(policy.session_disposition),
                   &meta(policy.metadata_disposition),&archive_kind(policy.archive_retention),
@@ -408,13 +449,12 @@ impl PostgresCatalog {
                   &storage_seconds(policy.diagnostics_retention_seconds)?,&identity.archive_id,&request.reason,&now,&binding_id,&observed,&launch.legacy_launch],
             ).await.map_err(unavailable)?;
             let saved = load_removal(tx, workspace, worker).await?.ok_or(Error::DbExecutorUnavailable)?;
-            Ok((saved.prepare(&launch.worker)?, true))
+            Ok((saved.prepare(&launch.worker)?, saved.admission))
         }).await
     }
 
-    /// Only the fresh dispatch owner may call this after an authenticated
-    /// pre-freeze refusal, before it has dispatched retention. Never release
-    /// an operation on a transport error, a missing receipt, or a later retry.
+    /// Only the first freeze caller may release on a definite pre-freeze
+    /// refusal. A retry admission or a retention claim closes this path.
     pub(crate) async fn release_refused_account_worker_removal(
         self: &std::sync::Arc<Self>,
         account: &str,
@@ -447,16 +487,71 @@ impl PostgresCatalog {
                     {
                         return Err(conflict("Worker removal preparation changed"));
                     }
-                    require_one(
-                        tx.execute(
-                            "DELETE FROM worker_removal_operations WHERE operation_id=$1
-                     AND state='executing' AND completion_fingerprint IS NULL",
-                            &[&plan.operation_id],
-                        )
-                        .await
-                        .map_err(unavailable)?,
-                    )?;
+                    if saved.admission.is_initial_freeze() {
+                        require_one(
+                            tx.execute(
+                                "DELETE FROM worker_removal_operations WHERE operation_id=$1
+                                 AND state='executing' AND dispatch_phase='initial_freeze'",
+                                &[&plan.operation_id],
+                            )
+                            .await
+                            .map_err(unavailable)?,
+                        )?;
+                    }
                     Ok(())
+                })
+                .await
+        })
+        .await
+    }
+
+    /// Claim the only possible retention send after exact freeze verification.
+    /// Only a confirmed commit returning true gives permission to send. A
+    /// later caller (or an uncertain commit) must use completed-only lookup.
+    pub(crate) async fn claim_account_worker_retention(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        prepared: &PreparedWorkerRemoval,
+    ) -> Result<bool> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let prepared = prepared.clone();
+        self.drive_authority_change(prepared.plan.workspace_id.clone(), move |_| async move {
+            let plan = &prepared.plan;
+            let workspace = &plan.workspace_id;
+            let worker = &plan.worker;
+            catalog
+                .pool()
+                .transact(async |tx| {
+                    catalog.require_drive_writer(tx).await?;
+                    require_member(tx, workspace, &account).await?;
+                    lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                    require_binding(tx, workspace, &worker.runtime_id, &binding_id).await?;
+                    let saved = load_removal(tx, workspace, worker)
+                        .await?
+                        .ok_or_else(|| conflict("Worker removal admission not found"))?;
+                    if saved.binding != binding_id || saved.plan.operation_id != plan.operation_id {
+                        return Err(conflict("Worker removal preparation changed"));
+                    }
+                    if !saved.admission.needs_freeze() {
+                        return Ok(false);
+                    }
+                    let launch = load_launch(tx, workspace, worker).await?;
+                    require_unpinned(&launch.worker)?;
+                    if saved.plan.state != WorkerRemovalPlanState::Executing
+                        || saved.prepare(&launch.worker)? != prepared
+                    {
+                        return Err(conflict("Worker removal preparation changed"));
+                    }
+                    require_one(tx.execute(
+                    "UPDATE worker_removal_operations SET dispatch_phase='retention_claimed'
+                     WHERE operation_id=$1 AND state='executing'
+                       AND dispatch_phase IN ('initial_freeze','retry_freeze')",
+                    &[&plan.operation_id],
+                ).await.map_err(unavailable)?)?;
+                    Ok(true)
                 })
                 .await
         })
@@ -503,6 +598,9 @@ impl PostgresCatalog {
             let saved = load_removal(tx, workspace, worker).await?.ok_or_else(|| conflict("Worker removal admission not found"))?;
             if saved.binding != binding_id || saved.plan.operation_id != plan.operation_id {
                 return Err(conflict("Worker removal preparation changed"));
+            }
+            if saved.admission.needs_freeze() {
+                return Err(conflict("Worker retention has not been claimed"));
             }
             saved.plan.check_runtime_result_binding(workspace, &plan.input_fingerprint, result)?;
             let receipt = fingerprint(&(prepared, result))?;

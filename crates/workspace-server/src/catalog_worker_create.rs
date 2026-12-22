@@ -1245,7 +1245,7 @@ impl AccountCleanup<'_> {
             None
         };
         self.authorize().await?;
-        let (prepared, dispatch) = self
+        let (prepared, admission) = self
             .lifecycle
             .store
             .admit_account_worker_removal(
@@ -1256,7 +1256,10 @@ impl AccountCleanup<'_> {
                 candidate.removal_operation_id.as_deref(),
             )
             .await?;
-        if dispatch {
+        let dispatch = if admission.needs_freeze() {
+            // The exact Runtime freeze returns a matching saved freeze or
+            // freezes the same source under its Worker lifecycle lock. It does
+            // not execute retention. A claimed operation never enters here.
             let runtime = self.native.runtime.clone();
             let input = prepared.runtime_request.clone();
             let expected = input.clone();
@@ -1272,28 +1275,36 @@ impl AccountCleanup<'_> {
                         && freeze.source_runtime_id == expected.source_runtime_id
                         && freeze.worker_id == expected.worker_id => {}
                 Err(ref error) if error.code == "execution_unconfirmed" => {
-                    // This is a domain refusal from the first freeze request, not
-                    // a failed transport or an execute response. This dispatch
-                    // owner has not sent retention and reconciliation cannot send it.
-                    self.lifecycle
-                        .store
-                        .release_refused_account_worker_removal(
-                            self.account,
-                            &binding.binding_id,
-                            &prepared,
-                        )
-                        .await?;
+                    // A refusal after an earlier lost response cannot
+                    // exclude a delayed freeze. Keep that exact admission.
+                    if admission.is_initial_freeze() {
+                        self.lifecycle
+                            .store
+                            .release_refused_account_worker_removal(
+                                self.account,
+                                &binding.binding_id,
+                                &prepared,
+                            )
+                            .await?;
+                    }
                     return Err(control_error(Cause::RemovalBlocked).into());
                 }
                 _ => {
                     return Err(cleanup_api_error(
                         &candidate.runtime_id,
                         runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
-                        "Runtime removal freeze outcome unconfirmed; retention was not dispatched.",
+                        "Runtime removal freeze outcome unconfirmed; this request did not dispatch retention.",
                     ));
                 }
             }
-        }
+            self.authorize().await?;
+            self.lifecycle
+                .store
+                .claim_account_worker_retention(self.account, &binding.binding_id, &prepared)
+                .await?
+        } else {
+            false
+        };
         let runtime = self.native.runtime.clone();
         let input = prepared.runtime_request.clone();
         let receipt = tokio::task::spawn_blocking(move || {
@@ -1497,3 +1508,7 @@ async fn account_context(
     request.extensions_mut().insert(context);
     next.run(request).await
 }
+
+#[cfg(test)]
+#[path = "worker_source/runtime_request/postgres_account_removal_tests.rs"]
+mod postgres_account_removal_tests;

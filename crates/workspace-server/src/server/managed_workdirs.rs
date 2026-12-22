@@ -9,6 +9,8 @@ use runtime_api::{
     WorkerWorkdirAttachmentsOperationOutcome as RuntimeOutcome,
     WorkerWorkdirAttachmentsOperationReceipt as RuntimeReceipt,
     WorkerWorkdirAttachmentsOperationRequest as RuntimeRequest,
+    WorkerWorkdirRouteSettlementDisposition as Disposition,
+    WorkerWorkdirRouteSettlementRequest as Settlement,
 };
 use server_api::worker_workdirs::{
     ChangeCause, ChangeFailure, ChangeObservation as Observation, ChangeStage as Stage,
@@ -29,6 +31,7 @@ struct ActiveChange {
     context: WorkerOperationContext,
     request: Mutation,
     child: RuntimeRequest,
+    preparation: tokio::sync::Mutex<()>,
 }
 
 struct ActiveDispatch {
@@ -212,7 +215,7 @@ impl WorkspaceReservedWorkdirChange {
                         .collect();
                     stage
                         .runtime
-                        .observe_worker_workdir_attachments(&worker, attachments)
+                        .observe_managed_worker_workdir_attachments(&worker, attachments)
                         .map_err(RuntimeRegistryError::into_error)
                 })
                 .await?;
@@ -323,31 +326,84 @@ impl WorkspaceReservedWorkdirChange {
                 })?;
         }
         close_current_worker_attachment_session_locked(&self.api, &self.worker).await?;
-        self.release().await
+        self.release(Disposition::Applied {
+            resulting_generation: receipt.resulting_generation.clone(),
+        })
+        .await
     }
 
-    async fn release_unapplied_if_observed(&self) {
-        // Reserve may still be in flight. Only an exact positively observed
-        // live admission can be released; a failed/missing read is not absence.
-        if matches!(
-            read_live_outcome(&self.api, &self.worker, &self.child).await,
-            Some(RuntimeOutcome::ReservationPending)
-        ) {
-            let _ = self.release().await;
+    async fn close_unpublished_source(&self) {
+        close_unpublished_source(&self.api, &self.worker, &self.child, self.alias.as_str()).await;
+    }
+
+    async fn cancel_unapplied(&self) -> ApiResult<()> {
+        self.release(Disposition::Unapplied).await?;
+        self.close_unpublished_source().await;
+        Ok(())
+    }
+
+    async fn reconcile_reservation_failure(&self) {
+        // The live permit is gone. Only an exact read may show absence or
+        // authorize attempting cancellation; failed reads prove neither.
+        match read_live_outcome(&self.api, &self.worker, &self.child).await {
+            Some(RuntimeOutcome::ReservationPending) => {
+                let _ = self.cancel_unapplied().await;
+            }
+            Some(RuntimeOutcome::Absent) => self.close_unpublished_source().await,
+            _ => {}
         }
     }
 
-    async fn release(&self) -> ApiResult<()> {
+    async fn observed_receipt(&self) -> Option<RuntimeReceipt> {
+        match read_live_outcome(&self.api, &self.worker, &self.child).await {
+            Some(RuntimeOutcome::Receipt { receipt })
+                if valid_receipt(&self.worker, &self.child, &receipt) =>
+            {
+                Some(receipt)
+            }
+            _ => None,
+        }
+    }
+
+    async fn reconcile_application_failure(&self) -> Option<RuntimeReceipt> {
+        match read_live_outcome(&self.api, &self.worker, &self.child).await {
+            Some(RuntimeOutcome::Receipt { receipt })
+                if valid_receipt(&self.worker, &self.child, &receipt) =>
+            {
+                Some(receipt)
+            }
+            Some(RuntimeOutcome::ReservationPending) => {
+                // Cancellation is an atomic pre-apply operation, not ordinary
+                // settlement. A late Apply may win this race; its reservation
+                // stays held until publication, which needs a fresh exact receipt.
+                if self.cancel_unapplied().await.is_err() {
+                    self.observed_receipt().await
+                } else {
+                    None
+                }
+            }
+            Some(RuntimeOutcome::Absent) => {
+                self.close_unpublished_source().await;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn release(&self, disposition: Disposition) -> ApiResult<()> {
         let api = self.api.clone();
         let worker = self.worker.clone();
-        let child = self.child.clone();
+        let request = Settlement {
+            request: self.child.clone(),
+            disposition,
+        };
         let response = self
             .api
             .host_executors
             .host()?
             .run(move || {
                 api.runtime
-                    .settle_reserved_worker_workdir_change(&worker, child)
+                    .settle_reserved_worker_workdir_change(&worker, request)
                     .map_err(RuntimeRegistryError::into_error)
             })
             .await?;
@@ -359,6 +415,63 @@ impl WorkspaceReservedWorkdirChange {
             .into());
         }
         Ok(())
+    }
+}
+
+// Only the session created for this unpublished child is eligible. The old
+// canonical connection may have the same alias or Workdir, but not this ID.
+// In particular an unchanged connection must never be closed on refusal.
+async fn close_unpublished_source(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    child: &RuntimeRequest,
+    alias: &str,
+) {
+    let tentative = format!("connection:{}", child.request_id);
+    let stage = api.clone();
+    let identity = worker.clone();
+    let expected_id = tentative.clone();
+    let confirmed_unpublished = api
+        .store
+        .db_executor()
+        .run(move || {
+            let links = stage
+                .store
+                .list_worker_workdir_links(stage.workspace_id(), &identity)?;
+            Ok::<_, Error>(!links.iter().any(|link| link.connection_id == expected_id))
+        })
+        .await;
+    if !matches!(confirmed_unpublished, Ok(true)) {
+        return;
+    }
+    let observed = {
+        let sessions = api
+            .workdir_sessions
+            .lock()
+            .expect("Workdir session registry lock poisoned");
+        sessions
+            .prepared
+            .get(&(worker.clone(), tentative))
+            .and_then(|(binding, source)| {
+                (binding.child_id == child.request_id
+                    && binding.expected_generation == child.expected_generation
+                    && binding.alias == alias
+                    && binding.worker_runtime_id == worker.runtime_id
+                    && binding.worker_id == worker.worker_id)
+                    .then(|| RegisteredWorkdirSession::Prepared {
+                        worker: worker.clone(),
+                        binding: binding.clone(),
+                        source: source.clone(),
+                    })
+            })
+    };
+    if let Some(observed) = observed
+        && close_observed_worker_workdir_sessions(&api.workdir_sessions, &[observed])
+            .await
+            .is_err()
+    {
+        // The close helper preserves unconfirmed handles for exact teardown.
+        tracing::warn!("Unpublished managed Workdir session close unconfirmed");
     }
 }
 
@@ -649,7 +762,7 @@ async fn read_current_links(
         .host()?
         .run(move || {
             registry
-                .observe_worker_workdir_attachments(&observed_worker, expectation)
+                .observe_managed_worker_workdir_attachments(&observed_worker, expectation)
                 .map_err(RuntimeRegistryError::into_error)
         })
         .await?;
@@ -922,6 +1035,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     context: context.clone(),
                     request: request.clone(),
                     child: child.clone(),
+                    preparation: Default::default(),
                 },
             )?;
             reservation.activate().await
@@ -930,7 +1044,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
         match activation {
             Ok(ref response) if response.status == Status::Accepted => {}
             Err(ref error) => {
-                reservation.release_unapplied_if_observed().await;
+                reservation.reconcile_reservation_failure().await;
                 return interrupted(
                     operation,
                     Stage::Reservation,
@@ -945,8 +1059,10 @@ pub(crate) async fn mutate_managed_worker_workdir(
                         reason: "reservation_rejected".into(),
                     };
                 }
-                if !known {
-                    reservation.release_unapplied_if_observed().await;
+                if known {
+                    reservation.close_unpublished_source().await;
+                } else {
+                    reservation.reconcile_reservation_failure().await;
                 }
                 return interrupted(
                     operation,
@@ -959,7 +1075,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
         if let Err(error) = check_live_change(&api, &context, identity, &request).await {
             // No Apply was sent; releasing the exact unapplied lease cannot
             // apply or revert a route. Failure does not release by assumption.
-            let _ = reservation.release().await;
+            let _ = reservation.cancel_unapplied().await;
             return interrupted(
                 operation,
                 Stage::ResourceRecheck,
@@ -1000,28 +1116,11 @@ pub(crate) async fn mutate_managed_worker_workdir(
             },
             Err(error) => (None, Some(failure_cause(&error))),
         };
-        let receipt = if let Some(receipt) = receipt {
-            Some(receipt)
-        } else {
-            match read_live_outcome(&api, identity, &child).await {
-                Some(RuntimeOutcome::Receipt { receipt })
-                    if valid_receipt(identity, &child, &receipt) =>
-                {
-                    Some(receipt)
-                }
-                Some(RuntimeOutcome::ReservationPending) => {
-                    // Settle's atomic compare and release races against a late
-                    // Apply; it may not release an applied (but unsaved) route.
-                    let _ = reservation.release().await;
-                    None
-                }
-                _ => None,
-            }
+        let receipt = match receipt {
+            Some(receipt) => Some(receipt),
+            None => reservation.reconcile_application_failure().await,
         };
         let Some(receipt) = receipt else {
-            if matches!(operation.state, OperationState::Failed { .. }) {
-                let _ = reservation.release().await;
-            }
             return interrupted(
                 operation,
                 Stage::Application,
@@ -1181,7 +1280,7 @@ pub(super) async fn prepare_runtime_source(
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
     headers: HeaderMap,
     Json(request): Json<server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest>,
-) -> ApiResult<Json<server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource>> {
+) -> ApiResult<Json<Option<server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource>>> {
     validate_workspace_scope(&api, &path.workspace_id)?;
     let stage = api.clone();
     let worker = api
@@ -1190,7 +1289,17 @@ pub(super) async fn prepare_runtime_source(
         .run(move || current_worker_identity(&stage, stage.workspace_id(), &headers))
         .await?;
     let call = active_call(&api, &worker, &request.child)?;
+    let _preparation = call.preparation.lock().await;
+    if !Arc::ptr_eq(&active_call(&api, &worker, &request.child)?, &call) {
+        return Err(dispatch_unavailable().into());
+    }
     check_live_change(&api, &call.context, &worker, &call.request).await?;
+    if !request.prepare_source {
+        if !Arc::ptr_eq(&active_call(&api, &worker, &request.child)?, &call) {
+            return Err(dispatch_unavailable().into());
+        }
+        return Ok(Json(None));
+    }
     let stage = api.clone();
     let target = worker.clone();
     let opening = call.clone();
@@ -1235,60 +1344,59 @@ pub(super) async fn prepare_runtime_source(
         .prepared
         .get(&key)
         .map(|(current, source)| (current.clone(), source.clone()));
-    let source = if let Some((current, source)) = cached {
+    let (source, opened) = if let Some((current, source)) = cached {
         if current != binding {
             return Err(Error::WorkdirAttachmentConflict(
                 "prepared source lifetime conflicts".into(),
             )
             .into());
         }
-        source
+        (source, false)
     } else {
         let source = prepare_provider_source(&api, &worker, &binding, &registry).await?;
-        // Opening is not authority to publish. Reread the exact pending child
-        // after acquiring real provider resources; stale resources stay retained
-        // for connection-scoped teardown instead of escaping on cancellation.
-        let mut sessions = api
-            .workdir_sessions
+        // Callbacks for this child are serialized. Retain the new handle across
+        // the checks below so cancellation cannot lose ownership of a resource.
+        api.workdir_sessions
             .lock()
-            .expect("Workdir session registry lock poisoned");
-        if let Some((_, existing)) = sessions.prepared.get(&key) {
-            let existing = existing.clone();
-            sessions.retired.push(RegisteredWorkdirSession::Retired {
-                worker: worker.clone(),
-                attachment_alias: Some(binding.alias.clone()),
-                source,
-            });
-            existing
-        } else {
-            sessions
-                .prepared
-                .insert(key, (binding.clone(), source.clone()));
-            source
-        }
+            .expect("Workdir session registry lock poisoned")
+            .prepared
+            .insert(key, (binding.clone(), source.clone()));
+        (source, true)
     };
     let stage = api.clone();
     let target = worker.clone();
     let expected_policy = binding.source_policy.clone();
-    check_live_change(&api, &call.context, &worker, &call.request).await?;
-    api.store
-        .db_executor()
-        .run(move || {
-            let now =
-                provider_source_policy::current(&stage, &target, expected_policy.capabilities)?;
-            if now != expected_policy {
-                return Err(Error::WorkspacePermissionDenied(
-                    "prepared Profile changed during source open".into(),
-                )
-                .into());
-            }
-            Ok::<(), ApiError>(())
-        })
-        .await?;
-    if !Arc::ptr_eq(&active_call(&api, &worker, &request.child)?, &call) {
-        return Err(dispatch_unavailable().into());
+    let validation = async {
+        check_live_change(&api, &call.context, &worker, &call.request).await?;
+        api.store
+            .db_executor()
+            .run(move || {
+                let now =
+                    provider_source_policy::current(&stage, &target, expected_policy.capabilities)?;
+                if now != expected_policy {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "prepared Profile changed during source open".into(),
+                    )
+                    .into());
+                }
+                Ok::<(), ApiError>(())
+            })
+            .await?;
+        if !Arc::ptr_eq(&active_call(&api, &worker, &request.child)?, &call) {
+            return Err(dispatch_unavailable().into());
+        }
+        Ok::<(), ApiError>(())
     }
-    Ok(Json(
+    .await;
+    if let Err(error) = validation {
+        if opened {
+            // This source was never returned to the Controller. Cached handles
+            // might already back an admitted route and must not be closed here.
+            close_unpublished_source(&api, &worker, &call.child, &call.request.alias).await;
+        }
+        return Err(error);
+    }
+    Ok(Json(Some(
         server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource {
             workspace_id: api.workspace_id().to_owned(),
             target: call.request.target.clone(),
@@ -1302,7 +1410,7 @@ pub(super) async fn prepare_runtime_source(
             },
             environment: source.environment(),
         },
-    ))
+    )))
 }
 
 async fn prepare_provider_source(

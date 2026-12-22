@@ -878,7 +878,7 @@ impl WorkdirSessionRouter {
     }
 
     /// Read the exact admitted lease and check that it still owns its route.
-    /// A provisional observation is never exposed as a completed admission.
+    /// An exact provisional observation is neither an admission nor absence.
     pub fn admitted_change_applied(&self, request: &str) -> Result<Option<bool>, WorkdirError> {
         let sessions = self.sessions.read().map_err(|_| {
             WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
@@ -886,12 +886,14 @@ impl WorkdirSessionRouter {
         let reserved = self.reserved_change.lock().map_err(|_| {
             WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
         })?;
-        let Some(change) = reserved
-            .as_ref()
-            .filter(|change| change.request == request && change.admitted)
-        else {
+        let Some(change) = reserved.as_ref().filter(|change| change.request == request) else {
             return Ok(None);
         };
+        if !change.admitted {
+            return Err(WorkdirError::Conflict(
+                "exact Workdir admission is still in progress".into(),
+            ));
+        }
         if !change.matches_current_route(&sessions) {
             return Err(WorkdirError::Conflict(
                 "admitted Workdir route is no longer current".into(),
@@ -1272,6 +1274,44 @@ impl WorkdirSessionRouter {
             .map(|(alias, state)| self.routed(alias, state.clone()) as WorkdirSessionHandle)
     }
 
+    /// Compare the complete managed projection and exact live fence in one
+    /// Router snapshot. Missing routes and weaker/stronger capabilities are
+    /// discrepancies here, even though missing routes are allowed during Restore.
+    pub fn managed_routes_match(
+        &self,
+        canonical: &[(WorkdirAttachmentAlias, String, WorkdirSessionCapabilities)],
+        pending: Option<(&str, &WorkdirAttachmentAlias, Option<u64>, bool)>,
+    ) -> Result<bool, WorkdirError> {
+        let sessions = self.sessions.read().map_err(|_| {
+            WorkdirError::Unavailable("Workdir attachment router is poisoned".into())
+        })?;
+        let reserved = self.reserved_change.lock().map_err(|_| {
+            WorkdirError::Unavailable("Workdir change reservation is poisoned".into())
+        })?;
+        let fence_matches = match (pending, reserved.as_ref()) {
+            (None, None) => true,
+            (Some((request, alias, expected_generation, applied)), Some(change)) => {
+                change.request == request
+                    && &change.alias == alias
+                    && change.expected_generation == expected_generation
+                    && change.admitted
+                    && change.applied == applied
+                    && change.matches_current_route(&sessions)
+            }
+            _ => false,
+        };
+        Ok(fence_matches
+            && sessions.len() == canonical.len()
+            && canonical.iter().all(|(alias, id, capabilities)| {
+                sessions.get(alias).is_some_and(|state| {
+                    !state.revoked.load(Ordering::Acquire)
+                        && !state.detached.load(Ordering::Acquire)
+                        && state.session.workdir().id().as_str() == id
+                        && state.session.capabilities() == *capabilities
+                })
+            }))
+    }
+
     /// Observe only live routes, not a cached attachment record. Missing routes
     /// are allowed: attachment creation is owned by the explicit attach path.
     pub fn conforms_to(&self, desired: &[(WorkdirAttachmentAlias, String)]) -> bool {
@@ -1636,7 +1676,7 @@ mod tests {
             Poll::Pending
         ));
         assert!(state.enter().is_err());
-        assert_eq!(router.admitted_change_applied("original").unwrap(), None);
+        assert!(router.admitted_change_applied("original").is_err());
         assert!(router.apply_reserved_change("original").is_err());
         drop(reserve);
         assert!(state.enter().is_ok());
@@ -1661,6 +1701,53 @@ mod tests {
         assert!(router.settle_reserved_change("successor", false).is_err());
         router.settle_reserved_change("successor", true).unwrap();
         assert_eq!(router.admitted_change_applied("successor").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn managed_matching_checks_presence_capabilities_and_exact_apply_state() {
+        use WorkdirSessionCapabilities as Caps;
+        let root = TempDir::new().unwrap();
+        let router = WorkdirSessionRouter::new();
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let id = "same-workdir".to_owned();
+        let old_set = [(alias.clone(), id.clone(), Caps::ALL)];
+        let new_set = [(alias.clone(), id.clone(), Caps::READ_ONLY)];
+        assert!(router.conforms_to(&[(alias.clone(), id.clone())]));
+        assert!(!router.managed_routes_match(&old_set, None).unwrap());
+        router.attach(alias.clone(), session(&id, &root)).unwrap();
+        assert!(router.managed_routes_match(&old_set, None).unwrap());
+        let generation = Some(router.resolve(Some("source")).unwrap().generation);
+        let narrowed = Arc::new(LocalWorkdirSession::materialized_bound(
+            Workdir::new(id.clone()),
+            root.path().to_path_buf(),
+            root.path().to_path_buf(),
+            manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+            Caps::READ_ONLY,
+        ));
+        router
+            .reserve_change(
+                "narrow",
+                alias.clone(),
+                generation,
+                Some((narrowed, crate::WorkdirPath::root())),
+            )
+            .await
+            .unwrap();
+        let fence = |applied| Some(("narrow", &alias, generation, applied));
+        assert!(router.managed_routes_match(&old_set, fence(false)).unwrap());
+        assert!(!router.managed_routes_match(&old_set, None).unwrap());
+        assert!(
+            !router
+                .managed_routes_match(&old_set, Some(("narrow", &alias, None, false)))
+                .unwrap()
+        );
+        router.apply_reserved_change("narrow").unwrap();
+        assert!(router.conforms_to(&[(alias.clone(), id)]));
+        assert!(!router.managed_routes_match(&old_set, fence(false)).unwrap());
+        assert!(!router.managed_routes_match(&old_set, fence(true)).unwrap());
+        assert!(router.managed_routes_match(&new_set, fence(true)).unwrap());
+        router.settle_reserved_change("narrow", true).unwrap();
+        assert!(router.managed_routes_match(&new_set, None).unwrap());
     }
 
     #[tokio::test]

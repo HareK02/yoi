@@ -94,12 +94,13 @@ impl ManagedWorkerWorkdirMutationRequest {
     }
 }
 
-/// Runtime-only source preparation repeats the saved child, not a model-selected
-/// provider, principal, environment or connection identity.
+/// Runtime-only admission repeats the exact active child. A validation-only
+/// callback acquires no provider resource; it is required for disconnects too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedWorkerWorkdirSourceRequest {
     pub child: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    pub prepare_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
