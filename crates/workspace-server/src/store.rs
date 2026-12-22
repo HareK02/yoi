@@ -8601,42 +8601,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let attempt = read_backend_job_attempt(&tx, workspace_id, &submission.job_id, &submission.attempt_id)?
                 .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job attempt `{}`", submission.attempt_id)))?;
             subject_deletion_store::require_job_admission(&tx, workspace_id, &job.request)?;
-            let (digest, result_json) = result_digest(&submission.result, job.request.limits.max_result_bytes)?;
-            if submission.input_digest != job.input_digest
-                || attempt.input_digest != submission.input_digest
-                || attempt.attempt != job.current_attempt
-            {
-                return Err(Error::InvalidInput(
-                    "Backend Job result is stale for the current attempt or input digest".to_string(),
-                ));
-            }
-            if attempt.worker.as_ref() != Some(source_worker) {
-                return Err(Error::InvalidInput(
-                    "Backend Job result source is not the attempt Worker".to_string(),
-                ));
-            }
-            if attempt.runtime_run_id.is_none() {
-                return Err(Error::InvalidInput(
-                    "Backend Job result source has no fenced Runtime run".to_string(),
-                ));
-            }
-            if attempt.state == BackendJobAttemptState::Completed {
-                if attempt.result_digest.as_deref() != Some(digest.as_str()) {
-                    return Err(Error::InvalidInput(
-                        "Backend Job result replay conflicts with the accepted result".to_string(),
-                    ));
+            let (digest, result_json) = match crate::backend_job::plan_result_acceptance(&job, &attempt, source_worker, submission)? {
+                crate::backend_job::ResultAcceptancePlan::Replay => {
+                    tx.commit()?;
+                    return Ok(BackendJobResultAcceptance { job, attempt, replayed: true });
                 }
-                tx.commit()?;
-                return Ok(BackendJobResultAcceptance { job, attempt, replayed: true });
-            }
-            subject_deletion_store::require_job_admission(&tx, workspace_id, &job.request)?;
-            job.load_executable_request()?;
-
-            if attempt.state != BackendJobAttemptState::Dispatched || job.state != BackendJobState::Pending {
-                return Err(Error::InvalidInput(
-                    "Backend Job attempt no longer accepts results".to_string(),
-                ));
-            }
+                crate::backend_job::ResultAcceptancePlan::Accept { digest, result_json } => (digest, result_json),
+            };
             let attempt_changed = tx.execute(
                 "UPDATE backend_job_attempts SET state = 'completed', result_json = ?4, result_digest = ?5, failure_category = NULL, failure_detail = NULL, failure_cause = NULL, worker_cleanup_state = 'pending', worker_cleanup_failure_category = NULL, worker_cleanup_failure_detail = NULL, worker_cleanup_failure_cause = NULL, worker_cleanup_updated_at = ?6, worker_cleanup_completed_at = NULL, completed_at = ?6, updated_at = ?6 WHERE workspace_id = ?1 AND job_id = ?2 AND attempt_id = ?3 AND state = 'dispatched'",
                 params![workspace_id, submission.job_id, submission.attempt_id, result_json, digest, now],

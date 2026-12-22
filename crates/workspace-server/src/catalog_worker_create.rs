@@ -30,6 +30,7 @@ pub(super) struct PostgresWorkerCreate {
     native: Option<VerifiedWorkerRuntime>,
     workdir_removal_locks: WorkdirRemovalLocks,
     observation_ready: Option<super::catalog_startup::WorkerObservationStatus>,
+    pub(super) job_owners: Arc<super::catalog_backend_job::JobOwners>,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -215,6 +216,7 @@ impl PostgresWorkerCreate {
             native,
             workdir_removal_locks: Default::default(),
             observation_ready: None,
+            job_owners: Default::default(),
             prompt_cache: Default::default(),
         }
     }

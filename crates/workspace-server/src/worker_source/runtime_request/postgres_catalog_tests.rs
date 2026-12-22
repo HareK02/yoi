@@ -2119,12 +2119,9 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         )
         .await
         .unwrap();
-    let app = postgres_flow_test_router(CatalogLaunch::postgres(
-        catalog,
-        dir.path().join("signers"),
-        Some(address),
-    ))
-    .await;
+    let launch = CatalogLaunch::postgres(catalog, dir.path().join("signers"), Some(address));
+    let owners = launch.postgres_job_test_owners(&workspace);
+    let app = postgres_flow_test_router(launch).await;
 
     flow_source_route_contract(app.clone(), &workspace, owner).await;
     let flows = format!("/api/w/{workspace}/flows");
@@ -2254,8 +2251,8 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
     );
     assert_eq!(recorder.0.lock().unwrap().len(), 1);
 
-    // Populate only completed catalog evidence; do not start a Job, or POST a
-    // result to get a receipt. The old client path reads a digest-only response.
+    // Drive the native catalog dispatch + signed result operation using a
+    // preallocated synthetic Worker and a submission-receipt double.
     let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
         .await
         .unwrap();
@@ -2297,26 +2294,141 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         notification_target: None,
         limits: Default::default(),
     };
-    let attempt_id = crate::backend_job::attempt_id(&saved.job_id, 1);
-    let input_digest = saved.input_digest().unwrap();
-    let (result_digest, result_json) = crate::backend_job::result_digest(
-        &json!({"fixture-private-result":true}),
-        saved.limits.max_result_bytes,
+    use crate::backend_job::BackendJobState;
+    use crate::hosts::{InternalWorkerOperationState, WorkerInputDisposition, WorkerInputResult};
+    use crate::server::catalog_backend_job::{dispatch_generic, finish_generic};
+    let host_storage = dir.path().join("synthetic-job-host");
+    let seen = std::cell::Cell::new(0);
+    let reserved = dispatch_generic(
+        &catalog,
+        owners,
+        &host_storage,
+        &workspace,
+        &saved,
+        async |job, attempt, operation| {
+            assert_eq!(
+                operation.operation_id,
+                crate::backend_job::allocation_key(&attempt.attempt_id)
+            );
+            assert_eq!(operation.input_fingerprint, job.intent_fingerprint);
+            Ok(worker.clone())
+        },
+        async |target, command| {
+            assert_eq!(target, &worker);
+            assert!(command.submission_request_id.is_some());
+            seen.set(seen.get() + 1);
+            // This first delivery went to a double only. Lose its reply; the
+            // recovered receipt, not another input submission, is the evidence.
+            Err(crate::Error::RuntimeOperationFailed {
+                runtime_id: target.runtime_id.clone(),
+                code: "fixture_reply_lost".into(),
+                message: "synthetic".into(),
+            })
+        },
+        async |target, command| {
+            assert_eq!(seen.get(), 1);
+            Ok(WorkerInputResult {
+                submission: None,
+                command: None,
+                state: InternalWorkerOperationState::Accepted,
+                disposition: WorkerInputDisposition::Accepted,
+                worker: target.clone(),
+                runtime_run_id: command.submission_request_id,
+                diagnostics: Vec::new(),
+            })
+        },
     )
+    .await
     .unwrap();
-    let at = chrono::Utc::now().to_rfc3339();
-    let deadline = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-    db.client.execute("WITH j AS (
-        INSERT INTO yoi_catalog.backend_jobs (workspace_id, job_id, purpose, input_digest, input_ref, request_json, intent_fingerprint,
-            state,current_attempt,result_json,result_digest,created_at,updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,'finalizing',1,$8,$9,$10,$10) RETURNING workspace_id,job_id,input_digest)
-        INSERT INTO yoi_catalog.backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,
-           runtime_id,worker_id,runtime_run_id,deadline_at,result_json,result_digest,created_at,updated_at)
-        SELECT workspace_id,job_id,$11,1,input_digest,'completed',$12,$13,'fixture-run',$14,$8,$9,$10,$10 FROM j",
-        &[&workspace,&saved.job_id,&saved.purpose,&input_digest,&saved.input_ref,&serde_json::to_string(&saved).unwrap(),
-          &saved.fingerprint().unwrap(),&result_json,&result_digest,&at,&attempt_id,runtime_id,&worker_id,&deadline],
-    ).await.unwrap();
+    let result = json!({"fixture-private-result":true});
+    let (digest, _) =
+        crate::backend_job::result_digest(&result, saved.limits.max_result_bytes).unwrap();
+    let expected = job::receipt::ResultIdentity {
+        workspace_id: workspace.clone(),
+        job_id: saved.job_id.clone(),
+        attempt_id: reserved.attempt.attempt_id.clone(),
+        input_digest: reserved.attempt.input_digest.clone(),
+        submission_digest: digest.clone(),
+    };
     let job_path = format!("/api/w/{workspace}/workers/self/backend-job-result");
+    let body = serde_json::to_vec(&job::receipt::SubmitResult {
+        dispatch_id: "synthetic-result-dispatch".into(),
+        expected: expected.clone(),
+        result,
+    })
+    .unwrap();
+    let proof = signer
+        .issue(
+            &identity.backend_url,
+            &workspace,
+            Some(&worker_id),
+            WORKSPACE_REQUEST_PERMISSION,
+            "POST",
+            &job_path,
+            &body,
+            i64::try_from(unix_now_seconds()).unwrap(),
+            30,
+        )
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&job_path)
+                .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        Status::OK,
+        "valid signed result was not accepted"
+    );
+    let response: job::receipt::ResultReceipt =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        response,
+        job::receipt::ResultReceipt::Accepted {
+            identity: expected.clone()
+        }
+    );
+
+    let (job, attempt) = catalog
+        .observe_bound_generic_job(&workspace, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Finalizing);
+    assert_eq!(attempt.result_digest.as_deref(), Some(digest.as_str()));
+    let controller = serde_json::from_value(json!({
+        "scope":"controller", "worker_ref":{"worker_id":worker_id},
+        "stop_operation_id":"019a4ea8-0000-7000-8000-000000000001",
+        "execution_id":"019a4ea8-0000-7000-8000-000000000002",
+        "shutdown_command_id":1,"submissions":[],"feature_failures":[]
+    }))
+    .unwrap();
+    assert!(
+        finish_generic(&catalog, &host_storage, attempt, &controller)
+            .await
+            .unwrap()
+    );
+    let (job, _) = catalog
+        .observe_bound_generic_job(&workspace, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Completed);
+    let notification = db.client.query_one("SELECT input_event_id, facts_json::jsonb ->> 'result_digest' FROM yoi_catalog.notification_sources WHERE workspace_id=$1 AND role='backend_job'", &[&workspace]).await.unwrap();
+    assert_eq!(
+        notification.get::<_, &str>(0),
+        crate::backend_job::delivery_id(&expected.job_id, &expected.attempt_id)
+    );
+    assert_eq!(notification.get::<_, &str>(1), digest);
+    assert_eq!(seen.get(), 1);
     let lookup_job = async |hint: Option<&str>| {
         let proof = signer
             .issue(
@@ -2355,15 +2467,7 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(
         received,
-        job::receipt::ResultReceipt::Accepted {
-            identity: job::receipt::ResultIdentity {
-                workspace_id: workspace.clone(),
-                job_id: saved.job_id,
-                attempt_id,
-                input_digest,
-                submission_digest: result_digest,
-            }
-        }
+        job::receipt::ResultReceipt::Accepted { identity: expected }
     );
 
     db.client.execute(

@@ -1170,6 +1170,86 @@ pub(crate) fn job_notification_facts(
     serde_json::json!({"principal_kind":if target.is_some(){Some("worker")}else{None}, "principal_id":null,"runtime_id":target.as_ref().map(|w|&w.runtime_id),"worker_id":target.as_ref().map(|w|&w.worker_id),"status":null,"case_state":"open","released":false,"backend_job":source,"recipient_kind":"fixed_worker","job_purpose":purpose,"result_digest":result_digest})
 }
 
+pub(crate) fn input_request(
+    attempt: &BackendJobAttemptRecord,
+    content: String,
+) -> crate::hosts::WorkerInputRequest {
+    use crate::hosts::{WorkerInputKind, WorkerInputRequest};
+    WorkerInputRequest {
+        source: None,
+        kind: WorkerInputKind::User,
+        content,
+        submission_request_id: attempt.runtime_run_id.clone(),
+        segments: None,
+    }
+}
+
+pub(crate) fn receipt_matches(
+    attempt: &BackendJobAttemptRecord,
+    result: &crate::hosts::WorkerInputResult,
+) -> bool {
+    use crate::hosts::{InternalWorkerOperationState, WorkerInputDisposition};
+    result.state == InternalWorkerOperationState::Accepted
+        && result.disposition == WorkerInputDisposition::Accepted
+        && attempt.worker.as_ref() == Some(&result.worker)
+        && attempt.runtime_run_id.is_some()
+        && result.runtime_run_id == attempt.runtime_run_id
+}
+
+pub(crate) enum ResultAcceptancePlan {
+    Replay,
+    Accept { digest: String, result_json: String },
+}
+
+/// Interpret an already-authorized, locked attempt observation; no store I/O.
+pub(crate) fn plan_result_acceptance(
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+    source_worker: &RuntimeWorkerRef,
+    submission: &BackendJobResultSubmission,
+) -> crate::Result<ResultAcceptancePlan> {
+    let (digest, result_json) =
+        result_digest(&submission.result, job.request.limits.max_result_bytes)?;
+    if submission.input_digest != job.input_digest
+        || attempt.input_digest != submission.input_digest
+        || attempt.attempt != job.current_attempt
+    {
+        return Err(Error::InvalidInput(
+            "Backend Job result is stale for the current attempt or input digest".to_string(),
+        ));
+    }
+    if attempt.worker.as_ref() != Some(source_worker) {
+        return Err(Error::InvalidInput(
+            "Backend Job result source is not the attempt Worker".to_string(),
+        ));
+    }
+    if attempt.runtime_run_id.is_none() {
+        return Err(Error::InvalidInput(
+            "Backend Job result source has no fenced Runtime run".to_string(),
+        ));
+    }
+    if attempt.state == BackendJobAttemptState::Completed {
+        if attempt.result_digest.as_deref() != Some(digest.as_str()) {
+            return Err(Error::InvalidInput(
+                "Backend Job result replay conflicts with the accepted result".to_string(),
+            ));
+        }
+        return Ok(ResultAcceptancePlan::Replay);
+    }
+    job.load_executable_request()?;
+
+    if attempt.state != BackendJobAttemptState::Dispatched || job.state != BackendJobState::Pending
+    {
+        return Err(Error::InvalidInput(
+            "Backend Job attempt no longer accepts results".to_string(),
+        ));
+    }
+    Ok(ResultAcceptancePlan::Accept {
+        digest,
+        result_json,
+    })
+}
+
 pub(crate) fn require_failed_retry_owner(
     job: &BackendJobRecord,
     attempt: &BackendJobAttemptRecord,

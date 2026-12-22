@@ -5180,6 +5180,9 @@ pub(crate) async fn postgres_flow_test_router(launch: CatalogLaunch) -> Router {
 #[cfg(all(unix, test))]
 pub(crate) use tests::flow_source_route_contract;
 
+#[cfg(unix)]
+#[path = "server/catalog_backend_job.rs"]
+pub(crate) mod catalog_backend_job;
 #[path = "catalog_startup.rs"]
 mod catalog_startup;
 pub use catalog_startup::CatalogLaunch;

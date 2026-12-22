@@ -2,6 +2,8 @@
 //! record (including its input), or run recovery/application during lookup.
 use super::*;
 use crate::backend_job::BackendJobRecord;
+#[cfg(unix)]
+use axum::extract::FromRequest;
 use job::receipt::{ResultIdentity, ResultReceipt, SubmitResult};
 
 pub(super) const ROUTE: &str = "/api/w/{workspace_id}/workers/self/backend-job-result";
@@ -122,18 +124,23 @@ impl BoundResult {
         self.identity(&result)
     }
 
-    fn submit(
-        mut self,
-        api: &WorkspaceApi,
-        request: SubmitResult,
-    ) -> ApiResult<(StatusCode, Json<ResultReceipt>)> {
+    fn submission_identity(&self, request: &SubmitResult) -> Result<ResultIdentity> {
         let identity = self.identity(&request.result)?;
         if identity != request.expected
             || request.dispatch_id.is_empty()
             || request.dispatch_id.len() > 64
         {
-            return Err(unavailable().into());
+            return Err(unavailable());
         }
+        Ok(identity)
+    }
+
+    fn submit(
+        mut self,
+        api: &WorkspaceApi,
+        request: SubmitResult,
+    ) -> ApiResult<(StatusCode, Json<ResultReceipt>)> {
+        let identity = self.submission_identity(&request)?;
         if self.attempt.state == BackendJobAttemptState::Dispatched
             && self.job.state == BackendJobState::Pending
         {
@@ -227,18 +234,17 @@ pub(super) async fn lookup(
         .await
 }
 
-/// Same signed, read-only receipt contract, without re-opening Job admission.
-/// Domain-scoped attempts remain unavailable until their native authority and
-/// input lifecycle are connected; a persisted row alone cannot grant access.
+/// Same signed receipt contract. POST requires a live Host owner as well as
+/// the exact retained binding. GET does not reopen admission.
 #[cfg(unix)]
-pub(super) fn postgres_lookup_router(
+pub(super) fn postgres_receipt_router(
     catalog: Arc<crate::worker_source::PostgresCatalog>,
     runtime: Arc<super::catalog_worker_create::PostgresWorkerCreate>,
     listen: std::net::SocketAddr,
 ) -> Router {
     let state = (catalog, runtime, format!("http://{listen}"));
     Router::new()
-        .route(ROUTE, get(lookup_postgres))
+        .route(ROUTE, get(route_postgres).post(route_postgres))
         .with_state(state)
 }
 
@@ -250,7 +256,7 @@ type PgLookupState = (
 );
 
 #[cfg(unix)]
-async fn lookup_postgres(
+async fn route_postgres(
     State((catalog, runtime, audience)): State<PgLookupState>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
@@ -297,19 +303,85 @@ async fn lookup_postgres(
         runtime
             .observe_runtime_worker(&workspace_id, &source)
             .await?;
-        catalog
-            .with_backend_job_receipt(&workspace_id, &source, |job, attempt| {
-                BoundResult::from_records(worker, job, attempt)?.saved()
-            })
+        if method == "GET" {
+            let identity = catalog
+                .with_backend_job_receipt(&workspace_id, &source, |job, attempt| {
+                    BoundResult::from_records(worker, job, attempt)?.saved()
+                })
+                .await?;
+            return Ok((StatusCode::OK, ResultReceipt::Accepted { identity }));
+        }
+        let request = Json::<SubmitResult>::from_request(request, &())
             .await
+            .map_err(|_| Error::InvalidInput("Invalid Backend Job result submission".into()))?
+            .0;
+        let bound = catalog
+            .with_backend_job_receipt(&workspace_id, &source, |job, attempt| {
+                BoundResult::from_records(worker, job, attempt)
+            })
+            .await?;
+        let identity = bound.submission_identity(&request)?;
+        if bound.attempt.state != BackendJobAttemptState::Dispatched
+            || bound.job.state != BackendJobState::Pending
+        {
+            return Err(unavailable());
+        }
+        let owner = crate::backend_job_host_effects::JobHostOwner::try_from(&bound.attempt)?;
+        let effects = runtime
+            .job_owners
+            .existing(&workspace_id)?
+            .ok_or_else(unavailable)?
+            .effects(&owner)
+            .map_err(|_| unavailable())?;
+        let gate_effects = effects.clone();
+        let gate_owner = owner.clone();
+        let lease = tokio::task::spawn_blocking(move || gate_effects.admit(&gate_owner))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)??;
+        if crate::backend_job::result_digest(
+            &request.result,
+            bound.job.request.limits.max_result_bytes,
+        )
+        .is_err()
+        {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ResultReceipt::Correctable {
+                    identity,
+                    dispatch_id: request.dispatch_id,
+                    rebuild_surface: false,
+                },
+            ));
+        }
+        let submission = BackendJobResultSubmission {
+            job_id: identity.job_id.clone(),
+            attempt_id: identity.attempt_id.clone(),
+            input_digest: identity.input_digest.clone(),
+            result: request.result,
+        };
+        // Own the accepted lease until the DB writer returns; cancellation of
+        // an HTTP waiter must not create apparent absence of a Host callback.
+        tokio::spawn(async move {
+            let _lease = lease;
+            let accepted = catalog
+                .accept_generic_job_result(&workspace_id, &source, &owner, &submission)
+                .await?;
+            effects.close_admission(&owner)?;
+            if BoundResult::from_records(owner.worker, accepted.job, accepted.attempt)?.saved()?
+                != identity
+            {
+                return Err(unavailable());
+            }
+            Ok((StatusCode::OK, ResultReceipt::Accepted { identity }))
+        })
+        .await
+        .map_err(|_| Error::DbOperationOutcomeUnknown)?
     }
     .await;
     match result {
-        Ok(identity) => (
-            [("cache-control", "no-store")],
-            Json(ResultReceipt::Accepted { identity }),
-        )
-            .into_response(),
+        Ok((status, receipt)) => {
+            (status, [("cache-control", "no-store")], Json(receipt)).into_response()
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

@@ -1,0 +1,148 @@
+//! The catalog dispatch stages for a trusted Job producer. Until the normal
+//! Subject/Journal producer can pass its allocation and policy checks, only
+//! grant-free fixtures exercise this adapter. Never convert a domain Job to a
+//! generic one; the independent Host and domain fences are not interchangeable.
+use super::*;
+use crate::backend_job::{BackendJobRecord, allocation_key, input_request, receipt_matches};
+use crate::backend_job_host_effects::{JobHostEffects, JobHostOwner};
+use crate::worker_source::PostgresCatalog;
+
+/// RecoveryOwners was originally Workspace-local. Keep that boundary in the
+/// catalog (attempt IDs are only unique within one Workspace).
+#[derive(Default)]
+pub(super) struct JobOwners {
+    workspaces: Mutex<HashMap<String, Arc<backend_job_recovery::RecoveryOwners>>>,
+}
+
+impl JobOwners {
+    pub(super) fn existing(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<Arc<backend_job_recovery::RecoveryOwners>>> {
+        Ok(self
+            .workspaces
+            .lock()
+            .map_err(|_| Error::Store("Job Workspace owners poisoned".into()))?
+            .get(workspace)
+            .cloned())
+    }
+
+    #[allow(dead_code)] // Called by an admitted Job producer, not a receipt reader.
+    pub(super) fn for_producer(
+        &self,
+        workspace: &str,
+    ) -> Result<Arc<backend_job_recovery::RecoveryOwners>> {
+        Ok(self
+            .workspaces
+            .lock()
+            .map_err(|_| Error::Store("Job Workspace owners poisoned".into()))?
+            .entry(workspace.into())
+            .or_default()
+            .clone())
+    }
+}
+
+/// The producer must authorize and prepare the frozen Profile before admission.
+/// `allocate` must return the accepted, catalog-registered Worker for the exact
+/// existing create operation; a status or an unbound lookup is not acceptance.
+/// The one-shot closures are external effects, never invoked inside a DB transaction.
+#[allow(dead_code)] // The ordinary PG Subject/Journal producer is not installed yet.
+pub(crate) async fn dispatch_generic(
+    catalog: &PostgresCatalog,
+    owners: Arc<backend_job_recovery::RecoveryOwners>,
+    host_storage: &std::path::Path,
+    workspace: &str,
+    request: &BackendJobRequest,
+    allocate: impl AsyncFnOnce(
+        &BackendJobRecord,
+        &BackendJobAttemptRecord,
+        WorkerControlOperation,
+    ) -> Result<RuntimeWorkerRef>,
+    submit: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
+    observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
+) -> Result<BackendJobReservation> {
+    let now = || Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let reserved = catalog
+        .reserve_generic_job(workspace, request, &now())
+        .await?;
+    let (mut reserved, claimed) = catalog
+        .claim_generic_job(workspace, reserved, &now())
+        .await?;
+    if !claimed {
+        // An earlier dispatch (including one that lost its response) owns it.
+        // The caller can use the existing read-only receipt observations.
+        return Ok(reserved);
+    }
+    let request = reserved.job.load_executable_request()?;
+    let content = request.worker_input(&reserved.attempt.attempt_id)?;
+    let operation = WorkerControlOperation {
+        operation_id: allocation_key(&reserved.attempt.attempt_id),
+        input_fingerprint: reserved.job.intent_fingerprint.clone(),
+    };
+    let worker = allocate(&reserved.job, &reserved.attempt, operation).await?;
+    let owner = JobHostOwner {
+        workspace_id: workspace.into(),
+        job_id: reserved.attempt.job_id.clone(),
+        attempt_id: reserved.attempt.attempt_id.clone(),
+        input_digest: reserved.attempt.input_digest.clone(),
+        worker,
+        runtime_run_id: crate::backend_job::runtime_run_id(&reserved.attempt.attempt_id),
+    };
+    let path = host_storage.to_owned();
+    let (registered, job_owner) = (owners.clone(), owner.clone());
+    tokio::task::spawn_blocking(move || registered.initially_admit(job_owner, &path))
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)??;
+    let attempt = match catalog.bind_generic_job_owner(&owner, &now()).await {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            // A lost binding response is not permission to supply input. The
+            // owner remains represented by its durable admission resource.
+            owners.close_host_admission(&owner)?;
+            return Err(error);
+        }
+    };
+    if !owners.claim_initial_submission(&owner)? {
+        return Err(Error::RepositoryConflict(
+            "Backend Job submission already owned".into(),
+        ));
+    }
+    let command = input_request(&attempt, content);
+    let sent = submit(&owner.worker, command.clone()).await;
+    if !sent.as_ref().is_ok_and(|r| receipt_matches(&attempt, r)) {
+        // This is observation of the original receipt, never a second Submit.
+        // Unavailable/definitively rejected receipts currently stay owned until
+        // the catalog's canonical failure/cleanup owner can reconcile them.
+        let observed = observe(&owner.worker, command).await;
+        if !observed
+            .as_ref()
+            .is_ok_and(|r| receipt_matches(&attempt, r))
+        {
+            return Err(Error::RepositoryConflict(
+                "Backend Job submission receipt unconfirmed".into(),
+            ));
+        }
+    }
+    reserved.attempt = attempt;
+    Ok(reserved)
+}
+
+/// Process a controller termination observation for the already-owned attempt.
+/// The retained writer lock is proof of drain, not a request to re-run or stop.
+#[allow(dead_code)] // Hook for the catalog controller cleanup owner.
+pub(crate) async fn finish_generic(
+    catalog: &PostgresCatalog,
+    host_storage: &std::path::Path,
+    attempt: BackendJobAttemptRecord,
+    controller: &worker_runtime::execution::WorkerExecutionTermination,
+) -> Result<bool> {
+    let path = host_storage.to_owned();
+    let copy = attempt.clone();
+    let drain =
+        tokio::task::spawn_blocking(move || JobHostEffects::try_fence_retained(&path, &copy))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)??;
+    catalog
+        .settle_generic_job_with_drain(&attempt, &drain, controller, &Utc::now().to_rfc3339())
+        .await
+}

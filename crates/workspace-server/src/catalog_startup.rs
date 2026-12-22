@@ -93,6 +93,7 @@ enum CatalogBackend {
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
         runtime: PostgresRuntime,
         browser_origins: Arc<[String]>,
+        job_owners: Arc<super::catalog_backend_job::JobOwners>,
     },
 }
 
@@ -217,7 +218,19 @@ impl CatalogLaunch {
             signing_materials: Arc::new(FsWorkspaceSigningMaterialStore::new(signing_material_dir)),
             runtime,
             browser_origins: Arc::default(),
+            job_owners: Default::default(),
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn postgres_job_test_owners(
+        &self,
+        workspace: &str,
+    ) -> Arc<super::backend_job_recovery::RecoveryOwners> {
+        let CatalogBackend::Postgres { job_owners, .. } = &self.0 else {
+            panic!("expected PostgreSQL catalog");
+        };
+        job_owners.for_producer(workspace).unwrap()
     }
 
     /// Explicit browser origins are independent of the selected shared database.
@@ -283,6 +296,7 @@ impl CatalogLaunch {
                 signing_materials,
                 runtime,
                 browser_origins,
+                job_owners,
             } => {
                 let operations = store.deletions().await.map_err(|error| {
                     Error::Config(format!(
@@ -407,6 +421,7 @@ impl CatalogLaunch {
                     postgres.clone(),
                     creation.clone(),
                 );
+                create.job_owners = job_owners;
                 create.recover_workdir_removals().await?;
                 if product {
                     // Common recovery is bounded and best-effort. Unresolved,
@@ -421,7 +436,7 @@ impl CatalogLaunch {
                 let mut create_router = create.clone().router(workspace_routes.clone());
                 if !runtime_detached {
                     create_router =
-                        create_router.merge(super::backend_job_receipt::postgres_lookup_router(
+                        create_router.merge(super::backend_job_receipt::postgres_receipt_router(
                             postgres.clone(),
                             create.clone(),
                             listen,
