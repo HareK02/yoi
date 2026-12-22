@@ -18,6 +18,7 @@ use crate::{
     Result,
     hosts::EMBEDDED_RUNTIME_ID,
     store::{validate_imported_worker_initialization, worker_resource_id},
+    ticket_related_worker_source::RelatedWorkerAddSource,
 };
 
 #[path = "sqlite_subject_import.rs"]
@@ -30,6 +31,7 @@ mod ticket_notifications;
 mod ticket_receipts;
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
+const LEGACY_WORKFLOW: &str = "typed_ticket_legacy_workflow_snapshot";
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const NOTIFICATION_SOURCE: &str = "notification_sources";
 const USER_NOTIFICATIONS: &str = "user_notifications";
@@ -132,6 +134,7 @@ async fn verify_workspace_with_placement(
                 "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
             };
             tx.batch_execute(mode).await.map_err(unavailable)?;
+            expected.validate_ticket_read_shapes(tx).await?;
             expected.reconcile(tx, &id).await?;
             if let Some(binding) = &placement {
                 super::super::drive::bind_verified_placement(tx, binding).await?;
@@ -720,26 +723,6 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
 }
 
-fn validate_legacy_workflow_snapshots(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT workspace_id,ticket_id,snapshot_json FROM main.typed_ticket_legacy_workflow_snapshot",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let workspace: String = row.get(0)?;
-        let ticket: String = row.get(1)?;
-        let raw: String = row.get(2)?;
-        // List and detail both decode the handoff with this type. Preserve its
-        // saved values verbatim; it is not an observation of current state.
-        serde_json::from_str::<ticket::TicketLegacyWorkflowSnapshot>(&raw).map_err(|_| {
-            reject(format!(
-                "invalid SQLite legacy Workflow snapshot for {workspace:?}/{ticket:?}"
-            ))
-        })?;
-    }
-    Ok(())
-}
-
 fn validate_related_workers(conn: &Connection) -> Result<()> {
     use ticket::{TicketRelatedWorkerAddRequest, TicketRelatedWorkerProvenance};
 
@@ -789,28 +772,44 @@ fn validate_related_workers(conn: &Connection) -> Result<()> {
             return Err(invalid("invalid source context"));
         }
         let actor: String = row.get(8)?;
-        if !related_worker_source_matches_actor(&context, &actor) {
+        if !related_worker_source_matches_actor(&context, &source, &actor) {
             return Err(invalid("saved source context differs from adding actor"));
         }
     }
     Ok(())
 }
 
-fn related_worker_source_matches_actor(context: &serde_json::Value, actor: &str) -> bool {
-    // The old Host derives both fields from the same authenticated caller.
-    // The add request identifies the target, not this caller. Other Ticket
-    // backend caller formats do not supply a Host identity to compare.
+fn related_worker_source_matches_actor(
+    context: &serde_json::Value,
+    raw: &str,
+    actor: &str,
+) -> bool {
+    // Reconstruct both products of the old Host encoder. Replay compares the
+    // entire serialized context, not only the fields used in the actor label.
     let field = |key| context.get(key).and_then(serde_json::Value::as_str);
-    match field("kind") {
-        Some("worker") => field("runtime_id")
-            .zip(field("worker_id"))
-            .is_some_and(|(runtime, worker)| actor == format!("worker:{runtime}/{worker}")),
+    let source = match field("kind") {
+        Some("worker") => {
+            field("runtime_id")
+                .zip(field("worker_id"))
+                .map(|(runtime_id, worker_id)| RelatedWorkerAddSource::Worker {
+                    runtime_id,
+                    worker_id,
+                })
+        }
         Some("user") => field("account_id")
             .zip(field("user_id"))
-            .and_then(|ids| serde_json::to_string(&ids).ok())
-            .is_some_and(|ids| actor.strip_prefix("workspace-user:") == Some(ids.as_str())),
-        _ => !actor.starts_with("worker:") && !actor.starts_with("workspace-user:"),
-    }
+            .map(|(account_id, user_id)| RelatedWorkerAddSource::User {
+                account_id,
+                user_id,
+            }),
+        // Other Ticket backend callers can use non-Host source formats.
+        _ => return !actor.starts_with("worker:") && !actor.starts_with("workspace-user:"),
+    };
+    source
+        .and_then(|source| source.saved().ok())
+        .is_some_and(|(source, expected_actor)| {
+            actor == expected_actor && serde_json::to_string(&source).ok().as_deref() == Some(raw)
+        })
 }
 
 fn validate_user_notifications(conn: &Connection) -> Result<()> {
@@ -989,7 +988,6 @@ impl Snapshot {
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
-        validate_legacy_workflow_snapshots(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
@@ -1030,6 +1028,7 @@ impl Snapshot {
         store
             .0
             .transact(async |tx| {
+                self.validate_ticket_read_shapes(tx).await?;
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
@@ -1070,6 +1069,53 @@ impl Snapshot {
                 self.reconcile(tx, &id).await
             })
             .await
+    }
+
+    async fn validate_ticket_read_shapes(&self, tx: &Transaction<'_>) -> Result<()> {
+        let Some((_, rows)) = TABLES
+            .iter()
+            .zip(&self.tables)
+            .find(|(table, _)| table.name == LEGACY_WORKFLOW)
+        else {
+            return Err(reject("missing legacy Workflow table mapping"));
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        // List and detail cast the *entire* saved text to jsonb, then decode
+        // its typed handoff. Use that same PG parser before schema setup or
+        // reconciliation; Rust JSON can represent values that jsonb rejects.
+        let cast = tx
+            .prepare("SELECT ($1::text::jsonb) IS NOT NULL")
+            .await
+            .map_err(unavailable)?;
+        for row in rows {
+            let [
+                Cell::Text(Some(workspace)),
+                Cell::Text(Some(ticket)),
+                Cell::Text(Some(raw)),
+            ] = row.as_slice()
+            else {
+                return Err(reject("invalid SQLite legacy Workflow snapshot row"));
+            };
+            serde_json::from_str::<ticket::TicketLegacyWorkflowSnapshot>(raw).map_err(|_| {
+                reject(format!(
+                    "invalid SQLite legacy Workflow snapshot for {workspace:?}/{ticket:?}"
+                ))
+            })?;
+            if let Err(error) = tx.query_one(&cast, &[raw]).await {
+                if error
+                    .code()
+                    .is_some_and(|code| code.code().starts_with("22"))
+                {
+                    return Err(reject(format!(
+                        "SQLite legacy Workflow snapshot is not representable as PostgreSQL jsonb for {workspace:?}/{ticket:?}"
+                    )));
+                }
+                return Err(unavailable(error));
+            }
+        }
+        Ok(())
     }
 
     async fn reconcile(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {

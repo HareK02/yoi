@@ -383,6 +383,29 @@ async fn assert_invalid_ticket_facts(
                WHERE operation_key='history-related-worker-actor'",
         ),
         (
+            "related-worker-unreplayable-user-context",
+            "saved source context differs from adding actor",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET source_context_json=json_set(source_context_json,'$.worker_id','other')
+               WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "related-worker-unreplayable-worker-context",
+            "saved source context differs from adding actor",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET source_context_json=json_object(
+               'kind','worker','runtime_id',json_extract(source_context_json,'$.runtime_id'),
+               'user_id','other','worker_id',json_extract(source_context_json,'$.worker_id'))
+               WHERE operation_key='history-related-worker-actor'",
+        ),
+        (
+            "unreadable-legacy-workflow-jsonb",
+            "SQLite legacy Workflow snapshot is not representable as PostgreSQL jsonb",
+            Some("typed_ticket_legacy_workflow_no_update"),
+            r#"UPDATE typed_ticket_legacy_workflow_snapshot
+               SET snapshot_json=json_set(snapshot_json,'$.resolution',json('"old\u0000note"'))"#,
+        ),
+        (
             "incomplete-legacy-workflow-handoff",
             "invalid SQLite legacy Workflow snapshot",
             Some("typed_ticket_legacy_workflow_no_update"),
@@ -866,7 +889,7 @@ async fn v13_retained_six_table_archive() {
 
 fn legacy_workflow_handoff() -> Value {
     json!({"workflow_state":"queued", "workflow_state_explicit":true, "status":"open",
-        "queued_by":null, "queued_at":null, "resolution":null})
+        "queued_by":null, "queued_at":null, "resolution":r"old\u0000note"})
 }
 
 fn add_legacy_receipt_controls(raw: &Path) -> PathBuf {
