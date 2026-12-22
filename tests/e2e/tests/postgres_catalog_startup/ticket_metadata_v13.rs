@@ -369,6 +369,35 @@ async fn assert_invalid_ticket_facts(
             "UPDATE typed_ticket_related_workers SET source_context_json='{}' WHERE operation_key='history-related-worker'",
         ),
         (
+            "related-worker-user-source-mismatch",
+            "saved source context differs from adding actor",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET source_context_json=json_set(source_context_json,'$.account_id','other')
+               WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "related-worker-worker-actor-mismatch",
+            "saved source context differs from adding actor",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET actor='worker:historical-runtime/different'
+               WHERE operation_key='history-related-worker-actor'",
+        ),
+        (
+            "incomplete-legacy-workflow-handoff",
+            "invalid SQLite legacy Workflow snapshot",
+            Some("typed_ticket_legacy_workflow_no_update"),
+            "UPDATE typed_ticket_legacy_workflow_snapshot SET snapshot_json=json_remove(snapshot_json,'$.workflow_state_explicit')",
+        ),
+        (
+            "unedited-conversation-body-mismatch",
+            "unedited comment body differs from original input",
+            None,
+            "UPDATE typed_ticket_events SET body='different' WHERE edited_at IS NULL
+               AND (workspace_id,ticket_id,event_index) IN
+               (SELECT workspace_id,ticket_id,event_index FROM typed_ticket_event_attributes
+                WHERE key='operation_key' AND value='sqlite-personal-first')",
+        ),
+        (
             "duplicate-conversation-receipt",
             "duplicate conversation replay key",
             None,
@@ -652,6 +681,24 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
     let collection = ticket_collection(&restarted.url, &source.workspace);
     let get = |key| http.get(format!("{collection}/{key}")).bearer_auth(&token);
     let child = workspace_json(get("T-1"), StatusCode::OK).await;
+    if mixed {
+        let page = workspace_json(http.get(&collection).bearer_auth(&token), StatusCode::OK).await;
+        let summary = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["resource_key"] == "T-1")
+            .unwrap();
+        assert_eq!(summary["legacy_handoff"], legacy_workflow_handoff());
+        assert_eq!(child["legacy_handoff"], legacy_workflow_handoff());
+        assert!(
+            child["related_workers"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["actor"] == "worker:historical-runtime/former-worker")
+        );
+    }
     let detached = workspace_json(get("T-3"), StatusCode::OK).await;
     assert_eq!(
         child["parent_link"]["observation"],
@@ -817,6 +864,38 @@ async fn v13_retained_six_table_archive() {
     .expect("retained archive rehearsal deadline exceeded");
 }
 
+fn legacy_workflow_handoff() -> Value {
+    json!({"workflow_state":"queued", "workflow_state_explicit":true, "status":"open",
+        "queued_by":null, "queued_at":null, "resolution":null})
+}
+
+fn add_legacy_receipt_controls(raw: &Path) -> PathBuf {
+    // Keep the product backup unchanged. Enrich a separate synthetic archive
+    // with retained history that the current SQLite HTTP writer cannot create.
+    let path = raw.with_file_name("mixed-with-legacy-receipts.db");
+    fs::copy(raw, &path).unwrap();
+    let mut db = rusqlite::Connection::open(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(tx.execute(
+        "INSERT INTO typed_ticket_legacy_workflow_snapshot(workspace_id,ticket_id,snapshot_json)
+         SELECT workspace_id,resource_id,?1 FROM workspace_resource_keys
+         WHERE resource_kind='ticket' AND resource_key='T-1'",
+        [legacy_workflow_handoff().to_string()],
+    ).unwrap(), 1);
+    assert_eq!(tx.execute(
+        "INSERT INTO typed_ticket_related_workers(workspace_id,record_id,ticket_id,runtime_id,worker_id,
+             actor,at,provenance_json,operation_key,input_json,source_context_json)
+         SELECT workspace_id,'related:synthetic-worker-actor',ticket_id,runtime_id,worker_id,
+             'worker:historical-runtime/former-worker',at,
+             json_set(provenance_json,'$.operation_key',?1),?1,json_set(input_json,'$.operation_key',?1),?2
+         FROM typed_ticket_related_workers WHERE operation_key='history-related-worker'",
+        rusqlite::params!["history-related-worker-actor",
+            json!({"kind":"worker", "runtime_id":"historical-runtime", "worker_id":"former-worker"}).to_string()],
+    ).unwrap(), 1);
+    tx.commit().unwrap();
+    path
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires fresh initialization and a legacy SQLite Server binary"]
 async fn synthetic_ticket_notifications_and_subjects_resume_together() {
@@ -833,7 +912,8 @@ async fn synthetic_ticket_notifications_and_subjects_resume_together() {
         let (path, subject) =
             super::super::ticket_history_import::legacy_combined_archive(&old, &legacy, &http)
                 .await;
-        combined(&path, &product, &http, Some(&subject)).await;
+        let with_legacy_receipts = add_legacy_receipt_controls(&path);
+        combined(&with_legacy_receipts, &product, &http, Some(&subject)).await;
         drop(subject);
         product.finish();
         old.finish();

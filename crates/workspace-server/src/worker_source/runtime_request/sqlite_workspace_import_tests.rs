@@ -711,7 +711,7 @@ fn seed_personal_notice(db: &Connection) {
     });
     db.execute_batch("INSERT INTO typed_ticket_events
         (workspace_id,ticket_id,event_index,event_ref,kind,author,at,body)
-        VALUES ('workspace','ticket',0,'ticket:0','comment','user:author','t0','Personal notice fixture');
+        VALUES ('workspace','ticket',0,'ticket:0','comment','user:author','t0','Original personal notice fixture');
         INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',0,0,'mention_user','recipient');")
         .unwrap();
     db.execute(

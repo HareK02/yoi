@@ -720,12 +720,32 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
 }
 
+fn validate_legacy_workflow_snapshots(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT workspace_id,ticket_id,snapshot_json FROM main.typed_ticket_legacy_workflow_snapshot",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let workspace: String = row.get(0)?;
+        let ticket: String = row.get(1)?;
+        let raw: String = row.get(2)?;
+        // List and detail both decode the handoff with this type. Preserve its
+        // saved values verbatim; it is not an observation of current state.
+        serde_json::from_str::<ticket::TicketLegacyWorkflowSnapshot>(&raw).map_err(|_| {
+            reject(format!(
+                "invalid SQLite legacy Workflow snapshot for {workspace:?}/{ticket:?}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 fn validate_related_workers(conn: &Connection) -> Result<()> {
     use ticket::{TicketRelatedWorkerAddRequest, TicketRelatedWorkerProvenance};
 
     let mut stmt = conn.prepare(
         "SELECT workspace_id,record_id,runtime_id,worker_id,provenance_json,operation_key,
-                input_json,source_context_json FROM main.typed_ticket_related_workers",
+                input_json,source_context_json,actor FROM main.typed_ticket_related_workers",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -768,8 +788,29 @@ fn validate_related_workers(conn: &Connection) -> Result<()> {
         {
             return Err(invalid("invalid source context"));
         }
+        let actor: String = row.get(8)?;
+        if !related_worker_source_matches_actor(&context, &actor) {
+            return Err(invalid("saved source context differs from adding actor"));
+        }
     }
     Ok(())
+}
+
+fn related_worker_source_matches_actor(context: &serde_json::Value, actor: &str) -> bool {
+    // The old Host derives both fields from the same authenticated caller.
+    // The add request identifies the target, not this caller. Other Ticket
+    // backend caller formats do not supply a Host identity to compare.
+    let field = |key| context.get(key).and_then(serde_json::Value::as_str);
+    match field("kind") {
+        Some("worker") => field("runtime_id")
+            .zip(field("worker_id"))
+            .is_some_and(|(runtime, worker)| actor == format!("worker:{runtime}/{worker}")),
+        Some("user") => field("account_id")
+            .zip(field("user_id"))
+            .and_then(|ids| serde_json::to_string(&ids).ok())
+            .is_some_and(|ids| actor.strip_prefix("workspace-user:") == Some(ids.as_str())),
+        _ => !actor.starts_with("worker:") && !actor.starts_with("workspace-user:"),
+    }
 }
 
 fn validate_user_notifications(conn: &Connection) -> Result<()> {
@@ -948,6 +989,7 @@ impl Snapshot {
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
+        validate_legacy_workflow_snapshots(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
