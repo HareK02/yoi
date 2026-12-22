@@ -320,7 +320,6 @@ pub(super) struct NativeSubjectPlacement {
 }
 
 impl NativeSubjectPlacement {
-    #[cfg(feature = "postgres-catalog-validation")]
     pub(super) fn new(host: Arc<HostFeaturePlacement>) -> Self {
         Self {
             host,

@@ -528,9 +528,9 @@ impl PostgresCatalog {
                             "Current Runtime binding and active Workspace required".into(),
                         )
                     })?;
-                if self.pool().local_runtime_config_only {
+                if self.pool().local_runtime_bindings_only {
                     let origin: &str = row.try_get(1).map_err(unavailable)?;
-                    if !super::admits_local_runtime_config(&source.runtime_id, origin, "workspace_identity") {
+                    if !super::admits_local_runtime_binding(&source.runtime_id, origin, "workspace_identity") {
                         return Err(Error::WorkspacePermissionDenied(
                             "Current local Runtime binding required".into(),
                         ));

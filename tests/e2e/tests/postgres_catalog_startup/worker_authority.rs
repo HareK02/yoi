@@ -1,17 +1,21 @@
-//! Exercise signed Ticket parent reads against current PostgreSQL Worker authority.
-//! The read-only boundary test stages authority rows directly; the Worker Create
-//! test obtains them only through the product's HTTP lifecycle.
+//! Real Runtime coverage for PostgreSQL startup. The normal selector uses only
+//! owner HTTP lifecycle operations to establish authority; direct authority
+//! fixtures and the broader fault matrix are validation-only.
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "worker_authority/create_faults.rs"]
 mod create_faults;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "worker_authority/drive_observation.rs"]
 mod drive_observation;
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "worker_retirement.rs"]
 mod worker_retirement;
 
 use super::*;
+#[cfg(feature = "postgres-catalog-validation")]
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
@@ -25,6 +29,7 @@ async fn assert_status(request: RequestBuilder, expected: StatusCode, case: &str
     assert_eq!(response.status(), expected, "{case}");
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_signed_ticket_parent_requires_current_postgres_worker_authority() {
     let mut pg = PgFixture::start().await;
@@ -417,6 +422,7 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
 
 /// Stage only the existing reservation/lease, as it appears before Runtime
 /// accepts a launch. Exercise the real signed callback, not Worker creation.
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_signed_subject_connection_requires_current_reserved_lease() {
     let mut pg = PgFixture::start().await;
@@ -560,9 +566,8 @@ impl agen::llm_client::client::LlmClient for NoInitialModel {
 
 pub(super) const RUNTIME_ID: &str = "catalog-worker-create-runtime";
 
-// No public Runtime enrollment route in this isolated catalog. The fixture
-// provisions only current peer trust; startup and all authenticated requests
-// still traverse the real Server and Runtime authorization paths.
+// A real private Runtime with its own identity and one trusted Workspace issuer.
+// Starting the listener does not register its identity with the Server.
 pub(super) struct IsolatedWorkerRuntime {
     pub(super) runtime: worker_runtime::Runtime,
     pub(super) runtime_key: RuntimeIdentityMaterial,
@@ -570,20 +575,23 @@ pub(super) struct IsolatedWorkerRuntime {
         tokio::task::JoinHandle<Result<(), worker_runtime::http_server::RuntimeHttpServerError>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     runtime_root: tempfile::TempDir,
-    endpoint: std::net::SocketAddr,
+    pub(super) endpoint: std::net::SocketAddr,
+    #[cfg(feature = "postgres-catalog-validation")]
     runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
 }
 
 impl IsolatedWorkerRuntime {
-    pub(super) async fn start(
+    pub(super) async fn launch(
         db: &tokio_postgres::Client,
         workspace: &str,
         backend: &str,
         filesystem_runtime: bool,
+        git_workdirs: Option<PathBuf>,
+        layer: impl FnOnce(axum::Router) -> axum::Router,
     ) -> Self {
         use std::sync::Arc;
         use worker_runtime::http_server::{
-            WorkspaceRuntimeHttpAuth, serve_runtime_http_with_workspace_auth_shutdown,
+            WorkspaceRuntimeHttpAuth, runtime_http_router_with_workspace_auth,
         };
         use worker_runtime::worker_backend::{
             ProfileRuntimeWorkerFactory, WorkerRuntimeExecutionBackend,
@@ -630,6 +638,12 @@ impl IsolatedWorkerRuntime {
             .with_workspace_request_client(client)
             .with_spawn_model_client_factory(|| Box::new(NoInitialModel));
         let execution = WorkerRuntimeExecutionBackend::new(factory).unwrap();
+        let execution = match git_workdirs {
+            Some(root) => execution.with_working_directory_materializer(
+                worker_runtime::working_directory::RuntimeGitMaterializer::new(root),
+            ),
+            None => execution,
+        };
         let runtime = if filesystem_runtime {
             // The ordinary remote retention routes require a physical Runtime store.
             worker_runtime::Runtime::with_fs_store_and_execution_backend(
@@ -649,18 +663,43 @@ impl IsolatedWorkerRuntime {
             runtime_id: runtime_id.into(),
         };
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
-        let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
+        let app = layer(runtime_http_router_with_workspace_auth(
             runtime.clone(),
-            listener,
             None,
             runtime_auth.clone(),
-            async {
-                let _ = stopped.await;
-            },
         ));
-        let binding_url = format!("http://{endpoint}");
+        let runtime_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await?;
+            Ok(())
+        });
+        Self {
+            runtime,
+            runtime_key,
+            runtime_task,
+            shutdown,
+            runtime_root,
+            endpoint,
+            #[cfg(feature = "postgres-catalog-validation")]
+            runtime_auth,
+        }
+    }
+
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub(super) async fn start(
+        db: &tokio_postgres::Client,
+        workspace: &str,
+        backend: &str,
+        filesystem_runtime: bool,
+    ) -> Self {
+        let fixture =
+            Self::launch(db, workspace, backend, filesystem_runtime, None, |app| app).await;
+        let binding_url = format!("http://{}", fixture.endpoint);
         let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
-            &runtime_key.public_key,
+            &fixture.runtime_key.public_key,
         )
         .unwrap();
         db.execute(
@@ -671,33 +710,27 @@ impl IsolatedWorkerRuntime {
                  'workspace_identity','1','1')",
             &[
                 &workspace,
-                &runtime_id,
+                &RUNTIME_ID,
                 &binding_url,
-                &runtime_key.public_key,
+                &fixture.runtime_key.public_key,
                 &fingerprint,
             ],
         )
         .await
         .unwrap();
-        Self {
-            runtime,
-            runtime_key,
-            runtime_task,
-            shutdown,
-            runtime_root,
-            endpoint,
-            runtime_auth,
-        }
+        fixture
     }
 
+    #[cfg(feature = "postgres-catalog-validation")]
     pub(super) fn configure(&self, config: &Path) {
+        Self::configure_endpoint(config, "isolated_runtime", self.endpoint);
+    }
+
+    pub(super) fn configure_endpoint(config: &Path, key: &str, endpoint: std::net::SocketAddr) {
         let base = fs::read_to_string(config).unwrap();
         fs::write(
             config,
-            format!(
-                "{base}\nisolated_runtime = {:?}\n",
-                self.endpoint.to_string()
-            ),
+            format!("{base}\n{key} = {:?}\n", endpoint.to_string()),
         )
         .unwrap();
     }
@@ -716,6 +749,7 @@ impl IsolatedWorkerRuntime {
     }
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 struct WorkerProduct {
     pg: PgFixture,
     db: tokio_postgres::Client,
@@ -738,6 +772,7 @@ struct WorkerProduct {
     runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 impl WorkerProduct {
     async fn start(filesystem_runtime: bool) -> Self {
         Self::start_with_drive(filesystem_runtime, None).await
@@ -914,6 +949,7 @@ pub(super) fn account_create_payload(operation: &str) -> Value {
     })
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     let WorkerProduct {
@@ -1108,5 +1144,398 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     product.finish();
 }
 
+#[cfg(feature = "postgres-catalog-validation")]
 #[path = "workdir_operations.rs"]
 mod workdir_operations;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+fn private_repository(root: &Path) -> PathBuf {
+    let repo = root.join("repository");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    };
+    git(&["init", "--initial-branch=main", "--template="]);
+    fs::write(repo.join("marker.txt"), b"private Product Workdir\n").unwrap();
+    git(&["add", "--", "marker.txt"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-m",
+        "Private Workdir fixture",
+    ]);
+    repo.canonicalize().unwrap()
+}
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_selection_runtime_worker_workdir_and_recovery() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    db.batch_execute("SET statement_timeout = '5s'")
+        .await
+        .unwrap();
+    let product = Product::with_selector(CatalogSelector::Product);
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let detached_config = product.config("detached.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap();
+    let bootstrap = product.serve(&config, true);
+    let backend = ready(&bootstrap, &http).await;
+    let owner = product.hosting_admin(&config, "product-runtime-owner");
+    let token = owner["access_token"].as_str().unwrap();
+    let repository = private_repository(product.fixture.root());
+    let saved = workspace_json(
+        http.post(format!("{backend}{WORKSPACES}"))
+            .bearer_auth(token)
+            .json(&json!({
+                "operation_key":"product-runtime-workspace", "display_name":"Product Runtime",
+                "repository":{"repository_key":"private", "uri":repository.to_str().unwrap(),
+                              "default_ref":"refs/heads/main"},
+            })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = saved["workspace"]["workspace_id"].as_str().unwrap();
+    let base = format!("{backend}/api/w/{workspace}");
+    let workdirs = product.fixture.root().join("workdirs");
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let probe = deletes.clone();
+    let runtime = IsolatedWorkerRuntime::launch(
+        &db,
+        workspace,
+        &backend,
+        true,
+        Some(workdirs.clone()),
+        |app| {
+            app.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let probe = probe.clone();
+                    async move {
+                        if request.method() == axum::http::Method::DELETE
+                            && request.uri().path().starts_with("/v1/working-directories/")
+                        {
+                            probe.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+        },
+    )
+    .await;
+    IsolatedWorkerRuntime::configure_endpoint(&config, "runtime_endpoint", runtime.endpoint);
+    let binding_refusal =
+        "PostgreSQL Workspace Runtime startup is not available for this binding configuration";
+    product.refused(product.serve(&config, false), binding_refusal);
+    let initial_bindings: i64 = db
+        .query_one(
+            "SELECT count(*) FROM yoi_catalog.workspace_runtime_bindings",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        initial_bindings, 0,
+        "startup must not auto-register the listener"
+    );
+
+    let endpoint = format!("http://{}", runtime.endpoint);
+    let registration = workspace_json(
+        http.post(format!("{base}/runtimes"))
+            .bearer_auth(token)
+            .json(&json!({
+                "endpoint": endpoint, "public_bundle": {
+                    "identity_id": runtime.runtime_key.identity_id,
+                    "public_key": runtime.runtime_key.public_key,
+                },
+            })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(registration["runtime_id"], RUNTIME_ID);
+    assert_eq!(registration["worker_creation_available"], false);
+    let binding = registration["management"]["binding"]["binding_id"]
+        .as_str()
+        .unwrap();
+    assert_status(
+        http.get(format!("{base}/workers")).bearer_auth(token),
+        StatusCode::NOT_FOUND,
+        "registration alone does not select a Runtime",
+    )
+    .await;
+    bootstrap.shutdown().unwrap();
+    let mismatch = product.config("mismatch.toml", &pg_config, CATALOG_ID);
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    other.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    IsolatedWorkerRuntime::configure_endpoint(
+        &mismatch,
+        "runtime_endpoint",
+        other.local_addr().unwrap(),
+    );
+    product.refused(product.serve(&mismatch, false), binding_refusal);
+    drop(other);
+    let serve = || {
+        product.command(&[
+            "serve",
+            "--listen",
+            backend.strip_prefix("http://").unwrap(),
+            CatalogSelector::Product.flag(),
+            config.to_str().unwrap(),
+        ])
+    };
+    let server = serve();
+    assert_eq!(ready(&server, &http).await, backend);
+
+    let inventory = format!("{base}/working-directories");
+    let create_workdir = async |operation: &str| {
+        let body = workspace_json(
+            http.post(&inventory).bearer_auth(token).json(&json!({
+                "runtime_id":RUNTIME_ID, "repository_key":"private",
+                "selector":"refs/heads/main", "operation_id":operation,
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(body["runtime_id"], RUNTIME_ID);
+        let id = body["item"]["working_directory_id"].as_str().unwrap();
+        assert_eq!(
+            fs::read(workdirs.join(id).join("checkout/marker.txt"))
+                .unwrap()
+                .as_slice(),
+            b"private Product Workdir\n",
+        );
+        id.to_owned()
+    };
+    let attached = create_workdir("product-attached").await;
+    let recover = create_workdir("product-recovery").await;
+    let workers = format!("{base}/workers");
+    let mut payload = account_create_payload("product-worker");
+    payload["workdir_attachments"] = json!([{"alias":"checkout", "working_directory_id":attached}]);
+    payload["authorization"]["assignment"]["grants"] = json!([
+        {"kind":"namespace","value":{"namespace":"filesystem","keys":["filesystem.read"]}},
+        {"kind":"namespace","value":{"namespace":"workdir","keys":["workdir.attachment.list"]}},
+    ]);
+    let create = || http.post(&workers).bearer_auth(token).json(&payload);
+    let created = workspace_json(create(), StatusCode::OK).await;
+    let worker = created["worker_id"].as_str().unwrap();
+    assert_eq!(created["workspace_id"], workspace);
+    assert_eq!(created["runtime_id"], RUNTIME_ID);
+    let actual_workers = runtime.runtime.list_workers().unwrap();
+    let [actual] = actual_workers.as_slice() else {
+        panic!("expected exactly one Runtime Worker");
+    };
+    assert_eq!(actual.worker_id.to_string(), worker);
+    assert_eq!(actual.workdir_attachments.len(), 1);
+
+    // A catalog row is not a live observation. Only repeat the read while the
+    // Runtime subscription supplies its fresh snapshot (also after restart).
+    let assert_observed =
+        async || {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let list =
+                        workspace_json(http.get(&workers).bearer_auth(token), StatusCode::OK).await;
+                    if list["items"].as_array().unwrap().iter().any(|item| {
+                        item["worker_id"] == worker && item["availability"] == "observed"
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("no current Worker observation from the selected Runtime");
+        };
+    assert_observed().await;
+
+    // Prove the current Workdir lifetime with the actual Runtime identity and
+    // HTTP Worker (no seeded link or grant); a proof cannot be consumed twice.
+    let path = format!("/api/w/{workspace}/workers/self/workdir-attachments");
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime.runtime_key);
+    let issue = || {
+        signer
+            .issue(
+                &backend,
+                workspace,
+                Some(worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &path,
+                b"",
+                chrono::Utc::now().timestamp(),
+                60,
+            )
+            .unwrap()
+    };
+    let read = |proof: &str| {
+        http.get(format!("{backend}{path}"))
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+    };
+    let first = issue();
+    let attachments = workspace_json(read(&first), StatusCode::OK).await;
+    let [attachment] = attachments["items"].as_array().unwrap().as_slice() else {
+        panic!("expected the live startup Workdir link: {attachments}");
+    };
+    assert_eq!(attachment["alias"], "checkout");
+    assert_eq!(attachment["working_directory_id"], attached);
+    assert!(!attachment["connection_id"].as_str().unwrap().is_empty());
+    assert_status(
+        read(&first),
+        StatusCode::UNAUTHORIZED,
+        "Workdir proof replay",
+    )
+    .await;
+
+    // Inject only a failure to commit the removal result, not a fake removal
+    // row or a fake provider response. The signed Runtime DELETE goes through.
+    db.batch_execute(
+        "CREATE FUNCTION yoi_catalog.fixture_refuse_workdir_completion() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected removal completion failure'; END; $$;
+         CREATE TRIGGER fixture_refuse_workdir_completion BEFORE UPDATE
+         ON yoi_catalog.workdir_removal_operations FOR EACH ROW
+         WHEN (NEW.state='completed') EXECUTE FUNCTION yoi_catalog.fixture_refuse_workdir_completion();",
+    ).await.unwrap();
+    let removal = "product-removal";
+    assert_status(
+        http.delete(format!("{inventory}/{recover}")).bearer_auth(token).json(&json!({
+            "operation_id":removal, "reason":"Check recovery of the unoccupied private checkout",
+        })),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "provider removed the Workdir but result commit failed",
+    ).await;
+    let observe_removal = async || {
+        let row = db
+            .query_one(
+                "SELECT state, disposition, attempt_id, EXISTS (
+                SELECT 1 FROM yoi_catalog.workdir_registry r
+                 WHERE (r.workspace_id,r.workdir_id)=(o.workspace_id,o.workdir_id)
+             ), operation_id FROM yoi_catalog.workdir_removal_operations o
+             WHERE o.workspace_id=$1 AND o.workdir_id=$2",
+                &[&workspace, &recover],
+            )
+            .await
+            .unwrap();
+        (
+            row.get::<_, String>(0),
+            row.get::<_, Option<String>>(1),
+            row.get::<_, String>(2),
+            row.get::<_, bool>(3),
+            row.get::<_, String>(4),
+        )
+    };
+    let (state, disposition, attempt, registered, operation_id) = observe_removal().await;
+    assert_eq!(state, "pending");
+    assert_eq!(disposition, None);
+    assert!(!attempt.is_empty());
+    assert!(registered);
+    assert!(!workdirs.join(&recover).exists());
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    server.shutdown().unwrap();
+    product.refused(product.serve(&detached_config, false), PENDING_REMOVAL);
+    assert_eq!(
+        observe_removal().await,
+        (
+            state,
+            disposition,
+            attempt.clone(),
+            registered,
+            operation_id.clone()
+        ),
+    );
+
+    db.batch_execute(
+        "DROP TRIGGER fixture_refuse_workdir_completion ON yoi_catalog.workdir_removal_operations;
+         DROP FUNCTION yoi_catalog.fixture_refuse_workdir_completion();",
+    )
+    .await
+    .unwrap();
+    let restarted = serve();
+    assert_eq!(ready(&restarted, &http).await, backend);
+    let (state, disposition, recovery_attempt, registered, recovered_operation_id) =
+        observe_removal().await;
+    assert_eq!(state, "completed");
+    assert_eq!(disposition.as_deref(), Some("removed"));
+    assert!(!registered);
+    // Recovery reclaims the orphan with a new CAS attempt on the same row.
+    assert_eq!(recovered_operation_id, operation_id);
+    assert!(!recovery_attempt.is_empty());
+    assert_ne!(recovery_attempt, attempt);
+    assert_eq!(
+        deletes.load(Ordering::SeqCst),
+        1,
+        "recovery observed absence; it did not resend DELETE",
+    );
+    assert_observed().await;
+    let after = workspace_json(read(&issue()), StatusCode::OK).await;
+    assert_eq!(after["items"], attachments["items"]);
+    // Deliberate exact replay of the *confirmed* create, not the uncertain removal.
+    let replay = workspace_json(create(), StatusCode::OK).await;
+    assert_eq!(replay["worker_id"], worker);
+    assert_eq!(runtime.runtime.list_workers().unwrap().len(), 1);
+    let rows = db
+        .query(
+            "SELECT binding_id FROM yoi_catalog.workspace_runtime_bindings",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, &str>(0), binding);
+
+    let revoked = workspace_json(
+        http.delete(format!("{base}/runtimes/{RUNTIME_ID}/trust-key"))
+            .bearer_auth(token)
+            .json(&json!({"expected_binding_id":binding})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(revoked["trust_key"]["binding_id"], binding);
+    assert_status(
+        read(&issue()),
+        StatusCode::UNAUTHORIZED,
+        "the old Runtime key no longer authorizes Workdir reads",
+    )
+    .await;
+    restarted.shutdown().unwrap();
+    product.refused(serve(), binding_refusal);
+    assert_no_sqlite(runtime.runtime_root.path());
+    runtime.finish().await;
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}

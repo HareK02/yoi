@@ -1,6 +1,7 @@
 //! Signed product HTTP coverage for Ticket classification and links on PostgreSQL.
-//! Only Runtime/Worker authority is staged directly. The product creates the Workspaces,
-//! their persisted configuration, and the Tickets, and handles every tested effect.
+//! The normal selector registers and probes a private Runtime through product HTTP.
+//! Worker grants are staged to contrast exact permission sets; Ticket requests use
+//! product routes and the existing Runtime-owned client uses its usual preflight.
 
 use std::sync::Arc;
 
@@ -690,6 +691,10 @@ fn assert_no_ticket_data(body: &Value) {
 
 struct SignedCatalog {
     product: Product,
+    #[cfg(not(feature = "postgres-catalog-validation"))]
+    config: std::path::PathBuf,
+    #[cfg(not(feature = "postgres-catalog-validation"))]
+    runtime: super::worker_authority::IsolatedWorkerRuntime,
     server: super::ProductCliProcess,
     pg: PgFixture,
     driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
@@ -702,14 +707,57 @@ impl SignedCatalog {
         let pg_config = pg.config();
         let (db, connection) = pg_config.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
+        #[cfg(feature = "postgres-catalog-validation")]
         let product = Product::new();
+        #[cfg(not(feature = "postgres-catalog-validation"))]
+        let product = Product::with_selector(super::CatalogSelector::Product);
         let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
-        let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+        let http = Client::builder()
+            .timeout(WAIT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
         let server = product.serve(&config, true);
         let audience = ready(&server, &http).await;
         let owner = product.hosting_admin(&config, "classification-owner");
         let token = text(&owner["access_token"]);
         let workspace = create_workspace(&http, &audience, token, "classification").await;
+        #[cfg(not(feature = "postgres-catalog-validation"))]
+        let (server, runtime) = {
+            use super::worker_authority::IsolatedWorkerRuntime;
+            let runtime =
+                IsolatedWorkerRuntime::launch(&db, &workspace, &audience, false, None, |app| app)
+                    .await;
+            let registration = workspace_json(
+                http.post(format!("{audience}/api/w/{workspace}/runtimes"))
+                    .bearer_auth(token)
+                    .json(&json!({
+                        "endpoint": format!("http://{}", runtime.endpoint),
+                        "public_bundle": { "identity_id": runtime.runtime_key.identity_id,
+                                           "public_key": runtime.runtime_key.public_key },
+                    })),
+                StatusCode::CREATED,
+            )
+            .await;
+            assert_eq!(registration["runtime_id"], runtime.runtime_key.identity_id);
+            server.shutdown().unwrap();
+            IsolatedWorkerRuntime::configure_endpoint(
+                &config,
+                "runtime_endpoint",
+                runtime.endpoint,
+            );
+            let connected = product.command(&[
+                "serve",
+                "--listen",
+                audience.strip_prefix("http://").unwrap(),
+                super::CatalogSelector::Product.flag(),
+                config.to_str().unwrap(),
+            ]);
+            assert_eq!(ready(&connected, &http).await, audience);
+            (connected, runtime)
+        };
         let f = Fixture {
             db,
             http,
@@ -717,33 +765,43 @@ impl SignedCatalog {
             token: token.into(),
             account: text(&owner["user"]["account_id"]).into(),
             workspace,
+            #[cfg(not(feature = "postgres-catalog-validation"))]
+            runtime: runtime.runtime_key.clone(),
+            #[cfg(feature = "postgres-catalog-validation")]
             runtime: RuntimeIdentityMaterial::generate("catalog-classification-runtime").unwrap(),
         };
         f.db.batch_execute("SET statement_timeout = '5s'")
             .await
             .unwrap();
-        let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
-            &f.runtime.public_key,
-        )
-        .unwrap();
-        f.db.execute(
-            "INSERT INTO yoi_catalog.workspace_runtime_bindings
+        #[cfg(feature = "postgres-catalog-validation")]
+        {
+            let fingerprint =
+                yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
+                    &f.runtime.public_key,
+                )
+                .unwrap();
+            f.db.execute(
+                "INSERT INTO yoi_catalog.workspace_runtime_bindings
          (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
           binding_id,authentication_mode,created_at,updated_at)
          VALUES ($1,$2,'Classification fixture Runtime','https://runtime.invalid',$3,$4,
                  'classification-binding','workspace_identity','1','1')",
-            &[
-                &f.workspace,
-                &f.runtime.identity_id,
-                &f.runtime.public_key,
-                &fingerprint,
-            ],
-        )
-        .await
-        .unwrap();
-
+                &[
+                    &f.workspace,
+                    &f.runtime.identity_id,
+                    &f.runtime.public_key,
+                    &fingerprint,
+                ],
+            )
+            .await
+            .unwrap();
+        }
         Self {
             product,
+            #[cfg(not(feature = "postgres-catalog-validation"))]
+            config,
+            #[cfg(not(feature = "postgres-catalog-validation"))]
+            runtime,
             server,
             pg,
             driver,
@@ -751,15 +809,51 @@ impl SignedCatalog {
         }
     }
 
-    async fn finish(self) {
+    #[cfg(not(feature = "postgres-catalog-validation"))]
+    async fn restart(self) -> Self {
         let Self {
             product,
+            config,
+            runtime,
             server,
-            mut pg,
+            pg,
             driver,
             fixture,
         } = self;
         server.shutdown().unwrap();
+        let server = product.command(&[
+            "serve",
+            "--listen",
+            fixture.audience.strip_prefix("http://").unwrap(),
+            super::CatalogSelector::Product.flag(),
+            config.to_str().unwrap(),
+        ]);
+        assert_eq!(ready(&server, &fixture.http).await, fixture.audience);
+        Self {
+            product,
+            config,
+            runtime,
+            server,
+            pg,
+            driver,
+            fixture,
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            product,
+            #[cfg(not(feature = "postgres-catalog-validation"))]
+            runtime,
+            server,
+            mut pg,
+            driver,
+            fixture,
+            ..
+        } = self;
+        server.shutdown().unwrap();
+        #[cfg(not(feature = "postgres-catalog-validation"))]
+        runtime.finish().await;
         drop(fixture);
         tokio::time::timeout(WAIT, driver)
             .await
@@ -795,6 +889,66 @@ async fn existing_worker_client_requires_ticket_read_for_record_and_remove() {
         &f.send_signed(&body_reader, &get, None, StatusCode::FORBIDDEN, true)
             .await,
     );
+    #[cfg(not(feature = "postgres-catalog-validation"))]
+    let catalog = {
+        let writer = f.registered_worker(FULL).await;
+        let key = text(&child["resource_key"]);
+        let get = f.route(TICKET_GET, key);
+        let tag = f
+            .signed(
+                &writer,
+                &f.route(TAG_MUTATE, ""),
+                Some(&json!({
+                    "operation_key":"restart-tag", "action":{"kind":"create","name":"Retained tag"}
+                })),
+                StatusCode::OK,
+            )
+            .await;
+        f.signed(
+            &writer,
+            &f.route(TAG_SET, key),
+            Some(&json!({
+                "operation_key":"restart-set", "expected_tag_ids":[], "tag_ids":[tag["id"]]
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        f.signed(&writer, &f.route(PARENT_SET, key), Some(&json!({
+            "operation_key":"restart-parent", "expected":{"parent_ticket_id":null,"last_operation_key":null},
+            "parent":parent["resource_key"]
+        })), StatusCode::OK).await;
+        run_relation_tool(
+            f,
+            &writer,
+            "record_relation",
+            key,
+            text(&parent["resource_key"]),
+        )
+        .await
+        .unwrap();
+        let before = f.signed(&writer, &get, None, StatusCode::OK).await;
+        let catalog = catalog.restart().await;
+        let f = &catalog.fixture;
+        let after = f
+            .signed(&writer, &f.route(TICKET_GET, key), None, StatusCode::OK)
+            .await;
+        assert_eq!(after, before);
+        let receipt =
+            f.db.query_one(
+                "SELECT
+            (SELECT count(*) FROM yoi_catalog.workspace_tag_operations
+             WHERE workspace_id=$1 AND operation_key='restart-tag'),
+            (SELECT count(*) FROM yoi_catalog.typed_ticket_parent_operations
+             WHERE workspace_id=$1 AND operation_key='restart-parent')",
+                &[&f.workspace],
+            )
+            .await
+            .unwrap();
+        assert_eq!((receipt.get::<_, i64>(0), receipt.get::<_, i64>(1)), (1, 1));
+        let next = create_ticket(f, &f.workspace, "restart-next", "Next Ticket").await;
+        assert_eq!(next["resource_key"], "T-3");
+        catalog
+    };
     catalog.finish().await;
 }
 

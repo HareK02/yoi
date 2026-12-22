@@ -14,7 +14,6 @@ mod pg_fixture;
 #[path = "postgres_catalog_startup/drive_audit.rs"]
 mod drive_audit;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
 #[cfg(feature = "postgres-catalog-validation")]
@@ -27,7 +26,6 @@ mod subject_policy_view;
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/ticket_classification_signed.rs"]
 mod ticket_classification_signed;
 #[cfg(feature = "postgres-catalog-validation")]
@@ -38,7 +36,6 @@ mod ticket_classification_subject;
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/worker_authority.rs"]
 mod worker_authority;
 
@@ -249,11 +246,21 @@ async fn ready(child: &ProductCliProcess, http: &Client) -> String {
     url
 }
 
-async fn workspace_json(request: RequestBuilder, expected_status: StatusCode) -> Value {
-    let response = request.send().await.unwrap();
-    let status = response.status();
-    assert_eq!(status, expected_status);
-    response.json().await.unwrap()
+#[track_caller]
+fn workspace_json(
+    request: RequestBuilder,
+    expected_status: StatusCode,
+) -> impl std::future::Future<Output = Value> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        assert_eq!(
+            status, expected_status,
+            "unexpected HTTP response at {caller}"
+        );
+        response.json().await.unwrap()
+    }
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
@@ -711,17 +718,17 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
     ready(&first, &http).await;
     first.shutdown().unwrap();
     if selector == CatalogSelector::Product {
-        let root = product.fixture.root().join("nonexistent-drive-root");
+        let root = product.fixture.root().join("unbound-drive-root");
         let drive_config = product.fixture.root().join("drive-config.toml");
-        let mut extra: toml::Table = fs::read_to_string(&config).unwrap().parse().unwrap();
-        extra.insert("drive_data_root".into(), root.to_str().unwrap().into());
-        fs::write(&drive_config, extra.to_string()).unwrap();
+        fs::copy(&config, &drive_config).unwrap();
+        fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+        Product::set_drive_root(&drive_config, &root.canonicalize().unwrap());
         product.refused(
             product.serve(&drive_config, false),
-            "drive_data_root requires the validation selector",
+            "one bound physical Server data root",
         );
-        // A saved placement must not be silently ignored if the thin
-        // selector is pointed at a catalog that needs a Drive Host.
+        fs::remove_dir_all(&root).unwrap();
+        // A saved placement must not be silently ignored without its root.
         let feature = root.join("features");
         let dirs = [root.to_str().unwrap(), feature.to_str().unwrap()];
         db.execute(
@@ -732,7 +739,7 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
         .unwrap();
         product.refused(
             product.serve(&config, false),
-            "Drive placement requires a supported Host startup",
+            "one bound physical Server data root",
         );
         let placement = db
             .query_one(
@@ -931,6 +938,12 @@ async fn postgres_selection_upgrades_v11_and_installs_ticket_receipts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
     product_preserves_prior_catalog(10, CatalogSelector::Product, false).await;
+}
+
+#[cfg(feature = "postgres-catalog-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_refuses_retired_v9_without_modification() {
+    product_preserves_prior_catalog(9, CatalogSelector::Validation, false).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
@@ -1247,16 +1260,22 @@ async fn product_preserves_prior_catalog(
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.workdir_registry') IS NULL
-                    AND to_regclass('yoi_catalog.legacy_worker_removal_operations') IS NULL,
+                "SELECT to_regclass('yoi_catalog.workdir_registry') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_worker_removal_operations') IS NULL,
                     to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
                     (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
                 &[],
             )
             .await
             .unwrap();
-        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
-        assert_eq!(row.get::<_, &str>(2), "old v3 body");
+        assert_eq!(row.get::<_, bool>(0), version == 9);
+        assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
+        assert_eq!(row.get::<_, &str>(3), "old v3 body");
+        assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(Some(snapshot_removal().await), retained_removal);
+        if let Some(expected) = retained_workdir {
+            assert_eq!(snapshot_workdir().await, expected);
+        }
         if let Some(expected) = retained_launch {
             assert_eq!(snapshot_launch().await, expected);
         }
