@@ -457,13 +457,14 @@ async fn core_revoke_cannot_overtake_confirmed_drive_publication() {
     let drive = drive.with_publication_check(move || {
         // Use the real final PG authority read. Pause only after it returns,
         // with the native Drive commit still owned by the transaction.
-        runtime
+        let subject = runtime
             .block_on(catalog.pool().transact(async |tx| {
                 catalog
-                    .check_drive_requests(tx, &workspace, &source, &requests, None, true)
+                    .check_policy_requests(tx, &workspace, &source, &requests, None, true, false)
                     .await
             }))
             .unwrap();
+        assert_eq!(subject, None, "this fixture uses an Account-root Worker");
         let (confirmed, unblock) = barrier.lock().unwrap().take().unwrap();
         confirmed.send(()).unwrap();
         runtime

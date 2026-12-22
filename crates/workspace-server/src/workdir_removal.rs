@@ -251,6 +251,10 @@ impl SqliteWorkspaceStore {
         intent: &WorkdirRemovalIntent,
     ) -> Result<WorkdirRemovalReservation> {
         validate_intent(intent)?;
+        let _admission = self.try_admit_workdir_connections(
+            &intent.workspace_id,
+            [intent.working_directory_id.as_str()],
+        )?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some(existing) = load_operation(&tx, &intent.workspace_id, &intent.operation_id)? {

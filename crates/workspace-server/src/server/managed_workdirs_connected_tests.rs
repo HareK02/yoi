@@ -1671,9 +1671,23 @@ async fn reservation_refusal_closes_only_the_new_unpublished_source() {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        matches!(result.state, OperationState::Failed { ref reason } if reason == "reservation_rejected")
+    );
+    let failure = result.failure.unwrap();
     assert_eq!(
-        result.failure.unwrap().confirmed,
+        failure.confirmed,
         Some(RuntimeCheckpoint::ReservationRejected)
+    );
+    assert_eq!(
+        failure.cause,
+        ChangeCause::Control(Cause::ExecutionRejected)
+    );
+    assert_eq!(
+        result.current_connection,
+        Some(CurrentConnectionObservation::Confirmed {
+            connection: Some(before.clone()),
+        })
     );
     assert_eq!(f.current_link("checkout"), before);
     assert!(
@@ -1685,6 +1699,177 @@ async fn reservation_refusal_closes_only_the_new_unpublished_source() {
             .contains_key(&key)
     );
     assert_eq!(f.runtime.count("apply"), 0);
+}
+
+#[tokio::test]
+async fn workdir_destination_claim_excludes_other_worker_and_ordinary_spawn_through_commit() {
+    async fn spawn_child(
+        f: &Fixture,
+        operation: &str,
+        workdir: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let attachments: Vec<_> = workdir
+            .into_iter()
+            .map(|id| json!({"alias":"checkout", "working_directory_id":id}))
+            .collect();
+        let assignment =
+            test_operation_assignment(&f.api, &["filesystem.read", "filesystem.write"]);
+        let body = json!({"runtime_id":f.runtime.runtime_id(), "display_name":"Competing child",
+            "profile":"builtin:coder", "initial_submit":[], "workdir_attachments":attachments,
+            "feature_connections":[], "control_operation_id":operation,
+            "authorization":{"kind":"assignment","assignment":assignment}});
+        request(
+            &f.api,
+            runtime_source_request(
+                &f.identity,
+                Some(&f.source.worker_id),
+                "POST",
+                &format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers"),
+                serde_json::to_vec(&body).unwrap(),
+            ),
+        )
+        .await
+    }
+
+    let mut fixture = Fixture::new(true).await;
+    // The fast API fixture seeds its primary store with a raw connection.
+    // Use independent Host-managed handles for the canonical catalog as in production.
+    fixture.api.store = Arc::new(
+        SqliteWorkspaceStore::open(&fixture.api.config.database_path)
+            .unwrap()
+            .with_db_executor(fixture.api.store.db_executor()),
+    );
+    let f = Arc::new(fixture);
+    let (status, child) = spawn_child(&f, "other-child", None).await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let other = Target {
+        runtime_id: child["runtime_id"].as_str().unwrap().into(),
+        worker_id: child["worker_id"].as_str().unwrap().into(),
+    };
+    let detach = Mutation {
+        operation_id: "free-destination".into(),
+        target: f.target(),
+        alias: "docs".into(),
+        expected_connection: f.inspect("docs").await.connection,
+        desired: None,
+    };
+    assert!(matches!(
+        f.change(&detach).await.state,
+        OperationState::Applied { connection: None }
+    ));
+
+    let a = Mutation {
+        operation_id: "replace-to-free-destination".into(),
+        target: f.target(),
+        alias: "checkout".into(),
+        expected_connection: f.inspect("checkout").await.connection,
+        desired: Some(Desired {
+            working_directory_id: f.docs.clone(),
+            capabilities: Caps::READ_ONLY,
+        }),
+    };
+    let mut b = Mutation {
+        operation_id: "compete-for-destination".into(),
+        target: other.clone(),
+        alias: "checkout".into(),
+        expected_connection: None,
+        desired: a.desired.clone(),
+    };
+    let counts = (
+        f.runtime.count("reserve"),
+        f.runtime.count("apply"),
+        f.runtime.count("settle"),
+    );
+    let (enter, held) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    f.runtime.state.lock().unwrap().on_apply = Some(Box::new(move || {
+        enter.send(()).unwrap();
+        wait.recv_timeout(LIMIT).unwrap();
+    }));
+    let winner = tokio::spawn({
+        let f = f.clone();
+        let a = a.clone();
+        async move { f.change(&a).await }
+    });
+    tokio::time::timeout(LIMIT, held).await.unwrap().unwrap();
+    assert_eq!(Some(f.current_link("checkout")), a.expected_connection);
+
+    let refused = tokio::time::timeout(LIMIT, f.change(&b)).await.unwrap();
+    assert!(
+        matches!(refused.state, OperationState::Failed { ref reason } if reason == "connection_admission_refused")
+    );
+    assert_eq!(
+        refused.failure.unwrap().cause,
+        ChangeCause::Control(Cause::ExecutionRejected)
+    );
+    assert_eq!(
+        refused.current_connection,
+        Some(CurrentConnectionObservation::Confirmed { connection: None })
+    );
+    let direct = f.api.store.attach_worker_workdir(&WorkerWorkdirLinkRecord {
+        workspace_id: TEST_WORKSPACE_ID.into(),
+        worker: RuntimeWorkerRef::new(&other.runtime_id, &other.worker_id),
+        alias: "checkout".into(),
+        connection_id: String::new(),
+        workdir_id: f.docs.clone(),
+        capabilities: Caps::READ_ONLY,
+        linked_at: now_registry_timestamp(),
+        unlinked_at: None,
+    });
+    assert!(
+        matches!(direct, Err(Error::WorkdirAttachmentConflict(ref detail))
+        if detail.contains("busy changing its connection")),
+        "{direct:?}"
+    );
+    let spawn_before = f.runtime.inner.spawn_requests().len();
+    let (status, body) =
+        tokio::time::timeout(LIMIT, spawn_child(&f, "spawn-during-apply", Some(&f.docs)))
+            .await
+            .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body.to_string().contains("busy changing its connection"),
+        "{body}"
+    );
+    assert_eq!(f.runtime.inner.spawn_requests().len(), spawn_before);
+    assert_eq!(
+        (
+            f.runtime.count("reserve"),
+            f.runtime.count("apply"),
+            f.runtime.count("settle")
+        ),
+        (counts.0 + 1, counts.1 + 1, counts.2)
+    );
+    release.send(()).unwrap();
+    let success = tokio::time::timeout(LIMIT, winner).await.unwrap().unwrap();
+    let OperationState::Applied {
+        connection: Some(winning_link),
+    } = success.state
+    else {
+        panic!("{success:?}");
+    };
+    assert_eq!(winning_link.working_directory_id, f.docs);
+
+    // The losing Worker owns no reservation; it can attach the Workdir released
+    // by the winner, then disconnect without touching the winner's new link.
+    b.operation_id = "loser-attaches-released-workdir".into();
+    b.desired.as_mut().unwrap().working_directory_id = f.main.clone();
+    let next = f.change(&b).await;
+    let OperationState::Applied {
+        connection: Some(link),
+    } = next.state
+    else {
+        panic!("{next:?}");
+    };
+    b.operation_id = "loser-detaches-its-own-connection".into();
+    b.expected_connection = Some(link);
+    b.desired = None;
+    assert!(matches!(
+        f.change(&b).await.state,
+        OperationState::Applied { connection: None }
+    ));
+    assert_eq!(f.inspect("checkout").await.connection, Some(winning_link));
+    assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
 }
 
 #[tokio::test]

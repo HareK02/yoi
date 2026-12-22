@@ -10758,6 +10758,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         reservation_id: &str,
         reserved_at: &str,
     ) -> Result<()> {
+        let _admission = self.try_admit_workdir_connections(workspace_id, [workdir_id])?;
         self.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -10947,6 +10948,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 "a new attachment cannot already be unlinked".to_string(),
             ));
         }
+        let _admission =
+            self.try_admit_workdir_connections(&record.workspace_id, [record.workdir_id.as_str()])?;
         let mut record = record.clone();
         record.connection_id = uuid::Uuid::now_v7().to_string();
         self.with_conn(|conn| {

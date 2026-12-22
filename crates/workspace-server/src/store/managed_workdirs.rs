@@ -517,7 +517,78 @@ fn replace_connection_on(
     Ok(connection)
 }
 
+// In-process exclusion over live connection admission. Key by the verified
+// physical catalog, not by the API instance: WorkspaceApi and its authority
+// may open independent handles on the same catalog. Persisted ordinary spawn
+// reservations and link CAS checks still protect the saved resource state.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AdmissionCatalog {
+    Managed(String),
+    Fixture(usize),
+}
+
+type AdmissionKey = (AdmissionCatalog, String, String);
+static CONNECTION_ADMISSIONS: std::sync::LazyLock<Mutex<HashSet<AdmissionKey>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+pub(crate) struct WorkdirConnectionAdmission {
+    keys: Vec<AdmissionKey>,
+    // Retain fixture identity for the lifetime of the in-process admission.
+    _store: StoreConnection,
+}
+
+impl Drop for WorkdirConnectionAdmission {
+    fn drop(&mut self) {
+        let mut active = CONNECTION_ADMISSIONS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        for key in &self.keys {
+            active.remove(key);
+        }
+    }
+}
+
 impl SqliteWorkspaceStore {
+    /// Refuse competing acquisition without holding a SQL transaction or a
+    /// global mutex across Runtime calls. Both ends of a replacement can be
+    /// claimed together; no partial acquisition waits on another Worker.
+    pub(crate) fn try_admit_workdir_connections<'a>(
+        &self,
+        workspace: &str,
+        workdirs: impl IntoIterator<Item = &'a str>,
+    ) -> Result<WorkdirConnectionAdmission> {
+        let catalog = match &self.conn {
+            StoreConnection::Managed(db) => {
+                AdmissionCatalog::Managed(db.identity().physical.clone())
+            }
+            StoreConnection::Fixture(conn) => AdmissionCatalog::Fixture(Arc::as_ptr(conn) as usize),
+            StoreConnection::AuthorityReader(_) => {
+                return Err(Error::Store(
+                    "read-only authority cannot admit Workdir connections".into(),
+                ));
+            }
+        };
+        let keys: Vec<_> = workdirs
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| (catalog.clone(), workspace.to_owned(), id.to_owned()))
+            .collect();
+        let mut active = CONNECTION_ADMISSIONS
+            .lock()
+            .map_err(|_| Error::Store("Workdir connection admission lock was poisoned".into()))?;
+        if let Some((_, _, id)) = keys.iter().find(|key| active.contains(*key)) {
+            return Err(Error::WorkdirAttachmentConflict(format!(
+                "Workdir {id} is busy changing its connection"
+            )));
+        }
+        active.extend(keys.iter().cloned());
+        Ok(WorkdirConnectionAdmission {
+            keys,
+            _store: self.conn.clone(),
+        })
+    }
+
     pub(crate) fn check_live_managed_workdir_change(
         &self,
         workspace: &str,

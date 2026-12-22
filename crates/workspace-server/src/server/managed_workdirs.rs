@@ -1025,6 +1025,37 @@ pub(crate) async fn mutate_managed_worker_workdir(
             runtime_observation: None,
             current_connection: None,
         };
+        // Fence both the previous and prospective Workdir until publication
+        // and settlement finish. Ordinary attach/reserve and Workdir removal
+        // use the same admission at the SQLite writer; none can win between
+        // the final checks and the canonical link commit.
+        let workdirs = request
+            .expected_connection
+            .iter()
+            .map(|old| old.working_directory_id.as_str())
+            .chain(
+                request
+                    .desired
+                    .iter()
+                    .map(|new| new.working_directory_id.as_str()),
+            );
+        let _admission = match api
+            .config_store
+            .try_admit_workdir_connections(api.workspace_id(), workdirs)
+        {
+            Ok(admission) => admission,
+            Err(error) => {
+                operation.state = OperationState::Failed {
+                    reason: "connection_admission_refused".into(),
+                };
+                return interrupted(
+                    operation,
+                    Stage::ResourceRecheck,
+                    ChangeCause::Control(failure_cause(&error)),
+                    None,
+                );
+            }
+        };
         let activation = {
             // The callback permit is scoped to source preparation during this
             // dispatch. A late callback cannot use a saved request to reopen it.
@@ -1067,7 +1098,11 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 return interrupted(
                     operation,
                     Stage::Reservation,
-                    ChangeCause::Control(response.cause.unwrap_or(Cause::ResultUnavailable)),
+                    ChangeCause::Control(response.cause.unwrap_or(if known {
+                        Cause::ExecutionRejected
+                    } else {
+                        Cause::ResultUnavailable
+                    })),
                     known.then_some(Checkpoint::ReservationRejected),
                 );
             }

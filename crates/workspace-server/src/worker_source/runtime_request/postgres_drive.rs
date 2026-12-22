@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::{
     collections::HashMap,
     future::Future,
+    pin::Pin,
     sync::{Arc, OnceLock},
 };
 
@@ -44,7 +45,7 @@ use super::{
     membership::{can_access, workspace_access_in_transaction},
     subject_core_grant::{delegated_key_allowed, delegated_origin_subject},
     subject_lifecycle::subject_release_pending,
-    subject_policy,
+    subject_policy::{self, same_ticket, ticket_ceiling_aliases},
     subject_session::require_body_operation,
     unavailable,
     worker_lifecycle::lock_worker_authority,
@@ -399,13 +400,14 @@ impl PostgresCatalog {
                             .pool()
                             .transact(async |tx| {
                                 let current = catalog
-                                    .check_drive_requests(
+                                    .check_policy_requests(
                                         tx,
                                         &workspace,
                                         &source,
                                         &requested,
                                         reader.as_ref(),
                                         true,
+                                        false,
                                     )
                                     .await?;
                                 if current != subject {
@@ -476,34 +478,70 @@ impl PostgresCatalog {
         requests: &[OperationAuthorizationRequest],
         subject_only: bool,
     ) -> Result<Option<String>> {
-        for request in requests {
-            request.validate().map_err(|_| denied_worker_drive())?;
-            if request.resource.workspace_id() != Some(workspace) {
-                return Err(denied_worker_drive());
-            }
-        }
-        // Saved scoped grants are read for Drive only, not a new Worker issuance path.
-        let allow_saved_scoped = !subject_only;
+        let requests = requests.to_vec();
+        self.with_worker_policy_effect(
+            workspace.to_owned(),
+            source.clone(),
+            !subject_only,
+            false,
+            move |tx, authority| Box::pin(async move { authority.require(tx, &requests).await }),
+        )
+        .await
+    }
+
+    /// Authority routing is not admission. Pin native Subject state before
+    /// touching the catalog again, and check live policy in the effect transaction.
+    pub(super) async fn with_worker_policy_effect<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        allow_saved_scoped: bool,
+        allow_reserved_account: bool,
+        effect: impl for<'a> FnOnce(
+            &'a Transaction<'_>,
+            WorkerPolicyEffect<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let needs_native = self
             .pool()
             .transact(async |tx| {
-                match drive_origin(tx, workspace, source, allow_saved_scoped).await? {
-                    DriveOrigin::Account(_) if subject_only => Err(denied_worker_drive()),
-                    DriveOrigin::Account(grant) => {
-                        check_account_drive(tx, workspace, &grant, requests).await?;
-                        Ok(false)
-                    }
+                match drive_origin(
+                    tx,
+                    &workspace,
+                    &source,
+                    allow_saved_scoped,
+                    allow_reserved_account,
+                )
+                .await?
+                {
+                    DriveOrigin::Account(_) if !allow_saved_scoped => Err(denied_worker_drive()),
+                    DriveOrigin::Account(_) => Ok(false),
                     _ => Ok(true),
                 }
             })
             .await?;
         if !needs_native {
-            return Ok(None);
+            return self
+                .pool()
+                .transact(async |tx| {
+                    effect(
+                        tx,
+                        WorkerPolicyEffect {
+                            catalog: self,
+                            workspace: &workspace,
+                            source: &source,
+                            native: None,
+                            allow_saved_scoped,
+                            allow_reserved_account,
+                        },
+                    )
+                    .await
+                })
+                .await;
         }
         let catalog = self.clone();
-        let workspace = workspace.to_owned();
-        let source = source.clone();
-        let requests = requests.to_vec();
         let runtime = tokio::runtime::Handle::current();
         self.native_subjects
             .as_ref()
@@ -516,23 +554,25 @@ impl PostgresCatalog {
                     .ok_or(Error::DbExecutorUnavailable)?
                     .with_writer_fence(&workspace, |native| {
                         runtime.block_on(catalog.pool().transact(async |tx| {
-                            catalog
-                                .check_drive_requests(
-                                    tx,
-                                    &workspace,
-                                    &source,
-                                    &requests,
-                                    Some(native),
+                            effect(
+                                tx,
+                                WorkerPolicyEffect {
+                                    catalog: &catalog,
+                                    workspace: &workspace,
+                                    source: &source,
+                                    native: Some(native),
                                     allow_saved_scoped,
-                                )
-                                .await
+                                    allow_reserved_account,
+                                },
+                            )
+                            .await
                         }))
                     })
             })
             .await
     }
 
-    async fn check_drive_requests(
+    async fn check_policy_requests(
         &self,
         tx: &Transaction<'_>,
         workspace: &str,
@@ -540,9 +580,23 @@ impl PostgresCatalog {
         requests: &[OperationAuthorizationRequest],
         native: Option<&SubjektivStore>,
         allow_saved_scoped: bool,
+        allow_reserved_account: bool,
     ) -> Result<Option<String>> {
+        for request in requests {
+            request.validate().map_err(|_| denied_worker_drive())?;
+            if request.resource.workspace_id() != Some(workspace) {
+                return Err(denied_worker_drive());
+            }
+        }
         match (
-            drive_origin(tx, workspace, source, allow_saved_scoped).await?,
+            drive_origin(
+                tx,
+                workspace,
+                source,
+                allow_saved_scoped,
+                allow_reserved_account,
+            )
+            .await?,
             native,
         ) {
             (DriveOrigin::Account(grant), None) => {
@@ -664,6 +718,35 @@ impl PostgresCatalog {
     }
 }
 
+pub(super) struct WorkerPolicyEffect<'a> {
+    catalog: &'a PostgresCatalog,
+    workspace: &'a str,
+    source: &'a ServerRuntimeSource,
+    native: Option<&'a SubjektivStore>,
+    allow_saved_scoped: bool,
+    allow_reserved_account: bool,
+}
+
+impl WorkerPolicyEffect<'_> {
+    pub(super) async fn require(
+        &self,
+        tx: &Transaction<'_>,
+        requests: &[OperationAuthorizationRequest],
+    ) -> Result<Option<String>> {
+        self.catalog
+            .check_policy_requests(
+                tx,
+                self.workspace,
+                self.source,
+                requests,
+                self.native,
+                self.allow_saved_scoped,
+                self.allow_reserved_account,
+            )
+            .await
+    }
+}
+
 enum DriveOrigin {
     Account(CoreWorkerExecutionGrant),
     WithoutCore(Option<String>),
@@ -682,6 +765,7 @@ async fn drive_origin(
     workspace: &str,
     source: &ServerRuntimeSource,
     allow_saved_scoped: bool,
+    allow_reserved_account: bool,
 ) -> Result<DriveOrigin> {
     let worker = source
         .worker_id
@@ -727,18 +811,35 @@ async fn drive_origin(
         &source.runtime_id,
         worker,
         &source.authentication_binding_id,
-        true,
+        !allow_reserved_account,
     )
     .await?;
-    if let Some(grant) = current_core_grant(
+    let grant = current_core_grant(
         tx,
         workspace,
         &source.runtime_id,
         worker,
         &origin.allocation,
     )
-    .await?
+    .await?;
+    // The existing signed parent read admits an account grant at reservation
+    // time. This does not relax the active-origin requirement for Subjects.
+    if allow_reserved_account
+        && !grant
+            .as_ref()
+            .is_some_and(|grant| matches!(grant.source, CoreWorkerGrantSource::Account { .. }))
     {
+        current_worker_origin(
+            tx,
+            workspace,
+            &source.runtime_id,
+            worker,
+            &source.authentication_binding_id,
+            true,
+        )
+        .await?;
+    }
+    if let Some(grant) = grant {
         return match grant.source {
             CoreWorkerGrantSource::Account { .. } => Ok(DriveOrigin::Account(grant)),
             CoreWorkerGrantSource::Delegation { .. } => {
@@ -871,76 +972,27 @@ async fn check_saved_scoped_drive(
             return Err(denied_worker_drive());
         }
     }
-    // Drive has no alias or projection that turns a scoped entry/request into
-    // a Workspace-wide permission. Only the leaf's execution lane counts here.
+    // Only the leaf's execution lane counts. Ticket aliases compare identity
+    // without widening a Ticket grant to any other resource.
+    let requested: Vec<_> = requests
+        .iter()
+        .map(|request| ScopedPermission {
+            operation: request.operation.clone(),
+            resource: request.resource.clone(),
+        })
+        .collect();
+    let aliases = ticket_ceiling_aliases(tx, workspace, &requested, &grant.permissions).await?;
     if !requests.iter().all(|request| {
         grant.permissions.iter().any(|scope| {
-            scope.operation == request.operation && scope.resource.covers(&request.resource)
+            canonical_worker_operation(&scope.operation).unwrap_or(&scope.operation)
+                == request.operation
+                && (scope.resource.covers(&request.resource)
+                    || same_ticket(workspace, &aliases, &scope.resource, &request.resource))
         })
     }) {
         return Err(denied_worker_drive());
     }
     Ok(grant.subject_id)
-}
-
-fn ticket_reference<'a>(workspace: &str, resource: &'a PermissionResource) -> Option<&'a str> {
-    match resource {
-        PermissionResource::Ticket {
-            workspace_id,
-            ticket_id,
-        } if workspace_id == workspace => Some(ticket_id),
-        _ => None,
-    }
-}
-
-fn same_ticket(
-    workspace: &str,
-    aliases: &HashMap<String, String>,
-    granted: &PermissionResource,
-    requested: &PermissionResource,
-) -> bool {
-    let granted = ticket_reference(workspace, granted).and_then(|id| aliases.get(id));
-    let requested = ticket_reference(workspace, requested).and_then(|id| aliases.get(id));
-    granted.is_some() && granted == requested
-}
-
-async fn ticket_ceiling_aliases(
-    tx: &Transaction<'_>,
-    workspace: &str,
-    scopes: &[ScopedPermission],
-    ceiling: &[ScopedPermission],
-) -> Result<HashMap<String, String>> {
-    let references =
-        |scope: &ScopedPermission| ticket_reference(workspace, &scope.resource).map(str::to_owned);
-    let mut needed: Vec<_> = scopes.iter().filter_map(references).collect();
-    if needed.is_empty() {
-        return Ok(HashMap::new());
-    }
-    needed.extend(ceiling.iter().filter_map(references));
-    needed.sort_unstable();
-    needed.dedup();
-    // Mixed legacy grants can carry Ticket scopes. Resolve only identity
-    // metadata, with ordinary aliases taking precedence over old O-keys.
-    let rows = tx.query(
-        "SELECT reference, min(candidate.ticket_id) FROM unnest($2::text[]) AS refs(reference)
-         CROSS JOIN LATERAL (
-           WITH ordinary AS (
-             SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=reference OR slug=reference)
-             UNION SELECT resource_id FROM workspace_resource_keys
-               WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=reference
-           )
-           SELECT ticket_id FROM ordinary
-           UNION ALL SELECT ticket_id FROM ticket_objective_origins
-             WHERE workspace_id=$1 AND resource_key=reference AND NOT EXISTS (SELECT 1 FROM ordinary)
-         ) candidate GROUP BY reference HAVING count(*)=1",
-        &[&workspace, &needed],
-    )
-    .await
-    .map_err(unavailable)?;
-    rows.into_iter()
-        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-        .collect::<std::result::Result<_, tokio_postgres::Error>>()
-        .map_err(unavailable)
 }
 
 async fn check_account_drive(

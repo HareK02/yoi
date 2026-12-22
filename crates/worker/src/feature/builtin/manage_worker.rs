@@ -3076,6 +3076,41 @@ mod tests {
         report.result
     }
 
+    #[test]
+    fn workdir_change_rejection_keeps_current_link_with_distinct_tool_diagnostic() {
+        use protocol::control_failure::RuntimeControlCause as C;
+        use tools::failure::ToolFailureBoundary as B;
+        let connection = serde_json::json!({
+            "connection_id": "connection-before",
+            "working_directory_id": "workdir-before",
+            "capabilities": workdir::WorkdirSessionCapabilities::READ_ONLY,
+        });
+        let input = serde_json::json!({
+            "workspace_id":"workspace",
+            "request":{"target":{"runtime_id":"runtime","worker_id":"worker"},
+                "operation_id":"change","alias":"checkout","expected_connection":connection,
+                "desired":null},
+            "state":{"state":"failed","reason":"reservation_rejected"},
+            "failure":{"stage":"reservation","cause":"execution_rejected",
+                "confirmed":"reservation_rejected"},
+            "current_connection":{"state":"confirmed","connection":connection},
+        });
+        let receipt: ManagedWorkerWorkdirOperation = serde_json::from_value(input).unwrap();
+        let error = targeted_tool_output(
+            WorkerOperation::WorkdirChange,
+            WorkspaceResponse {
+                content_type: None,
+                status: 200,
+                body: serde_json::to_string(&receipt).unwrap(),
+            },
+            None,
+        )
+        .unwrap_err();
+        let result = assert_control_failure(error, B::Execution, C::ExecutionRejected);
+        assert_eq!(result["current_connection"]["connection"], connection);
+        assert_eq!(result["failure"]["confirmed"], "reservation_rejected");
+    }
+
     #[tokio::test]
     async fn ordinary_send_input_tool_retains_input_receipt_without_claiming_delivery() {
         // Only the Workspace transport is replaced. Execute the ordinary Tool's

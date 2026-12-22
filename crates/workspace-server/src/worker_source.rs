@@ -376,3 +376,23 @@ fn unix_now_seconds() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+#[cfg(unix)]
+pub(crate) use runtime_request::classification_authorization_pair;
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) enum TicketClassificationActor {
+    Account(server_api::RequestActor),
+    Worker(VerifiedRuntimeRequestSource),
+}
+
+#[cfg(unix)]
+impl TicketClassificationActor {
+    pub(crate) fn worker(&self) -> Option<&VerifiedRuntimeRequestSource> {
+        match self {
+            Self::Account(_) => None,
+            Self::Worker(source) => Some(source),
+        }
+    }
+}

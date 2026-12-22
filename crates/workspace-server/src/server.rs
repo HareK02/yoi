@@ -21236,7 +21236,7 @@ fn ticket_operation_initial_state(operation: &TicketBackendOperation) -> String 
     }
 }
 
-fn worker_ticket_attributes(
+pub(crate) fn worker_ticket_attributes(
     source: &RuntimeWorkerRef,
     operation_kind: &str,
 ) -> BTreeMap<String, String> {

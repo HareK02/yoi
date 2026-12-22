@@ -26,6 +26,12 @@ mod subject_policy_view;
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
 
+#[path = "postgres_catalog_startup/ticket_classification_signed.rs"]
+mod ticket_classification_signed;
+#[cfg(feature = "postgres-catalog-validation")]
+#[path = "postgres_catalog_startup/ticket_classification_subject.rs"]
+mod ticket_classification_subject;
+
 #[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/ticket_updates.rs"]
 mod ticket_updates;
@@ -48,7 +54,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 12;
+const CURRENT_CATALOG_VERSION: i32 = 14;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
     "PostgreSQL Runtime recovery is not available for pending removal operations";
@@ -240,11 +246,21 @@ async fn ready(child: &ProductCliProcess, http: &Client) -> String {
     url
 }
 
-async fn workspace_json(request: RequestBuilder, expected_status: StatusCode) -> Value {
-    let response = request.send().await.unwrap();
-    let status = response.status();
-    assert_eq!(status, expected_status);
-    response.json().await.unwrap()
+#[track_caller]
+fn workspace_json(
+    request: RequestBuilder,
+    expected_status: StatusCode,
+) -> impl std::future::Future<Output = Value> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        assert_eq!(
+            status, expected_status,
+            "unexpected HTTP response at {caller}"
+        );
+        response.json().await.unwrap()
+    }
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
@@ -908,36 +924,54 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
     .get(0)
 }
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_refuses_retired_v8_without_modification() {
-    product_preserves_prior_catalog(8, CatalogSelector::Validation).await;
+async fn postgres_selection_rejects_retired_v11_without_modification() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV11).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_preserves_prior_catalog(10, CatalogSelector::Product).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV13).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v9_workdir_and_worker_removal_admission() {
-    product_preserves_prior_catalog(9, CatalogSelector::Validation).await;
+async fn product_upgrades_v12_without_inventing_a_drive_watermark() {
+    product_opens_prior_catalog(
+        CatalogSelector::Validation,
+        PriorCatalog::UpgradeV12WithoutWatermark,
+    )
+    .await;
 }
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_preserves_v10_retirement_and_workdir() {
-    product_preserves_prior_catalog(10, CatalogSelector::Validation).await;
+async fn postgres_selection_upgrades_drive_v12_preserving_history_and_counters() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV12).await;
 }
 
-#[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_upgrades_v11_without_inventing_a_drive_watermark() {
-    product_preserves_prior_catalog(11, CatalogSelector::Validation).await;
+async fn postgres_selection_rolls_back_drive_v12_if_ticket_receipt_ddl_fails() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ReceiptConflictV12).await;
 }
 
-async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector) {
+#[derive(Clone, Copy)]
+enum PriorCatalog {
+    RetiredV11,
+    UpgradeV12,
+    #[cfg(feature = "postgres-catalog-validation")]
+    UpgradeV12WithoutWatermark,
+    ReceiptConflictV12,
+    ExecutingRemovalV13,
+}
+
+async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
+    let version: i32 = match scenario {
+        PriorCatalog::RetiredV11 => 11,
+        PriorCatalog::UpgradeV12 | PriorCatalog::ReceiptConflictV12 => 12,
+        #[cfg(feature = "postgres-catalog-validation")]
+        PriorCatalog::UpgradeV12WithoutWatermark => 12,
+        PriorCatalog::ExecutingRemovalV13 => 13,
+    };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -958,104 +992,124 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         INSERT INTO users VALUES ('v2-user', 'v2-account', 'v2-admin', 'Prior Admin', '1', '1');
         INSERT INTO hosting_administrators VALUES ('v2-user', '1');",
     )).await.unwrap();
-    {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v3.sql"),
-            "INSERT INTO workspaces VALUES ('old-w','Existing Workspace','active','1','1','v2-account');
-             INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
-                 VALUES ('old-w','old-t','old','Old Ticket','open','task','P2','open',TRUE);
-             INSERT INTO workspace_resource_keys VALUES ('old-w','ticket','old-t',1,'T-1','1');
-             INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,author,body)
-                 VALUES ('old-w','old-t',-1,'old-t:-1','comment','legacy','old v3 body');",
-        )).await.unwrap();
-    }
-    if version >= 4 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v4.sql"))
-            .await.unwrap();
-    }
-    if version >= 5 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v5.sql"))
-            .await.unwrap();
-        use worker_runtime::retention::{DiagnosticsDisposition, SessionDisposition};
-        use yoi_workspace_server::retention::{
-            ArchiveRetention, MetadataDisposition, WorkerRetentionPolicyUpdate,
-            worker_retention_policy_digest,
-        };
-        for (id, duration) in [("retained-old", 1800_i64), ("retained-current", 3600)] {
-            let digest = worker_retention_policy_digest(&WorkerRetentionPolicyUpdate {
-                policy_id: id.into(),
-                session_disposition: SessionDisposition::Archive,
-                metadata_disposition: MetadataDisposition::Tombstone,
-                archive_retention: ArchiveRetention::ForSeconds {
-                    seconds: duration as u64,
-                },
-                diagnostics_disposition: DiagnosticsDisposition::Purge,
-                diagnostics_retention_seconds: None,
-            });
-            db.execute(
-                "INSERT INTO workspace_worker_retention_policy_snapshots
-                 VALUES ('old-w',$1,$2,'archive','tombstone','for_seconds',$3,'purge',NULL,'2')",
-                &[&id, &digest, &duration],
-            )
-            .await
-            .unwrap();
-        }
-        db.batch_execute(
-            "INSERT INTO workspace_worker_retention_policies
-            SELECT workspace_id,policy_id,policy_digest,'3'
-            FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';",
+    db.batch_execute(concat!(
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v3.sql"),
+        "INSERT INTO workspaces VALUES ('old-w','Existing Workspace','active','1','1','v2-account');
+         INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+             VALUES ('old-w','old-t','old','Old Ticket','open','task','P2','open',TRUE);
+         INSERT INTO workspace_resource_keys VALUES ('old-w','ticket','old-t',1,'T-1','1');
+         INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,author,body)
+             VALUES ('old-w','old-t',-1,'old-t:-1','comment','legacy','old v3 body');",
+    )).await.unwrap();
+    db.batch_execute(include_str!(
+        "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v4.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute(include_str!(
+        "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v5.sql"
+    ))
+    .await
+    .unwrap();
+    use worker_runtime::retention::{DiagnosticsDisposition, SessionDisposition};
+    use yoi_workspace_server::retention::{
+        ArchiveRetention, MetadataDisposition, WorkerRetentionPolicyUpdate,
+        worker_retention_policy_digest,
+    };
+    for (id, duration) in [("retained-old", 1800_i64), ("retained-current", 3600)] {
+        let digest = worker_retention_policy_digest(&WorkerRetentionPolicyUpdate {
+            policy_id: id.into(),
+            session_disposition: SessionDisposition::Archive,
+            metadata_disposition: MetadataDisposition::Tombstone,
+            archive_retention: ArchiveRetention::ForSeconds {
+                seconds: duration as u64,
+            },
+            diagnostics_disposition: DiagnosticsDisposition::Purge,
+            diagnostics_retention_seconds: None,
+        });
+        db.execute(
+            "INSERT INTO workspace_worker_retention_policy_snapshots
+             VALUES ('old-w',$1,$2,'archive','tombstone','for_seconds',$3,'purge',NULL,'2')",
+            &[&id, &digest, &duration],
         )
         .await
         .unwrap();
     }
-    if version >= 6 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v6.sql"))
-            .await.unwrap();
-        db.batch_execute("INSERT INTO worker_create_reservations
-            (workspace_id, allocation_key, worker_id, runtime_id, create_fingerprint, state, created_at, updated_at)
-            VALUES ('old-w','retained-op','retained-worker','retained-runtime','old-fingerprint','created','1','1');
-            INSERT INTO core_worker_execution_grants
-            (workspace_id, grant_id, creation_operation_id, runtime_id, worker_id, grant_json)
-            VALUES ('old-w','retained-grant','retained-op','retained-runtime','retained-worker','{}');
-            INSERT INTO core_worker_launch_bindings
-            (workspace_id,operation_id,caller_account_id,caller_fingerprint,runtime_id,worker_id,runtime_binding_id,grant_id,config_bundle_json,completion_json)
-            VALUES ('old-w','retained-op','v2-account','old-input','retained-runtime','retained-worker',
-                    'retained-generation','retained-grant','{}',' { \"legacy\": true } ');").await.unwrap();
-    }
-    if version >= 7 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v7.sql"))
-            .await.unwrap();
-    }
-    if version >= 8 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v8.sql"))
-            .await.unwrap();
-        db.batch_execute("UPDATE core_worker_launch_bindings SET runtime_binding_id=NULL WHERE operation_id='retained-op'")
-            .await.unwrap();
-        db.batch_execute("INSERT INTO worker_removal_operations
-           (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
-            policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
-            archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,
-            blockers_json,state,reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint)
-           SELECT 'retained-removal','retained-plan','retained-input','old-w','retained-runtime','retained-worker','1',
-            policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
-            archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,'retained-archive',
-            ' [ ] ','executing','retain admission','1','2','retained-generation',repeat('a',64)
-           FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';")
-            .await.unwrap();
-    }
-    if version >= 9 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_workdir_schema.sql"))
-            .await.unwrap();
-        db.batch_execute("INSERT INTO repositories
-            (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
-            VALUES ('old-w','retained-repo','retained-repo','git','file:///fixture','1','1','local','file:///fixture','fingerprint');
-            INSERT INTO workdir_registry
-            (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
-            VALUES ('old-w','retained-workdir','repository','retained-runtime','retained-repo','present','unknown','1','2');").await.unwrap();
-    }
-    if version >= 10 {
-        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
-    }
+    db.batch_execute(
+        "INSERT INTO workspace_worker_retention_policies
+        SELECT workspace_id,policy_id,policy_digest,'3'
+        FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';",
+    )
+    .await
+    .unwrap();
+    db.batch_execute(include_str!(
+        "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v6.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute("INSERT INTO worker_create_reservations
+        (workspace_id, allocation_key, worker_id, runtime_id, create_fingerprint, state, created_at, updated_at)
+        VALUES ('old-w','retained-op','retained-worker','retained-runtime','old-fingerprint','created','1','1');
+        INSERT INTO core_worker_execution_grants
+        (workspace_id, grant_id, creation_operation_id, runtime_id, worker_id, grant_json)
+        VALUES ('old-w','retained-grant','retained-op','retained-runtime','retained-worker','{}');
+        INSERT INTO core_worker_launch_bindings
+        (workspace_id,operation_id,caller_account_id,caller_fingerprint,runtime_id,worker_id,runtime_binding_id,grant_id,config_bundle_json,completion_json)
+        VALUES ('old-w','retained-op','v2-account','old-input','retained-runtime','retained-worker',
+                'retained-generation','retained-grant','{}',' { \"legacy\": true } ');").await.unwrap();
+    db.batch_execute(include_str!(
+        "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v7.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute(include_str!(
+        "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v8.sql"
+    ))
+    .await
+    .unwrap();
+    db.batch_execute("UPDATE core_worker_launch_bindings SET runtime_binding_id=NULL WHERE operation_id='retained-op'")
+        .await.unwrap();
+    db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_workdir_schema.sql"))
+        .await.unwrap();
+    db.batch_execute("INSERT INTO repositories
+        (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+        VALUES ('old-w','retained-repo','retained-repo','git','file:///fixture','1','1','local','file:///fixture','fingerprint');
+        INSERT INTO workdir_registry
+        (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
+        VALUES ('old-w','retained-workdir','repository','retained-runtime','retained-repo','present','unknown','1','2');").await.unwrap();
+    db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v10.sql")).await.unwrap();
+    db.batch_execute(
+        "INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+             VALUES ('old-w','old-parent','parent','Retained parent','open','task','P2','open',TRUE);
+         INSERT INTO workspace_resource_keys VALUES ('old-w','ticket','old-parent',5,'T-5','1');
+         INSERT INTO workspace_resource_key_counters VALUES ('old-w','ticket',6);
+         INSERT INTO typed_ticket_parent_links VALUES ('old-w','old-t','old-parent','retained-parent-op');
+         INSERT INTO typed_ticket_relations VALUES ('old-w','old-t','related','old-parent','retained note','legacy','1');
+         INSERT INTO workspace_tags VALUES ('old-w','old-tag','Retained','retained','retained-tag-op',FALSE);
+         INSERT INTO typed_ticket_tags VALUES ('old-w','old-t','old-tag');",
+    ).await.unwrap();
+    let snapshot_ticket = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(to_jsonb(l),to_jsonb(r),to_jsonb(g),to_jsonb(m),to_jsonb(e),
+                (SELECT jsonb_agg(to_jsonb(k) ORDER BY k.sequence) FROM workspace_resource_keys k),
+                (SELECT next_sequence FROM workspace_resource_key_counters WHERE workspace_id='old-w' AND resource_kind='ticket'))::text
+             FROM typed_ticket_parent_links l
+             JOIN typed_ticket_relations r USING (workspace_id,ticket_id)
+             JOIN typed_ticket_tags m USING (workspace_id,ticket_id)
+             JOIN workspace_tags g USING (workspace_id,tag_id)
+             JOIN typed_ticket_events e USING (workspace_id,ticket_id)
+             WHERE l.ticket_id='old-t' AND e.event_index=-1", &[],
+        ).await.unwrap().get::<_, String>(0)
+    };
+    let retained_ticket = snapshot_ticket().await;
+    db.batch_execute(concat!(
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+        "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
+    )).await.unwrap();
     let snapshot_drive = async || {
         db.query_one(
             "SELECT to_jsonb(g)::text FROM workspace_drive_grants g WHERE grant_id=17",
@@ -1065,19 +1119,55 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_drive = if version >= 11 {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
-            "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
-        )).await.unwrap();
-        Some(snapshot_drive().await)
-    } else {
-        None
+    let retained_drive = snapshot_drive().await;
+    if version >= 12 {
+        db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"
+        ))
+        .await
+        .unwrap();
+    }
+    let expected_watermark = match scenario {
+        PriorCatalog::RetiredV11 => None,
+        #[cfg(feature = "postgres-catalog-validation")]
+        PriorCatalog::UpgradeV12WithoutWatermark => None,
+        _ => Some(42_i64),
     };
+    if let Some(watermark) = expected_watermark {
+        db.execute(
+            "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, $1)",
+            &[&watermark],
+        )
+        .await
+        .unwrap();
+    }
+    let read_watermark = async || {
+        db.query_opt(
+            "SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get::<_, i64>(0))
+    };
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
+        db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v13.sql"
+        ))
+        .await
+        .unwrap();
+        db.batch_execute("INSERT INTO worker_removal_operations
+       (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
+        policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
+        archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,
+        blockers_json,state,reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint)
+       SELECT 'retained-removal','retained-plan','retained-input','old-w','retained-runtime','retained-worker','1',
+        policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
+        archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,'retained-archive',
+        ' [ ] ','executing','retain admission','1','2','retained-generation',repeat('a',64)
+       FROM workspace_worker_retention_policy_snapshots WHERE policy_id='retained-current';")
+        .await.unwrap();
+    }
     let snapshot_workdir = async || {
         db.query_one(
             "SELECT to_jsonb(w)::text FROM workdir_registry w WHERE workdir_id='retained-workdir'",
@@ -1087,17 +1177,19 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_workdir = if version >= 9 {
-        Some(snapshot_workdir().await)
-    } else {
-        None
-    };
+    let retained_workdir = snapshot_workdir().await;
     let snapshot_removal = async || {
-        db.query_one("SELECT (to_jsonb(o) - ARRAY['legacy_launch','native_launch_worker_id','legacy_launch_worker_id'])::text
-                       FROM worker_removal_operations o WHERE operation_id='retained-removal'", &[])
-            .await.unwrap().get::<_, String>(0)
+        let row = db
+            .query_one(
+                "SELECT (to_jsonb(o) - 'dispatch_phase')::text, to_jsonb(o)->>'dispatch_phase'
+                 FROM worker_removal_operations o WHERE operation_id='retained-removal'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if version >= 8 {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1106,11 +1198,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         db.query_one("SELECT to_jsonb(b)::text FROM core_worker_launch_bindings b WHERE operation_id='retained-op'", &[])
             .await.unwrap().get::<_, String>(0)
     };
-    let retained_launch = if version >= 6 {
-        Some(snapshot_launch().await)
-    } else {
-        None
-    };
+    let retained_launch = snapshot_launch().await;
     let snapshot_retention = async || {
         db.query_one("SELECT jsonb_build_array(
             (SELECT to_jsonb(p) FROM workspace_worker_retention_policies p WHERE p.workspace_id='old-w'),
@@ -1118,11 +1206,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
              FROM workspace_worker_retention_policy_snapshots s WHERE s.workspace_id='old-w'))::text", &[])
             .await.unwrap().get::<_, String>(0)
     };
-    let retained_policy = if version >= 5 {
-        Some(snapshot_retention().await)
-    } else {
-        None
-    };
+    let retained_policy = snapshot_retention().await;
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
         &[&CATALOG_ID, &version],
@@ -1158,54 +1242,79 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
     let before = snapshot_admin().await;
     product.refused(product.serve(&config, true), "empty dedicated database");
     assert_eq!(catalog_version(&db).await, version);
-    assert_eq!(
-        db.query_one(
-            "SELECT to_regclass('yoi_catalog.core_worker_launch_bindings') IS NOT NULL",
-            &[]
-        )
-        .await
-        .unwrap()
-        .get::<_, bool>(0),
-        version >= 6
-    );
     assert_eq!(snapshot_admin().await, before);
-    if version < 9 {
+    if matches!(scenario, PriorCatalog::RetiredV11) {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
         );
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
-        assert_eq!(Some(snapshot_launch().await), retained_launch);
-        assert_eq!(Some(snapshot_retention().await), retained_policy);
+        assert_eq!(snapshot_launch().await, retained_launch);
+        assert_eq!(snapshot_retention().await, retained_policy);
+        assert_eq!(snapshot_workdir().await, retained_workdir);
+        assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(snapshot_drive().await, retained_drive);
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.workdir_registry') IS NULL
-                    AND to_regclass('yoi_catalog.legacy_worker_removal_operations') IS NULL,
-                    to_regclass('yoi_catalog.workspace_worker_retention_policy_snapshots') IS NOT NULL,
-                    (SELECT body FROM typed_ticket_events WHERE ticket_id='old-t')",
+                "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NULL,
+                    to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
+                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL,
+                    NOT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema='yoi_catalog' AND table_name='worker_removal_operations'
+                          AND column_name='dispatch_phase')",
                 &[],
             )
             .await
             .unwrap();
-        assert!(row.get::<_, bool>(0) && row.get::<_, bool>(1));
-        assert_eq!(row.get::<_, &str>(2), "old v3 body");
-        if let Some(expected) = retained_launch {
-            assert_eq!(snapshot_launch().await, expected);
-        }
+        assert!((0..4).all(|column| row.get::<_, bool>(column)));
         drop(db);
         driver.abort();
         pg.stop();
         product.finish();
         return;
     }
-    if selector == CatalogSelector::Product {
-        // The upgrade preserves the admitted operation, but detached startup
-        // cannot resume it or begin serving requests.
+    if let Some((expected, prior_phase)) = retained_removal {
+        // Adopted v13 has no dispatch evidence for an executing removal. Upgrade
+        // the schema, but do not infer that it is safe to resume during startup.
+        assert_eq!(prior_phase, None);
         product.refused(product.serve(&config, false), PENDING_REMOVAL);
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-        assert_eq!(Some(snapshot_removal().await), retained_removal);
+        assert_eq!(
+            snapshot_removal().await,
+            (expected, Some("legacy_completed_only".to_owned())),
+        );
+        assert_eq!(snapshot_workdir().await, retained_workdir);
+        assert_eq!(read_watermark().await, expected_watermark);
+        assert!(last_used(&db, &hash).await.is_none());
+        drop(db);
+        driver.abort();
+        pg.stop();
+        product.finish();
+        return;
+    }
+    if matches!(scenario, PriorCatalog::ReceiptConflictV12) {
+        // Force failure on the second v13 table, after creating the first.
+        db.batch_execute("CREATE TABLE typed_ticket_parent_operations (injected_fault BOOL)")
+            .await
+            .unwrap();
+        product.refused(product.serve(&config, false), "DB executor unavailable");
+        assert_eq!(catalog_version(&db).await, version);
+        let row = db
+            .query_one(
+                "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
+                    (SELECT count(*) FROM typed_ticket_parent_operations WHERE injected_fault)",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, i64>(1), 0);
+        assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(snapshot_drive().await, retained_drive);
+        assert_eq!(read_watermark().await, expected_watermark);
+        assert_eq!(snapshot_admin().await, before);
         assert!(last_used(&db, &hash).await.is_none());
         drop(db);
         driver.abort();
@@ -1217,42 +1326,27 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(snapshot_admin().await, before);
-    assert_eq!(snapshot_retention().await, retained_policy.unwrap());
-    if let Some(expected) = retained_drive {
-        assert_eq!(snapshot_drive().await, expected);
-    }
-    assert!(
-        db.query_one(
-            "SELECT NOT EXISTS (SELECT 1 FROM legacy_drive_grant_allocator)",
-            &[]
+    assert_eq!(snapshot_retention().await, retained_policy);
+    assert_eq!(snapshot_drive().await, retained_drive);
+    assert_eq!(snapshot_ticket().await, retained_ticket);
+    assert_eq!(read_watermark().await, expected_watermark);
+    let receipts = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM workspace_tag_operations),
+                (SELECT count(*) FROM typed_ticket_parent_operations)",
+            &[],
         )
         .await
-        .unwrap()
-        .get::<_, bool>(0)
+        .unwrap();
+    assert_eq!(
+        (receipts.get::<_, i64>(0), receipts.get::<_, i64>(1)),
+        (0, 0)
     );
-    if let Some(expected) = retained_workdir {
-        assert_eq!(snapshot_workdir().await, expected);
-    }
-    if let Some(expected) = retained_removal {
-        assert_eq!(snapshot_removal().await, expected);
-        let row = db
-            .query_one(
-                "SELECT legacy_launch,native_launch_worker_id,legacy_launch_worker_id
-              FROM worker_removal_operations WHERE operation_id='retained-removal'",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert!(!row.get::<_, bool>(0));
-        assert_eq!(row.get::<_, &str>(1), "retained-worker");
-        assert_eq!(row.get::<_, Option<&str>>(2), None);
-    }
-    if let Some(expected) = retained_launch {
-        assert_eq!(snapshot_launch().await, expected);
-        assert_eq!(db.query_one("SELECT is_nullable FROM information_schema.columns
-            WHERE table_schema='yoi_catalog' AND table_name='core_worker_launch_bindings' AND column_name='runtime_binding_id'", &[])
-            .await.unwrap().get::<_, &str>(0), "YES");
-    }
+    assert_eq!(snapshot_workdir().await, retained_workdir);
+    assert_eq!(snapshot_launch().await, retained_launch);
+    assert_eq!(db.query_one("SELECT is_nullable FROM information_schema.columns
+        WHERE table_schema='yoi_catalog' AND table_name='core_worker_launch_bindings' AND column_name='runtime_binding_id'", &[])
+        .await.unwrap().get::<_, &str>(0), "YES");
 
     assert_eq!(
         workspace_json(
@@ -1275,6 +1369,7 @@ async fn product_preserves_prior_catalog(version: i32, selector: CatalogSelector
         );
         assert_eq!(retained["initial_post"]["body"], "old v3 body");
         assert_eq!(retained["initial_post"]["author"], "legacy");
+        assert_eq!(retained["tags"][0]["id"], "old-tag");
         let edited = workspace_json(
             http.patch(&ticket)
                 .bearer_auth(token)

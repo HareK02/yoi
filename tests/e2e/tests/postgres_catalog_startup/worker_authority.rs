@@ -219,10 +219,14 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
         "Runtime-only proof",
     )
     .await;
+    assert_eq!(
+        workspace_json(http.get(&endpoint).bearer_auth(token), StatusCode::OK).await["ticket_id"],
+        "fixture-child",
+    );
     assert_status(
-        http.get(&endpoint).bearer_auth(token),
-        StatusCode::FORBIDDEN,
-        "human bearer access is outside the signed Worker route",
+        http.get(&endpoint),
+        StatusCode::UNAUTHORIZED,
+        "no credentials",
     )
     .await;
 
@@ -296,12 +300,57 @@ async fn product_signed_ticket_parent_requires_current_postgres_worker_authority
     )
     .await;
 
+    // Adopted authority distinguishes a registry projection from a core
+    // grant's issuance. Losing that allocation is not a scoped-grant fallback.
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_registry
+         (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ($1,$2,$3,'Registered Worker','normal','1','1')",
+        &[&workspace_id, &runtime.identity_id, &worker_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "DELETE FROM yoi_catalog.worker_create_reservations
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+        &[&workspace_id, &runtime.identity_id, &worker_id],
+    )
+    .await
+    .unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "registration is not a grant",
+    )
+    .await;
+
     // Restore the test-only grant fixture so the following denial depends
     // solely on the existing product trust-revocation operation.
     db.execute(
         "UPDATE yoi_catalog.core_worker_execution_grants SET revoked=0 WHERE workspace_id=$1 AND grant_id=$2",
         &[&workspace_id, &grant.grant_id],
     ).await.unwrap();
+    assert_status(
+        send(&worker_proof()),
+        StatusCode::FORBIDDEN,
+        "registered core grant without issuance provenance",
+    )
+    .await;
+    // Restore provenance before isolating the subsequent trust-boundary cases.
+    db.execute(
+        "INSERT INTO yoi_catalog.worker_create_reservations
+         (workspace_id,runtime_id,worker_id,allocation_key,request_fingerprint,create_fingerprint,
+          state,created_at,updated_at,singleton_key,singleton_generation)
+         VALUES ($1,$2,$3,$4,'request','create','created','1','1','fixture-singleton',1)",
+        &[
+            &workspace_id,
+            &runtime.identity_id,
+            &worker_id,
+            &grant.creation_operation_id,
+        ],
+    )
+    .await
+    .unwrap();
     let other = product.hosting_admin(&config, "worker-proof-member");
     let other_token = other["access_token"].as_str().unwrap();
     workspace_json(http.post(format!("{audience}/api/w/{workspace_id}/members"))
@@ -526,13 +575,13 @@ pub(super) struct IsolatedWorkerRuntime {
         tokio::task::JoinHandle<Result<(), worker_runtime::http_server::RuntimeHttpServerError>>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     runtime_root: tempfile::TempDir,
-    endpoint: std::net::SocketAddr,
+    pub(super) endpoint: std::net::SocketAddr,
     #[cfg(feature = "postgres-catalog-validation")]
     runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
 }
 
 impl IsolatedWorkerRuntime {
-    async fn launch(
+    pub(super) async fn launch(
         db: &tokio_postgres::Client,
         workspace: &str,
         backend: &str,
@@ -677,7 +726,7 @@ impl IsolatedWorkerRuntime {
         Self::configure_endpoint(config, "isolated_runtime", self.endpoint);
     }
 
-    fn configure_endpoint(config: &Path, key: &str, endpoint: std::net::SocketAddr) {
+    pub(super) fn configure_endpoint(config: &Path, key: &str, endpoint: std::net::SocketAddr) {
         let base = fs::read_to_string(config).unwrap();
         fs::write(
             config,
@@ -1139,8 +1188,31 @@ fn private_repository(root: &Path) -> PathBuf {
 }
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
+#[test]
+fn postgres_selection_runtime_worker_workdir_and_recovery() {
+    // The linked Worker still uses the process's allocation location at
+    // startup. Isolating only the Server can leave it using the caller's
+    // runtime directory, even though the Runtime store itself is private.
+    let fixture = ProcessFixture::new("pg-workdir-case").unwrap();
+    let server = fs::canonicalize(
+        std::env::var_os("YOI_E2E_SERVER_BIN").expect("supply an existing yoi-server binary"),
+    )
+    .unwrap();
+    fixture
+        .run_private_catalog_case(
+            &std::env::current_exe().unwrap(),
+            concat!("worker_authority::", "runtime_worker_workdir_scenario"),
+            &server,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    fixture.cleanup().unwrap();
+}
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn postgres_selection_runtime_worker_workdir_and_recovery() {
+#[ignore = "launched in a private process by postgres_selection_runtime_worker_workdir_and_recovery"]
+async fn runtime_worker_workdir_scenario() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

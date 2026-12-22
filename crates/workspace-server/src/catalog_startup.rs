@@ -297,8 +297,12 @@ impl CatalogLaunch {
                     if endpoint.is_none() {
                         // A saved signer is not an outbound Runtime selection.
                         // Browser Drive does not require a connected Runtime.
-                        let mut router =
-                            router.merge(workspace_routes.postgres_local_runtime_trust_routes());
+                        let mut router = router
+                            .merge(workspace_routes.postgres_local_runtime_trust_routes())
+                            .merge(super::catalog_hosting_routes::postgres_ticket_classification_router(
+                                workspace_routes.clone(),
+                                None,
+                            ));
                         if postgres.has_drive_storage() {
                             let detached =
                                 Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
@@ -361,14 +365,20 @@ impl CatalogLaunch {
                         ),
                     );
                 }
-                let mut router = router.merge(create_router).merge(
-                    super::catalog_hosting_routes::postgres_worker_read_router(
+                let mut router = router
+                    .merge(create_router)
+                    .merge(
+                        super::catalog_hosting_routes::postgres_ticket_classification_router(
+                            workspace_routes.clone(),
+                            Some(format!("http://{listen}")),
+                        ),
+                    )
+                    .merge(super::catalog_hosting_routes::postgres_worker_read_router(
                         postgres.clone(),
                         listen,
                         workdir_enabled,
                         create.clone(),
-                    ),
-                );
+                    ));
                 if postgres.has_drive_storage() || !product {
                     router = router.merge(workspace_routes.postgres_drive_routes(listen, create));
                 }

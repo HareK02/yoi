@@ -5,7 +5,7 @@ use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
     BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
-    SubjektivWorkerConnection, TicketParentGet, WorkerControlSpawn,
+    SubjektivWorkerConnection, WorkerControlSpawn,
 };
 
 #[derive(Clone)]
@@ -26,10 +26,6 @@ pub(in crate::server) fn postgres_worker_read_router(
         .route(
             WorkerControlSpawn::METADATA.path,
             axum::routing::post(spawn_worker),
-        )
-        .route(
-            TicketParentGet::METADATA.path,
-            axum::routing::get(get_parent),
         )
         .route(
             SubjektivWorkerConnection::METADATA.path,
@@ -69,6 +65,16 @@ async fn verified_worker_read(
     request: &mut Request,
     denial: &str,
 ) -> std::result::Result<VerifiedRuntimeRequestSource, Response> {
+    verify_worker_source(&route.store, &route.audience, workspace, request, denial).await
+}
+
+pub(super) async fn verify_worker_source(
+    store: &crate::worker_source::PostgresCatalog,
+    audience: &str,
+    workspace: &str,
+    request: &mut Request,
+    denial: &str,
+) -> std::result::Result<VerifiedRuntimeRequestSource, Response> {
     let target = signed_request_target(request.uri()).to_owned();
     let method = request.method().as_str().to_owned();
     let deny = || repository_api_rejection(&target, StatusCode::FORBIDDEN, denial);
@@ -81,16 +87,8 @@ async fn verified_worker_read(
         return Err(deny());
     };
     let digest = runtime_request_body_digest(request).await?;
-    let source = route
-        .store
-        .verify_workspace_worker_source(
-            &route.audience,
-            &proof,
-            workspace,
-            &method,
-            &target,
-            &digest,
-        )
+    let source = store
+        .verify_workspace_worker_source(audience, &proof, workspace, &method, &target, &digest)
         .await
         .map_err(|error| runtime_request_proof_rejection(&method, &target, workspace, &error))?;
     let Some(worker) = source.worker_id.as_deref() else {
@@ -179,34 +177,6 @@ async fn get_subject_connection(
     }
 }
 
-async fn get_parent(
-    State(route): State<WorkerReadRoutes>,
-    AxumPath(ScopedRecordPath { workspace_id, id }): AxumPath<ScopedRecordPath>,
-    mut request: Request,
-) -> Response {
-    let source = match verified_worker_read(
-        &route,
-        &workspace_id,
-        &mut request,
-        "Ticket parent reads require a verified Runtime Worker",
-    )
-    .await
-    {
-        Ok(source) => source,
-        Err(rejection) => return rejection,
-    };
-    match route
-        .store
-        .read_worker_ticket_parent(&workspace_id, &source, &id)
-        .await
-    {
-        Ok(link) => {
-            api_macros::axum::json_response(StatusCode::OK, server_api::TicketParentResponse(link))
-        }
-        Err(error) => catalog_error_response(contract_error(error)),
-    }
-}
-
 async fn record_subject_session(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
@@ -290,6 +260,23 @@ async fn authorize_operation(
                     public,
                 )
             }
+        };
+    }
+    if crate::worker_source::classification_authorization_pair(&input) {
+        return match route
+            .store
+            .authorize_ticket_classification(
+                &workspace_id,
+                &crate::worker_source::TicketClassificationActor::Worker(source),
+                input,
+            )
+            .await
+        {
+            Ok(scope) => Json(scope).into_response(),
+            Err(error) => catalog_error_response(subject_authorization::http_authorization_error(
+                error.into(),
+                workdir::authorization::HostAuthorizationVerification::RequestVerified,
+            )),
         };
     }
     match &input.resource {

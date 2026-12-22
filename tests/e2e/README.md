@@ -142,11 +142,16 @@ cargo test -p yoi-e2e --features e2e --test panel --test rewind
 
 通常 PG 構成は loopback 限定。Workspace owner が正規ルートで登録した鍵による署名付き要求と、明示した `runtime_endpoint` による Runtime 接続を検証する。endpoint の設定だけでは登録を作らない。Worker/Workdir の継続・除去復旧では、不明な操作を再送しないことを確認する。
 同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
+Ticket 分類の署名付き HTTP と既存 Worker クライアントは、通常選択で別の私有 Runtime を登録・接続して検証する。合成 Worker の grant だけを直接用意し、許可と拒否を対照する。署名付き GET は関連操作とは別に読み取りを照合し、再起動後のタグ・親子・関連と次の Ticket 番号も確認する。
 Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
 検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
+新規 PG カタログは v14。既設は v12・v13・v14 に対応し、最古対応の v12 より古い版は更新しない。
+起動試験では、v11 の無変更拒否、v12 から v14 への更新時の Drive 履歴・採番と Ticket 履歴の保持、Ticket 操作受領票の追加に失敗した際のロールバックを確認する。
+採用済み v13 の `executing` Worker 除去は v14 への更新後も未送信とみなさず、復旧できない構成での起動を拒否する。検証選択（`postgres-catalog-validation`）では、空の v12 Drive 高水位テーブルに値を補わないことも確認する。
 
-PG 17 (`nix shell .#postgresql-test`) を PATH に置き、専用 checkout と出力で実行する。
+PG 17 (`nix shell .#postgresql-test`) と Git を PATH に置き、専用 checkout と出力で実行する。
+Worker/Workdir 復旧ケースは指定した通常 `yoi-server` と、テスト実行ファイルにリンクした Runtime・Worker を使う。別の `yoi-runtime` や Worker 実行ファイルは不要。テストプロセスにも私有 HOME/XDG を与え、呼出元の `YOI_RUNTIME_DIR` やプロキシ設定を継承しない。
 共有 SQLite のデータ位置にはファイルを置き、DB を作成・参照できないようにする。
 任意の稼働 DB は使わず、suite が合成クラスタと子プロセスを作成・回収する。
 
@@ -156,7 +161,7 @@ export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 C
 timeout -k 15s 25m cargo build --offline --locked -p yoi-workspace-server --bin yoi-server
 YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
   timeout -k 15s 25m cargo test --offline --locked -p yoi-e2e --features e2e \
-  --test postgres_catalog_startup postgres_selection_ -- --test-threads=1
+  --test postgres_catalog_startup -- postgres_selection_ ticket_classification_signed:: --test-threads=1
 ```
 
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)

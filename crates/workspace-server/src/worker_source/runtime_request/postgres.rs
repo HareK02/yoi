@@ -1,8 +1,8 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
 //! `ControlPlaneStore` or a source of authenticated principals. Each mounted
 //! consumer checks the current binding in its effect transaction. The signed
-//! Ticket parent read adds current Worker and grant checks; other Worker
-//! operations and live lifecycle dispatch are not ported here.
+//! Ticket classification and link routes share the live Worker and Subject
+//! authority resolver with the other signed catalog operations.
 
 #[path = "postgres_activation.rs"]
 mod activation;
@@ -42,6 +42,7 @@ mod subject_session;
 mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
+pub(crate) use ticket_store::classification_authorization_pair;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]

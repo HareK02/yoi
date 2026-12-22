@@ -300,12 +300,29 @@ async fn postgres_account_removal_freeze_resume() {
     db.execute("INSERT INTO workspace_runtime_bindings VALUES
         ($1,'runtime','Runtime','http://127.0.0.1:1','pk','fp','binding','workspace_identity',$2,$2,NULL)",
         &[&workspace,&NOW]).await.unwrap();
+    // Revert only the v14 addition on the private fixture; the Ticket v13
+    // schema stays installed. Run the resume cases on the migrated catalog.
+    let restore_adopted_v13 = async || {
+        db.batch_execute(
+            "ALTER TABLE worker_removal_operations DROP COLUMN dispatch_phase;
+             UPDATE catalog_identity SET schema_version=13 WHERE singleton;",
+        )
+        .await
+        .unwrap();
+    };
+    drop(catalog);
+    restore_adopted_v13().await;
+    catalog = Arc::new(
+        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
     let phase = async |worker: &str| {
         db.query_opt("SELECT operation_id,dispatch_phase,state FROM worker_removal_operations WHERE worker_id=$1", &[&worker])
             .await.unwrap().map(|row| (row.get::<_, String>(0),row.get::<_, String>(1),row.get::<_, String>(2)))
     };
-    // Last scenario downgrades only the new column/version on the isolated DB,
-    // then opens via the real v12 -> v13 migration with an executing row.
+    // The last case also crosses the migration with an executing removal
+    // already present. Its historical dispatch outcome must stay unknown.
     for (fault, migrate_old_executing) in [
         (Fault::BeforeFreeze, false),
         (Fault::AfterFreeze, false),
@@ -463,12 +480,7 @@ async fn postgres_account_removal_freeze_resume() {
             );
             if migrate_old_executing {
                 drop(catalog);
-                db.batch_execute(
-                    "ALTER TABLE worker_removal_operations DROP COLUMN dispatch_phase CASCADE;
-                    UPDATE catalog_identity SET schema_version=12 WHERE singleton;",
-                )
-                .await
-                .unwrap();
+                restore_adopted_v13().await;
             }
             catalog = Arc::new(
                 PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
