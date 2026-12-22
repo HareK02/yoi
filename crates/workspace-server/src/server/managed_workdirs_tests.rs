@@ -1,7 +1,4 @@
 use super::*;
-use crate::hosts::{
-    RuntimeAttachmentOperationResponse, RuntimeOperationResponse, RuntimeOperationStatus,
-};
 use server_api::worker_workdirs::{ManagedWorkerWorkdirDesired, ManagedWorkerWorkdirTarget};
 
 fn mutation() -> Mutation {
@@ -22,7 +19,7 @@ fn mutation() -> Mutation {
 
 fn child(request: &Mutation) -> RuntimeRequest {
     RuntimeRequest {
-        request_id: child_operation_id("workspace", "host-source", &request.operation_id),
+        request_id: "fixture-dispatch-nonce".into(),
         expected_generation: "generation-1".into(),
         logical_workdir_attachments: request
             .desired
@@ -43,35 +40,6 @@ fn connection() -> Connection {
         working_directory_id: "workdir".into(),
         capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
     }
-}
-
-#[test]
-fn host_child_identity_is_stable_and_scoped_without_tuple_delimiter_collisions() {
-    let id = child_operation_id("workspace", "host-source", "operation");
-    assert_eq!(
-        id,
-        child_operation_id("workspace", "host-source", "operation")
-    );
-    assert_ne!(
-        id,
-        child_operation_id("workspace", "other-source", "operation")
-    );
-    assert_ne!(
-        id,
-        child_operation_id("other-workspace", "host-source", "operation")
-    );
-    assert_ne!(
-        child_operation_id("a:b", "c", "d"),
-        child_operation_id("a", "b:c", "d")
-    );
-    assert!(id.len() < 128);
-    let a = WorkerOperationContext::WorkerControl {
-        controller: RuntimeWorkerRef::new("a:b", "c"),
-    };
-    let b = WorkerOperationContext::WorkerControl {
-        controller: RuntimeWorkerRef::new("a", "b:c"),
-    };
-    assert_ne!(source_namespace(&a), source_namespace(&b));
 }
 
 #[test]
@@ -104,14 +72,6 @@ fn management_receipt_namespace_follows_authenticated_subject_not_body_incarnati
     assert_ne!(
         operation_namespace("workspace", &first, None),
         operation_namespace("workspace", &replacement, None)
-    );
-    assert_eq!(
-        child_operation_id("workspace", &namespace, "operation"),
-        child_operation_id(
-            "workspace",
-            &operation_namespace("workspace", &replacement, Some("subject")),
-            "operation"
-        ),
     );
 }
 
@@ -190,54 +150,7 @@ fn receipt_is_exact_historical_evidence_not_set_equality() {
 }
 
 #[test]
-fn transport_accepted_without_receipt_and_unknown_are_never_applied_or_failed() {
-    for status in [
-        RuntimeOperationStatus::Accepted,
-        RuntimeOperationStatus::Unknown,
-    ] {
-        let evidence = dispatch_evidence(RuntimeAttachmentOperationResponse {
-            response: RuntimeOperationResponse {
-                status,
-                cause: None,
-                worker: None,
-                diagnostics: Vec::new(),
-            },
-            receipt: None,
-        });
-        assert!(matches!(evidence, RuntimeEvidence::Unconfirmed(_)));
-    }
-    for status in [
-        RuntimeOperationStatus::Rejected,
-        RuntimeOperationStatus::Unsupported,
-    ] {
-        let evidence = dispatch_evidence(RuntimeAttachmentOperationResponse {
-            response: RuntimeOperationResponse {
-                status,
-                cause: None,
-                worker: None,
-                diagnostics: Vec::new(),
-            },
-            receipt: None,
-        });
-        assert!(matches!(evidence, RuntimeEvidence::Rejected(_)));
-    }
-}
-
-#[test]
-fn connection_projection_must_match_requested_widening_not_old_capability_intersection() {
-    let mut request = mutation();
-    request.desired.as_mut().unwrap().capabilities = workdir::WorkdirSessionCapabilities::ALL;
-    assert!(!connection_matches(&request, &Some(connection())));
-    let mut widened = connection();
-    widened.capabilities = workdir::WorkdirSessionCapabilities::ALL;
-    assert!(connection_matches(&request, &Some(widened)));
-    request.desired = None;
-    assert!(connection_matches(&request, &None));
-    assert!(!connection_matches(&request, &Some(connection())));
-}
-
-#[test]
-fn invalid_public_identity_never_reaches_operation_acceptance() {
+fn invalid_public_identity_is_rejected_before_dispatch() {
     for id in ["", " op", "op\n", &"x".repeat(513)] {
         let mut request = mutation();
         request.operation_id = id.into();

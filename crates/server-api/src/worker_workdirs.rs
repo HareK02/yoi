@@ -124,11 +124,12 @@ where
     Option::deserialize(deserializer)
 }
 
-/// Status lookup repeats the full original request. It cannot adopt another
-/// caller's operation ID and never dispatches or retries a Runtime mutation.
+/// Read retained legacy evidence for the exact original request and caller.
+/// New changes are not recorded here. Use inspection to read the current
+/// connection; neither read dispatches or retries a mutation.
 pub type ManagedWorkerWorkdirStatusRequest = ManagedWorkerWorkdirMutationRequest;
 
-/// Null means no accepted record, not rejection or permission to resend.
+/// Null means no matching legacy record, not rejection or permission to resend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ManagedWorkerWorkdirStatusResponse(pub Option<ManagedWorkerWorkdirOperation>);
@@ -136,11 +137,10 @@ pub struct ManagedWorkerWorkdirStatusResponse(pub Option<ManagedWorkerWorkdirOpe
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagedWorkerWorkdirOperationState {
-    /// Saved intent, not proof of dispatch or application.
+    /// Legacy saved intent, not proof of dispatch or application.
     Accepted,
-    /// Runtime application is confirmed; the canonical link and this checkpoint
-    /// are committed atomically. The live reservation is not yet confirmed released; retry
-    /// may settle only this saved child, never apply another route mutation.
+    /// Runtime application and canonical link publication are confirmed, but
+    /// release of the exact live reservation is not confirmed.
     Settling {
         connection: Option<ManagedWorkerWorkdirConnection>,
     },
@@ -150,7 +150,8 @@ pub enum ManagedWorkerWorkdirOperationState {
     },
     /// Known not applied. Transport errors and missing receipts are not failures.
     Failed { reason: String },
-    /// May have taken effect. Reconcile the saved child request; do not resend.
+    /// May have taken effect. Inspect the current connection; do not resend
+    /// a mutation to confirm its outcome.
     Unknown { reason: String },
 }
 

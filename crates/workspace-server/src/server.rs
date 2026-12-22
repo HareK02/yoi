@@ -580,9 +580,10 @@ enum RegisteredWorkdirSession {
 
 #[derive(Default)]
 struct WorkdirSessionRegistry {
+    managed_changes: Arc<managed_workdirs::ActiveChanges>,
     attachments: HashMap<RuntimeWorkerRef, WorkdirSessionHandle>,
     // Concrete provider resources owned by future/current connection lifetimes.
-    // Authority and operation state stay solely in the canonical journal.
+    // The active dispatch authorizes preparation; the canonical link owns the committed binding.
     prepared: HashMap<
         (RuntimeWorkerRef, String),
         (
@@ -2805,13 +2806,14 @@ impl WorkerRemovalService {
         )
     }
 
-    async fn resume_worker_retention(
+    async fn execute_prepared_worker_retention(
         &self,
         runtime: &RuntimeRegistry,
         target: &RuntimeWorkerRef,
         mut prepared: crate::retention::PreparedWorkerRemoval,
         cleanup: Option<&CleanupWorkerCandidate>,
         parent_workspace_deletion_operation_id: Option<&str>,
+        recovering: bool,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let timing = WorkerRemovalTiming::new(
             &self.workspace_id,
@@ -2819,8 +2821,9 @@ impl WorkerRemovalService {
             Some(&prepared.plan.operation_id),
             "server_resume_total",
         );
-        if prepared.plan.session_disposition
-            == worker_runtime::retention::SessionDisposition::Archive
+        if recovering
+            && prepared.plan.session_disposition
+                == worker_runtime::retention::SessionDisposition::Archive
         {
             let erasure_ack = match subjektiv_journal::erased_archive_removal_proof(
                 self, runtime, target, &prepared,
@@ -2926,6 +2929,95 @@ impl WorkerRemovalService {
                 error,
             );
         }
+        // Permanent Subject deletion and Journal erasure have their own Runtime
+        // fences and deliberately do not require an ordinary recording freeze.
+        // Neither authorizes early Workdir effects: receipt commit handles links.
+        let subject_deletion = match self.journal_dispatch_api.upgrade() {
+            Some(api) => subjektiv_deletion::deleting_worker(&api, target)
+                .map_err(WorkerRemovalFailure::from)?,
+            None => false,
+        };
+        if !subject_deletion && !prepared.plan.is_erased_journal_purge() {
+            let workdir_timing = timing.phase("workdir_release");
+            match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
+                Ok(freeze) if !freeze.members.is_empty() => {}
+                Ok(_) => {
+                    return Ok(worker_remove_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "worker_removal_freeze_unconfirmed",
+                        "Runtime returned an empty removal freeze; no Workdir release was attempted",
+                    ));
+                }
+                Err(error) if recovering && removal_freeze_source_absent(&error) => {
+                    // Absence alone is not success. Only the exact terminal receipt
+                    // can recover metadata; never close or detach by Worker ID here.
+                    let result = match runtime.reconcile_completed_worker_retention(
+                        target,
+                        prepared.runtime_request.clone(),
+                    ) {
+                        Ok(Some(result)) => result,
+                        Ok(None) | Err(_) => {
+                            return Ok(worker_remove_error_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "worker_removal_receipt_unconfirmed",
+                                "Runtime source is absent and its exact completed removal receipt is unconfirmed",
+                            ));
+                        }
+                    };
+                    drop(workdir_timing);
+                    return self.finish_resumed_worker_retention(
+                        target, &prepared, result, cleanup, &timing,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime removal freeze unconfirmed");
+                    if matches!(&error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
+                        if code == "execution_unconfirmed")
+                    {
+                        return Ok(worker_remove_control_response(
+                            protocol::control_failure::RuntimeControlCause::RemovalBlocked,
+                        ));
+                    }
+                    return Ok(worker_remove_error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "worker_removal_freeze_unconfirmed",
+                        "Runtime did not confirm an exact removal freeze; no Workdir release was attempted",
+                    ));
+                }
+            }
+            if runtime
+                .close_owned_workdir_sessions(target, None)
+                .await
+                .is_err()
+                || close_worker_workdir_sessions(&self.workdir_sessions, target)
+                    .await
+                    .is_err()
+            {
+                let _ = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &prepared.plan.operation_id,
+                    &prepared.plan.input_fingerprint,
+                    "workdir_session_close_failed",
+                );
+                return Ok(worker_remove_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "attachment_close_failed",
+                    "Worker Workdir sessions could not be closed; removal can be retried",
+                ));
+            }
+            if let Err(error) = self.store.detach_removal_workdir(
+                &prepared.plan,
+                &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            ) {
+                let _ = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &prepared.plan.operation_id,
+                    &prepared.plan.input_fingerprint,
+                    "workdir_attachment_release_failed",
+                );
+                return WorkerRemovalFailure::detach_failure(&prepared.plan, error);
+            }
+        }
         let result = match timing.measure("runtime_retention", || {
             runtime.execute_worker_retention(target, prepared.runtime_request.clone())
         }) {
@@ -2942,7 +3034,7 @@ impl WorkerRemovalService {
                 return Ok(runtime_retention_failure_response(
                     target,
                     &prepared.plan.operation_id,
-                    "recovery",
+                    if recovering { "recovery" } else { "execution" },
                     &error,
                 ));
             }
@@ -3475,47 +3567,14 @@ impl WorkerRemovalService {
             {
                 return Ok(waiting);
             }
-            let workdir_timing = timing.phase("workdir_release");
-            if runtime
-                .close_owned_workdir_sessions(target, None)
-                .await
-                .is_err()
-                || close_worker_workdir_sessions(&self.workdir_sessions, &target)
-                    .await
-                    .is_err()
-            {
-                let _ = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &prepared.plan.operation_id,
-                    &prepared.plan.input_fingerprint,
-                    "workdir_session_close_failed",
-                );
-                return Ok(worker_remove_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "attachment_close_failed",
-                    "Worker Workdir sessions could not be closed; removal can be retried",
-                ));
-            }
-            if let Err(error) = self.store.detach_removal_workdir(
-                &prepared.plan,
-                &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            ) {
-                let _ = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &prepared.plan.operation_id,
-                    &prepared.plan.input_fingerprint,
-                    "workdir_attachment_release_failed",
-                );
-                return WorkerRemovalFailure::detach_failure(&prepared.plan, error);
-            }
-            drop(workdir_timing);
             return self
-                .resume_worker_retention(
+                .execute_prepared_worker_retention(
                     runtime,
-                    &target,
+                    target,
                     prepared,
                     cleanup,
                     parent_workspace_deletion_operation_id,
+                    true,
                 )
                 .await;
         }
@@ -3637,121 +3696,15 @@ impl WorkerRemovalService {
         {
             return Ok(waiting);
         }
-        let workdir_timing = timing.phase("workdir_release");
-        if runtime
-            .close_owned_workdir_sessions(target, None)
-            .await
-            .is_err()
-            || close_worker_workdir_sessions(&self.workdir_sessions, &target)
-                .await
-                .is_err()
-        {
-            let _ = self.store.fail_worker_removal(
-                &self.workspace_id,
-                &plan.operation_id,
-                &plan.input_fingerprint,
-                "workdir_session_close_failed",
-            );
-            return Ok(worker_remove_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "attachment_close_failed",
-                "Worker Workdir sessions could not be closed; removal can be retried",
-            ));
-        }
-
-        if let Err(error) = self.store.detach_removal_workdir(
-            &plan,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        ) {
-            let _ = self.store.fail_worker_removal(
-                &self.workspace_id,
-                &plan.operation_id,
-                &plan.input_fingerprint,
-                "workdir_attachment_release_failed",
-            );
-            return WorkerRemovalFailure::detach_failure(&plan, error);
-        }
-        drop(workdir_timing);
-
-        if let Err(error) = timing.measure("journal_validation", || {
-            subjektiv_journal::validate_removal_retention(self, target, &prepared)
-        }) {
-            return WorkerRemovalFailure::storage_response(
-                worker_remove_error_response(
-                    StatusCode::CONFLICT,
-                    "journal_retention_unconfirmed",
-                    &error.to_string(),
-                ),
-                error,
-            );
-        }
-        let retention_result = match timing.measure("runtime_retention", || {
-            runtime.execute_worker_retention(&target, prepared.runtime_request.clone())
-        }) {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &plan.operation_id,
-                    &plan.input_fingerprint,
-                    "runtime_retention_failed",
-                );
-                return Ok(runtime_retention_failure_response(
-                    target,
-                    &plan.operation_id,
-                    "execution",
-                    &error,
-                ));
-            }
-        };
-        let commit_timing = timing.phase("journal_validation_and_metadata_commit");
-        let commit_result = match subjektiv_journal::finish_worker_removal(
-            self,
+        self.execute_prepared_worker_retention(
+            runtime,
             target,
-            &prepared,
-            &retention_result,
-            || {
-                self.worker_projection.publish_ordered(|| {
-                    self.store
-                        .commit_worker_removal(
-                            &self.workspace_id,
-                            &plan.operation_id,
-                            &plan.input_fingerprint,
-                            &retention_result,
-                        )
-                        .map(|commit| ((), commit.catalog))
-                })
-            },
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                return WorkerRemovalFailure::storage_response(
-                    worker_remove_error_response(
-                        StatusCode::CONFLICT,
-                        "subject_removal_completion_unconfirmed",
-                        &error.to_string(),
-                    ),
-                    error,
-                );
-            }
-        };
-        drop(commit_timing);
-        match commit_result {
-            Ok(()) => {}
-            Err(error) => {
-                let _ = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &plan.operation_id,
-                    &plan.input_fingerprint,
-                    "metadata_commit_failed",
-                );
-                return WorkerRemovalFailure::commit_response(error, cleanup);
-            }
-        };
-        timing.measure("after_removal", || {
-            subjektiv_journal::after_worker_removal(self, &retention_result)
-        });
-        Ok(worker_remove_success_response(&target))
+            prepared,
+            cleanup,
+            parent_workspace_deletion_operation_id,
+            false,
+        )
+        .await
     }
 }
 
@@ -26711,6 +26664,13 @@ fn worker_remove_error_response(
 // Preserve the Runtime cause through WorkerRemove, cleanup, and API logging.
 // Runtime errors can contain private paths or credentials; do not publish their
 // raw Display. Keep the operation and OS failure text for diagnosis.
+// Only an explicit authenticated domain code proves absence. An arbitrary
+// 404, unreachable peer or mismatched freeze must never authorize release.
+fn removal_freeze_source_absent(error: &RuntimeRegistryError) -> bool {
+    matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
+        if matches!(code.as_str(), "worker_not_found" | "embedded_worker_not_found"))
+}
+
 fn runtime_retention_failure_response(
     target: &RuntimeWorkerRef,
     operation_id: &str,
@@ -54013,6 +53973,7 @@ mod tests {
             &self,
             _: &worker_runtime::identity::WorkerRef,
             _: &runtime_api::WorkerWorkdirRouteReservationRequest,
+            _: bool,
         ) -> std::result::Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String>
         {
             self.route_result
@@ -62674,25 +62635,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stopped.state, InternalWorkerOperationState::Accepted);
-        let worker_root = temp
-            .path()
-            .join(".test-embedded-runtime-store/workers")
-            .join(&target.worker_id);
-        fs::create_dir_all(worker_root.join("session/segments")).unwrap();
-        fs::write(
-            worker_root.join("session/session.json"),
-            serde_json::to_vec_pretty(&json!({
-                "schema_version": 1,
-                "session_id": session_store::new_session_id()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            worker_root.join("session/segments/segment-a.jsonl"),
-            b"retained evidence\n",
-        )
-        .unwrap();
+        seed_cleanup_retention_source(temp.path(), &target);
         let summary = api.runtime.worker(&target).unwrap();
         sync_worker_observation(&api, &summary).unwrap();
 
@@ -62718,7 +62661,13 @@ mod tests {
         );
         worker_remove_tool_test::assert_rejection(remote, "removal_held").await;
         assert!(api.runtime.worker(&target).is_ok());
-        assert!(worker_root.join("session/session.json").exists());
+        assert!(
+            temp.path()
+                .join(".test-embedded-runtime-store/workers")
+                .join(&target.worker_id)
+                .join("session/session.json")
+                .exists()
+        );
         handle
             .set_pinned(&WorkerOperationContext::Backend, false)
             .await
@@ -66735,25 +66684,7 @@ mod tests {
         })
         .await
         .expect("stopped Runtime observation must commit before removal baseline");
-        let worker_root = workspace
-            .path()
-            .join(".test-embedded-runtime-store/workers")
-            .join(&worker.worker_id);
-        fs::create_dir_all(worker_root.join("session/segments")).unwrap();
-        fs::write(
-            worker_root.join("session/session.json"),
-            serde_json::to_vec_pretty(&json!({
-                "schema_version": 1,
-                "session_id": session_store::new_session_id()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            worker_root.join("session/segments/segment-a.jsonl"),
-            b"singleton cleanup retention evidence\n",
-        )
-        .unwrap();
+        seed_cleanup_retention_source(workspace.path(), &worker);
         let plan = build_runtime_cleanup_plan(&api, worker.runtime_id.as_str())
             .unwrap_or_else(|error| panic!("cleanup plan: {}", error.error));
         let candidate = plan
@@ -66787,6 +66718,45 @@ mod tests {
         let recreated = seed_test_orchestrator_as_owner(&api, &[]);
         let recreated = recreated.worker.expect("recreated Orchestrator");
         assert_ne!(recreated.worker_id, worker.worker_id);
+    }
+
+    // The deterministic executor does not create a Worker Session aggregate.
+    // Supply a real canonical source, not a fabricated inventory-only segment.
+    fn seed_cleanup_retention_source(workspace: &std::path::Path, worker: &RuntimeWorkerRef) {
+        use session_store::{Store as _, WorkerMetadataStore as _};
+        let worker_root = workspace
+            .join(".test-embedded-runtime-store/workers")
+            .join(&worker.worker_id);
+        let session = session_store::new_session_id();
+        let segment = session_store::new_segment_id();
+        session_store::WorkerSessionStore::new(worker_root.join("session"))
+            .unwrap()
+            .create_segment(
+                session,
+                segment,
+                &[session_store::LogEntry::AnnotatedSegmentStart {
+                    ts: 1,
+                    session_id: session,
+                    system_prompt: None,
+                    config: Default::default(),
+                    history: Vec::new(),
+                    forked_from: None,
+                    compacted_from: None,
+                }],
+            )
+            .unwrap();
+        let name = format!("worker-runtime-{}", worker.worker_id);
+        let mut metadata = session_store::WorkerMetadata::new(
+            name.clone(),
+            Some(session_store::WorkerActiveSegmentRef::active_segment(
+                session, segment,
+            )),
+        );
+        metadata.workspace_id = Some(TEST_WORKSPACE_ID.into());
+        session_store::WorkerAggregateStore::new(&worker_root, name)
+            .unwrap()
+            .write(&metadata)
+            .unwrap();
     }
 
     pub(super) async fn stopped_cleanup_target(
@@ -66836,25 +66806,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stopped.state, InternalWorkerOperationState::Accepted);
-        let worker_root = workspace
-            .path()
-            .join(".test-embedded-runtime-store/workers")
-            .join(&worker.worker_id);
-        fs::create_dir_all(worker_root.join("session/segments")).unwrap();
-        fs::write(
-            worker_root.join("session/session.json"),
-            serde_json::to_vec_pretty(&json!({
-                "schema_version": 1,
-                "session_id": session_store::new_session_id()
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            worker_root.join("session/segments/segment-a.jsonl"),
-            b"cleanup retention evidence\n",
-        )
-        .unwrap();
+        seed_cleanup_retention_source(workspace.path(), &worker);
         let summary = api.runtime.worker(&worker).unwrap();
         sync_worker_observation(&api, &summary).unwrap();
         // Deliberately drop Runtime observation delivery: catalog removal itself

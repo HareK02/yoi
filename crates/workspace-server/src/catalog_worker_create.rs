@@ -1244,16 +1244,6 @@ impl AccountCleanup<'_> {
         } else {
             None
         };
-        if inventory.is_some() {
-            if let Some(sessions) = self.native.runtime.workdir_session_recovery() {
-                // This adapter cannot detach managed Workdirs. A fresh removal
-                // requires no attachments (above) and no surviving owner sessions.
-                sessions
-                    .close_owned(&worker.runtime_id, &worker.worker_id, None)
-                    .await
-                    .map_err(|_| control_error(Cause::RemovalBlocked))?;
-            }
-        }
         self.authorize().await?;
         let (prepared, dispatch) = self
             .lifecycle
@@ -1266,6 +1256,44 @@ impl AccountCleanup<'_> {
                 candidate.removal_operation_id.as_deref(),
             )
             .await?;
+        if dispatch {
+            let runtime = self.native.runtime.clone();
+            let input = prepared.runtime_request.clone();
+            let expected = input.clone();
+            let freeze = tokio::task::spawn_blocking(move || runtime.freeze_worker_removal(input))
+                .await
+                .map_err(|_| Error::DbExecutorUnavailable)?;
+            match freeze {
+                Ok(freeze)
+                    if !freeze.members.is_empty()
+                        && freeze.operation_id == expected.operation_id
+                        && freeze.input_fingerprint == expected.input_fingerprint
+                        && freeze.workspace_id == expected.workspace_id
+                        && freeze.source_runtime_id == expected.source_runtime_id
+                        && freeze.worker_id == expected.worker_id => {}
+                Err(ref error) if error.code == "execution_unconfirmed" => {
+                    // This is a domain refusal from the first freeze request, not
+                    // a failed transport or an execute response. This dispatch
+                    // owner has not sent retention and reconciliation cannot send it.
+                    self.lifecycle
+                        .store
+                        .release_refused_account_worker_removal(
+                            self.account,
+                            &binding.binding_id,
+                            &prepared,
+                        )
+                        .await?;
+                    return Err(control_error(Cause::RemovalBlocked).into());
+                }
+                _ => {
+                    return Err(cleanup_api_error(
+                        &candidate.runtime_id,
+                        runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
+                        "Runtime removal freeze outcome unconfirmed; retention was not dispatched.",
+                    ));
+                }
+            }
+        }
         let runtime = self.native.runtime.clone();
         let input = prepared.runtime_request.clone();
         let receipt = tokio::task::spawn_blocking(move || {
@@ -1289,6 +1317,42 @@ impl AccountCleanup<'_> {
                 "Runtime retention outcome unconfirmed. Reconcile the existing operation; do not repeat deletion.",
             )
         })?;
+        // Never close by Worker ID on an unconfirmed retention outcome. A close
+        // failure here can be retried through the same exact receipt, not Execute.
+        let plan = &prepared.plan;
+        if plan
+            .check_runtime_result_binding(&binding.workspace_id, &plan.input_fingerprint, &receipt)
+            .is_err()
+            || plan.check_runtime_source_removed(&receipt).is_err()
+            || receipt
+                .archive
+                .as_ref()
+                .map(|archive| archive.archive_id.as_str())
+                != plan.archive_id.as_deref()
+            || receipt
+                .archive
+                .as_ref()
+                .is_some_and(|archive| plan.check_runtime_archive_manifest(archive).is_err())
+        {
+            return Err(cleanup_api_error(
+                &candidate.runtime_id,
+                runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
+                "Runtime did not return a matching terminal retention receipt.",
+            ));
+        }
+        self.authorize().await?;
+        if let Some(sessions) = self.native.runtime.workdir_session_recovery() {
+            sessions
+                .close_owned(&worker.runtime_id, &worker.worker_id, None)
+                .await
+                .map_err(|_| {
+                    cleanup_api_error(
+                        &candidate.runtime_id,
+                        runtime_cleanup::WORKER_COMMIT_UNCONFIRMED,
+                        runtime_cleanup::WORKER_COMMIT_MESSAGE,
+                    )
+                })?;
+        }
         self.lifecycle.store.complete_account_worker_removal(self.account, &binding.binding_id, &prepared, &receipt)
             .await.map_err(|error| {
                 tracing::warn!(operation_id=%prepared.plan.operation_id, %error, "Worker retention completion unconfirmed");

@@ -412,6 +412,57 @@ impl PostgresCatalog {
         }).await
     }
 
+    /// Only the fresh dispatch owner may call this after an authenticated
+    /// pre-freeze refusal, before it has dispatched retention. Never release
+    /// an operation on a transport error, a missing receipt, or a later retry.
+    pub(crate) async fn release_refused_account_worker_removal(
+        self: &std::sync::Arc<Self>,
+        account: &str,
+        binding_id: &str,
+        prepared: &PreparedWorkerRemoval,
+    ) -> Result<()> {
+        let catalog = self.clone();
+        let account = account.to_owned();
+        let binding_id = binding_id.to_owned();
+        let prepared = prepared.clone();
+        self.drive_authority_change(prepared.plan.workspace_id.clone(), move |_| async move {
+            let plan = &prepared.plan;
+            let workspace = &plan.workspace_id;
+            let worker = &plan.worker;
+            catalog
+                .pool()
+                .transact(async |tx| {
+                    catalog.require_drive_writer(tx).await?;
+                    require_member(tx, workspace, &account).await?;
+                    lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                    require_binding(tx, workspace, &worker.runtime_id, &binding_id).await?;
+                    let launch = load_launch(tx, workspace, worker).await?;
+                    let saved = load_removal(tx, workspace, worker)
+                        .await?
+                        .ok_or_else(|| conflict("Worker removal admission not found"))?;
+                    if saved.binding != binding_id
+                        || saved.plan.state != WorkerRemovalPlanState::Executing
+                        || saved.completion_fingerprint.is_some()
+                        || saved.prepare(&launch.worker)? != prepared
+                    {
+                        return Err(conflict("Worker removal preparation changed"));
+                    }
+                    require_one(
+                        tx.execute(
+                            "DELETE FROM worker_removal_operations WHERE operation_id=$1
+                     AND state='executing' AND completion_fingerprint IS NULL",
+                            &[&plan.operation_id],
+                        )
+                        .await
+                        .map_err(unavailable)?,
+                    )?;
+                    Ok(())
+                })
+                .await
+        })
+        .await
+    }
+
     /// The caller must have obtained a verified terminal result from the bound
     /// Runtime. This is an atomic commit or exact replay, not a Runtime probe.
     pub(crate) async fn complete_account_worker_removal(

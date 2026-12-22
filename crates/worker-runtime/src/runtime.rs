@@ -1278,6 +1278,15 @@ impl Runtime {
                     "working directory {working_directory_id} is assigned to worker {worker_id}"
                 )));
             }
+            if state.workers.values().any(|worker| {
+                worker
+                    .workdir_attachments_guard
+                    .reserves_workdir(working_directory_id)
+            }) {
+                return Err(RuntimeError::InvalidRequest(format!(
+                    "working directory {working_directory_id} has a reserved Worker route"
+                )));
+            }
             let backend = state.execution_backend.clone().ok_or_else(|| {
                 RuntimeError::ExecutionBackendUnavailable {
                     message: "working directory cleanup requires an execution backend".to_string(),
@@ -5478,6 +5487,12 @@ impl Runtime {
                 "worker {} is active or requires reconciliation and must be stopped before deletion",
                 worker_ref.worker_id
             )));
+        }
+        if worker.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::RecordingExecutionUnconfirmed {
+                message: "Worker deletion is blocked by an unresolved Workdir route reservation"
+                    .into(),
+            });
         }
         // The canonical lifecycle already owns termination and cleanup. Keep the
         // lifecycle lease through deletion; current resource conflicts are not
@@ -12408,6 +12423,7 @@ mod tests {
             &self,
             _: &WorkerRef,
             reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+            _existing_only: bool,
         ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
             if reservation.expected_runtime_owner == "refusing-fixture" {
                 Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected)
@@ -14285,7 +14301,7 @@ mod tests {
 
     #[cfg(feature = "fs-store")]
     #[test]
-    fn attachment_operation_reopens_refusal_and_pending_admission_without_a_controller() {
+    fn reservation_failure_does_not_write_worker_aggregate_or_reopen_as_pending() {
         use runtime_api::WorkerWorkdirAttachmentsOperationOutcome as Outcome;
         let dir = tempfile::tempdir().unwrap();
         let options = || {
@@ -14327,11 +14343,20 @@ mod tests {
                 },
             )
         };
+        let store = runtime.test_runtime_store();
+        let before = store.read_durable_worker_record(&worker).unwrap();
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
         assert_eq!(
             reserve("refusing-fixture").unwrap().outcome,
             runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected
         );
         assert!(reserve("missing-controller").is_err());
+        assert!(store.reconcile_worker_record(&before).unwrap().1);
+        assert!(
+            store.write_worker_record(&before).is_err(),
+            "reservation must not have consumed the write fault"
+        );
+        drop(store);
         drop(runtime);
         let runtime = Runtime::with_fs_store(options()).unwrap();
         let observe = |query| {
@@ -14341,14 +14366,11 @@ mod tests {
                 .result
         };
         assert_eq!(observe(request("no-record")), Outcome::Absent);
-        for (id, expected) in [
-            ("refusing-fixture", Outcome::ReservationRejected),
-            ("missing-controller", Outcome::ReservationPending),
-        ] {
+        for id in ["refusing-fixture", "missing-controller"] {
             let mut query = request(id);
-            assert_eq!(observe(query.clone()), expected);
+            assert_eq!(observe(query.clone()), Outcome::Absent);
             query.expected_generation.push('x');
-            assert_eq!(observe(query), Outcome::Conflict);
+            assert_eq!(observe(query), Outcome::Absent);
         }
     }
 

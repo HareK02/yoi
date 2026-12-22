@@ -1367,8 +1367,18 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         &self,
         _worker_ref: &WorkerRef,
         _reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        _existing_only: bool,
     ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
         Err("source-bound live Workdir reservation is unsupported".into())
+    }
+
+    /// Exact live admission/apply observation; no route mutation or replay.
+    fn admitted_workdir_change_applied(
+        &self,
+        _worker_ref: &WorkerRef,
+        _request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
     }
 
     /// Observe the running connection lifetime for reservation CAS.
@@ -1669,9 +1679,19 @@ impl WorkerExecutionBackendRef {
         &self,
         worker_ref: &WorkerRef,
         reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        existing_only: bool,
     ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
         self.backend
-            .reserve_source_bound_workdir_change(worker_ref, reservation)
+            .reserve_source_bound_workdir_change(worker_ref, reservation, existing_only)
+    }
+
+    pub(crate) fn admitted_workdir_change_applied(
+        &self,
+        worker_ref: &WorkerRef,
+        request: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    ) -> Result<Option<bool>, String> {
+        self.backend
+            .admitted_workdir_change_applied(worker_ref, request)
     }
 
     pub(crate) fn workdir_route_generation(

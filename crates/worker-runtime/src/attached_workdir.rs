@@ -38,10 +38,10 @@ impl WorkspaceAttachmentOpener {
         Arc::new(Self { client })
     }
 
-    /// Prepare only an authenticated, durable Runtime child. This handle pins
-    /// the prospective canonical lifetime and cannot perform operations before
-    /// receipt commit. The Backend retains the complete provider session and
-    /// returns only its coordinate projection; that projection is not authority.
+    /// Prepare an authenticated Runtime child through the Host's current call.
+    /// This handle pins the prospective connection lifetime and cannot perform
+    /// operations before the Host commits it. The Host retains the complete
+    /// provider session and returns only its coordinate projection.
     pub(crate) fn prepare_managed(
         &self,
         runtime_id: &str,
@@ -79,7 +79,7 @@ impl WorkspaceAttachmentOpener {
             .map_err(workspace_workdir_error)?;
         if !response.is_success() {
             return Err(WorkdirError::Denied(
-                "durable managed source was not authorized".into(),
+                "managed source was not authorized for this call".into(),
             ));
         }
         let proof: server_api::worker_workdirs::ManagedWorkerWorkdirPreparedSource =

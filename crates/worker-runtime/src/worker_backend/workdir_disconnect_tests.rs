@@ -207,6 +207,160 @@ mod workdir_disconnect_tests {
         runtime.stop_worker(&detail.worker_ref, None).unwrap();
     }
 
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn source_bound_disconnect_checks_current_owner_and_route_and_reads_exact_apply_after_write_error()
+     {
+        use runtime_api::{
+            WorkerWorkdirAttachmentsOperationOutcome as Outcome,
+            WorkerWorkdirRouteReservationOutcome as Admission,
+        };
+        use workdir::WorkdirSessionCapabilities as Caps;
+
+        let root = tempfile::tempdir().unwrap();
+        let router = Arc::new(workdir::WorkdirSessionRouter::new());
+        let alias = WorkdirAttachmentAlias::new("source").unwrap();
+        let old = router
+            .attach(
+                alias.clone(),
+                Arc::new(workdir::LocalWorkdirSession::materialized_bound(
+                    workdir::Workdir::new("old"),
+                    root.path().to_path_buf(),
+                    root.path().to_path_buf(),
+                    manifest::SharedScope::new(Scope::writable(root.path()).unwrap()),
+                    Caps::READ_ONLY,
+                )),
+            )
+            .unwrap();
+        let backend = Arc::new(
+            WorkerRuntimeExecutionBackend::new(DisconnectFactory {
+                root: root.path().to_owned(),
+                router: router.clone(),
+            })
+            .unwrap(),
+        );
+        let runtime = EmbeddedRuntime::with_fs_store_and_execution_backend(
+            crate::fs_store::FsRuntimeStoreOptions::new(root.path().join("aggregate")),
+            backend,
+        )
+        .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let scope = crate::runtime::RuntimeWorkspaceScope::new("managed-workspace", "test-server");
+        let mut create = create_request("source-bound-disconnect");
+        create.workspace_api = Some(WorkspaceApiRef {
+            workspace_id: "managed-workspace".into(),
+            base_url: "http://workspace.invalid".into(),
+        });
+        let worker = runtime
+            .create_worker_scoped(&scope, create)
+            .unwrap()
+            .worker_ref;
+        runtime
+            .replace_worker_workdir_attachments(
+                &worker,
+                vec![crate::catalog::LogicalWorkdirAttachment {
+                    alias: alias.clone(),
+                    working_directory_id: "old".into(),
+                    capabilities: Caps::READ_ONLY,
+                }],
+            )
+            .unwrap();
+        let generation = runtime
+            .observe_worker_workdir_attachments_state(&worker, vec![])
+            .unwrap()
+            .current_generation
+            .unwrap();
+        let live = runtime
+            .observe_worker_workdir_route_scoped(&scope, &worker, &alias)
+            .unwrap();
+        let request = runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: "disconnect-once".into(),
+            expected_generation: generation,
+            logical_workdir_attachments: vec![],
+        };
+        let reservation = runtime_api::WorkerWorkdirRouteReservationRequest {
+            request: request.clone(),
+            alias,
+            expected_runtime_owner: live.runtime_owner,
+            expected_route_generation: live.route_generation,
+        };
+        let reserve =
+            |input| runtime.reserve_source_bound_workdir_change_scoped(&scope, &worker, input);
+        let observe = || {
+            runtime.observe_worker_workdir_attachments_operation_scoped(
+                &scope,
+                &worker,
+                request.clone(),
+            )
+        };
+        let mut stale_owner = reservation.clone();
+        stale_owner.expected_runtime_owner.push_str("-predecessor");
+        assert!(reserve(stale_owner).is_err());
+        let mut stale_route = reservation.clone();
+        stale_route.expected_route_generation = None;
+        assert!(reserve(stale_route).is_err());
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+
+        let store = runtime.test_runtime_store();
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
+        assert!(reserve(reservation.clone()).is_err());
+        assert_eq!(observe().unwrap().result, Outcome::ReservationPending);
+        runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker, request.clone())
+            .unwrap();
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        assert!(router.resolve(Some("source")).is_ok());
+
+        let mut reservation = reservation;
+        reservation.request.request_id = "next-disconnect".into();
+        let request = reservation.request.clone();
+        let observe = || {
+            runtime.observe_worker_workdir_attachments_operation_scoped(
+                &scope,
+                &worker,
+                request.clone(),
+            )
+        };
+        assert_eq!(
+            reserve(reservation.clone()).unwrap().outcome,
+            Admission::Reserved
+        );
+        assert_eq!(observe().unwrap().result, Outcome::ReservationPending);
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::AfterRename);
+        assert!(
+            runtime
+                .apply_reserved_worker_workdir_change_scoped(&scope, &worker, request.clone())
+                .is_err()
+        );
+        assert!(router.resolve(Some("source")).is_err());
+        assert!(
+            futures::executor::block_on(old.stat(workdir::StatRequest {
+                path: workdir::WorkdirPath::root()
+            }))
+            .is_err()
+        );
+        store.fail_next_worker_reconcile_read();
+        assert!(observe().is_err());
+        let observed = observe().unwrap();
+        let Outcome::Receipt { receipt } = observed.result else {
+            panic!("exact live apply is unconfirmed")
+        };
+        assert_eq!(
+            observed.current_generation,
+            Some(receipt.resulting_generation.clone())
+        );
+        runtime
+            .settle_worker_workdir_change_scoped(&scope, &worker, request.clone())
+            .unwrap();
+        assert_eq!(observe().unwrap().result, Outcome::Absent);
+        assert!(
+            reserve(reservation).is_err(),
+            "delayed pre-apply generation cannot reacquire a route"
+        );
+        runtime.stop_worker(&worker, None).unwrap();
+        runtime.delete_worker_scoped(&scope, &worker).unwrap();
+    }
+
     #[test]
     fn prepared_sources_reach_controller_for_new_aliases_and_reattach_after_empty_set() {
         // Source injection is a real provider handle, never an environment

@@ -270,13 +270,7 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(WorkdirRemovalReservation::Observed(existing));
             }
-            crate::store::managed_workdirs::require_managed_workdir_admission_on(
-                &tx,
-                &intent.workspace_id,
-                None,
-                &[intent.working_directory_id.as_str()],
-                None,
-            )?;
+
             let pending_operation: Option<String> = tx
                 .query_row(
                     "SELECT operation_id FROM workdir_removal_operations WHERE workspace_id=?1 AND workdir_id=?2 AND state='pending' LIMIT 1",
@@ -399,13 +393,7 @@ impl SqliteWorkspaceStore {
                     "Workdir removal operation `{operation_id}` already has an active attempt"
                 )));
             }
-            crate::store::managed_workdirs::require_managed_workdir_admission_on(
-                &tx,
-                workspace_id,
-                None,
-                &[operation.working_directory_id.as_str()],
-                None,
-            )?;
+
             let now = Utc::now().to_rfc3339();
             tx.execute(
                 "UPDATE workdir_removal_operations SET state='pending', attempt_id=?7, retryable=1, failure_category=NULL, disposition=NULL, attempt_owner_pid=?1, attempt_owner_start_marker=?2, updated_at=?3, completed_at=NULL WHERE workspace_id=?4 AND operation_id=?5 AND request_fingerprint=?6",
@@ -641,13 +629,7 @@ impl SqliteWorkspaceStore {
             }
             require_matching_attempt(operation, &current)?;
             if delete_registry {
-                crate::store::managed_workdirs::require_managed_workdir_admission_on(
-                    &tx,
-                    &operation.workspace_id,
-                    None,
-                    &[operation.working_directory_id.as_str()],
-                    None,
-                )?;
+
                 let registry = load_workdir_record(
                     &tx,
                     &operation.workspace_id,

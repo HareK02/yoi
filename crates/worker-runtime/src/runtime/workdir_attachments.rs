@@ -7,18 +7,25 @@ use runtime_api::{
 };
 
 /// Attachment authority has its own incarnation fence, independent of execution
-/// state and Restore observations. Owners survive supersession for this aggregate's
-/// lifetime; the canonical aggregate size limit provides replay-history backpressure.
+/// state and Restore observations. Projection-only operations retain their
+/// existing receipt semantics; managed live changes retain only the current fence.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkdirAttachmentsGuard {
     pub(super) generation: String,
     owners: BTreeMap<String, WorkdirAttachmentsOwner>,
-    /// Durable unresolved admission. A new Controller must never reconstruct it.
+    /// Current exclusion, saved only after the Router admits a new lease. The
+    /// older format also used this field before dispatch: a legacy pending
+    /// entry is ambiguous and must not reconstruct its source or release a lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_route: Option<runtime_api::WorkerWorkdirRouteReservationRequest>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    rejected_routes: BTreeMap<String, runtime_api::WorkerWorkdirRouteReservationRequest>,
+    /// Exact canonical apply evidence for this fence only, not a replay history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_apply: Option<Receipt>,
+    // Accept old aggregates without treating their refusal journal as evidence
+    // or authority. Do not serialize it on the next ordinary aggregate write.
+    #[serde(default, rename = "rejected_routes", skip_serializing)]
+    _legacy_rejected_routes: BTreeMap<String, runtime_api::WorkerWorkdirRouteReservationRequest>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -38,7 +45,8 @@ impl Default for WorkdirAttachmentsGuard {
             generation: Uuid::now_v7().to_string(),
             owners: BTreeMap::new(),
             pending_route: None,
-            rejected_routes: BTreeMap::new(),
+            route_apply: None,
+            _legacy_rejected_routes: BTreeMap::new(),
         }
     }
 }
@@ -46,6 +54,16 @@ impl Default for WorkdirAttachmentsGuard {
 impl WorkdirAttachmentsGuard {
     pub(super) fn has_pending_route(&self) -> bool {
         self.pending_route.is_some()
+    }
+
+    pub(super) fn reserves_workdir(&self, id: &str) -> bool {
+        self.pending_route.as_ref().is_some_and(|reservation| {
+            reservation
+                .request
+                .logical_workdir_attachments
+                .iter()
+                .any(|item| item.alias == reservation.alias && item.working_directory_id == id)
+        })
     }
 
     pub(super) fn rotate(&mut self) {
@@ -69,6 +87,18 @@ impl WorkdirAttachmentsGuard {
                     "missing pending route owner".into(),
                 ));
             }
+        }
+        if let Some(receipt) = &self.route_apply
+            && (self.pending_route.as_ref().map(|pending| &pending.request)
+                != Some(&receipt.request)
+                || receipt.worker_ref.worker_id != worker_ref.worker_id
+                || receipt.resulting_generation.trim().is_empty()
+                || receipt.resulting_generation == receipt.request.expected_generation
+                || self.owners.contains_key(&receipt.request.request_id))
+        {
+            return Err(RuntimeError::InvalidRequest(
+                "invalid current Workdir apply evidence".into(),
+            ));
         }
         for (id, owner) in &self.owners {
             validate_request(&owner.receipt.request)?;
@@ -98,15 +128,6 @@ impl WorkdirAttachmentsGuard {
             .pending_route
             .as_ref()
             .filter(|r| &r.request.request_id == id);
-        if let Some(rejected) = self.rejected_routes.get(id) {
-            return if rejected.request != *request {
-                Outcome::Conflict
-            } else if self.owners.contains_key(id) || pending.is_some() {
-                Outcome::Unconfirmed
-            } else {
-                Outcome::ReservationRejected
-            };
-        }
         let outcome = self.outcome(worker_ref, workspace_id, request);
         if let Some(pending) = pending {
             if pending.request != *request {
@@ -118,7 +139,10 @@ impl WorkdirAttachmentsGuard {
         }
         match outcome {
             Outcome::Receipt { receipt }
-                if self.owners[id].source_bound && self.owners[id].settled =>
+                if self
+                    .owners
+                    .get(id)
+                    .is_some_and(|owner| owner.source_bound && owner.settled) =>
             {
                 Outcome::Settled { receipt }
             }
@@ -132,6 +156,19 @@ impl WorkdirAttachmentsGuard {
         workspace_id: &Option<String>,
         request: &Request,
     ) -> Outcome {
+        if let Some(receipt) = &self.route_apply
+            && receipt.request.request_id == request.request_id
+        {
+            return if receipt.worker_ref.worker_id == worker_ref.worker_id
+                && receipt.request == *request
+            {
+                Outcome::Receipt {
+                    receipt: receipt.clone(),
+                }
+            } else {
+                Outcome::Conflict
+            };
+        }
         match self.owners.get(&request.request_id) {
             None => Outcome::Absent,
             Some(owner)
@@ -146,6 +183,22 @@ impl WorkdirAttachmentsGuard {
             Some(_) => Outcome::Conflict,
         }
     }
+}
+
+fn verify_route_owner(
+    backend: &WorkerExecutionBackendRef,
+    worker_ref: &WorkerRef,
+    reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+) -> Result<(), RuntimeError> {
+    let observed = backend
+        .observe_workdir_route(worker_ref, &reservation.alias)
+        .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
+    if observed.runtime_owner != reservation.expected_runtime_owner {
+        return Err(RuntimeError::ExecutionBackendUnavailable {
+            message: "reserved Controller owner is no longer current".into(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_request_identity(request: &Request) -> Result<(), RuntimeError> {
@@ -206,8 +259,8 @@ impl Runtime {
             .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })
     }
 
-    /// Persist admission before asking the live Controller to exclude use. The
-    /// saved source owner is never refreshed after restart or response loss.
+    /// Ask the Router to exclude live use first. Only real admission can leave
+    /// a durable current fence; refusals and pre-admission failures leave no record.
     pub fn reserve_source_bound_workdir_change_scoped(
         &self,
         scope: &RuntimeWorkspaceScope,
@@ -219,6 +272,17 @@ impl Runtime {
         let _held = operation_lock
             .lock()
             .map_err(|_| RuntimeError::StatePoisoned)?;
+        // Cleanup must not admit while the Controller is opening the source.
+        // After admission the live route fence protects the destination instead.
+        let _workdir_use = WorkdirOperationGuard::reserve(
+            &self.inner,
+            reservation
+                .request
+                .logical_workdir_attachments
+                .iter()
+                .filter(|item| item.alias == reservation.alias)
+                .map(|item| item.working_directory_id.as_str()),
+        )?;
         let mut state = self.lock()?;
         state.check_attachment_scope(worker_ref, Some(scope))?;
         state.refresh_uncertain_worker_write(worker_ref)?;
@@ -233,32 +297,19 @@ impl Runtime {
         let conflict = || RuntimeError::WorkdirAttachmentsRequestConflict {
             worker_id: worker_ref.worker_id,
         };
-        let mut candidate = state.worker(worker_ref)?.clone();
+        let candidate = state.worker(worker_ref)?;
         let guard = &candidate.workdir_attachments_guard;
-        if let Some(rejected) = guard.rejected_routes.get(&reservation.request.request_id) {
-            if rejected != &reservation {
-                return Err(conflict());
-            }
-            return Ok(runtime_api::WorkerWorkdirRouteReserved {
-                worker_ref: runtime_api::WorkerRef {
-                    worker_id: worker_ref.worker_id,
-                },
-                reservation,
-                outcome: Admission::Rejected,
-            });
-        }
+        #[cfg(feature = "fs-store")]
+        state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
         if guard.owners.contains_key(&reservation.request.request_id) {
             return Err(conflict());
         }
-        // Exact refusal replay above is read-only. An exact pending retry can
-        // still acquire the live route, so it must also respect the freeze.
-        #[cfg(feature = "fs-store")]
-        state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
         let backend = state.execution_backend.clone().ok_or_else(|| {
             RuntimeError::ExecutionBackendUnavailable {
                 message: "live Controller backend unavailable".into(),
             }
         })?;
+        let already_fenced = guard.pending_route.is_some();
         if let Some(saved) = &guard.pending_route {
             if saved != &reservation {
                 return Err(conflict());
@@ -295,30 +346,28 @@ impl Runtime {
             candidate
                 .clone()
                 .apply_logical_workdir_attachments_with_route_admission(attachments, true)?;
-            candidate.workdir_attachments_guard.pending_route = Some(reservation.clone());
-            state.persist_worker_record_with_fence(&candidate)?;
-            state.workers.insert(worker_ref.worker_id, candidate);
         }
         drop(state);
         let outcome = backend
-            .reserve_source_bound_workdir_change(worker_ref, &reservation)
+            .reserve_source_bound_workdir_change(worker_ref, &reservation, already_fenced)
             .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
-        if outcome == Admission::Rejected {
-            // Only the typed, completed pre-apply refusal can release admission.
-            // A timeout/provider error retains pending_route, including on restart.
+        if outcome == Admission::Reserved && !already_fenced {
             let mut state = self.lock()?;
             state.check_attachment_scope(worker_ref, Some(scope))?;
             let mut candidate = state.worker(worker_ref)?.clone();
-            if candidate.workdir_attachments_guard.pending_route.as_ref() != Some(&reservation) {
+            if candidate.workdir_attachments_guard.has_pending_route()
+                || candidate.workdir_attachments_guard.generation
+                    != reservation.request.expected_generation
+            {
                 return Err(conflict());
             }
-            candidate.workdir_attachments_guard.pending_route = None;
-            candidate
-                .workdir_attachments_guard
-                .rejected_routes
-                .insert(reservation.request.request_id.clone(), reservation.clone());
-            state.persist_worker_record_with_fence(&candidate)?;
+            candidate.workdir_attachments_guard.pending_route = Some(reservation.clone());
+            let saved = state.persist_worker_record_with_fence(&candidate);
+            // This is already a real lease, even if saving its marker failed.
+            // Keep the exact in-process fence for apply, Stop and removal;
+            // observation still rereads both the durable state and the Router.
             state.workers.insert(worker_ref.worker_id, candidate);
+            saved?;
         }
         Ok(runtime_api::WorkerWorkdirRouteReserved {
             worker_ref: runtime_api::WorkerRef {
@@ -374,14 +423,16 @@ impl Runtime {
         let worker = state.worker(worker_ref)?;
         #[cfg(feature = "fs-store")]
         state.ensure_worker_removal_not_frozen(worker_ref.worker_id)?;
-        if !matches!(
-            worker.workdir_attachments_guard.outcome(
-                worker_ref,
-                &worker.workspace_id,
-                &change.request
-            ),
-            Outcome::Absent
-        ) {
+        if worker.workdir_attachments_guard.has_pending_route()
+            || !matches!(
+                worker.workdir_attachments_guard.outcome(
+                    worker_ref,
+                    &worker.workspace_id,
+                    &change.request
+                ),
+                Outcome::Absent
+            )
+        {
             return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
                 worker_id: worker_ref.worker_id,
             });
@@ -518,11 +569,19 @@ impl Runtime {
             }
         })?;
         drop(state);
+        if let Some(pending) = &pending {
+            verify_route_owner(&backend, worker_ref, pending)?;
+        }
         backend
             .settle_reserved_workdir_change(worker_ref, &request, applied)
             .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
-        // Persist acknowledgement for response-loss replay after restart without
-        // reconstructing an old source or publishing a route.
+        if pending.is_none() && !applied {
+            // An exact Router admission can exist even if saving its fence failed.
+            // A successful unapplied release in that case has nothing to persist.
+            return Ok(());
+        }
+        // Retire the current fence and its apply evidence, without accumulating
+        // new durable settlement history. Older owners keep their existing semantics.
         let mut state = self.lock()?;
         state.check_attachment_scope(worker_ref, Some(scope))?;
         let mut candidate = state.worker(worker_ref)?.clone();
@@ -532,6 +591,7 @@ impl Runtime {
             });
         }
         candidate.workdir_attachments_guard.pending_route = None;
+        candidate.workdir_attachments_guard.route_apply = None;
         if let Some(owner) = candidate
             .workdir_attachments_guard
             .owners
@@ -588,15 +648,10 @@ impl Runtime {
         state.refresh_uncertain_worker_write(worker_ref)?;
         state.check_attachment_scope(worker_ref, scope)?;
         let worker = state.worker(worker_ref)?;
-        if worker
-            .workdir_attachments_guard
-            .rejected_routes
-            .contains_key(&request.request_id)
-            || worker
-                .workdir_attachments_guard
-                .pending_route
-                .as_ref()
-                .is_some_and(|pending| !reserved_live_change || pending.request != request)
+        let pending = worker.workdir_attachments_guard.pending_route.clone();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| !reserved_live_change || pending.request != request)
         {
             return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
                 worker_id: worker_ref.worker_id,
@@ -618,6 +673,9 @@ impl Runtime {
                         }
                     })?;
                     drop(state);
+                    if let Some(pending) = &pending {
+                        verify_route_owner(&backend, worker_ref, pending)?;
+                    }
                     // A receipt created by the older projection-only path is
                     // not proof that this Controller applied a reserved route.
                     backend
@@ -671,11 +729,17 @@ impl Runtime {
         // retryable under this exact request, never a successful projection-only
         // operation. Keep the Worker operation lock, but not the Runtime lock.
         if reserved_live_change {
+            let backend =
+                backend
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::ExecutionBackendUnavailable {
+                        message: "reserved live Workdir change requires a Controller backend"
+                            .into(),
+                    })?;
+            if let Some(pending) = &pending {
+                verify_route_owner(backend, worker_ref, pending)?;
+            }
             backend
-                .as_ref()
-                .ok_or_else(|| RuntimeError::ExecutionBackendUnavailable {
-                    message: "reserved live Workdir change requires a Controller backend".into(),
-                })?
                 .apply_reserved_workdir_change(worker_ref, &request)
                 .map_err(|message| RuntimeError::ExecutionBackendUnavailable { message })?;
         } else if let Some(backend) = backend {
@@ -698,11 +762,6 @@ impl Runtime {
             attachments,
             reserved_live_change,
         )?;
-        let source_bound = candidate
-            .workdir_attachments_guard
-            .pending_route
-            .as_ref()
-            .is_some_and(|pending| pending.request == request);
         let receipt = Receipt {
             worker_ref: runtime_api::WorkerRef {
                 worker_id: worker_ref.worker_id,
@@ -710,15 +769,19 @@ impl Runtime {
             request,
             resulting_generation: candidate.workdir_attachments_guard.generation.clone(),
         };
-        candidate.workdir_attachments_guard.owners.insert(
-            receipt.request.request_id.clone(),
-            WorkdirAttachmentsOwner {
-                workspace_id: candidate.workspace_id.clone(),
-                receipt: receipt.clone(),
-                source_bound,
-                settled: false,
-            },
-        );
+        if pending.is_some() {
+            candidate.workdir_attachments_guard.route_apply = Some(receipt.clone());
+        } else {
+            candidate.workdir_attachments_guard.owners.insert(
+                receipt.request.request_id.clone(),
+                WorkdirAttachmentsOwner {
+                    workspace_id: candidate.workspace_id.clone(),
+                    receipt: receipt.clone(),
+                    source_bound: false,
+                    settled: false,
+                },
+            );
+        }
         // One canonical save contains the owner, receipt, desired set, generation,
         // and pruned local/Restore claims. No receipt is synthesized by set equality.
         state.persist_worker_record_with_fence(&candidate)?;
@@ -762,28 +825,70 @@ impl Runtime {
         let mut state = self.lock()?;
         state.check_attachment_scope(worker_ref, scope)?;
         let worker = state.worker(worker_ref)?;
-        let mut result = worker.workdir_attachments_guard.observation(
-            worker_ref,
-            &worker.workspace_id,
-            &request,
-        );
-        let mut current_generation = Some(worker.workdir_attachments_guard.generation.clone());
+        let mut guard = worker.workdir_attachments_guard.clone();
+        let mut consistent = true;
         #[cfg(feature = "fs-store")]
         if let Some(store) = state.fs_store() {
-            // Read/sync only. Never refresh/adopt canonical memory, reserve an
-            // owner, resend a request, or compensate a superseded operation.
-            let (observed, consistent) =
-                store.reconcile_worker_record(&worker.persisted_record())?;
+            // Read/sync only. Never adopt canonical memory or replay a change.
+            let (observed, matches) = store.reconcile_worker_record(&worker.persisted_record())?;
             if observed.workspace_id != worker.workspace_id {
-                result = Outcome::Unconfirmed;
-                current_generation = None;
-            } else {
-                result = observed.workdir_attachments_guard.observation(
-                    worker_ref,
-                    &observed.workspace_id,
-                    &request,
-                );
-                if !consistent {
+                return Ok(OperationObservation {
+                    worker_ref: runtime_api::WorkerRef {
+                        worker_id: worker_ref.worker_id,
+                    },
+                    request,
+                    result: Outcome::Unconfirmed,
+                    current_generation: None,
+                });
+            }
+            guard = observed.workdir_attachments_guard;
+            consistent = matches;
+        }
+        let mut result = guard.observation(worker_ref, &worker.workspace_id, &request);
+        let pending = guard
+            .pending_route
+            .filter(|pending| pending.request == request);
+        let mut current_generation = consistent.then(|| guard.generation.clone());
+        let backend = state.execution_backend.clone();
+        drop(state);
+        if let Some(pending) = pending {
+            // A retained fence alone (particularly a legacy pre-dispatch entry)
+            // does not establish live admission or current apply evidence.
+            let live = (|| {
+                let backend = backend.as_ref()?;
+                verify_route_owner(backend, worker_ref, &pending).ok()?;
+                backend
+                    .admitted_workdir_change_applied(worker_ref, &request)
+                    .ok()?
+            })();
+            match (&result, live) {
+                (Outcome::ReservationPending, Some(false)) => {}
+                (Outcome::Receipt { receipt }, Some(true))
+                    if receipt.resulting_generation == guard.generation =>
+                {
+                    // A canonical read after rename can be newer than memory.
+                    // Here both exact canonical apply and its live route agree.
+                    current_generation = Some(guard.generation);
+                }
+                (Outcome::Conflict, _) => {}
+                _ => {
+                    result = Outcome::Unconfirmed;
+                    current_generation = None;
+                }
+            }
+        } else if scope.is_some()
+            && matches!(result, Outcome::Absent)
+            && guard.generation == request.expected_generation
+            && let Some(backend) = backend
+        {
+            // The Router can be ahead of the canonical fence if saving that
+            // fence failed. Report only the exact live admission, never guess
+            // that an applied-but-unsaved route is safe to release.
+            match backend.admitted_workdir_change_applied(worker_ref, &request) {
+                Ok(Some(false)) => result = Outcome::ReservationPending,
+                Ok(None) => {}
+                Ok(Some(true)) | Err(_) => {
+                    result = Outcome::Unconfirmed;
                     current_generation = None;
                 }
             }
@@ -872,9 +977,15 @@ mod removal_tests {
             expected_route_generation: None,
         };
         let rejected = reservation("rejected");
-        guard
-            .rejected_routes
-            .insert("rejected".into(), rejected.clone());
+        let mut legacy = serde_json::to_value(&guard).unwrap();
+        legacy["rejected_routes"] = serde_json::json!({ "rejected": rejected.clone() });
+        guard = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(
+            serde_json::to_value(&guard)
+                .unwrap()
+                .get("rejected_routes")
+                .is_none()
+        );
         let receipt = Receipt {
             worker_ref: runtime_api::WorkerRef { worker_id },
             request: Request {
@@ -967,6 +1078,7 @@ mod removal_tests {
         let mut legacy_pending = guard.clone();
         legacy_pending.pending_route = Some(fresh.clone());
         install(legacy_pending);
+        assert_eq!(observe(fresh.request.clone()), Outcome::Unconfirmed);
         assert!(
             matches!(freeze(), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
         );
@@ -975,14 +1087,21 @@ mod removal_tests {
         );
         assert!(!owner.freeze_path().exists());
 
-        // Rejection and settled receipt alone do not block an actual freeze.
+        // Exercise actual old aggregate bytes, not only the new serializer:
+        // rejection and settled receipt alone must not block removal preflight.
         install(guard);
+        let worker_file = root
+            .path()
+            .join("workers")
+            .join(worker_id.to_string())
+            .join("worker.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&worker_file).unwrap()).unwrap();
+        record["workdir_attachments_guard"]["rejected_routes"] = legacy["rejected_routes"].clone();
+        std::fs::write(worker_file, serde_json::to_vec(&record).unwrap()).unwrap();
         let frozen = freeze().unwrap();
         assert_eq!(freeze().unwrap(), frozen);
-        assert_eq!(
-            reserve(rejected).unwrap().outcome,
-            runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected
-        );
+        assert_eq!(observe(rejected.request), Outcome::Absent);
         assert_eq!(
             observe(receipt.request.clone()),
             Outcome::Settled {

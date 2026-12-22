@@ -5,13 +5,10 @@
 //!
 //! Integration: all conflicting writers must use the same transaction-scoped
 //! `workdir::lock_workdir`, including when there is no registry row. Preserve
-//! their existing pending-removal admission checks under that lock. The managed
-//! admission seam must implement SQLite's durable attachment fence (Accepted,
-//! Unknown and Settling; current, expected, desired and Runtime-planned links),
-//! with no owner bypass for removal. Its reads run under the existing Workdir
-//! lock; it must not acquire a Worker lock in reverse order. Share the policy
-//! with SQLite; neither the ordinary link/reservation queries below nor the
-//! lock alone implements it.
+//! their existing pending-removal checks under that lock, without acquiring a
+//! Worker lifecycle lock in reverse order. A legacy managed-change row is not
+//! current occupancy. The guards and completion checks below protect actual
+//! links and reservations.
 //! Before enabling writes, retain the SQLite INSERT/UPDATE fence against
 //! Runtime removal in `pending` or `cleanup_pending` (SQLite enforces this in
 //! triggers, not in the methods ported here). Runtime and repository removal,
@@ -28,7 +25,6 @@ use tokio_postgres::{Row, Transaction, types::FromSql};
 
 use super::{
     catalog::PostgresCatalog,
-    managed_workdirs::require_managed_workdir_admission_for_removal,
     unavailable,
     workdir::{lock_workdir, require_access, require_selected_runtime_on},
 };
@@ -167,7 +163,6 @@ impl PostgresCatalog {
                 if let Some(existing) = load_operation(tx, workspace, operation_id).await? {
                     return check_replay(intent, existing).map(WorkdirRemovalReservation::Observed);
                 }
-                require_managed_workdir_admission_for_removal(tx, workspace, workdir).await?;
                 if let Some(pending) = pending_workdir_removal_operation_on(tx, workspace, workdir).await? {
                     return Err(Error::WorkdirAttachmentConflict(format!(
                         "Workdir removal operation `{pending}` is already pending"
@@ -283,12 +278,7 @@ impl PostgresCatalog {
                     }
                     RemovalClaim::Request { .. } => {}
                 }
-                require_managed_workdir_admission_for_removal(
-                    tx,
-                    workspace,
-                    &current.working_directory_id,
-                )
-                .await?;
+                lock_workdir(tx, workspace, &current.working_directory_id).await?;
                 let (prior_pid, prior_start) = owner_columns(current.attempt_owner)?;
                 let (pid, start) = owner_columns(Some(owner))?;
                 let attempt_id = uuid::Uuid::now_v7().to_string();
@@ -577,7 +567,7 @@ async fn delete_registry_for_completion(
 ) -> Result<()> {
     let workspace = operation.workspace_id.as_str();
     let workdir = operation.working_directory_id.as_str();
-    require_managed_workdir_admission_for_removal(tx, workspace, workdir).await?;
+    lock_workdir(tx, workspace, workdir).await?;
     if let Some(record) = load_repository_workdir(tx, workspace, workdir).await? {
         require_operation_materialization(operation, &record)?;
         let blocked: bool = tx
@@ -878,4 +868,240 @@ fn orphan_proof_changed(operation_id: &str) -> Error {
     Error::WorkdirAttachmentConflict(format!(
         "Workdir removal operation `{operation_id}` changed after orphan proof"
     ))
+}
+
+#[cfg(test)]
+#[path = "pg_fixture.rs"]
+mod pg_fixture;
+
+#[cfg(test)]
+mod tests {
+    use tokio_postgres::{NoTls, config::Host};
+
+    use super::*;
+    use workdir::WorkdirSessionCapabilities;
+    use worker_runtime::identity::RuntimeWorkerRef;
+
+    use crate::store::WorkerWorkdirLinkRecord;
+    use crate::workdir_removal::workdir_materialization_fingerprint;
+    use crate::worker_source::runtime_request::{CatalogEndpoint, OpenCatalog};
+
+    #[tokio::test]
+    #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+    async fn legacy_managed_unknown_is_not_a_workdir_removal_fence() {
+        use super::super::{binding::read_binding, workdir_links};
+
+        let mut fixture = pg_fixture::PgFixture::start().await;
+        let config = fixture.config();
+        let [Host::Unix(socket_dir)] = config.get_hosts() else {
+            panic!("fixture requires a private socket");
+        };
+        let catalog = PostgresCatalog::open(
+            CatalogEndpoint {
+                socket_dir,
+                port: config.get_ports()[0],
+                database: config.get_dbname().unwrap(),
+                user: config.get_user().unwrap(),
+                catalog_id: uuid::Uuid::from_u128(1),
+            },
+            OpenCatalog::InitializeEmpty,
+        )
+        .await
+        .unwrap();
+        let (db, connection) = config.connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        // Seed the row shape left by SQLite import, not a new managed mutation.
+        let unknown = r#"{"state":"unknown","reason":"response lost"}"#;
+        db.batch_execute(r#"
+            SET search_path TO yoi_catalog;
+            INSERT INTO accounts VALUES ('owner','user','owner','Owner','t0','t0');
+            INSERT INTO workspaces VALUES ('workspace','Fixture','active','t0','t0','owner');
+            INSERT INTO worker_registry (workspace_id,runtime_id,worker_id,display_name,
+                retention_state,created_at,updated_at)
+                VALUES ('workspace','runtime','worker','Worker','normal','t0','t0');
+            INSERT INTO workspace_runtime_bindings VALUES
+                ('workspace','runtime','Runtime','http://127.0.0.1:1','pk','fp','binding',
+                 'workspace_identity','t0','t0',NULL);
+            INSERT INTO repositories (workspace_id,repository_id,repository_key,kind,uri,
+                created_at,updated_at,source_kind,source_uri,source_fingerprint)
+                VALUES ('workspace','repo','repo','git','https://example.invalid/repo','t0','t0',
+                        'https','https://example.invalid/repo','repo-fingerprint');
+            INSERT INTO workdir_registry (workspace_id,workdir_id,source_kind,runtime_id,
+                repository_id,materialization_status,cleanliness,created_at,updated_at)
+                VALUES ('workspace','workdir','repository','runtime','repo','present','clean','t0','t0');
+        "#).await.unwrap();
+        db.execute(r#"INSERT INTO managed_worker_workdir_operations VALUES
+            ('workspace','old-change','account:owner',
+             '{"operation_id":"old-change","target":{"runtime_id":"runtime","worker_id":"worker"},"alias":"main","expected_connection":null,"desired":{"working_directory_id":"workdir","capabilities":"read_only"}}',
+             '{"request_id":"child","expected_generation":"g0","logical_workdir_attachments":[{"alias":"main","working_directory_id":"workdir","capabilities":"read_only"}]}', $1)"#,
+            &[&unknown],
+        ).await.unwrap();
+        let binding = read_binding(
+            db.query_one("SELECT * FROM workspace_runtime_bindings", &[])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let record = catalog
+            .pool()
+            .transact(async |tx| load_repository_workdir(tx, "workspace", "workdir").await)
+            .await
+            .unwrap()
+            .unwrap();
+        let intent = WorkdirRemovalIntent {
+            workspace_id: "workspace".into(),
+            working_directory_id: "workdir".into(),
+            operation_id: "remove".into(),
+            request_fingerprint: "remove-fingerprint".into(),
+            runtime_id: "runtime".into(),
+            repository_id: "repo".into(),
+            materialization_fingerprint: workdir_materialization_fingerprint(&record),
+            source_actor: "owner".into(),
+            reason: "fixture cleanup".into(),
+        };
+        let link = WorkerWorkdirLinkRecord {
+            workspace_id: "workspace".into(),
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            workdir_id: "workdir".into(),
+            alias: "main".into(),
+            capabilities: WorkdirSessionCapabilities::READ_ONLY,
+            linked_at: "t0".into(),
+            unlinked_at: None,
+            connection_id: String::new(),
+        };
+        catalog
+            .pool()
+            .transact(async |tx| {
+                let current = workdir_links::attach_worker_workdir_on(tx, &link).await?;
+                assert!(matches!(
+                    workdir_links::detach_worker_workdir_connection_on(
+                        tx,
+                        "workspace",
+                        &link.worker,
+                        "main",
+                        "stale",
+                        "t1",
+                    )
+                    .await,
+                    Err(Error::WorkdirAttachmentConflict(_))
+                ));
+                workdir_links::detach_worker_workdir_connection_on(
+                    tx,
+                    "workspace",
+                    &link.worker,
+                    "main",
+                    &current.connection_id,
+                    "t1",
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        catalog
+            .pool()
+            .transact(async |tx| {
+                workdir_links::reserve_worker_workdir_attachment_on(
+                    tx,
+                    "workspace",
+                    "workdir",
+                    "current",
+                    "t1",
+                )
+                .await?;
+                workdir_links::release_worker_workdir_attachment_reservation_on(
+                    tx,
+                    "workspace",
+                    "workdir",
+                    "stale",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            catalog
+                .reserve_workdir_removal_operation("owner", &binding, &intent)
+                .await
+                .unwrap(),
+            WorkdirRemovalReservation::Inserted(_)
+        ));
+        let attempt = catalog
+            .begin_workdir_removal_attempt(
+                "owner",
+                "workspace",
+                "remove",
+                "remove-fingerprint",
+                WorkdirRemovalAttemptOwner {
+                    process_id: 1,
+                    process_start_marker: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let guards = catalog
+            .workdir_removal_guards("owner", &attempt)
+            .await
+            .unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].category, "pending_attachment");
+        assert!(matches!(
+            catalog.commit_workdir_removal_removed(&attempt).await,
+            Err(Error::WorkdirAttachmentConflict(_))
+        ));
+        catalog
+            .pool()
+            .transact(async |tx| {
+                workdir_links::release_worker_workdir_attachment_reservation_on(
+                    tx,
+                    "workspace",
+                    "workdir",
+                    "current",
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(
+            catalog
+                .workdir_removal_guards("owner", &attempt)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            catalog
+                .pool()
+                .transact(async |tx| {
+                    workdir_links::reserve_worker_workdir_attachment_on(
+                        tx,
+                        "workspace",
+                        "workdir",
+                        "late",
+                        "t2",
+                    )
+                    .await
+                })
+                .await,
+            Err(Error::WorkdirAttachmentConflict(_))
+        ));
+        // The test models the caller supplying provider-absence evidence here.
+        let removed = catalog
+            .commit_workdir_removal_removed(&attempt)
+            .await
+            .unwrap();
+        assert_eq!(
+            removed.disposition,
+            Some(WorkdirRemovalDisposition::Removed)
+        );
+        let row = db.query_one("SELECT state_json,
+            EXISTS(SELECT 1 FROM workdir_registry WHERE workspace_id='workspace' AND workdir_id='workdir')
+            FROM managed_worker_workdir_operations WHERE operation_id='old-change'", &[]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), unknown);
+        assert!(!row.get::<_, bool>(1));
+        drop(catalog);
+        drop(db);
+        driver.abort();
+        fixture.stop();
+    }
 }

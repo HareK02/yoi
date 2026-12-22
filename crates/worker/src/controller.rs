@@ -173,8 +173,27 @@ impl WorkerHandle {
             .transpose()
     }
 
-    /// Reserve actual tool/command/descendant routes. Ownership stays in the
-    /// Controller router when the Host call returns or its transport is lost.
+    pub fn check_workdir_change_reservation(
+        &self,
+        exact_request: &str,
+        alias: &workdir::WorkdirAttachmentAlias,
+        expected_generation: Option<u64>,
+    ) -> Result<bool, workdir::WorkdirError> {
+        self.workdir_sessions
+            .check_change_reservation(exact_request, alias, expected_generation)
+    }
+
+    pub fn admitted_workdir_change_applied(
+        &self,
+        exact_request: &str,
+    ) -> Result<Option<bool>, String> {
+        self.workdir_sessions
+            .admitted_change_applied(exact_request)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Reserve actual tool/command/descendant routes. Once admitted, ownership
+    /// stays in the Controller router even if the Host loses the reply.
     pub async fn reserve_workdir_change(
         &self,
         exact_request: &str,
