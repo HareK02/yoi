@@ -1261,7 +1261,8 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         );
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
-        assert_eq!(Some(snapshot_drive().await), retained_drive);
+        assert_eq!(snapshot_drive().await, retained_drive);
+        assert_eq!(read_watermark().await, expected_watermark);
         assert_eq!(snapshot_launch().await, retained_launch);
         assert_eq!(snapshot_retention().await, retained_policy);
         assert_eq!(snapshot_workdir().await, retained_workdir);
