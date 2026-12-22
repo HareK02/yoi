@@ -30,7 +30,9 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 14;
+// Local T-1090 version only: T-1093 reserves v15 for MR storage. Renumber
+// this migration and reconcile the upgrade path before publishing it.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 15;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -55,6 +57,7 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
+const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -473,17 +476,25 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        VERSION => return Ok(()),
-        12 | 13 => (),
+        13 | 14 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
-    // Do not repair or reinterpret a marker whose baseline tables are absent.
+    // Do not repair or reinterpret a marker whose baseline is absent, or
+    // accept another catalog that happens to carry the provisional v15 number.
     let baseline_present: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
-                AND ($1 = 12 OR (
+                AND (
                     to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
                     AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL
+                ) AND ($1 < 14 OR EXISTS (
+                    SELECT 1 FROM pg_attribute
+                    WHERE attrelid = to_regclass('yoi_catalog.worker_removal_operations')
+                      AND attname = 'dispatch_phase' AND attnum > 0 AND NOT attisdropped
+                )) AND ($1 < 15 OR (
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
                 ))",
             &[&version],
         )
@@ -494,12 +505,15 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if !baseline_present {
         return Err(unsupported_version());
     }
-    if version == 12 {
-        tx.batch_execute(TICKET_CLASSIFICATION_SCHEMA)
+    if version == VERSION {
+        return Ok(());
+    }
+    if version < 14 {
+        tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
+    tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -616,6 +630,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

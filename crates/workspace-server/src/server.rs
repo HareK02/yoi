@@ -28628,6 +28628,20 @@ fn external_workdir_grant_response(
     };
     let grant = &fresh;
     let (cleanup_state, cleanup_failures) = external_grant_failure::observation(api, grant);
+    project_external_workdir_grant(
+        grant,
+        cleanup_state,
+        cleanup_failures,
+        external_grant_failure::connection_observations(api, grant),
+    )
+}
+
+fn project_external_workdir_grant(
+    grant: &ExternalWorkdirGrantRecord,
+    cleanup_state: String,
+    cleanup_failures: Vec<protocol::startup_failure::StartupFailureAttachment>,
+    connection_observations: Vec<server_api::ExternalWorkdirConnectionObservation>,
+) -> Result<ExternalWorkdirGrantResponse> {
     Ok(ExternalWorkdirGrantResponse {
         grant_id: grant.grant_id.clone(),
         workspace_id: grant.workspace_id.clone(),
@@ -28640,7 +28654,7 @@ fn external_workdir_grant_response(
         status: grant.status.clone(),
         cleanup_state,
         cleanup_failures,
-        connection_observations: external_grant_failure::connection_observations(api, grant),
+        connection_observations,
     })
 }
 
@@ -29543,6 +29557,9 @@ fn completed_external_workdir_response(
         return Ok(None);
     };
     if creator != actor.account_id {
+        if operation == workdir::management_failure::WorkdirManagementOperation::GrantInspect {
+            return Err(external_workdir_inspection_creator_error(true));
+        }
         return Err(ApiError::workdir_management_source(
             Error::WorkspacePermissionDenied(
                 "External Workdir history requires the grant creator".into(),
@@ -29558,6 +29575,26 @@ fn completed_external_workdir_response(
         response.generation,
     );
     Ok(Some(response))
+}
+
+fn external_workdir_inspection_missing() -> ApiError {
+    ApiError::workdir_management_source(
+        Error::InvalidInput("Unknown External Workdir grant".into()),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
+    )
+}
+
+fn external_workdir_inspection_creator_error(retired: bool) -> ApiError {
+    ApiError::workdir_management_source(
+        Error::WorkspacePermissionDenied(if retired {
+            "External Workdir history requires the grant creator".into()
+        } else {
+            "External Workdir grant inspection requires the grant creator".into()
+        }),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
+    )
 }
 
 async fn scoped_get_external_workdir_grant(
@@ -29596,21 +29633,9 @@ async fn scoped_get_external_workdir_grant(
             let grant = stage_api
                 .store
                 .get_external_workdir_grant(&stage_workspace_id, &stage_grant_id)?
-                .ok_or_else(|| {
-                    ApiError::workdir_management_source(
-                        Error::InvalidInput("Unknown External Workdir grant".into()),
-                        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
-                    )
-                })?;
+                .ok_or_else(external_workdir_inspection_missing)?;
             if grant.created_by != actor.account_id {
-                return Err(ApiError::workdir_management_source(
-                    Error::WorkspacePermissionDenied(
-                        "External Workdir grant inspection requires the grant creator".into(),
-                    ),
-                    workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                    workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
-                ));
+                return Err(external_workdir_inspection_creator_error(false));
             }
             Ok(grant)
         })

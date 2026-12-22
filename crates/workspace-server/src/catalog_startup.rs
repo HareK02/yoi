@@ -290,6 +290,7 @@ impl CatalogLaunch {
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
                     .merge(workspace_routes.postgres_membership_routes())
+                    .merge(workspace_routes.postgres_external_workdir_inspection())
                     .merge(workspace_routes.postgres_ticket_routes());
                 let listen = listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())

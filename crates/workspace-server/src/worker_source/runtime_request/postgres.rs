@@ -14,6 +14,8 @@ pub(super) mod catalog;
 mod drive;
 #[path = "postgres_drive_grants.rs"]
 mod drive_grants;
+#[path = "postgres_external_workdir.rs"]
+pub(crate) mod external_workdir;
 #[path = "postgres_feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "postgres_hosting_access.rs"]

@@ -636,10 +636,12 @@ mod postgres;
 #[cfg(unix)]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
-pub(crate) use postgres::classification_authorization_pair;
-#[cfg(unix)]
 pub(crate) use postgres::{
     AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+};
+#[cfg(unix)]
+pub(crate) use postgres::{
+    classification_authorization_pair, external_workdir::ExternalGrantInspection,
 };
 
 #[cfg(all(test, unix))]

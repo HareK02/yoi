@@ -140,6 +140,21 @@ pub(super) enum WorkspaceCatalogRoutes {
 
 impl WorkspaceCatalogRoutes {
     #[cfg(unix)]
+    pub(super) fn postgres_external_workdir_inspection(&self) -> Router {
+        use server_api::server_api_operations::ExternalWorkdirGrantGet;
+        Router::new()
+            .route(
+                ExternalWorkdirGrantGet::METADATA.path,
+                get(inspect_external_grant),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_catalog,
+            ))
+            .with_state(self.clone())
+    }
+
+    #[cfg(unix)]
     pub(super) fn postgres_subject_policy_routes(
         &self,
         native: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
@@ -615,6 +630,87 @@ async fn catalog_actor_at_origin(
         })));
     }
     Ok(actor)
+}
+
+#[cfg(unix)]
+async fn inspect_external_grant(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, grant_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    use crate::worker_source::ExternalGrantInspection;
+    use workdir::management_failure::WorkdirManagementOperation as Op;
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return repository_api_rejection(
+            "",
+            StatusCode::FORBIDDEN,
+            "External Workdir inspection requires an authenticated account",
+        );
+    }
+    let Some(actor) = actor else {
+        return repository_api_rejection("", StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let result = async {
+        match store
+            .inspect_external_workdir_grant(&workspace, &grant_id, &actor)
+            .await?
+        {
+            ExternalGrantInspection::Missing => Err(external_workdir_inspection_missing()),
+            ExternalGrantInspection::NotCreator { retired } => {
+                Err(external_workdir_inspection_creator_error(retired))
+            }
+            ExternalGrantInspection::Live {
+                grant,
+                cleanup_state,
+                cleanup_document,
+                observations,
+            } => {
+                let failures = cleanup_document
+                    .as_deref()
+                    .map(crate::grant_cleanup_operation::diagnostic_failures)
+                    .unwrap_or_default();
+                Ok(project_external_workdir_grant(
+                    &grant,
+                    cleanup_state,
+                    failures
+                        .iter()
+                        .filter_map(external_grant_failure::publish)
+                        .collect(),
+                    external_grant_failure::project_connection_observations(
+                        observations,
+                        grant.generation,
+                    ),
+                )?)
+            }
+            ExternalGrantInspection::Retired {
+                mut response,
+                observations,
+            } => {
+                response.connection_observations =
+                    external_grant_failure::project_connection_observations(
+                        observations,
+                        response.generation,
+                    );
+                Ok(response)
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => {
+            let error = error.into_workdir_management_api_error(Op::GrantInspect);
+            let status = api_macros::HttpError::status_code(&error);
+            api_macros::axum::http_error_response(api_macros::axum::status(status), error)
+        }
+    }
 }
 
 async fn list_workspaces(

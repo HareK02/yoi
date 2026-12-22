@@ -227,8 +227,8 @@ pub(super) async fn attach_worker_workdir_on(
     let workspace = record.workspace_id.as_str();
     let workdir = record.workdir_id.as_str();
     let active = lock_worker_workdirs_on(tx, workspace, &record.worker, &[workdir]).await?;
-    // The repository-only PostgreSQL schema has no external grant table yet.
-    // Consult it only for an external registration, and fail closed if unavailable.
+    // Only external registrations require checking their current grant state.
+    // The catalog foreign key binds this lookup to the registered Workdir.
     let source_kind = registered_source_kind(tx, workspace, workdir).await?;
     if source_kind == "external_grant"
         && exists(

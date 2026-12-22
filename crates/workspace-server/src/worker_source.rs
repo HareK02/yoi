@@ -378,7 +378,7 @@ fn unix_now_seconds() -> u64 {
 }
 
 #[cfg(unix)]
-pub(crate) use runtime_request::classification_authorization_pair;
+pub(crate) use runtime_request::{ExternalGrantInspection, classification_authorization_pair};
 
 #[cfg(unix)]
 #[derive(Clone)]
