@@ -18,6 +18,8 @@ struct History {
     post: Value,
     plan: Value,
     archive: PathBuf,
+    related: Value,
+    outsider_token: String,
 }
 
 fn text(value: &Value) -> &str {
@@ -61,6 +63,10 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
     let home = legacy.fixture.root().join("ticket-history-source");
     let owner = bootstrap_owner(product, legacy, &home);
     let token = text(&owner["access_token"]);
+    let outsider = ordinary_user(
+        &SqliteWorkspaceStore::open(&legacy_db(&home)).unwrap(),
+        "ticket-history-outsider",
+    );
     let old = legacy.serve(product, &home, http).await;
     let created = workspace_json(
         http.post(format!("{}{WORKSPACES}", old.url))
@@ -132,7 +138,32 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
         post["references"],
         json!([format!("reply_to:{initial_ref}")])
     );
+    let (runtime_id, worker_id) = legacy_worker_fixture::LegacyWorkerFixture::create_participant(
+        http, &old.url, workspace, token,
+    )
+    .await;
+    workspace_json(
+        http.post(format!("{url}/related-workers"))
+            .bearer_auth(token)
+            .json(&json!({"runtime_id":runtime_id,"worker_id":worker_id,
+            "operation_key":"history-related-worker"})),
+        StatusCode::OK,
+    )
+    .await;
     let detail = workspace_json(http.get(&url).bearer_auth(token), StatusCode::OK).await;
+    let related = detail["related_workers"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["worker_id"] == worker_id)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        related["provenance"]["operation_key"],
+        "history-related-worker"
+    );
+    assert_eq!(related["worker_resource_key"], "W-1");
+    assert_denied_reads(http, &collection, key, &outsider.token).await;
     assert_eq!(detail["initial_post"]["event_ref"], initial_ref);
     assert_eq!(detail["initial_post"]["body"], BODY_V2);
     let plan = detail["events"]
@@ -164,6 +195,8 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
         post,
         plan,
         archive,
+        related,
+        outsider_token: outsider.token,
     }
 }
 
@@ -209,6 +242,14 @@ async fn assert_history_reads(http: &Client, url: &str, source: &History) {
     let ticket = source.ticket_url(url);
     let detail = workspace_json(http.get(&ticket).bearer_auth(&source.token), StatusCode::OK).await;
     assert_eq!(detail["id"], source.id);
+    assert_eq!(detail["related_workers"]["items"], json!([source.related]));
+    assert_denied_reads(
+        http,
+        &ticket_collection(url, &source.workspace),
+        &source.key,
+        &source.outsider_token,
+    )
+    .await;
     assert_eq!(detail["initial_post"]["event_ref"], source.initial_ref);
     assert_eq!(detail["initial_post"]["body"], BODY_V2);
     let plan = detail["events"]
@@ -244,9 +285,13 @@ async fn legacy_ticket_history_migrates_and_edits_continue_after_restart() {
     tokio::time::timeout(Duration::from_secs(110), async {
         let product = Product::new();
         let legacy = Legacy::new();
+        let mut sqlite_product = Product::new();
+        if let Some(bin) = std::env::var_os("YOI_E2E_TICKET_LEGACY_SERVER_BIN") {
+            sqlite_product.binary = fs::canonicalize(bin).unwrap();
+        }
         let http = Client::builder().timeout(WAIT).no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).build().unwrap();
-        let source = legacy_history(&product, &legacy, &http).await;
+        let source = legacy_history(&sqlite_product, &legacy, &http).await;
         let digest = Sha256::digest(fs::read(&source.archive).unwrap());
         let changes = sqlite_changes(&source);
         assert_eq!(changes.len(), 3);
@@ -263,7 +308,13 @@ async fn legacy_ticket_history_migrates_and_edits_continue_after_restart() {
         let (observer, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
         assert_eq!(postgres_changes(&observer, &source).await, changes);
-        eprintln!("PostgreSQL import: independent transaction compared rows and outbox allocator");
+        let legacy_receipt: (String,String,String) = checked_sqlite(&source.archive).query_row(
+            "SELECT operation_key,input_json,source_context_json FROM typed_ticket_related_workers", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let receipt = observer.query_one("SELECT operation_key,input_json,source_context_json FROM yoi_catalog.typed_ticket_related_workers", &[]).await.unwrap();
+        assert_eq!((receipt.get(0),receipt.get(1),receipt.get(2)), legacy_receipt);
+        assert_eq!(legacy_receipt.0, "history-related-worker");
+        eprintln!("PostgreSQL import: independent transaction compared history and retained Worker receipt");
 
         let cfg = product.config("ticket-history-import.toml", &pg, CATALOG_ID);
         let first = Listener::ready(product.serve(&cfg, false), &http).await;
@@ -293,6 +344,7 @@ async fn legacy_ticket_history_migrates_and_edits_continue_after_restart() {
         assert_eq!(Sha256::digest(fs::read(&source.archive).unwrap()), digest);
         fixture.stop();
         product.finish();
+        sqlite_product.finish();
         legacy.fixture.cleanup().unwrap();
     }).await.expect("Ticket history rehearsal deadline exceeded");
 }

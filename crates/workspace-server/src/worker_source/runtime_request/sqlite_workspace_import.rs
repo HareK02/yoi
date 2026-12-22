@@ -22,6 +22,8 @@ use crate::{
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
+const NOTIFICATION_SOURCE: &str = "notification_sources";
+const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_seq";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
 impl PostgresCatalog {
@@ -100,6 +102,7 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
+    Bytes,
     Int,
     Flag,
     Bool,
@@ -207,6 +210,13 @@ const TABLES: &[Table] = &[
     table!(typed_ticket_content_changes: change_id Text, workspace_id Text, ticket_id Text, kind Text, actor Text, at Text, title_changed Bool, body_changed Bool, targets_changed Bool, source_event_ref Text),
     table!(typed_ticket_case_metadata: workspace_id Text, ticket_id Text, closure_operation_key Text),
     table!(typed_ticket_case_history: workspace_id Text, ticket_id Text, ordinal Int, operation_key Text, request_fingerprint Text, judgment_json Text),
+    // These are retained facts, not current workflow authority or capabilities.
+    table!(ticket_objective_origins: workspace_id Text, objective_id Text, ticket_id Text, resource_key Text, state Text, created_at Text, updated_at Text),
+    table!(typed_ticket_legacy_workflow_snapshot: workspace_id Text, ticket_id Text, snapshot_json Text),
+    table!(typed_ticket_artifacts: workspace_id Text, ticket_id Text, relative_path Text, content Bytes),
+    table!(typed_ticket_related_workers: workspace_id Text, record_id Text, ticket_id Text, runtime_id Text, worker_id Text, actor Text, at Text, provenance_json Text, operation_key Text, input_json Text, source_context_json Text),
+    table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
+    table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
 ];
 
@@ -221,6 +231,7 @@ const TICKET_OPERATION_TABLES: &[Table] = &[
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 enum Cell {
     Text(Option<String>),
+    Bytes(Vec<u8>),
     Int(Option<i64>),
     Flag(i32),
     Bool(Option<bool>),
@@ -230,6 +241,7 @@ impl Cell {
     fn sql(&self) -> &(dyn ToSql + Sync) {
         match self {
             Self::Text(v) => v,
+            Self::Bytes(v) => v,
             Self::Int(v) => v,
             Self::Flag(v) => v,
             Self::Bool(v) => v,
@@ -296,6 +308,7 @@ impl Table {
                                     .to_owned(),
                             ))
                         }
+                        (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
@@ -320,7 +333,7 @@ impl Table {
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let identity = if self.name == OUTBOX {
+        let identity = if matches!(self.name, OUTBOX | NOTIFICATION_SOURCE) {
             " OVERRIDING SYSTEM VALUE"
         } else {
             ""
@@ -361,6 +374,7 @@ impl Table {
                 .map(|(i, (_, kind))| {
                     Ok(match kind {
                         Kind::Text => Cell::Text(row.try_get(i)?),
+                        Kind::Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
@@ -653,6 +667,7 @@ struct Snapshot {
     tables: Vec<Rows>,
     ticket_operations: Vec<Rows>,
     outbox_next: i64,
+    notification_next: i64,
     drive_grant_watermark: Option<i64>,
 }
 
@@ -667,7 +682,7 @@ impl Snapshot {
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        require_supported_inventory(&conn, &mapped, &[OUTBOX, DRIVE_GRANTS])?;
+        require_supported_inventory(&conn, &mapped, &[OUTBOX, DRIVE_GRANTS, NOTIFICATION_SOURCE])?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
@@ -709,6 +724,26 @@ impl Snapshot {
             (
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",
                 "unsupported Ticket outbox sequence or Workspace",
+            ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
+                    WHERE s.sequence <= 0 OR s.ticket_id IS NULL
+                       OR s.role IN ('backend_job','worker_lifecycle','mr_worker'))",
+                "unsupported non-Ticket or nonpositive notification source",
+            ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM main.notification_decisions d
+                        JOIN main.notification_sources s ON s.sequence=d.source_sequence
+                        WHERE d.workspace_id<>s.workspace_id)",
+                "notification decision belongs to a different Workspace than its source",
+            ),
+            (
+                // v12 does not resume the old dispatcher. Do not accept live
+                // or unresolved deliveries as if copying their facts settled them.
+                "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
+                    LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+                    WHERE d.disposition IS NULL OR d.disposition <> 'suppress')",
+                "unsupported unsettled SQLite Ticket notification; only retained suppression evidence is supported",
             ),
         ] {
             if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
@@ -757,6 +792,7 @@ impl Snapshot {
                 .map(|t| t.read(&conn))
                 .collect::<Result<_>>()?,
             outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
+            notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
         })
     }
@@ -784,12 +820,11 @@ impl Snapshot {
                 }
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
-                tx.batch_execute(&format!(
-                    "ALTER SEQUENCE {OUTBOX_SEQUENCE} RESTART WITH {}",
-                    self.outbox_next
-                ))
-                .await
-                .map_err(unavailable)?;
+                for (sequence, next, _) in self.ticket_allocators() {
+                    tx.batch_execute(&format!("ALTER SEQUENCE {sequence} RESTART WITH {next}"))
+                        .await
+                        .map_err(unavailable)?;
+                }
                 if let Some(watermark) = self.drive_grant_watermark {
                     tx.execute(
                         "INSERT INTO yoi_catalog.legacy_drive_grant_allocator VALUES (TRUE, $1)",
@@ -814,19 +849,18 @@ impl Snapshot {
                 table.reconcile(tx, rows).await?;
             }
         }
-        let sequence = tx
-            .query_one(
-                &format!("SELECT last_value,is_called FROM {OUTBOX_SEQUENCE}"),
-                &[],
-            )
-            .await
-            .map_err(unavailable)?;
-        let next: i64 = sequence.try_get(0).map_err(unavailable)?;
-        let called: bool = sequence.try_get(1).map_err(unavailable)?;
-        if next != self.outbox_next || called {
-            return Err(reject(
-                "PostgreSQL comparison mismatch in Ticket outbox allocator",
-            ));
+        for (sequence, expected_next, name) in self.ticket_allocators() {
+            let row = tx
+                .query_one(&format!("SELECT last_value,is_called FROM {sequence}"), &[])
+                .await
+                .map_err(unavailable)?;
+            let next: i64 = row.try_get(0).map_err(unavailable)?;
+            let called: bool = row.try_get(1).map_err(unavailable)?;
+            if next != expected_next || called {
+                return Err(reject(format!(
+                    "PostgreSQL comparison mismatch in {name} allocator"
+                )));
+            }
         }
         let drive_grant_watermark = tx
             .query_opt(
@@ -846,7 +880,18 @@ impl Snapshot {
         Ok(())
     }
 
-    // Catalog v11 as adopted for Drive has neither receipt table. Require
+    fn ticket_allocators(&self) -> [(&'static str, i64, &'static str); 2] {
+        [
+            (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
+            (
+                NOTIFICATION_SEQUENCE,
+                self.notification_next,
+                "notification source",
+            ),
+        ]
+    }
+
+    // Adopted Drive v12 has neither receipt table. Require
     // the pair before importing any part of an archive with Ticket receipts.
     // Never infer support from a version assigned to another migration.
     async fn check_ticket_operation_destination(&self, tx: &Transaction<'_>) -> Result<bool> {
