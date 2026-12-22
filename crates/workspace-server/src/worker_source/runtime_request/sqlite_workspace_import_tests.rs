@@ -17,10 +17,15 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
 fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.db");
-    let store = SqliteWorkspaceStore::open(&file).unwrap();
+    let archive = archive_at(&dir, &file, seed);
+    (dir, archive)
+}
+
+fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connection)) -> PathBuf {
+    let store = SqliteWorkspaceStore::open(file).unwrap();
     store.setup_hosting_admin("rehearsal-admin", true).unwrap();
     drop(store);
-    let db = Connection::open(&file).unwrap();
+    let db = Connection::open(file).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     db.execute_batch(
         "INSERT INTO workspaces SELECT 'workspace','Rehearsal','active','t0','t0',account_id FROM accounts;
@@ -57,10 +62,14 @@ fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) 
     let archive = dir.path().join("archive.db");
     db.execute("VACUUM main INTO ?1", [archive.to_str().unwrap()])
         .unwrap();
-    (dir, archive)
+    archive
 }
 
 fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
+    archive_with(|db| seed_worker(db, |db| db.execute_batch(fault).unwrap()))
+}
+
+fn seed_worker(db: &Connection, seed: impl FnOnce(&Connection)) {
     use worker_runtime::config_bundle::{
         ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
     };
@@ -87,7 +96,7 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
     }
     .with_computed_digest();
     let bundle_json = serde_json::to_string_pretty(&bundle).unwrap();
-    archive_with(|db| {
+    {
         db.execute_batch("INSERT INTO workspace_runtime_bindings VALUES
               ('workspace','external','External','http://127.0.0.1:12345','public-external','fp-external','original','workspace_identity','t0','t1',NULL),
               ('workspace','revoked','Revoked','http://127.0.0.1:12346','public-other','fp-other','revoked-original','workspace_identity','t0','t4','t4');
@@ -145,8 +154,8 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
                 (grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at)
             VALUES ('live','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-live','t0',NULL),
                    ('revoked','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-revoked','t0','t4');").unwrap();
-        db.execute_batch(fault).unwrap();
-    })
+        seed(db);
+    }
 }
 
 #[test]
@@ -863,3 +872,6 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     driver.abort();
     fixture.stop();
 }
+
+#[path = "sqlite_subject_import_tests.rs"]
+mod subject_tests;

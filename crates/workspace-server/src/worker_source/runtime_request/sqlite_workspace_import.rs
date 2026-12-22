@@ -1,4 +1,4 @@
-//! Offline conversion of the synthetic Workspace/Ticket rehearsal slice only.
+//! Offline conversion of the supported, synthetic Workspace rehearsal slice.
 
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
@@ -19,6 +19,9 @@ use crate::{
     hosts::EMBEDDED_RUNTIME_ID,
     store::{validate_imported_worker_initialization, worker_resource_id},
 };
+
+#[path = "sqlite_subject_import.rs"]
+mod subject_import;
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
@@ -48,7 +51,37 @@ impl PostgresCatalog {
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        verify_workspace_with_placement(archive, endpoint, None).await
+        verify_workspace_with_placement(archive, endpoint, None, &[]).await
+    }
+
+    /// Import the Subject slice with the original, already-owned native stores.
+    /// Supply the actual Workspace-scoped stores from the fenced synthetic Host,
+    /// not replacements. Keep them and all writers offline through comparison;
+    /// retain the same physical FeatureStorage for the later rehearsal. This
+    /// neither moves that storage nor records a placement/authority grant.
+    pub async fn import_synthetic_sqlite_workspace_with_subjects(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+    ) -> Result<()> {
+        subject_import::verify_placement(data_root, archive, native_subjects)?;
+        Snapshot::read_with_subjects(archive, native_subjects)?
+            .import(endpoint, async |_| Ok(()))
+            .await
+    }
+
+    /// Recheck native evidence and reconcile from a fresh connection before
+    /// binding the same Host's existing FeatureStorage. Park the stopped old
+    /// catalog before the PG Server is admitted; never open both Servers.
+    pub async fn verify_synthetic_sqlite_workspace_with_subjects(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+    ) -> Result<()> {
+        let placement = subject_import::verify_placement(data_root, archive, native_subjects)?;
+        verify_workspace_with_placement(archive, endpoint, Some(placement), native_subjects).await
     }
 
     /// Reconcile the same offline archive and bind the existing Host's physical
@@ -63,7 +96,7 @@ impl PostgresCatalog {
     ) -> Result<()> {
         let placement =
             super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
-        verify_workspace_with_placement(archive, endpoint, Some(placement)).await
+        verify_workspace_with_placement(archive, endpoint, Some(placement), &[]).await
     }
 }
 
@@ -71,8 +104,9 @@ async fn verify_workspace_with_placement(
     archive: &Path,
     endpoint: CatalogEndpoint<'_>,
     placement: Option<super::super::drive::Placement>,
+    native_subjects: &[subjektiv::SubjektivStore],
 ) -> Result<()> {
-    let expected = Snapshot::read(archive)?;
+    let expected = Snapshot::read_with_subjects(archive, native_subjects)?;
     let id = endpoint.catalog_id.to_string();
     let store = import_store(endpoint)?;
     store
@@ -156,6 +190,10 @@ const TABLES: &[Table] = &[
     table!(workspace_config_trees: workspace_id Text, content_digest Text, schema_version Int, entrypoints_json Text, decodal_version Text, import_policy_version Int, toolchain_fingerprint Text, projection_digest Text, updated_at Text, schema_bundle_json Text),
     table!(workspace_config_entries: workspace_id Text, path Text, content_type Text, content Text, content_digest Text),
     table!(workspace_config_tree_history: workspace_id Text, content_digest Text, toolchain_fingerprint Text, projection_digest Text, manifest_json Text, created_at Text, schema_bundle_json Text),
+    table!(workspace_configuration_policies: workspace_id Text, subject_id Text, policy_json Text),
+    table!(subject_permission_operations: workspace_id Text, operation_id Text, subject_id Text, account_id Text, request_json Text, result_json Text),
+    table!(subject_permission_enrollments: workspace_id Text, subject_id Text, source_json Text),
+    table!(subject_permission_tombstones: workspace_id Text, subject_id Text, change_id Text),
     table!(subjektiv_memory_settings: workspace_id Text, language Text, created_at Text, updated_at Text),
     table!(workspace_resource_key_counters: workspace_id Text, resource_kind Text, next_sequence Int),
     table!(workspace_resource_keys: workspace_id Text, resource_kind Text, resource_id Text, sequence Int, resource_key Text, allocated_at Text),
@@ -164,6 +202,8 @@ const TABLES: &[Table] = &[
     // Subject authority can be derived from their presence or access bits.
     table!(workspace_drive_grants: workspace_id Text, grant_id Int, runtime_id Text, worker_id Text, access Text, revoked Bool, created_by Text, created_at Text, revoked_by Text, revoked_at Text),
     table!(worker_create_reservations: workspace_id Text, allocation_key Text, worker_id Text, runtime_id Text, create_fingerprint Text, state Text, created_at Text, updated_at Text, request_fingerprint Text, initialization_binding Text, subjektiv_memory_language Text, singleton_key Text, singleton_generation Int, startup_failure_json Text, feature_initialization_json Text),
+    table!(subject_create_recoveries: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, operation_id Text, create_fingerprint Text, completed Flag),
+    table!(subject_worker_releases: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, binding_id Text, operation_id Text, proof Text, completed Flag, cancelled Flag, recording_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
     table!(core_worker_grant_revocations: workspace_id Text, operation_key Text, actor_account_id Text, grant_id Text),
@@ -641,6 +681,13 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(path: &Path) -> Result<Self> {
+        Self::read_with_subjects(path, &[])
+    }
+
+    fn read_with_subjects(
+        path: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+    ) -> Result<Self> {
         let conn = open_archive(path)?;
         let mapped = TABLES
             .iter()
@@ -719,6 +766,7 @@ impl Snapshot {
             .iter()
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
+        subject_import::validate(&conn, native_subjects)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
