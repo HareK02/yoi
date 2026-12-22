@@ -21,6 +21,9 @@ const POLL: Duration = Duration::from_millis(25);
 const CONNECT: Duration = Duration::from_millis(500);
 const READY: Duration = Duration::from_secs(10);
 const CONTROL: Duration = Duration::from_secs(5);
+// A requested clean stop includes writing and syncing the shutdown checkpoint.
+// Give that I/O its own budget, separate from dispatching pg_ctl -W.
+const CLEAN_EXIT: Duration = Duration::from_secs(20);
 
 pub(crate) struct PgFixture {
     // Reap the foreground postmaster before TempDir removes its files.
@@ -91,7 +94,7 @@ impl PgFixture {
     }
 
     pub(crate) fn stop(&mut self) {
-        if let Err(err) = self.shutdown("fast") {
+        if let Err(err) = self.shutdown("fast", CLEAN_EXIT) {
             self.fail(&format!("graceful shutdown failed: {err}"));
         }
     }
@@ -101,12 +104,12 @@ impl PgFixture {
     #[allow(dead_code)]
     pub(crate) fn stop_immediately(&mut self) {
         assert!(self.server.is_some(), "no owned postmaster to stop");
-        if let Err(err) = self.shutdown("immediate") {
+        if let Err(err) = self.shutdown("immediate", CONTROL) {
             self.fail(&format!("immediate shutdown failed: {err}"));
         }
     }
 
-    fn shutdown(&mut self, mode: &str) -> Result<(), String> {
+    fn shutdown(&mut self, mode: &str, exit_timeout: Duration) -> Result<(), String> {
         let Some(mut server) = self.server.take() else {
             return Ok(());
         };
@@ -133,7 +136,9 @@ impl PgFixture {
         // Wait on our own Child, not on pg_ctl's view of the pidfile.
         ctl.arg("-D").arg(data).args(["-m", mode, "-W", "stop"]);
         run(ctl, &dir.join("stop.log"), CONTROL)?;
-        let status = server.wait_for(CONTROL).map_err(|err| err.to_string())?;
+        let status = server
+            .wait_for(exit_timeout)
+            .map_err(|err| format!("waiting for the owned postmaster to exit: {err}"))?;
         if !status.success() {
             return Err(format!("postgres exited during shutdown: {status}"));
         }
@@ -348,7 +353,7 @@ impl Drop for PgFixture {
     fn drop(&mut self) {
         // On panic or the async watchdog, attempt the same owned shutdown.
         // OwnedChild still kills and reaps on shutdown errors. Do not panic twice.
-        if let Err(err) = self.shutdown("fast") {
+        if let Err(err) = self.shutdown("fast", CONTROL) {
             eprintln!("PostgreSQL fixture shutdown during cleanup: {err}");
         }
     }
