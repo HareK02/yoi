@@ -12,6 +12,8 @@ mod binding;
 pub(super) mod catalog;
 #[path = "postgres_config_adoption.rs"]
 mod config_adoption;
+#[path = "postgres_config_plugins.rs"]
+mod config_plugins;
 #[path = "postgres_drive.rs"]
 mod drive;
 #[path = "postgres_drive_grants.rs"]
@@ -26,6 +28,8 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_repository_access.rs"]
+mod repository_access;
 #[path = "postgres_runtime_enrollment.rs"]
 pub(super) mod runtime_enrollment;
 #[path = "postgres_subject_body.rs"]

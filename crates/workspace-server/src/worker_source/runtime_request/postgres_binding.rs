@@ -192,11 +192,22 @@ pub(super) async fn require_current_owner(
     workspace: &str,
     actor: &RequestActor,
 ) -> Result<()> {
-    let denied = || {
-        Error::WorkspacePermissionDenied(
-            "Runtime trust changes require the active Workspace owner account".into(),
-        )
-    };
+    require_current_owner_for(
+        tx,
+        workspace,
+        actor,
+        "Runtime trust changes require the active Workspace owner account",
+    )
+    .await
+}
+
+pub(super) async fn require_current_owner_for(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    actor: &RequestActor,
+    message: &str,
+) -> Result<()> {
+    let denied = || Error::WorkspacePermissionDenied(message.into());
     tx.query_opt(
         "SELECT 1 FROM workspaces
          WHERE workspace_id = $1 AND owner_account_id = $2 AND state = 'active' FOR SHARE",

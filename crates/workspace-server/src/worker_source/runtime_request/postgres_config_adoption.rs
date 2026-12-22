@@ -11,7 +11,8 @@ use server_api::{
 use tokio_postgres::Transaction;
 
 use super::{
-    catalog::PostgresCatalog, subject_policy, unavailable, workspace_bootstrap::read_config,
+    catalog::PostgresCatalog, config_plugins, subject_policy, unavailable,
+    workspace_bootstrap::read_config,
 };
 use crate::{
     Error, Result,
@@ -24,6 +25,7 @@ use crate::{
     configuration_failure::{
         ConfigurationFailureOperation as Operation, ConfigurationFailureReason as Reason,
     },
+    plugin_settings::ResolvedPluginSettings,
     policy_config::AdoptedSubjectPolicy,
 };
 
@@ -254,6 +256,7 @@ async fn prepare(
     Option<HistoryId>,
     WorkspaceConfigState,
     WorkspaceConfigState,
+    ResolvedPluginSettings,
 )> {
     // read_config pins the config row before the head and config-dependent catalog
     // are read. An adopter already holds its conflicting lock.
@@ -267,49 +270,38 @@ async fn prepare(
     let schema = crate::server::builtin_workspace_config_schema_registry().compose()?;
     let base = current.clone();
     let changes = request.source.changes.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
+        let identity = (
+            base.contract.fingerprint.clone(),
+            base.projection_digest.clone(),
+        );
+        source::evaluate_candidate(base, identity, &changes, schema)
+            .map_err(|error| adoption::during(operation, error))
+    })
+    .await
+    .map_err(|_| Error::DbExecutorUnavailable)??;
+    let artifact_root = catalog
+        .native_subjects
+        .as_ref()
+        .map(subject_policy::NativeSubjectPlacement::plugin_artifact_root);
+    let (candidate, plugins) =
+        config_plugins::evaluate_candidate(tx, workspace, artifact_root, candidate).await?;
+    let request_workspace = workspace;
     let workspace = workspace.to_owned();
-    let state = tokio::task::spawn_blocking(move || {
-        let identity = (base.contract.fingerprint.clone(), base.projection_digest.clone());
-        let candidate = source::evaluate_candidate(base, identity, &changes, schema)
-            .map_err(|error| adoption::during(operation, error))?;
+    let candidate = tokio::task::spawn_blocking(move || {
         source::validate_workspace_config_candidate_projections(&workspace, &candidate)?;
-        // Do not adopt unvalidated credentials or a Plugin schema that this
-        // writer cannot atomically validate and pin. No SQLite fallback.
-        let data = &candidate
-            .evaluation
-            .projections
-            .first()
-            .ok_or_else(|| Error::InvalidInput("Workspace config produced no active projection".into()))?
-            .data_json;
-        if data.get("repository_access").is_some_and(|value| {
-            value.as_object().is_none_or(|bindings| !bindings.is_empty())
-        }) {
-            return Err(Error::InvalidInput(
-                "Repository SSH access configuration is unavailable on this catalog".into(),
-            ));
-        }
-        let plugins = crate::plugin_settings::settings_from_evaluation(&candidate.evaluation)?;
-        if !plugins.enabled.is_empty() || !plugins.bindings.is_empty() {
-            return Err(Error::InvalidInput(
-                "Plugin enablement and connection configuration are unavailable in this adoption path".into(),
-            ));
-        }
-        if let Some(entries) = data.pointer("/profile/entries").and_then(serde_json::Value::as_array) {
-            for entry in entries {
-                if let Some(plugins) = entry.pointer("/profile/plugins") {
-                    let plugins: manifest::PluginProfileConfig = serde_json::from_value(plugins.clone())
-                        .map_err(|_| Error::InvalidInput("Invalid Profile Plugin selection".into()))?;
-                    if !plugins.is_empty() {
-                        return Err(Error::InvalidInput(
-                            "Profile Plugin selection requires an enabled installation".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        adoption::finish_candidate(candidate, &host).map(|(state, _)| state)
-    }).await.map_err(|_| Error::DbExecutorUnavailable)??;
-    Ok((expected, current, state))
+        Ok::<_, Error>(candidate)
+    })
+    .await
+    .map_err(|_| Error::DbExecutorUnavailable)??;
+    crate::repository_access::postgres::validate_repository_access_in_transaction(
+        tx,
+        request_workspace,
+        &candidate,
+    )
+    .await?;
+    let (state, _) = adoption::finish_candidate(candidate, &host)?;
+    Ok((expected, current, state, plugins))
 }
 
 async fn materialize(
@@ -434,7 +426,7 @@ impl PostgresCatalog {
                 .await
                 .map_err(unavailable)?;
                 exact_receipt(tx, workspace, &request.operation_id, &fingerprint, op).await?;
-                let (_, current, state) = prepare(self, tx, workspace, request, op).await?;
+                let (_, current, state, _) = prepare(self, tx, workspace, request, op).await?;
                 Ok(ConfigurationPreview {
                     expected_head: request.expected_head.clone(),
                     changed_paths: adoption::changed_paths(&current.snapshot, &state.snapshot),
@@ -460,12 +452,10 @@ impl PostgresCatalog {
             if let Some(retained) = exact_receipt(tx, workspace, &request.operation_id, &fingerprint, op).await? {
                 return Ok((retained, false));
             }
-            let (parent, _, state) = prepare(self, tx, workspace, request, op).await?;
+            let (parent, _, state, plugins) = prepare(self, tx, workspace, request, op).await?;
             let prepared = content_history_adapters::settings::prepare(&state.snapshot).map_err(|_| history_invalid())?;
             let now = chrono::Utc::now();
-            // The accepted candidate has no enabled Plugins. Drop only shared
-            // config pins, never active, restorable, pending or data references.
-            tx.execute("DELETE FROM plugin_references WHERE workspace_id=$1 AND kind='config' AND owner='workspace-config'", &[&workspace]).await.map_err(unavailable)?;
+            config_plugins::sync_references(tx, workspace, &plugins).await?;
             materialize(tx, workspace, &state, &now.to_rfc3339()).await?;
             let head = adopt_history(tx, workspace, account, prepared.root, parent, &prepared.objects, now.timestamp_micros()).await?;
             let receipt = ConfigurationAdoptionResult { workspace_id: workspace.to_owned(), operation_id: request.operation_id.clone(),
@@ -752,6 +742,203 @@ mod tests {
             .unwrap();
         assert!(!fresh);
         assert_eq!(historical.receipt, left.receipt);
+        pg.stop();
+    }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+    use crate::{
+        config_source::ConfigCommitRequest,
+        plugin_catalog::artifact_metadata,
+        plugin_settings::{render_value, tests::package_with_schema},
+        worker_source::runtime_request::{
+            postgres::{
+                PgSession,
+                catalog::{CatalogEndpoint, OpenCatalog},
+            },
+            postgres_tests::pg_fixture::PgFixture,
+        },
+        workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore,
+    };
+    use config_source::{ConfigTreeChange, VirtualPath};
+    use manifest::plugin::{self, PluginPackageLimits, PluginSourceKind};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+    async fn postgres_adopts_validated_plugin_config_and_pins_exact_artifact() {
+        let mut pg = PgFixture::start().await;
+        let config = pg.config();
+        let [tokio_postgres::config::Host::Unix(socket_dir)] = config.get_hosts() else {
+            panic!("fixture requires a private local socket");
+        };
+        let data = tempfile::tempdir().unwrap();
+        let data_root = data.path().canonicalize().unwrap();
+        std::fs::create_dir_all(super::super::catalog::feature_storage_root(&data_root)).unwrap();
+        let store = PostgresCatalog::open_for_serve(
+            CatalogEndpoint {
+                socket_dir,
+                port: config.get_ports()[0],
+                database: config.get_dbname().unwrap(),
+                user: config.get_user().unwrap(),
+                catalog_id: uuid::Uuid::from_u128(1),
+            },
+            OpenCatalog::InitializeEmpty,
+            Some(data_root),
+        )
+        .await
+        .unwrap();
+        let db = PgSession::connect(&config).await.unwrap();
+        db.client
+            .batch_execute(
+                "SET search_path=yoi_catalog;
+            INSERT INTO accounts VALUES ('owner','user','owner','Owner','1','1');
+            INSERT INTO users VALUES ('owner-user','owner','owner','Owner','1','1');",
+            )
+            .await
+            .unwrap();
+        let workspace = store
+            .create_workspace(
+                server_api::WorkspaceCreateRequest {
+                    display_name: "Plugin config fixture".into(),
+                    operation_key: "plugins".into(),
+                    repository: None,
+                },
+                "owner".into(),
+                std::sync::Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+            )
+            .await
+            .unwrap()
+            .workspace
+            .workspace_id;
+        let bytes = package_with_schema("0.1.0", "{ mode = String; }");
+        let limits = PluginPackageLimits::default();
+        let package =
+            plugin::read_plugin_package_bytes(&bytes, PluginSourceKind::Explicit, &limits).unwrap();
+        let canonical = plugin::pack_plugin_package(&package, &limits).unwrap();
+        let artifact = artifact_metadata(&package, &canonical).unwrap();
+        let blobs = store
+            .native_subjects
+            .as_ref()
+            .unwrap()
+            .plugin_artifact_root()
+            .join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::write(blobs.join(&artifact.artifact_digest[7..]), canonical.bytes).unwrap();
+        // Synthetic retained inventory only, not a Plugin ACK or installation request.
+        db.client.execute("INSERT INTO plugin_installations(workspace_id,installation_id,alias,package_id,last_operation) VALUES($1,'installation','echo',$2,'installed')", &[&workspace,&artifact.package_id]).await.unwrap();
+        db.client.execute("INSERT INTO plugin_artifacts(workspace_id,installation_id,artifact_digest,package_digest,version,artifact_size,metadata_json) VALUES($1,'installation',$2,$3,$4,$5,$6)", &[&workspace,&artifact.artifact_digest,&artifact.package_digest,&artifact.version,&i64::from(artifact.artifact_size),&serde_json::to_string(&artifact).unwrap()]).await.unwrap();
+        db.client.execute("INSERT INTO plugin_references VALUES($1,'active','active-fixture','installation',$2)", &[&workspace,&artifact.artifact_digest]).await.unwrap();
+        let (current, host) = store
+            .configuration_current(&workspace, "owner", Operation::Source)
+            .await
+            .unwrap();
+        let path = VirtualPath::parse(source::MAIN_CONFIG_ENTRYPOINT).unwrap();
+        let value = json!({"plugins":{"enabled":{"echo":{"installation_id":"installation","expected_last_operation":"installed", "artifact_digest":artifact.artifact_digest,"package_digest":artifact.package_digest,"tools":["example_echo"],"config":{"mode":"fixture"}}}, "bindings":{"fixture":{"origin":"https://api.example.com", "methods":["GET"], "path_prefixes":["/fixture"], "secret_ref":"synthetic-ref", "limits":{"timeout_ms":1000,"max_request_bytes":1024,"max_response_bytes":1024,"max_header_bytes":1024}}}}});
+        let request = |operation_id: &str, value: Value| ConfigurationAdoptionRequest {
+            operation_id: operation_id.into(),
+            expected_head: current.history_head.clone(),
+            expected_catalog_digest: adoption::catalog_digest(&host).unwrap(),
+            source: ConfigCommitRequest {
+                base_digest: current.state.snapshot.digest.clone(),
+                entrypoints: vec![path.clone()],
+                changes: vec![ConfigTreeChange::Update {
+                    path: path.clone(),
+                    expected_digest: current
+                        .state
+                        .snapshot
+                        .get(&path)
+                        .unwrap()
+                        .content_digest
+                        .clone(),
+                    content: format!("{} as WorkspaceConfigSchema", render_value(&value).unwrap()),
+                }],
+            },
+        };
+        let mut stale = value.clone();
+        stale["plugins"]["enabled"]["echo"]["expected_last_operation"] = json!("stale");
+        let mut invalid = value.clone();
+        invalid["plugins"]["enabled"]["echo"]["config"]["extra"] = json!(true);
+        let mut unsafe_origin = value.clone();
+        unsafe_origin["plugins"]["bindings"]["fixture"]["origin"] = json!("http://127.0.0.1:7");
+        for (id, input) in [
+            ("stale", stale),
+            ("invalid", invalid),
+            ("origin", unsafe_origin),
+        ] {
+            assert!(
+                store
+                    .preview_configuration_adoption(&workspace, "owner", &request(id, input))
+                    .await
+                    .is_err()
+            );
+        }
+        let adopt = request("plugin-config", value);
+        let preview = store
+            .preview_configuration_adoption(&workspace, "owner", &adopt)
+            .await
+            .unwrap();
+        assert!(
+            preview
+                .state
+                .contract
+                .schema_bundle
+                .source
+                .contains("mode = String")
+        );
+        db.client.batch_execute("ALTER TABLE workspace_configuration_receipts ADD CONSTRAINT fixture_rollback CHECK(false)").await.unwrap();
+        assert!(
+            store
+                .adopt_configuration(&workspace, "owner", &adopt)
+                .await
+                .is_err()
+        );
+        let refs = async || {
+            db.client.query("SELECT kind,owner,artifact_digest FROM plugin_references WHERE workspace_id=$1 ORDER BY kind",&[&workspace]).await.unwrap().into_iter().map(|r|(r.get::<_,String>(0),r.get::<_,String>(1),r.get::<_,String>(2))).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            refs().await,
+            vec![(
+                "active".into(),
+                "active-fixture".into(),
+                artifact.artifact_digest.clone()
+            )]
+        );
+        db.client
+            .batch_execute(
+                "ALTER TABLE workspace_configuration_receipts DROP CONSTRAINT fixture_rollback",
+            )
+            .await
+            .unwrap();
+        let (result, fresh) = store
+            .adopt_configuration(&workspace, "owner", &adopt)
+            .await
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(result.receipt.state, preview.state);
+        assert_eq!(
+            refs().await,
+            vec![
+                (
+                    "active".into(),
+                    "active-fixture".into(),
+                    artifact.artifact_digest.clone()
+                ),
+                (
+                    "config".into(),
+                    "workspace-config".into(),
+                    artifact.artifact_digest.clone()
+                )
+            ]
+        );
+        assert!(
+            store
+                .configuration_publication_state("owner", &result)
+                .await
+                .is_ok()
+        );
         pg.stop();
     }
 }

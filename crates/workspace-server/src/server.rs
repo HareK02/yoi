@@ -2410,6 +2410,8 @@ enum ServerApiContractService {
     PostgresFlowSources(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
     PostgresRuntimeEnrollment(Arc<runtime_enrollment::PostgresRuntimeEnrollment>),
+    #[cfg(unix)]
+    PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2425,7 +2427,8 @@ impl ServerApiContractService {
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
-            | Self::PostgresRuntimeEnrollment(_) => {
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2451,7 +2454,8 @@ impl ServerApiContractService {
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
-            | Self::PostgresRuntimeEnrollment(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2469,7 +2473,8 @@ impl ServerApiContractService {
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
-            | Self::PostgresRuntimeEnrollment(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -5160,6 +5165,9 @@ pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
 #[cfg(unix)]
 #[path = "catalog_flow_routes.rs"]
 mod catalog_flow_routes;
+#[cfg(unix)]
+#[path = "catalog_repository_access_routes.rs"]
+mod catalog_repository_access_routes;
 #[cfg(all(unix, test))]
 pub(crate) async fn postgres_flow_test_router(launch: CatalogLaunch) -> Router {
     launch
@@ -10721,6 +10729,17 @@ impl server_api::ServerApi for ServerApiContractService {
         actor: RequestActor,
         workspace_id: String,
     ) -> std::result::Result<RepositoryAccessProjection, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_access_projection(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10739,6 +10758,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshCredentialListResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, true)
+                        .await?;
+                    ssh::list_credentials(tx, &workspace_id, &projection)
+                        .await
+                        .map(server_api::RepositorySshCredentialListResponse)
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_list_repository_ssh_credentials(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10755,6 +10789,27 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: CreateRepositorySshCredentialRequest,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog_repository_access_routes::require_unreserved_credential(
+                        &request.credential_id,
+                    )?;
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::create_credential(
+                        tx,
+                        &protection,
+                        &workspace_id,
+                        request,
+                        &actor.account_id,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_create_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10772,6 +10827,27 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: GenerateRepositorySshCredentialRequest,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog_repository_access_routes::require_unreserved_credential(
+                        &request.credential_id,
+                    )?;
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::generate_credential(
+                        tx,
+                        &protection,
+                        &workspace_id,
+                        request,
+                        &actor.account_id,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_generate_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10789,6 +10865,23 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         credential_id: String,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_credentials(tx, &workspace_id, &projection)
+                        .await?
+                        .into_iter()
+                        .find(|item| item.credential_id == credential_id)
+                        .ok_or(Error::InvalidRecordId(credential_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryCredentialPath {
@@ -10829,6 +10922,19 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         credential_id: String,
     ) -> std::result::Result<RepositorySshPublicKey, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::credential_public_key(tx, &protection, &workspace_id, &credential_id)
+                        .await?
+                        .ok_or(Error::InvalidRecordId(credential_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_public_key(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryCredentialPath {
@@ -10871,6 +10977,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshHostTrustListResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_host_trusts(tx, &workspace_id, &projection)
+                        .await
+                        .map(server_api::RepositorySshHostTrustListResponse)
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_list_repository_ssh_host_trusts(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10890,6 +11011,22 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshHostTrustMutationResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let created = request.expected_fingerprint.is_none();
+                    let host_trust =
+                        ssh::put_host_trust(tx, &workspace_id, request, &actor.account_id).await?;
+                    Ok(server_api::RepositorySshHostTrustMutationResponse {
+                        host_trust,
+                        created,
+                    })
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         let created = request.expected_fingerprint.is_none();
         scoped_put_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
@@ -10913,6 +11050,23 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         host_trust_id: String,
     ) -> std::result::Result<RepositorySshHostTrust, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_host_trusts(tx, &workspace_id, &projection)
+                        .await?
+                        .into_iter()
+                        .find(|item| item.host_trust_id == host_trust_id)
+                        .ok_or(Error::InvalidRecordId(host_trust_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryHostTrustPath {

@@ -137,7 +137,7 @@ pub(super) async fn current_catalog_worker_allocation(
     .map(|origin| origin.allocation))
 }
 
-async fn load_worker_origin(
+pub(super) async fn load_worker_origin(
     tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     runtime: &str,

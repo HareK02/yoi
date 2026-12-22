@@ -21,7 +21,7 @@ use crate::{Error, Result};
 
 const PROVIDER: &str = "builtin:plugins";
 const BOOTSTRAP: &str = include_str!("../../../resources/config-schema/plugins.dcdl");
-const CONFIG_OWNER: &str = "workspace-config";
+pub(crate) const CONFIG_OWNER: &str = "workspace-config";
 
 #[derive(Default)]
 pub struct PluginConfigSchemaProvider;
@@ -124,6 +124,28 @@ pub(crate) fn evaluate_catalog_config(
     snapshot: &ConfigTreeSnapshot,
     bundle: WorkspaceConfigSchemaBundle,
 ) -> Result<(ToolchainContract, EvaluationResult, ResolvedPluginSettings)> {
+    let prepared = prepare_catalog_config(snapshot, bundle)?;
+    finish_catalog_config(snapshot, prepared, |enabled| {
+        plugin_artifact_admit(
+            tx,
+            workspace,
+            &enabled.installation_id,
+            &enabled.expected_last_operation,
+            &enabled.package_digest,
+            &enabled.artifact_digest,
+        )
+    })
+}
+
+pub(crate) struct CatalogConfigBootstrap {
+    providers: Vec<ConfigSchemaContribution>,
+    pub(crate) settings: PluginSettings,
+}
+
+pub(crate) fn prepare_catalog_config(
+    snapshot: &ConfigTreeSnapshot,
+    bundle: WorkspaceConfigSchemaBundle,
+) -> Result<CatalogConfigBootstrap> {
     let mut providers = bundle
         .contributions
         .into_iter()
@@ -142,8 +164,6 @@ pub(crate) fn evaluate_catalog_config(
     if settings.enabled.len() > 128 {
         return Err(config_error("too many enablements"));
     }
-    let mut artifacts = BTreeMap::new();
-    let mut schema_identities = BTreeMap::new();
     let mut installations = BTreeSet::new();
     for (alias, enabled) in &settings.enabled {
         if !installations.insert(&enabled.installation_id) {
@@ -152,14 +172,26 @@ pub(crate) fn evaluate_catalog_config(
         if !safe_name(alias) {
             return Err(config_error("invalid enablement alias"));
         }
-        let artifact = plugin_artifact_admit(
-            tx,
-            workspace,
-            &enabled.installation_id,
-            &enabled.expected_last_operation,
-            &enabled.package_digest,
-            &enabled.artifact_digest,
-        )?;
+    }
+    Ok(CatalogConfigBootstrap {
+        providers,
+        settings,
+    })
+}
+
+pub(crate) fn finish_catalog_config(
+    snapshot: &ConfigTreeSnapshot,
+    prepared: CatalogConfigBootstrap,
+    mut lookup: impl FnMut(&PluginEnablement) -> Result<PluginArtifact>,
+) -> Result<(ToolchainContract, EvaluationResult, ResolvedPluginSettings)> {
+    let CatalogConfigBootstrap {
+        mut providers,
+        settings,
+    } = prepared;
+    let mut artifacts = BTreeMap::new();
+    let mut schema_identities = BTreeMap::new();
+    for (alias, enabled) in &settings.enabled {
+        let artifact = lookup(enabled)?;
         validate_enablement(enabled, &artifact, &settings)?;
         let schema = &artifact.config_schema;
         let key = (schema.identity.clone(), schema.version.clone());
@@ -763,7 +795,7 @@ pub(crate) fn validate_plan_source(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) fn base_schema_bundle(
     bundle: &WorkspaceConfigSchemaBundle,

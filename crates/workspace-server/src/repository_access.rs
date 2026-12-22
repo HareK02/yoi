@@ -33,6 +33,8 @@ use crate::repository_access_failure::{
 use crate::store::{ControlPlaneStore, SqliteWorkspaceStore};
 use crate::{Error, Result};
 
+pub(crate) mod postgres;
+
 fn access_failure(operation: AccessOperation, reason: AccessReason, source: Error) -> Error {
     RepositoryAccessFailure::new(operation, reason, source).into()
 }
@@ -255,92 +257,133 @@ fn project_repository_access_bindings(
 ) -> Result<RepositoryAccessProjection> {
     let mut bindings = Vec::with_capacity(config.repository_access.len());
     for (repository_key, access) in config.repository_access {
-        server_api::validate_repository_key(&repository_key)
-            .map_err(|error| Error::InvalidInput(format!("invalid Repository key: {error}")))?;
-        validate_identifier("credential_id", &access.ssh.credential)?;
-        validate_identifier("host_trust_id", &access.ssh.host_trust)?;
-        let repository = repository(&repository_key)?.ok_or_else(|| {
-            access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::UnknownRepository,
-                Error::InvalidInput(format!("unknown Repository `{repository_key}`")),
-            )
-        })?;
-        validate_repository_access_source(&repository_key, &repository.source)?;
-        if repository.source.kind != server_api::RepositorySourceKind::Ssh {
-            return Err(access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::SshSourceRequired,
-                Error::InvalidInput(format!(
-                    "Repository `{repository_key}` is not an ssh:// Repository"
-                )),
-            ));
-        }
-        let credential = credential(&access.ssh.credential)?.ok_or_else(|| {
-            access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::BindingCredentialNotFound,
-                Error::InvalidInput(format!(
-                    "unknown Repository SSH credential `{}`",
-                    access.ssh.credential
-                )),
-            )
-        })?;
-        if credential.status != "active" {
-            return Err(access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::CredentialInactive,
-                Error::InvalidInput(format!(
-                    "Repository SSH credential `{}` is not active",
-                    access.ssh.credential
-                )),
-            ));
-        }
-        let host_trust = host_trust(&access.ssh.host_trust)?.ok_or_else(|| {
-            access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::BindingHostTrustNotFound,
-                Error::InvalidInput(format!(
-                    "unknown Repository SSH host trust `{}`",
-                    access.ssh.host_trust
-                )),
-            )
-        })?;
-        let (hostname, port) =
-            repository_ssh_endpoint(repository_key.as_str(), &repository.source.uri)?.ok_or_else(
-                || {
-                    access_failure(
-                        AccessOperation::ProjectAccess,
-                        AccessReason::SshSourceRequired,
-                        Error::InvalidInput(format!(
-                            "Repository `{repository_key}` must use an SSH source"
-                        )),
-                    )
-                },
-            )?;
-        if hostname != host_trust.hostname || port != host_trust.port {
-            return Err(access_failure(
-                AccessOperation::ProjectAccess,
-                AccessReason::HostEndpointMismatch,
-                Error::InvalidInput(format!(
-                    "Repository `{repository_key}` SSH host does not match host trust `{}`",
-                    access.ssh.host_trust
-                )),
-            ));
-        }
-        bindings.push(RepositorySshAccessBinding {
-            repository_key,
-            credential_id: access.ssh.credential,
-            host_trust_id: access.ssh.host_trust,
-            access: access.ssh.access,
-        });
+        let access = access.ssh;
+        access.validate_ids(&repository_key)?;
+        let source = ssh_binding_source(
+            &repository_key,
+            repository(&repository_key)?.map(|record| record.source),
+        )?;
+        let record = credential(&access.credential)?;
+        access.validate_credential(record.as_ref().map(|record| record.status.as_str()))?;
+        let trust = host_trust(&access.host_trust)?;
+        access.validate_host_trust(
+            &repository_key,
+            &source,
+            trust.as_ref().map(|r| (r.hostname.as_str(), r.port)),
+        )?;
+        bindings.push(access.into_binding(repository_key));
     }
-    bindings.sort_by(|left, right| left.repository_key.cmp(&right.repository_key));
     Ok(RepositoryAccessProjection {
         workspace_id: workspace_id.to_string(),
         projection_digest: projection_digest.to_string(),
         bindings,
     })
+}
+
+fn ssh_binding_source(
+    repository_key: &str,
+    source: Option<server_api::RepositorySource>,
+) -> Result<server_api::RepositorySource> {
+    let source = source.ok_or_else(|| {
+        access_failure(
+            AccessOperation::ProjectAccess,
+            AccessReason::UnknownRepository,
+            Error::InvalidInput(format!("unknown Repository `{repository_key}`")),
+        )
+    })?;
+    validate_repository_access_source(repository_key, &source)?;
+    if source.kind != server_api::RepositorySourceKind::Ssh {
+        return Err(access_failure(
+            AccessOperation::ProjectAccess,
+            AccessReason::SshSourceRequired,
+            Error::InvalidInput(format!(
+                "Repository `{repository_key}` is not an ssh:// Repository"
+            )),
+        ));
+    }
+    Ok(source)
+}
+
+impl VirtualRepositorySshAccess {
+    fn validate_ids(&self, repository_key: &str) -> Result<()> {
+        server_api::validate_repository_key(repository_key)
+            .map_err(|error| Error::InvalidInput(format!("invalid Repository key: {error}")))?;
+        validate_identifier("credential_id", &self.credential)?;
+        validate_identifier("host_trust_id", &self.host_trust)?;
+        Ok(())
+    }
+
+    fn validate_credential(&self, status: Option<&str>) -> Result<()> {
+        let status = status.ok_or_else(|| {
+            access_failure(
+                AccessOperation::ProjectAccess,
+                AccessReason::BindingCredentialNotFound,
+                Error::InvalidInput(format!(
+                    "unknown Repository SSH credential `{}`",
+                    self.credential
+                )),
+            )
+        })?;
+        if status != "active" {
+            return Err(access_failure(
+                AccessOperation::ProjectAccess,
+                AccessReason::CredentialInactive,
+                Error::InvalidInput(format!(
+                    "Repository SSH credential `{}` is not active",
+                    self.credential
+                )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_host_trust(
+        &self,
+        repository_key: &str,
+        source: &server_api::RepositorySource,
+        trust: Option<(&str, u16)>,
+    ) -> Result<()> {
+        let (trusted_hostname, trusted_port) = trust.ok_or_else(|| {
+            access_failure(
+                AccessOperation::ProjectAccess,
+                AccessReason::BindingHostTrustNotFound,
+                Error::InvalidInput(format!(
+                    "unknown Repository SSH host trust `{}`",
+                    self.host_trust
+                )),
+            )
+        })?;
+        let (hostname, port) =
+            repository_ssh_endpoint(repository_key, &source.uri)?.ok_or_else(|| {
+                access_failure(
+                    AccessOperation::ProjectAccess,
+                    AccessReason::SshSourceRequired,
+                    Error::InvalidInput(format!(
+                        "Repository `{repository_key}` must use an SSH source"
+                    )),
+                )
+            })?;
+        if hostname != trusted_hostname || port != trusted_port {
+            return Err(access_failure(
+                AccessOperation::ProjectAccess,
+                AccessReason::HostEndpointMismatch,
+                Error::InvalidInput(format!(
+                    "Repository `{repository_key}` SSH host does not match host trust `{}`",
+                    self.host_trust
+                )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn into_binding(self, repository_key: String) -> RepositorySshAccessBinding {
+        RepositorySshAccessBinding {
+            repository_key,
+            credential_id: self.credential,
+            host_trust_id: self.host_trust,
+            access: self.access,
+        }
+    }
 }
 
 /// An immutable SSH materialization selection. Operation IDs name the actual
@@ -372,7 +415,13 @@ pub struct RepositorySecretOperationStatus {
 #[derive(Clone)]
 pub struct RepositorySecretService {
     store: Arc<SqliteWorkspaceStore>,
-    master_key: Option<Arc<[u8; MASTER_KEY_BYTES]>>,
+    protection: RepositorySecretProtection,
+}
+
+/// Local master-key authority, independent of the database that stores envelopes.
+#[derive(Clone)]
+pub(crate) struct RepositorySecretProtection {
+    master_key: Arc<[u8; MASTER_KEY_BYTES]>,
 }
 
 impl RepositorySecretService {
@@ -405,37 +454,14 @@ impl RepositorySecretService {
     }
 
     pub fn open(store: Arc<SqliteWorkspaceStore>, database_path: &Path) -> Result<Self> {
-        let key_path = master_key_path(database_path)?;
-        let key = load_or_create_master_key(&key_path)?;
         Ok(Self {
             store,
-            master_key: Some(Arc::new(key)),
+            protection: RepositorySecretProtection::open(database_path)?,
         })
     }
 
-    fn generated_ed25519_private_key(
-        &self,
-        workspace_id: &str,
-        operation_id: &str,
-        credential_id: &str,
-        intent: &str,
-    ) -> Result<String> {
-        let master_key = self.master_key.as_ref().ok_or_else(|| {
-            Error::Store("Repository secret encryption authority is unavailable".to_string())
-        })?;
-        let key = hmac::Key::new(hmac::HMAC_SHA256, master_key.as_slice());
-        let context = format!(
-            "yoi/repository-ssh-key/v1\0{workspace_id}\0{operation_id}\0{credential_id}\0{intent}"
-        );
-        let seed = hmac::sign(&key, context.as_bytes());
-        PrivateKey::from(Ed25519Keypair::from_seed(
-            seed.as_ref().try_into().map_err(|_| {
-                Error::Store("generated SSH Ed25519 seed had an invalid length".to_string())
-            })?,
-        ))
-        .to_openssh(LineEnding::LF)
-        .map(|key| key.to_string())
-        .map_err(|err| Error::Store(format!("failed to encode generated SSH key: {err}")))
+    pub(crate) fn protection(&self) -> &RepositorySecretProtection {
+        &self.protection
     }
 
     pub fn generate_credential(
@@ -447,7 +473,7 @@ impl RepositorySecretService {
         let operation_id = validate_identifier("operation_id", &request.operation_id)?;
         let credential_id = validate_identifier("credential_id", &request.credential_id)?;
         let name = normalize_name(&request.name)?;
-        let private_key = self.generated_ed25519_private_key(
+        let private_key = self.protection.generated_ed25519_private_key(
             workspace_id,
             &operation_id,
             &credential_id,
@@ -525,46 +551,15 @@ impl RepositorySecretService {
         else {
             return Ok(None);
         };
-        let private_key = zeroize::Zeroizing::new(self.unseal(
-            workspace_id,
-            &credential_id,
-            &operation_id,
-            "private_key",
-            private_secret,
-        )?);
-        let passphrase = passphrase_secret
-            .map(|secret| {
-                self.unseal(
-                    workspace_id,
-                    &credential_id,
-                    &operation_id,
-                    "passphrase",
-                    secret,
-                )
-                .map(zeroize::Zeroizing::new)
-            })
-            .transpose()?;
-        let private_key = std::str::from_utf8(private_key.as_slice())
-            .map_err(|_| Error::Store("credential private key is not UTF-8".to_string()))?;
-        let passphrase = passphrase
-            .as_deref()
-            .map(|value| std::str::from_utf8(value.as_slice()))
-            .transpose()
-            .map_err(|_| Error::Store("credential passphrase is not UTF-8".to_string()))?;
-        let parsed = parse_private_key(private_key, passphrase).map_err(|err| {
-            Error::Store(format!("stored credential private key is invalid: {err}"))
-        })?;
-        if parsed.fingerprint != credential.public_key_fingerprint {
-            return Err(Error::RegistryInconsistency(
-                "Repository SSH credential key identity mismatch".to_string(),
-            ));
-        }
-        Ok(Some(RepositorySshPublicKey {
-            credential_id,
-            public_key_algorithm: parsed.algorithm,
-            public_key_fingerprint: parsed.fingerprint,
-            public_key: parsed.public_key,
-        }))
+        self.protection
+            .public_key(
+                workspace_id,
+                credential,
+                &operation_id,
+                private_secret,
+                passphrase_secret,
+            )
+            .map(Some)
     }
 
     pub fn create_credential(
@@ -585,7 +580,7 @@ impl RepositorySecretService {
             &request.private_key,
             request.passphrase.as_deref(),
         );
-        let private_secret = self.seal(
+        let private_secret = self.protection.seal(
             workspace_id,
             &credential_id,
             &operation_id,
@@ -596,7 +591,7 @@ impl RepositorySecretService {
             .passphrase
             .as_deref()
             .map(|value| {
-                self.seal(
+                self.protection.seal(
                     workspace_id,
                     &credential_id,
                     &operation_id,
@@ -739,7 +734,7 @@ impl RepositorySecretService {
             &request.private_key,
             request.passphrase.as_deref(),
         );
-        let private_secret = self.seal(
+        let private_secret = self.protection.seal(
             workspace_id,
             &credential_id,
             &operation_id,
@@ -750,7 +745,7 @@ impl RepositorySecretService {
             .passphrase
             .as_deref()
             .map(|value| {
-                self.seal(
+                self.protection.seal(
                     workspace_id,
                     &credential_id,
                     &operation_id,
@@ -1466,7 +1461,7 @@ impl RepositorySecretService {
                 })?;
             Ok((private_key, passphrase, credential_fingerprint, hostname, port, host_key, host_fingerprint))
         })?;
-        let private_key = self.unseal(
+        let private_key = self.protection.unseal(
             workspace_id,
             credential_id,
             credential_operation_id,
@@ -1475,7 +1470,7 @@ impl RepositorySecretService {
         )?;
         let passphrase = passphrase
             .map(|secret| {
-                self.unseal(
+                self.protection.unseal(
                     workspace_id,
                     credential_id,
                     credential_operation_id,
@@ -1535,6 +1530,89 @@ impl RepositorySecretService {
             known_hosts_entry: format!("{host} {host_key}\n"),
         })
     }
+}
+
+impl RepositorySecretProtection {
+    pub(crate) fn open(database_path: &Path) -> Result<Self> {
+        let key_path = master_key_path(database_path)?;
+        Ok(Self {
+            master_key: Arc::new(load_or_create_master_key(&key_path)?),
+        })
+    }
+
+    fn generated_ed25519_private_key(
+        &self,
+        workspace_id: &str,
+        operation_id: &str,
+        credential_id: &str,
+        intent: &str,
+    ) -> Result<String> {
+        let master_key = &self.master_key;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, master_key.as_slice());
+        let context = format!(
+            "yoi/repository-ssh-key/v1\0{workspace_id}\0{operation_id}\0{credential_id}\0{intent}"
+        );
+        let seed = hmac::sign(&key, context.as_bytes());
+        PrivateKey::from(Ed25519Keypair::from_seed(
+            seed.as_ref().try_into().map_err(|_| {
+                Error::Store("generated SSH Ed25519 seed had an invalid length".to_string())
+            })?,
+        ))
+        .to_openssh(LineEnding::LF)
+        .map(|key| key.to_string())
+        .map_err(|err| Error::Store(format!("failed to encode generated SSH key: {err}")))
+    }
+
+    fn public_key(
+        &self,
+        workspace_id: &str,
+        credential: RepositorySshCredential,
+        operation_id: &str,
+        private_secret: SealedSecret,
+        passphrase_secret: Option<SealedSecret>,
+    ) -> Result<RepositorySshPublicKey> {
+        let credential_id = credential.credential_id;
+        let private_key = zeroize::Zeroizing::new(self.unseal(
+            workspace_id,
+            &credential_id,
+            operation_id,
+            "private_key",
+            private_secret,
+        )?);
+        let passphrase = passphrase_secret
+            .map(|secret| {
+                self.unseal(
+                    workspace_id,
+                    &credential_id,
+                    operation_id,
+                    "passphrase",
+                    secret,
+                )
+                .map(zeroize::Zeroizing::new)
+            })
+            .transpose()?;
+        let private_key = std::str::from_utf8(private_key.as_slice())
+            .map_err(|_| Error::Store("credential private key is not UTF-8".to_string()))?;
+        let passphrase = passphrase
+            .as_deref()
+            .map(|value| std::str::from_utf8(value.as_slice()))
+            .transpose()
+            .map_err(|_| Error::Store("credential passphrase is not UTF-8".to_string()))?;
+        let parsed = parse_private_key(private_key, passphrase).map_err(|err| {
+            Error::Store(format!("stored credential private key is invalid: {err}"))
+        })?;
+        if parsed.fingerprint != credential.public_key_fingerprint {
+            return Err(Error::RegistryInconsistency(
+                "Repository SSH credential key identity mismatch".to_string(),
+            ));
+        }
+        Ok(RepositorySshPublicKey {
+            credential_id,
+            public_key_algorithm: parsed.algorithm,
+            public_key_fingerprint: parsed.fingerprint,
+            public_key: parsed.public_key,
+        })
+    }
 
     fn unseal(
         &self,
@@ -1544,9 +1622,7 @@ impl RepositorySecretService {
         purpose: &str,
         secret: SealedSecret,
     ) -> Result<Vec<u8>> {
-        let master_key = self.master_key.as_ref().ok_or_else(|| {
-            Error::Store("Repository secret encryption authority is unavailable".to_string())
-        })?;
+        let master_key = &self.master_key;
         let unbound = UnboundKey::new(&AES_256_GCM, master_key.as_slice())
             .map_err(|_| Error::Store("Repository secret encryption key is invalid".to_string()))?;
         let key = LessSafeKey::new(unbound);
@@ -1577,9 +1653,7 @@ impl RepositorySecretService {
                 "Repository SSH secret input is empty or too large".to_string(),
             ));
         }
-        let key = self.master_key.as_ref().ok_or_else(|| {
-            Error::Store("Repository secret encryption authority is unavailable".to_string())
-        })?;
+        let key = &self.master_key;
         let unbound = UnboundKey::new(&AES_256_GCM, key.as_slice())
             .map_err(|_| Error::Store("Repository secret encryption key is invalid".to_string()))?;
         let key = LessSafeKey::new(unbound);
@@ -1733,6 +1807,14 @@ fn read_sealed_secret(
     let Some((algorithm, nonce, ciphertext)) = row else {
         return Ok(None);
     };
+    decode_secret_envelope(&algorithm, nonce, ciphertext).map(Some)
+}
+
+fn decode_secret_envelope(
+    algorithm: &str,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+) -> Result<SealedSecret> {
     if algorithm != "aes-256-gcm-v1" || nonce.len() != NONCE_BYTES {
         return Err(Error::RegistryInconsistency(
             "Repository secret envelope is invalid".to_string(),
@@ -1740,10 +1822,10 @@ fn read_sealed_secret(
     }
     let mut nonce_bytes = [0u8; NONCE_BYTES];
     nonce_bytes.copy_from_slice(&nonce);
-    Ok(Some(SealedSecret {
+    Ok(SealedSecret {
         nonce: nonce_bytes,
         ciphertext,
-    }))
+    })
 }
 
 // Complete caller typed input is hashed in the frozen encoding. Counters are
@@ -1780,15 +1862,37 @@ fn matches_legacy_secret_replay(
         "SELECT request_fingerprint,mutation_kind,legacy_expected_counter,expected_operation_id,expected_key_fingerprint FROM repository_secret_legacy_receipts WHERE workspace_id=?1 AND operation_id=?2 AND resource_id=?3",
         params![workspace_id,operation_id,resource_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
     ).optional()?;
+    Ok(matches_legacy_secret_evidence(
+        evidence,
+        resource_id,
+        stored_fingerprint,
+        request,
+    ))
+}
+
+type LegacySecretEvidence = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+fn matches_legacy_secret_evidence(
+    evidence: Option<LegacySecretEvidence>,
+    resource_id: &str,
+    stored_fingerprint: &str,
+    request: LegacySecretRequest<'_>,
+) -> bool {
     let Some((original, Some(mutation_kind), Some(counter), prior_operation, prior_key)) = evidence
     else {
-        return Ok(false);
+        return false;
     };
     let Ok(counter) = u64::try_from(counter) else {
-        return Ok(false);
+        return false;
     };
     if original != stored_fingerprint {
-        return Ok(false);
+        return false;
     }
     let (requested_kind, expected_key) = match &request {
         LegacySecretRequest::Credential {
@@ -1810,7 +1914,7 @@ fn matches_legacy_secret_replay(
         } => (*mutation_kind, Some(*expected_key)),
     };
     if requested_kind != mutation_kind {
-        return Ok(false);
+        return false;
     }
     match expected_key {
         None if counter == 0
@@ -1821,7 +1925,7 @@ fn matches_legacy_secret_replay(
         Some(expected)
             if prior_key.as_deref() == Some(expected)
                 && prior_operation.as_ref().is_some_and(|id| !id.is_empty()) => {}
-        _ => return Ok(false),
+        _ => return false,
     }
     let mut hasher = Sha256::new();
     match request {
@@ -1870,7 +1974,7 @@ fn matches_legacy_secret_replay(
             hasher.update(counter.to_be_bytes());
         }
     }
-    Ok(format!("sha256:{}", encode_hex(&hasher.finalize())) == original)
+    format!("sha256:{}", encode_hex(&hasher.finalize())) == original
 }
 
 fn replay_credential_operation(
@@ -3298,19 +3402,23 @@ mod tests {
             ("workspace-a", "deploy", "create", "passphrase"),
         ] {
             let secret = service
+                .protection()
                 .seal("workspace-a", "deploy", "create", "private_key", b"secret")
                 .unwrap();
             assert!(
                 service
+                    .protection()
                     .unseal(workspace, credential, operation, purpose, secret)
                     .is_err()
             );
         }
         let secret = service
+            .protection()
             .seal("workspace-a", "deploy", "create", "private_key", b"secret")
             .unwrap();
         assert_eq!(
             service
+                .protection()
                 .unseal("workspace-a", "deploy", "create", "private_key", secret)
                 .unwrap(),
             b"secret"

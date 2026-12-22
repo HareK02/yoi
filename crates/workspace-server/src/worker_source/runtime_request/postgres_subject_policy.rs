@@ -135,9 +135,7 @@ pub(super) async fn permission_registry(
         feature_permissions::WorkspaceId::parse(workspace).map_err(Error::InvalidInput)?,
     )
     .map_err(|error| Error::Config(error.to_string()))?;
-    let root =
-        crate::server::ServerConfig::server_data_root_for_data_dir(placement.host_data_root())
-            .join("plugin-artifacts");
+    let root = placement.plugin_artifact_root();
     super::subject_plugin_read::read_permission_declarations(tx, &root, workspace)
         .await?
         .reconcile(&mut registry)?;
@@ -351,6 +349,15 @@ impl NativeSubjectPlacement {
             }
         };
         scope.open(&registration).map_err(Error::from)
+    }
+
+    pub(super) fn host_placement(&self) -> Arc<HostFeaturePlacement> {
+        self.host.clone()
+    }
+
+    pub(super) fn plugin_artifact_root(&self) -> std::path::PathBuf {
+        crate::server::ServerConfig::server_data_root_for_data_dir(self.host_data_root())
+            .join("plugin-artifacts")
     }
 
     pub(super) fn host_data_root(&self) -> &std::path::Path {

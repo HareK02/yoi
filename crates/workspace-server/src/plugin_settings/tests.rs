@@ -140,7 +140,7 @@ fn bundle() -> WorkspaceConfigSchemaBundle {
 fn package(version: &str) -> Vec<u8> {
     package_with_schema(version, "{ mode = String; }")
 }
-fn package_with_schema(version: &str, schema: &str) -> Vec<u8> {
+pub(crate) fn package_with_schema(version: &str, schema: &str) -> Vec<u8> {
     use manifest::plugin::*;
     let d = tempdir().unwrap();
     let source =

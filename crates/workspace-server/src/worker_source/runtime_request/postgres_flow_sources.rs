@@ -36,6 +36,12 @@ impl PostgresCatalog {
                 super::worker_lifecycle::require_launch_binding(
                     tx, workspace, &source.runtime_id, &source.authentication_binding_id,
                 ).await?;
+                if let Some(worker) = &source.worker_id {
+                    // Runtime identity is not authority to act as an arbitrary
+                    // Worker. Pin its catalog membership and singleton lease.
+                    super::worker_ticket::load_worker_origin(tx, workspace, &source.runtime_id,
+                        worker, &source.authentication_binding_id, false).await?;
+                }
             } else if let Some(actor) = &context.actor {
                 if !workspace_access_in_transaction(tx, workspace, &actor.account_id).await? {
                     if super::membership::workspace_deleting_owner_in_transaction(
