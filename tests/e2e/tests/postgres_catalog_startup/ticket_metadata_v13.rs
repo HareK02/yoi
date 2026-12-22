@@ -202,7 +202,7 @@ async fn assert_invalid_ticket_facts(
         ),
         (
             "missing-notification-recipient",
-            "stored User mention references differ",
+            "stored conversation references differ",
             None,
             "DELETE FROM typed_ticket_event_references WHERE kind='mention_user' AND event_index=2",
         ),
@@ -229,6 +229,72 @@ async fn assert_invalid_ticket_facts(
             "missing or inconsistent final Ticket parent receipt",
             None,
             "DELETE FROM typed_ticket_parent_operations WHERE operation_key='unlink-child'",
+        ),
+        (
+            "dangling-outbox-reference",
+            "outbox mismatch",
+            None,
+            "UPDATE typed_ticket_service_outbox SET domain_event_ref=ticket_id || ':98765',
+               causation_id=ticket_id || ':98765'
+             WHERE domain_event_ref=(SELECT change_id FROM typed_ticket_content_changes WHERE kind='comment_edit')",
+        ),
+        (
+            "outbox-cause",
+            "outbox mismatch",
+            None,
+            "UPDATE typed_ticket_service_outbox SET causation_id=ticket_id || ':0'
+             WHERE domain_event_ref=(SELECT change_id FROM typed_ticket_content_changes WHERE kind='comment_edit')",
+        ),
+        (
+            "conversation-spurious-reply",
+            "references differ",
+            None,
+            "INSERT INTO typed_ticket_event_references
+             SELECT workspace_id,ticket_id,event_index,1,'reply_to',ticket_id || ':0'
+             FROM typed_ticket_event_references WHERE kind='mention_user' AND event_index=2",
+        ),
+        (
+            "conversation-missing-reply",
+            "references differ",
+            None,
+            "DELETE FROM typed_ticket_event_references WHERE kind='reply_to'",
+        ),
+        (
+            "notification-delivery-identity",
+            "decision delivery ID",
+            Some("notification_decisions_identity_no_update"),
+            "UPDATE notification_decisions SET delivery_id='unrelated' WHERE source_sequence=2",
+        ),
+        (
+            "missing-historical-tag-receipt",
+            "receipt",
+            None,
+            "DELETE FROM workspace_tag_operations WHERE operation_key='tag-both'",
+        ),
+        (
+            "missing-historical-parent-receipt",
+            "receipt",
+            None,
+            "DELETE FROM typed_ticket_parent_operations WHERE operation_key='link-then-detach'",
+        ),
+        (
+            "missing-tag-predecessor",
+            "receipt",
+            None,
+            "DELETE FROM workspace_tag_operations WHERE operation_key='tag-new'",
+        ),
+        (
+            "historical-tag-receipt-divergence",
+            "receipt",
+            None,
+            "UPDATE workspace_tag_operations SET result_json=json_set(result_json,'$[0].name','Other label')
+               WHERE operation_key='tag-attach'",
+        ),
+        (
+            "missing-final-unlinked-projection",
+            "parent",
+            None,
+            "DELETE FROM typed_ticket_parent_links WHERE last_operation_key='unlink-child'",
         ),
     ] {
         let fault = product.fixture.root().join(format!("{case}.db"));

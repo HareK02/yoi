@@ -19,13 +19,18 @@ const INVALID_EDIT_OUTBOX: &str = "SELECT EXISTS (
     SELECT 1 FROM main.typed_ticket_service_outbox o
     LEFT JOIN main.typed_ticket_content_changes c ON c.change_id = o.domain_event_ref
     WHERE o.event_type = 'changed' AND (
-        (c.change_id IS NOT NULL AND (
+        o.causation_id <> o.domain_event_ref
+        OR (c.change_id IS NOT NULL AND (
             c.workspace_id <> o.workspace_id OR c.ticket_id <> o.ticket_id
             OR c.at <> o.occurred_at
         ))
-        OR (c.change_id IS NULL AND instr(o.domain_event_ref, ':') = 0 AND EXISTS (
+        OR (c.change_id IS NULL AND EXISTS (
             SELECT 1 FROM main.typed_tickets t
             WHERE t.workspace_id = o.workspace_id AND t.ticket_id = o.ticket_id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM main.typed_ticket_events e
+            WHERE e.workspace_id = o.workspace_id AND e.ticket_id = o.ticket_id
+              AND e.event_ref = o.domain_event_ref
         ))
     )
 )";
@@ -46,10 +51,11 @@ pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
         return Err(reject("SQLite Ticket edit history post mismatch"));
     }
 
-    // The SQLite writers use colon-free change IDs for edits and `ticket:index`
-    // refs for ordinary `changed` events. `deleted` events name a deletion
-    // operation instead. A `changed` row can also outlive a deleted Ticket and
-    // its edit facts, since the outbox intentionally has no Ticket FK.
+    // The two `changed` writers pass either an edit ID or the inserted event
+    // ref to the same outbox writer, which saves it as the cause as well. A
+    // reference must resolve within the live Ticket's history, regardless of
+    // the spelling of that reference. Deleted Tickets need no surviving event
+    // or edit fact; `deleted` rows use a separate deletion-operation identity.
     // Do not require the reverse: edit facts predate the outbox (no backfill),
     // and outbox retention can remove a row without removing the edit fact.
     if conn.query_row(INVALID_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
@@ -171,6 +177,9 @@ mod tests {
     fn retained_edit_outbox_rejects_a_missing_or_mismatched_fact() {
         for (scope, at, reference) in [
             (("w", "t"), "after", "missing-edit"),
+            (("w", "t"), "after", "t:98765"),
+            (("w", "t"), "after", "other-t:0"),
+            (("w", "t"), "after", "t:3"),
             (("other-w", "t"), "after", "edit"),
             (("w", "other-t"), "after", "edit"),
             (("w", "t"), "before", "edit"),
@@ -185,6 +194,23 @@ mod tests {
                     .contains("outbox mismatch")
             );
         }
+    }
+
+    #[test]
+    fn changed_outbox_requires_its_original_causation_reference() {
+        let conn = fixture();
+        outbox(&conn, ("w", "t"), "changed", "after", "t:0");
+        conn.execute(
+            "UPDATE typed_ticket_service_outbox SET causation_id='t:1'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            validate(&conn)
+                .unwrap_err()
+                .to_string()
+                .contains("outbox mismatch")
+        );
     }
 
     #[test]

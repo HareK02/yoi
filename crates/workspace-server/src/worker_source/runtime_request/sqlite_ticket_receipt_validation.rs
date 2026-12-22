@@ -1,6 +1,6 @@
 //! Validate SQLite classification and parent receipts before copying them verbatim.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -152,8 +152,92 @@ fn tag_set_matches(tags: &[WorkspaceTag], requested: &[String], workspace: &str)
             .all(|(tag, id)| tag.id == id && !tag.deleted && tag_snapshot(tag, workspace))
 }
 
+const TAG_TABLE: &str = "workspace_tag_operations";
+const PARENT_TABLE: &str = "typed_ticket_parent_operations";
+const TAG_HISTORY: &str = "tag definition history: missing or inconsistent predecessor";
+const TAG_EVENT: &str = "Ticket tag event group: missing or inconsistent receipt or event";
+const PARENT_EVENT: &str = "Ticket parent event group: missing or inconsistent receipt or event";
+const PARENT_FINAL: &str = "missing or inconsistent final Ticket parent receipt or link";
+
+type ScopedKey = (String, String);
+
+fn scoped(workspace: &str, key: &str) -> ScopedKey {
+    (workspace.to_owned(), key.to_owned())
+}
+
+fn ticket_exists(conn: &Connection, workspace: &str, ticket: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.typed_tickets WHERE workspace_id=?1 AND ticket_id=?2)")?
+        .query_row(params![workspace, ticket], |r| r.get(0))?)
+}
+
+fn visit_events<T: DeserializeOwned + Serialize>(
+    conn: &Connection,
+    table: &'static str,
+    kind: &str,
+    fields: (&str, &str),
+    reason: &str,
+    mut visit: impl FnMut(&Receipt<'_>, &str, T, T) -> Result<()>,
+) -> Result<()> {
+    // Keep events whose evidence is missing in the scan. Per-Ticket event_index,
+    // not wall time or operation-key spelling, orders committed changes.
+    let mut stmt = conn.prepare(
+        "SELECT e.workspace_id,e.ticket_id,e.event_index,k.value,b.value,a.value
+         FROM main.typed_ticket_events e
+         LEFT JOIN main.typed_ticket_event_attributes k
+           ON (e.workspace_id,e.ticket_id,e.event_index)=(k.workspace_id,k.ticket_id,k.event_index) AND k.key='operation_key'
+         LEFT JOIN main.typed_ticket_event_attributes b
+           ON (e.workspace_id,e.ticket_id,e.event_index)=(b.workspace_id,b.ticket_id,b.event_index) AND b.key=?2
+         LEFT JOIN main.typed_ticket_event_attributes a
+           ON (e.workspace_id,e.ticket_id,e.event_index)=(a.workspace_id,a.ticket_id,a.event_index) AND a.key=?3
+         WHERE e.kind=?1
+         ORDER BY e.workspace_id,e.ticket_id,e.event_index",
+    )?;
+    let mut rows = stmt.query(params![kind, fields.0, fields.1])?;
+    while let Some(row) = rows.next()? {
+        let workspace: String = row.get(0)?;
+        let ticket: String = row.get(1)?;
+        let index: i64 = row.get(2)?;
+        let key: Option<String> = row.get(3)?;
+        let event_ref = format!("{ticket}:{index}");
+        let receipt = Receipt {
+            table,
+            workspace: &workspace,
+            key: key.as_deref().unwrap_or(&event_ref),
+        };
+        let (Some(key), Some(before), Some(after)) = (
+            key.as_deref(),
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ) else {
+            return Err(receipt.invalid(reason));
+        };
+        receipt.require(valid_key(key), reason)?;
+        visit(
+            &receipt,
+            &ticket,
+            receipt.snapshot(&before, reason)?,
+            receipt.snapshot(&after, reason)?,
+        )?;
+    }
+    Ok(())
+}
+
+struct TagDefinition {
+    before: Option<WorkspaceTag>,
+    after: WorkspaceTag,
+}
+
+struct TagSet {
+    ticket: String,
+    before: Vec<WorkspaceTag>,
+    after: Vec<WorkspaceTag>,
+    seen: bool,
+}
+
 fn validate_tags(conn: &Connection) -> Result<()> {
-    const TABLE: &str = "workspace_tag_operations";
+    let mut definitions = BTreeMap::new();
+    let mut sets = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json
            FROM main.workspace_tag_operations",
@@ -163,7 +247,7 @@ fn validate_tags(conn: &Connection) -> Result<()> {
         let workspace: String = row.get(0)?;
         let key: String = row.get(1)?;
         let receipt = Receipt {
-            table: TABLE,
+            table: TAG_TABLE,
             workspace: &workspace,
             key: &key,
         };
@@ -236,6 +320,7 @@ fn validate_tags(conn: &Connection) -> Result<()> {
                     _ => false,
                 };
                 receipt.require(valid, "Workspace tag kind, input, and snapshots disagree")?;
+                definitions.insert(scoped(&workspace, &key), TagDefinition { before, after });
             }
             "set_ticket_tags" => {
                 let input: TagInput<(TicketIdOrSlug, TicketTagSetRequest)> =
@@ -266,44 +351,221 @@ fn validate_tags(conn: &Connection) -> Result<()> {
                         }),
                     "Ticket tag sets differ from the saved input or change a tag definition",
                 )?;
+                sets.insert(
+                    scoped(&workspace, &key),
+                    TagSet {
+                        ticket: target,
+                        before,
+                        after,
+                        seen: false,
+                    },
+                );
             }
             _ => return Err(receipt.invalid("unsupported operation kind")),
         }
     }
 
-    // All saved tag definitions, including tombstones, were written together
-    // with the receipt for their final key. Memberships have no such key.
+    validate_tag_definitions(conn, &definitions)?;
+    validate_tag_membership(conn, &definitions, sets)
+}
+
+fn validate_tag_definitions(
+    conn: &Connection,
+    definitions: &BTreeMap<ScopedKey, TagDefinition>,
+) -> Result<()> {
+    // Tags are tombstoned, never physically removed. Walk from each final
+    // definition through its saved predecessors; reject detached branches too.
+    let mut visited = BTreeSet::new();
     let mut stmt = conn.prepare(
-        "SELECT t.workspace_id,t.tag_id,t.last_operation_key,t.name,t.deleted,o.result_json
-           FROM main.workspace_tags t LEFT JOIN main.workspace_tag_operations o
-             ON o.workspace_id=t.workspace_id AND o.operation_key=t.last_operation_key
-            AND o.target_id=t.tag_id AND o.kind IN ('create','rename','delete')",
+        "SELECT workspace_id,tag_id,last_operation_key,name,deleted,normalized_name
+         FROM main.workspace_tags",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let workspace: String = row.get(0)?;
         let key: String = row.get(2)?;
         let receipt = Receipt {
-            table: TABLE,
+            table: TAG_TABLE,
             workspace: &workspace,
             key: &key,
         };
-        let result: Option<String> = row.get(5)?;
-        let after: WorkspaceTag = receipt.decode(
-            &result.ok_or_else(|| receipt.invalid("missing final Workspace tag receipt"))?,
-            "result_json",
-        )?;
+        let final_key = scoped(&workspace, &key);
+        let mut definition = definitions
+            .get(&final_key)
+            .ok_or_else(|| receipt.invalid("missing final Workspace tag receipt"))?;
         receipt.require(
-            after.name == row.get::<_, String>(3)?
-                && i64::from(after.deleted) == row.get::<_, i64>(4)?,
+            definition.after.id == row.get::<_, String>(1)?
+                && definition.after.name == row.get::<_, String>(3)?
+                && i64::from(definition.after.deleted) == row.get::<_, i64>(4)?
+                && definition.after.name.to_lowercase() == row.get::<_, String>(5)?,
             "final Workspace tag differs from its receipt",
+        )?;
+        receipt.require(visited.insert(final_key), TAG_HISTORY)?;
+        while let Some(before) = &definition.before {
+            let receipt = Receipt {
+                table: TAG_TABLE,
+                workspace: &workspace,
+                key: &before.last_operation_key,
+            };
+            let prior = scoped(&workspace, receipt.key);
+            definition = definitions
+                .get(&prior)
+                .ok_or_else(|| receipt.invalid(TAG_HISTORY))?;
+            receipt.require(
+                definition.after == *before && visited.insert(prior),
+                TAG_HISTORY,
+            )?;
+        }
+    }
+    if let Some((workspace, key)) = definitions.keys().find(|key| !visited.contains(*key)) {
+        return Err(Receipt {
+            table: TAG_TABLE,
+            workspace,
+            key,
+        }
+        .invalid("tag definition history: receipt does not lead to a retained tag definition"));
+    }
+    Ok(())
+}
+
+fn check_tag_snapshots<'a>(
+    receipt: &Receipt<'_>,
+    definitions: &BTreeMap<ScopedKey, TagDefinition>,
+    tags: impl Iterator<Item = &'a WorkspaceTag>,
+) -> Result<()> {
+    for tag in tags {
+        receipt.require(
+            definitions
+                .get(&scoped(receipt.workspace, &tag.last_operation_key))
+                .is_some_and(|definition| definition.after == *tag && !tag.deleted),
+            "tag definition history: Ticket tag snapshot differs from its definition receipt",
         )?;
     }
     Ok(())
 }
 
+fn validate_tag_membership(
+    conn: &Connection,
+    definitions: &BTreeMap<ScopedKey, TagDefinition>,
+    mut sets: BTreeMap<ScopedKey, TagSet>,
+) -> Result<()> {
+    let mut membership: BTreeMap<ScopedKey, Vec<String>> = BTreeMap::new();
+    let mut delete_events = BTreeSet::new();
+    visit_events(
+        conn,
+        TAG_TABLE,
+        "tags_changed",
+        ("tags_before", "tags_after"),
+        TAG_EVENT,
+        |receipt, ticket, before: Vec<WorkspaceTag>, after: Vec<WorkspaceTag>| {
+            let key = scoped(receipt.workspace, receipt.key);
+            let target = scoped(receipt.workspace, ticket);
+            if let Some(set) = sets.get_mut(&key) {
+                receipt.require(
+                    !set.seen
+                        && set.ticket == ticket
+                        && before != after
+                        && set.before == before
+                        && set.after == after,
+                    TAG_EVENT,
+                )?;
+                set.seen = true;
+            } else {
+                // A delete may emit zero or many events, at most one per Ticket.
+                // It removes precisely the active definition in the delete's before.
+                let deleted = definitions
+                    .get(&key)
+                    .filter(|d| d.after.deleted)
+                    .and_then(|d| d.before.as_ref())
+                    .ok_or_else(|| receipt.invalid(TAG_EVENT))?;
+                receipt.require(
+                    before
+                        .iter()
+                        .filter(|tag| tag.id == deleted.id)
+                        .eq([deleted])
+                        && before.iter().filter(|tag| tag.id != deleted.id).eq(&after)
+                        && delete_events.insert((key, ticket.to_owned())),
+                    TAG_EVENT,
+                )?;
+            }
+            check_tag_snapshots(receipt, definitions, before.iter().chain(&after))?;
+            // Renames change displayed snapshots without any membership event.
+            // Chain only IDs across events, not names or tag operation keys.
+            let previous = membership.entry(target).or_default();
+            receipt.require(
+                previous.iter().eq(before.iter().map(|tag| &tag.id)),
+                "Ticket tag event group: membership history is discontinuous",
+            )?;
+            *previous = after.into_iter().map(|tag| tag.id).collect();
+            Ok(())
+        },
+    )?;
+    for ((workspace, key), set) in sets {
+        let receipt = Receipt {
+            table: TAG_TABLE,
+            workspace: &workspace,
+            key: &key,
+        };
+        // A deleted Ticket cascades its events/memberships but keeps receipts.
+        if set.before != set.after && ticket_exists(conn, &workspace, &set.ticket)? {
+            receipt.require(set.seen, TAG_EVENT)?;
+        }
+        if !set.seen {
+            check_tag_snapshots(&receipt, definitions, set.before.iter().chain(&set.after))?;
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT l.workspace_id,l.ticket_id,l.tag_id,t.deleted
+         FROM main.typed_ticket_tags l LEFT JOIN main.workspace_tags t USING(workspace_id,tag_id)
+         ORDER BY l.workspace_id,l.ticket_id,l.tag_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut projection: BTreeMap<ScopedKey, Vec<String>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let workspace: String = row.get(0)?;
+        let ticket: String = row.get(1)?;
+        // A tombstoned tag must leave no raw link, not merely be filtered
+        // out of the read projection.
+        if row.get::<_, Option<i64>>(3)? != Some(0) {
+            return Err(tag_membership_mismatch(&workspace, &ticket));
+        }
+        projection
+            .entry((workspace, ticket))
+            .or_default()
+            .push(row.get(2)?);
+    }
+    for (key, tags) in membership {
+        if tags != projection.remove(&key).unwrap_or_default() {
+            return Err(tag_membership_mismatch(&key.0, &key.1));
+        }
+    }
+    if let Some(((workspace, ticket), _)) = projection.first_key_value() {
+        return Err(tag_membership_mismatch(workspace, ticket));
+    }
+    Ok(())
+}
+
+fn tag_membership_mismatch(workspace: &str, ticket: &str) -> Error {
+    reject(format!(
+        "final Ticket tag membership differs from history in Workspace {workspace:?} for Ticket {ticket:?}"
+    ))
+}
+
+struct ParentChange {
+    child: String,
+    before: TicketParentObservation,
+    after: TicketParentObservation,
+    seen: bool,
+}
+
+impl ParentChange {
+    fn changed(&self) -> bool {
+        self.before.parent_ticket_id != self.after.parent_ticket_id
+    }
+}
+
 fn validate_parents(conn: &Connection) -> Result<()> {
-    const TABLE: &str = "typed_ticket_parent_operations";
+    let mut operations = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT workspace_id,operation_key,ticket_id,input_json,before_json,result_json,source_context_json
            FROM main.typed_ticket_parent_operations",
@@ -313,7 +575,7 @@ fn validate_parents(conn: &Connection) -> Result<()> {
         let workspace: String = row.get(0)?;
         let key: String = row.get(1)?;
         let receipt = Receipt {
-            table: TABLE,
+            table: PARENT_TABLE,
             workspace: &workspace,
             key: &key,
         };
@@ -378,14 +640,32 @@ fn validate_parents(conn: &Connection) -> Result<()> {
             after.observation.last_operation_key.as_deref() == expected_key,
             "Ticket parent result has the wrong observation key",
         )?;
+        operations.insert(
+            scoped(&workspace, &key),
+            ParentChange {
+                child,
+                before,
+                after: after.observation,
+                seen: false,
+            },
+        );
     }
 
-    // A changed parent, even an unlink, leaves a final-key row. A never-mutated
-    // child may have no row and a no-op receipt is not a final-key witness.
+    validate_parent_history(conn, operations)
+}
+
+fn validate_parent_history(
+    conn: &Connection,
+    mut operations: BTreeMap<ScopedKey, ParentChange>,
+) -> Result<()> {
+    // Check projection -> changed receipt independently of the event scan.
+    // Receipt-free links written by Objective retirement are not supported:
+    // their provenance table (ticket_objective_link_origins) is not mapped by
+    // this importer. Neither key spelling nor a matching parent is evidence.
+    let mut links = BTreeMap::new();
     let mut stmt = conn.prepare(
-        "SELECT p.workspace_id,p.ticket_id,p.parent_ticket_id,p.last_operation_key,o.before_json,o.result_json
-           FROM main.typed_ticket_parent_links p LEFT JOIN main.typed_ticket_parent_operations o
-             ON o.workspace_id=p.workspace_id AND o.operation_key=p.last_operation_key AND o.ticket_id=p.ticket_id",
+        "SELECT workspace_id,ticket_id,parent_ticket_id,last_operation_key
+         FROM main.typed_ticket_parent_links",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -394,57 +674,103 @@ fn validate_parents(conn: &Connection) -> Result<()> {
         let parent: Option<String> = row.get(2)?;
         let key: String = row.get(3)?;
         let receipt = Receipt {
-            table: TABLE,
+            table: PARENT_TABLE,
             workspace: &workspace,
             key: &key,
         };
-        if let (Some(before), Some(after)) = (
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<String>>(5)?,
-        ) {
-            let before: TicketParentObservation = receipt.decode(&before, "before_json")?;
-            let after: TicketParentLink = receipt.decode(&after, "result_json")?;
-            if before.parent_ticket_id != after.observation.parent_ticket_id
-                && after.observation.parent_ticket_id == parent
-            {
-                continue;
-            }
+        let observation = TicketParentObservation {
+            parent_ticket_id: parent,
+            last_operation_key: Some(key.clone()),
+        };
+        receipt.require(
+            operations
+                .get(&scoped(&workspace, &key))
+                .is_some_and(|op| op.child == child && op.changed() && op.after == observation),
+            PARENT_FINAL,
+        )?;
+        links.insert((workspace, child), observation);
+    }
+
+    let mut final_events = BTreeMap::new();
+    visit_events(
+        conn,
+        PARENT_TABLE,
+        "parent_changed",
+        ("parent_before", "parent_after"),
+        PARENT_EVENT,
+        |receipt, child, before: TicketParentObservation, after: TicketParentObservation| {
+            let operation = operations
+                .get_mut(&scoped(receipt.workspace, receipt.key))
+                .ok_or_else(|| receipt.invalid(PARENT_EVENT))?;
+            receipt.require(
+                !operation.seen
+                    && operation.child == child
+                    && operation.changed()
+                    && operation.before == before
+                    && operation.after == after,
+                PARENT_EVENT,
+            )?;
+            operation.seen = true;
+            let observation = final_events
+                .entry(scoped(receipt.workspace, child))
+                .or_insert_with(TicketParentObservation::default);
+            receipt.require(
+                *observation == before,
+                "Ticket parent event group: parent history is discontinuous",
+            )?;
+            *observation = after;
+            Ok(())
+        },
+    )?;
+
+    for ((workspace, key), operation) in &operations {
+        let receipt = Receipt {
+            table: PARENT_TABLE,
+            workspace,
+            key,
+        };
+        if operation.changed() && ticket_exists(conn, workspace, &operation.child)? {
+            receipt.require(operation.seen, PARENT_EVENT)?;
         }
-        if let Some(parent) = parent.as_deref()
-            && objective_retirement_link(conn, &workspace, &child, parent, &key)?
-        {
-            continue;
+        // No-op receipts don't identify a new event, but their observed key
+        // must still resolve. Check it even when deletion cascaded the events.
+        if let Some(prior) = &operation.before.last_operation_key {
+            receipt.require(
+                operations
+                    .get(&scoped(workspace, prior))
+                    .is_some_and(|previous| {
+                        previous.child == operation.child
+                            && previous.changed()
+                            && previous.after == operation.before
+                    }),
+                "Ticket parent event group: missing or inconsistent prior parent receipt",
+            )?;
         }
-        return Err(receipt.invalid("missing or inconsistent final Ticket parent receipt"));
+    }
+
+    // The final change must still have a row (including NULL parent after
+    // unlink). This compares observations only, never historical summaries.
+    for (target, observation) in final_events {
+        let receipt = Receipt {
+            table: PARENT_TABLE,
+            workspace: &target.0,
+            key: observation
+                .last_operation_key
+                .as_deref()
+                .unwrap_or(&target.1),
+        };
+        receipt.require(
+            links.remove(&target).as_ref() == Some(&observation),
+            PARENT_FINAL,
+        )?;
+    }
+    if let Some(((workspace, child), observation)) = links.first_key_value() {
+        return Err(Receipt {
+            table: PARENT_TABLE,
+            workspace,
+            key: observation.last_operation_key.as_deref().unwrap_or(child),
+        }
+        .invalid(PARENT_FINAL));
     }
     Ok(())
-}
-
-fn objective_retirement_link(
-    conn: &Connection,
-    workspace: &str,
-    child: &str,
-    parent: &str,
-    key: &str,
-) -> Result<bool> {
-    // Host migration 147 wrote these parent links without product receipts.
-    // A key prefix alone is not provenance: require the matching retained
-    // origin decision and no evidence this key came from a product mutation.
-    let Some(suffix) = key.strip_prefix("objective-retirement-v147:") else {
-        return Ok(false);
-    };
-    if !uuid::Uuid::parse_str(suffix)
-        .is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == suffix)
-    {
-        return Ok(false);
-    }
-    Ok(conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM main.ticket_objective_link_origins l
-                          JOIN main.ticket_objective_origins o USING(workspace_id,objective_id)
-                         WHERE l.workspace_id=?1 AND l.ticket_id=?2 AND o.ticket_id=?3 AND l.decision='parent')
-            AND NOT EXISTS (SELECT 1 FROM main.typed_ticket_events e
-                            JOIN main.typed_ticket_event_attributes a USING(workspace_id,ticket_id,event_index)
-                            WHERE e.workspace_id=?1 AND e.ticket_id=?2 AND e.kind='parent_changed'
-                              AND a.key='operation_key' AND a.value=?4)",
-    )?.query_row(params![workspace, child, parent, key], |row| row.get(0))?)
 }

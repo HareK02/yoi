@@ -182,47 +182,234 @@ pub(super) async fn populate_metadata(http: &Client, url: &str, id: &str, token:
 
 // An independent control, not a filtered copy of the product backup. Never
 // remove receipts from a product archive to bypass the schema admission check.
-fn projection_backup(
-    product: &Product,
-    legacy: &Legacy,
-) -> (PathBuf, Value, OrdinaryUser, OrdinaryUser) {
+struct ProjectionControl {
+    archive: PathBuf,
+    owner: Value,
+    member: OrdinaryUser,
+    outsider: OrdinaryUser,
+    workspace: String,
+    child: String,
+    parent: String,
+    active_tag: String,
+    deleted_tag: String,
+}
+
+async fn projection_backup(product: &Product, legacy: &Legacy, http: &Client) -> ProjectionControl {
     let home = legacy.fixture.root().join("ticket-projection-control");
     let source = legacy_db(&home);
     let owner = bootstrap_owner(product, legacy, &home);
-    let (member, outsider) = construct_control(&source, &owner);
-    let db = rusqlite::Connection::open(&source).unwrap();
-    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    db.execute("INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,created_at,updated_at,workflow_state,workflow_state_explicit)
-        VALUES (?1,'000000000000B','metadata-parent','Synthetic parent','open','task','P2',?2,?2,'open',1)", params![CONTROL_WS,"2025-01-02T03:04:05Z"]).unwrap();
-    db.execute_batch(&format!("INSERT INTO workspace_resource_keys VALUES ('{CONTROL_WS}','ticket','000000000000B',3,'T-3','2025-01-02T03:04:05Z');
-        INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,author,at,body) VALUES
-          ('{CONTROL_WS}','000000000000B',-1,'000000000000B:-1','comment','synthetic-author','2025-01-02T03:04:05Z','Synthetic parent initial post');
-        INSERT INTO workspace_tags VALUES ('{CONTROL_WS}','old-tag','予行','予行','deleted-old',1), ('{CONTROL_WS}','new-tag','予行','予行','created-new',0);
-        INSERT INTO typed_ticket_tags VALUES ('{CONTROL_WS}','{CONTROL_TICKET}','new-tag');
-        INSERT INTO typed_ticket_parent_links VALUES ('{CONTROL_WS}','{CONTROL_TICKET}','000000000000B','set-parent'), ('{CONTROL_WS}','000000000000B',NULL,'unlinked');
-        INSERT INTO typed_ticket_relations VALUES ('{CONTROL_WS}','{CONTROL_TICKET}','depends_on','000000000000B','予行メモ','synthetic-author','2025-01-02T03:04:05Z');")).unwrap();
-    drop(db);
+    let (member, outsider) = {
+        let store = SqliteWorkspaceStore::open(&source).unwrap();
+        (
+            ordinary_user(&store, MEMBER),
+            ordinary_user(&store, OUTSIDER),
+        )
+    };
+    let server = legacy.serve(product, &home, http).await;
+    let token = owner["access_token"].as_str().unwrap();
+    let created = workspace_json(
+        http.post(format!("{}{WORKSPACES}", server.url))
+            .bearer_auth(token)
+            .json(&workspace_intent()),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = created["workspace"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let membership = workspace_json(
+        http.post(format!("{}/api/w/{workspace}/members", server.url))
+            .bearer_auth(token)
+            .json(&membership_intent()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(membership["account_id"], member.account);
+    let collection = ticket_collection(&server.url, &workspace);
+    create_ticket(
+        http,
+        &collection,
+        token,
+        "Independent Ticket",
+        "Projection control",
+        "open",
+    )
+    .await;
+    let child = create_ticket(
+        http,
+        &collection,
+        token,
+        "Metadata child",
+        "Projection control",
+        "open",
+    )
+    .await;
+    let parent = create_ticket(
+        http,
+        &collection,
+        token,
+        "Metadata parent",
+        "Projection control",
+        "open",
+    )
+    .await;
+    assert_eq!(child["resource_key"], "T-2");
+    assert_eq!(parent["resource_key"], "T-3");
+    workspace_json(
+        http.post(format!("{collection}/T-2/relations"))
+            .bearer_auth(token)
+            .json(&json!({"kind":"depends_on","target":"T-3","note":"予行メモ"})),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Use the SQLite writers for the metadata: projections by themselves
+    // are not exact-replay evidence. Exercise tag delete fanout and no-ops.
+    let tags = format!("{}/api/w/{workspace}/ticket-tags", server.url);
+    let mutate_tag = |body: Value| http.post(&tags).bearer_auth(token).json(&body);
+    let create = |key: &str| {
+        mutate_tag(json!({"operation_key":key,"action":{"kind":"create","name":"予行"}}))
+    };
+    let id = |tag: Value| tag["id"].as_str().unwrap().to_owned();
+    let prior = id(workspace_json(create("created-old"), StatusCode::OK).await);
+    let set_tags = |ticket: &str, key: &str, expected: Value, desired: Value| {
+        http.put(format!("{collection}/{ticket}/tags"))
+            .bearer_auth(token)
+            .json(&json!({"operation_key":key,"expected_tag_ids":expected,"tag_ids":desired}))
+    };
+    for (ticket, key) in [("T-2", "old-on-child"), ("T-3", "old-on-parent")] {
+        workspace_json(
+            set_tags(ticket, key, json!([]), json!([prior])),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    workspace_json(mutate_tag(json!({"operation_key":"deleted-old","action":{"kind":"delete","tag_id":prior,"expected_last_operation_key":"created-old"}})), StatusCode::OK).await;
+    let current = id(workspace_json(create("created-new"), StatusCode::OK).await);
+    workspace_json(
+        set_tags("T-2", "new-on-child", json!([]), json!([current])),
+        StatusCode::OK,
+    )
+    .await;
+    workspace_json(
+        set_tags("T-2", "new-no-op", json!([current]), json!([current])),
+        StatusCode::OK,
+    )
+    .await;
+
+    let set_parent = |ticket: &str, key: &str, target: Value, expected: Value| {
+        http.put(format!("{collection}/{ticket}/parent"))
+            .bearer_auth(token)
+            .json(&json!({"operation_key":key,"parent":target,"expected":expected}))
+    };
+    let empty = json!({"parent_ticket_id":null,"last_operation_key":null});
+    let linked = workspace_json(
+        set_parent("T-3", "linked-before-unlink", json!("T-2"), empty.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    let unlinked = workspace_json(
+        set_parent(
+            "T-3",
+            "unlinked",
+            Value::Null,
+            linked["observation"].clone(),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let noop = workspace_json(
+        set_parent(
+            "T-3",
+            "parent-no-op",
+            Value::Null,
+            unlinked["observation"].clone(),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(unlinked, noop);
+    workspace_json(
+        set_parent("T-2", "set-parent", json!("T-3"), empty),
+        StatusCode::OK,
+    )
+    .await;
+    let removed = create_ticket(
+        http,
+        &collection,
+        token,
+        "Removed leaf",
+        "Projection control",
+        "open",
+    )
+    .await;
+    assert_eq!(removed["resource_key"], "T-4");
+    workspace_json(
+        set_tags("T-4", "removed-tag-set", json!([]), json!([current])),
+        StatusCode::OK,
+    )
+    .await;
+    let absent = json!({"parent_ticket_id":null,"last_operation_key":null});
+    workspace_json(
+        set_parent("T-4", "removed-parent-set", json!("T-3"), absent),
+        StatusCode::OK,
+    )
+    .await;
+    server.fence(false).await;
+
+    // Model only the schema's cascade in this disposable source, not a
+    // product Ticket deletion endpoint. Changed outbox and receipts survive;
+    // events, tag links and the child-side parent projection do not.
+    {
+        let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let removed_id = removed["id"].as_str().unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM typed_tickets WHERE workspace_id=?1 AND ticket_id=?2",
+                params![workspace, removed_id]
+            )
+            .unwrap(),
+            1
+        );
+        let facts: (i64, i64, i64, bool) = db.query_row(
+            "SELECT
+               (SELECT count(*) FROM typed_ticket_event_attributes WHERE workspace_id=?1 AND key='operation_key' AND value='deleted-old'),
+               (SELECT count(*) FROM typed_ticket_events WHERE workspace_id=?1 AND ticket_id=?2),
+               (SELECT count(*) FROM workspace_tag_operations WHERE workspace_id=?1 AND operation_key='removed-tag-set')
+                 + (SELECT count(*) FROM typed_ticket_parent_operations WHERE workspace_id=?1 AND operation_key='removed-parent-set'),
+               EXISTS(SELECT 1 FROM typed_ticket_service_outbox WHERE workspace_id=?1 AND ticket_id=?2 AND event_type='changed')",
+            params![workspace, removed_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(facts, (2, 0, 2, true));
+    }
     let archive = legacy.fixture.root().join("ticket-projection.db");
     backup(&source, &archive, "ticket-projection.db");
     fs::rename(&home, legacy.fixture.root().join("parked-ticket-control")).unwrap();
-    (archive, owner, member, outsider)
+    ProjectionControl {
+        archive,
+        owner,
+        member,
+        outsider,
+        workspace,
+        child: child["id"].as_str().unwrap().to_owned(),
+        parent: parent["id"].as_str().unwrap().to_owned(),
+        active_tag: current,
+        deleted_tag: prior,
+    }
 }
 
-async fn assert_metadata_reads(
-    http: &Client,
-    url: &str,
-    member: &OrdinaryUser,
-    outsider: &OrdinaryUser,
-) {
-    let collection = ticket_collection(url, CONTROL_WS);
+async fn assert_metadata_reads(http: &Client, url: &str, source: &ProjectionControl) {
+    let collection = ticket_collection(url, &source.workspace);
     let get = |key| {
         http.get(format!("{collection}/{key}"))
-            .bearer_auth(&member.token)
+            .bearer_auth(&source.member.token)
     };
     eprintln!("Projection control: reading child detail");
     let detail = workspace_json(get("T-2"), StatusCode::OK).await;
     assert_eq!(detail["tags"].as_array().unwrap().len(), 1);
-    assert_eq!(detail["tags"][0]["id"], "new-tag");
+    assert_eq!(detail["tags"][0]["id"], source.active_tag);
     assert_eq!(detail["parent_link"]["parent"]["resource_key"], "T-3");
     assert_eq!(
         detail["parent_link"]["observation"]["last_operation_key"],
@@ -241,45 +428,38 @@ async fn assert_metadata_reads(
         "depends_on"
     );
     eprintln!("Projection control: querying parent, relation and tag filters");
-    for (tag, expected) in [("new-tag", 1), ("old-tag", 0)] {
-        let page = workspace_json(http.post(format!("{collection}/query")).bearer_auth(&member.token)
-            .json(&json!({"parent":{"kind":"parent","ticket":"T-3"},"tag_ids":[tag],"related_ticket_id":"000000000000B","relation_kind":"depends_on"})), StatusCode::OK).await;
+    for (tag, expected) in [(&source.active_tag, 1), (&source.deleted_tag, 0)] {
+        let page = workspace_json(http.post(format!("{collection}/query")).bearer_auth(&source.member.token)
+            .json(&json!({"parent":{"kind":"parent","ticket":"T-3"},"tag_ids":[tag],"related_ticket_id":source.parent,"relation_kind":"depends_on"})), StatusCode::OK).await;
         let items = page["items"].as_array().unwrap();
         assert_eq!(items.len(), expected);
         if expected > 0 {
-            assert_eq!(items[0]["id"], CONTROL_TICKET);
+            assert_eq!(items[0]["id"], source.child);
         }
     }
-    assert_denied_reads(http, &collection, "T-2", &outsider.token).await;
+    assert_denied_reads(http, &collection, "T-2", &source.outsider.token).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ticket_metadata_import_preserves_projections_and_refuses_missing_receipt_storage() {
+async fn ticket_metadata_import_preserves_projections_and_receipt_history() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let product = Product::new();
         let legacy = Legacy::new();
         let http = Client::builder().timeout(WAIT).no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).build().unwrap();
         let raw = legacy_backup(&product, &legacy, &http).await;
         let raw_digest = Sha256::digest(fs::read(&raw).unwrap());
-        let (control, owner, member, outsider) = projection_backup(&product, &legacy);
-        let control_digest = Sha256::digest(fs::read(&control).unwrap());
+        let source = projection_backup(&product, &legacy, &http).await;
+        let control = &source.archive;
+        let control_digest = Sha256::digest(fs::read(control).unwrap());
         let mut cluster = PgFixture::start().await;
         let pg = cluster.config();
         let (observer, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
-        // Empty-catalog rejection for the saved receipt pair applies only
-        // to the older catalog. The v13 tests own its new import path.
-        if super::super::CURRENT_CATALOG_VERSION < 13 {
-            let error = PostgresCatalog::import_synthetic_sqlite_workspace(&raw, endpoint(&pg)).await.unwrap_err();
-            assert!(error.to_string().contains("Ticket operation receipt tables are not both installed"));
-            assert!(observer.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[]).await.unwrap().get::<_, bool>(0));
-            eprintln!("Raw backup: all six nonempty tables; missing receipt storage rejected and initialization rolled back");
-        }
 
         // A distinct damaged specimen reaches the PG relation CHECK after the
         // importer has begun writing. The unknown kind must not be normalized.
         let fault = legacy.fixture.root().join("ticket-invalid-relation.db");
-        fs::copy(&control, &fault).unwrap();
+        fs::copy(control, &fault).unwrap();
         {
             let db = rusqlite::Connection::open(&fault).unwrap();
             assert_eq!(db.execute("UPDATE typed_ticket_relations SET kind='invalid-kind'", []).unwrap(), 1);
@@ -289,12 +469,12 @@ async fn ticket_metadata_import_preserves_projections_and_refuses_missing_receip
         assert!(observer.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[]).await.unwrap().get::<_, bool>(0));
         eprintln!("Fault control: relation constraint rejected after inserts; catalog rolled back");
 
-        PostgresCatalog::import_synthetic_sqlite_workspace(&control, endpoint(&pg)).await.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&control, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::import_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
         let error = PostgresCatalog::import_synthetic_sqlite_workspace(&raw, endpoint(&pg)).await.unwrap_err();
         assert!(error.to_string().contains("empty"));
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&control, endpoint(&pg)).await.unwrap();
-        let tombstone = observer.query_one("SELECT deleted,last_operation_key FROM yoi_catalog.workspace_tags WHERE tag_id='old-tag'", &[]).await.unwrap();
+        PostgresCatalog::verify_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
+        let tombstone = observer.query_one("SELECT deleted,last_operation_key FROM yoi_catalog.workspace_tags WHERE tag_id=$1", &[&source.deleted_tag]).await.unwrap();
         assert_eq!((tombstone.get::<_, bool>(0), tombstone.get::<_, &str>(1)), (true, "deleted-old"));
         drop(observer);
         driver.await.unwrap().unwrap();
@@ -303,10 +483,10 @@ async fn ticket_metadata_import_preserves_projections_and_refuses_missing_receip
         let cfg = product.config("ticket-metadata.toml", &pg, CATALOG_ID);
         for restart in [false, true] {
             let pg_server = Listener::ready(product.serve(&cfg, false), &http).await;
-            assert_metadata_reads(&http, &pg_server.url, &member, &outsider).await;
+            assert_metadata_reads(&http, &pg_server.url, &source).await;
             if restart {
-                let created = workspace_json(http.post(ticket_collection(&pg_server.url, CONTROL_WS))
-                    .bearer_auth(owner["access_token"].as_str().unwrap())
+                let created = workspace_json(http.post(ticket_collection(&pg_server.url, &source.workspace))
+                     .bearer_auth(source.owner["access_token"].as_str().unwrap())
                     .json(&json!({"title":"Next allocation","body":"Synthetic","kind":"task",
                         "priority":"P2","workflow_state":"open","labels":[],"risk_flags":[],"targets":[]})),
                     StatusCode::OK).await;
@@ -315,7 +495,7 @@ async fn ticket_metadata_import_preserves_projections_and_refuses_missing_receip
             pg_server.fence(false).await;
         }
         assert_eq!(Sha256::digest(fs::read(&raw).unwrap()), raw_digest);
-        assert_eq!(Sha256::digest(fs::read(&control).unwrap()), control_digest);
+        assert_eq!(Sha256::digest(fs::read(control).unwrap()), control_digest);
         eprintln!("Projection control: PG Server restart preserved scoped search, references and next Ticket key");
         cluster.stop();
         product.finish();

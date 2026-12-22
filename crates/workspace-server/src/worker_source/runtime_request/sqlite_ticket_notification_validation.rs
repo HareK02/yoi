@@ -1,4 +1,4 @@
-//! Additional source-snapshot checks for personal Ticket notifications.
+//! Cross-check immutable Ticket conversation posts and personal notification evidence.
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,8 @@ struct ConversationFacts {
 
 const PERSONAL_SOURCES: &str = "
     SELECT s.sequence,s.workspace_id,s.ticket_id,s.input_event_id,s.mr_owner_operation_id,
-           s.kind,s.actor,s.event_index,s.facts_json,e.event_ref,e.author,e.archived,
-           k.resource_key,a.value,i.value,o.value
+           s.kind,s.actor,s.facts_json,e.event_ref,e.author,e.archived,
+           k.resource_key,i.value,d.delivery_id
     FROM main.notification_sources s
     LEFT JOIN main.typed_tickets t
       ON (t.workspace_id,t.ticket_id)=(s.workspace_id,s.ticket_id)
@@ -35,6 +35,15 @@ const PERSONAL_SOURCES: &str = "
       AND e.kind='comment'
     LEFT JOIN main.workspace_resource_keys k
       ON (k.workspace_id,k.resource_id)=(t.workspace_id,t.ticket_id) AND k.resource_kind='ticket'
+    LEFT JOIN main.typed_ticket_event_attributes i
+      ON (i.workspace_id,i.ticket_id,i.event_index)=(e.workspace_id,e.ticket_id,e.event_index)
+      AND i.key='conversation_comment_input'
+    LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+    WHERE s.role='conversation_user'";
+
+const CONVERSATION_POSTS: &str = "
+    SELECT e.workspace_id,e.ticket_id,e.event_index,e.event_ref,e.kind,e.author,a.value,i.value,o.value
+    FROM main.typed_ticket_events e
     LEFT JOIN main.typed_ticket_event_attributes a
       ON (a.workspace_id,a.ticket_id,a.event_index)=(e.workspace_id,e.ticket_id,e.event_index)
       AND a.key='conversation_author'
@@ -44,7 +53,7 @@ const PERSONAL_SOURCES: &str = "
     LEFT JOIN main.typed_ticket_event_attributes o
       ON (o.workspace_id,o.ticket_id,o.event_index)=(e.workspace_id,e.ticket_id,e.event_index)
       AND o.key='operation_key'
-    WHERE s.role='conversation_user'";
+    WHERE a.key IS NOT NULL OR i.key IS NOT NULL";
 
 pub(super) fn validate(conn: &Connection) -> Result<()> {
     // Do not filter before decoding: list/read decode every stored target, even
@@ -61,14 +70,124 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         })?;
     }
 
+    validate_conversation_posts(conn)?;
+    validate_personal_sources(conn)
+}
+
+fn validate_conversation_posts(conn: &Connection) -> Result<()> {
+    // Only the conversation writer stamps either reserved attribute, and it
+    // always saves both. Legacy AddEvent can carry arbitrary references or
+    // provenance; neither a reference spelling nor a display author proves a receipt.
+    let mut posts = conn.prepare(CONVERSATION_POSTS)?;
+    let mut rows = posts.query([])?;
+    let mut references = conn.prepare(
+        "SELECT kind,target FROM main.typed_ticket_event_references
+         WHERE (workspace_id,ticket_id,event_index)=(?1,?2,?3)
+           AND kind IN ('mention_user','mention_subject','reply_to')",
+    )?;
+    let mut reply_exists = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_events
+         WHERE (workspace_id,ticket_id,event_ref)=(?1,?2,?3)
+           AND kind='comment' AND event_index<?4)",
+    )?;
+    while let Some(row) = rows.next()? {
+        let workspace: String = row.get(0)?;
+        let ticket: String = row.get(1)?;
+        let index: i64 = row.get(2)?;
+        let post_ref: String = row.get(3)?;
+        let invalid = |reason: &str| {
+            reject(format!(
+                "SQLite Ticket conversation post {workspace}/{post_ref}: {reason}"
+            ))
+        };
+        if row.get::<_, String>(4)? != "comment" || index < 0 {
+            return Err(invalid(
+                "conversation receipt is not on an ordinary comment",
+            ));
+        }
+        let actor: Option<String> = row.get(5)?;
+        let author = row.get::<_, Option<String>>(6)?;
+        let author: TicketConversationPrincipal = serde_json::from_str(
+            author
+                .as_deref()
+                .ok_or_else(|| invalid("missing conversation author"))?,
+        )
+        .map_err(|_| invalid("invalid conversation author"))?;
+        let original = decode_original(row.get(7)?, &invalid)?;
+        original
+            .validate()
+            .map_err(|_| invalid("invalid original comment input"))?;
+        let operation_key: Option<String> = row.get(8)?;
+        let author_label = match &author {
+            TicketConversationPrincipal::User { account_id } => format!("user:{account_id}"),
+            TicketConversationPrincipal::Subject { subject_id } => format!("subject:{subject_id}"),
+        };
+        if original.author.as_ref() != Some(&author)
+            || operation_key.as_deref() != Some(&original.operation_key)
+            || actor.as_deref() != Some(&author_label)
+        {
+            return Err(invalid(
+                "saved author or operation key differs from original input",
+            ));
+        }
+
+        let mut expected: Vec<_> = original
+            .mentions
+            .iter()
+            .map(|principal| match principal {
+                TicketConversationPrincipal::User { account_id } => {
+                    ("mention_user".into(), account_id.clone())
+                }
+                TicketConversationPrincipal::Subject { subject_id } => {
+                    ("mention_subject".into(), subject_id.clone())
+                }
+            })
+            .collect();
+        if let Some(reply) = original.reply_to {
+            // Archive visibility can change after the reply was written. The
+            // retained target must still be a prior comment on this Ticket.
+            let exists: bool =
+                reply_exists.query_row(params![workspace, ticket, reply, index], |r| r.get(0))?;
+            if !exists {
+                return Err(invalid(
+                    "reply target is not an earlier same-Ticket comment",
+                ));
+            }
+            expected.push(("reply_to".into(), reply));
+        }
+        let mut actual = references
+            .query_map(params![workspace, ticket, index], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        expected.sort_unstable();
+        actual.sort_unstable();
+        if actual != expected {
+            return Err(invalid(
+                "stored conversation references differ from original input",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_original(
+    original: Option<String>,
+    invalid: &impl Fn(&str) -> crate::Error,
+) -> Result<TicketConversationComment> {
+    serde_json::from_str(
+        original
+            .as_deref()
+            .ok_or_else(|| invalid("missing original comment input"))?,
+    )
+    .map_err(|_| invalid("invalid original comment input"))
+}
+
+fn validate_personal_sources(conn: &Connection) -> Result<()> {
     // A retained source also feeds the personal mention projection independently
-    // of an Inbox row. Do not require a receipt for a suppressed source here.
+    // of an Inbox row. Do not require an Inbox row for a suppressed source here.
     let mut sources = conn.prepare(PERSONAL_SOURCES)?;
     let mut rows = sources.query([])?;
-    let mut mentions = conn.prepare(
-        "SELECT target FROM main.typed_ticket_event_references
-         WHERE (workspace_id,ticket_id,event_index)=(?1,?2,?3) AND kind='mention_user'",
-    )?;
     while let Some(row) = rows.next()? {
         let sequence: i64 = row.get(0)?;
         let invalid = |reason: &str| {
@@ -82,19 +201,16 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         let owner_operation: String = row.get(4)?;
         let kind: String = row.get(5)?;
         let source_actor: Option<String> = row.get(6)?;
-        let event_index: Option<i64> = row.get(7)?;
-        let facts: SourceFacts = serde_json::from_str(&row.get::<_, String>(8)?)
+        let facts: SourceFacts = serde_json::from_str(&row.get::<_, String>(7)?)
             .map_err(|_| invalid("invalid saved source facts"))?;
-        let post_ref: Option<String> = row.get(9)?;
-        let post_actor: Option<String> = row.get(10)?;
-        let archived: Option<bool> = row.get(11)?;
-        let ticket_key: Option<String> = row.get(12)?;
-        let author: Option<String> = row.get(13)?;
-        let original: Option<String> = row.get(14)?;
-        let operation_key: Option<String> = row.get(15)?;
+        let post_ref: Option<String> = row.get(8)?;
+        let post_actor: Option<String> = row.get(9)?;
+        let archived: Option<bool> = row.get(10)?;
+        let ticket_key: Option<String> = row.get(11)?;
+        let original: Option<String> = row.get(12)?;
+        let delivery_id: Option<String> = row.get(13)?;
 
-        let (Some(event_index), Some(post_ref), Some(archived)) = (event_index, post_ref, archived)
-        else {
+        let (Some(post_ref), Some(archived)) = (post_ref, archived) else {
             return Err(invalid("missing same-Workspace Ticket comment"));
         };
         // An archived post still has an event and fixed evidence; it is not
@@ -110,33 +226,11 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         {
             return Err(invalid("source does not identify this User mention post"));
         }
-        let author: TicketConversationPrincipal = serde_json::from_str(
-            author
-                .as_deref()
-                .ok_or_else(|| invalid("missing conversation author"))?,
-        )
-        .map_err(|_| invalid("invalid conversation author"))?;
-        let original: TicketConversationComment = serde_json::from_str(
-            original
-                .as_deref()
-                .ok_or_else(|| invalid("missing original comment input"))?,
-        )
-        .map_err(|_| invalid("invalid original comment input"))?;
-        original
-            .validate()
-            .map_err(|_| invalid("invalid original comment input"))?;
-        let actor = match &author {
-            TicketConversationPrincipal::User { account_id } => format!("user:{account_id}"),
-            TicketConversationPrincipal::Subject { subject_id } => format!("subject:{subject_id}"),
-        };
-        if original.author.as_ref() != Some(&author)
-            || operation_key.as_deref() != Some(&original.operation_key)
-            || source_actor.as_deref() != Some(&actor)
-            || post_actor.as_deref() != Some(&actor)
-        {
-            return Err(invalid(
-                "saved author or operation key differs from original input",
-            ));
+        // The post pass already binds the structured author and operation key to
+        // the retained input. Here bind the source actor to that same post.
+        let original = decode_original(original, &invalid)?;
+        if source_actor != post_actor {
+            return Err(invalid("source actor differs from saved post author"));
         }
 
         let recipient = TicketConversationPrincipal::User {
@@ -147,36 +241,18 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         }
         // Use capture's canonical, typed JSON encodings, never the currently
         // editable body or the caller's membership/account/Subject state.
+        let identity = capture_digest(&(&workspace, &ticket, &post_ref, &recipient))?;
         if capture_digest(&original)? != facts.conversation.original_digest
-            || source_id
-                != format!(
-                    "conversation-user-post:{}",
-                    capture_digest(&(&workspace, &ticket, &post_ref, &recipient))?
-                )
+            || source_id != format!("conversation-user-post:{identity}")
         {
             return Err(invalid(
                 "source identity or digest differs from original input",
             ));
         }
-
-        let mut expected: Vec<_> = original
-            .mentions
-            .into_iter()
-            .filter_map(|principal| match principal {
-                TicketConversationPrincipal::User { account_id } => Some(account_id),
-                TicketConversationPrincipal::Subject { .. } => None,
-            })
-            .collect();
-        let mut actual = mentions
-            .query_map(params![workspace, ticket, event_index], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        expected.sort_unstable();
-        actual.sort_unstable();
-        if actual != expected {
+        let expected_delivery = format!("conversation-user-notification:{identity}");
+        if delivery_id.as_deref() != Some(expected_delivery.as_str()) {
             return Err(invalid(
-                "stored User mention references differ from original input",
+                "decision delivery ID does not match canonical User source",
             ));
         }
     }
@@ -199,7 +275,7 @@ mod tests {
     fn fixture() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         // Only the relations read by the supplemental validator. No current
-        // account, membership or Subject rows, and no notification decisions.
+        // account, membership or Subject rows.
         conn.execute_batch(r#"
             CREATE TABLE user_notifications(id INTEGER, target_json TEXT);
             CREATE TABLE typed_tickets(workspace_id TEXT, ticket_id TEXT);
@@ -210,6 +286,7 @@ mod tests {
             CREATE TABLE typed_ticket_event_references(workspace_id TEXT, ticket_id TEXT, event_index INTEGER, kind TEXT, target TEXT);
             CREATE TABLE notification_sources(sequence INTEGER, workspace_id TEXT, ticket_id TEXT, input_event_id TEXT,
                 mr_owner_operation_id TEXT, kind TEXT, actor TEXT, event_index INTEGER, facts_json TEXT, role TEXT);
+            CREATE TABLE notification_decisions(source_sequence INTEGER PRIMARY KEY, delivery_id TEXT, disposition TEXT);
             INSERT INTO typed_tickets VALUES ('w','t');
             INSERT INTO workspace_resource_keys VALUES ('w','ticket','t','T-1');
             INSERT INTO typed_ticket_events VALUES ('w','t',3,'t:3','comment','subject:former-author',0,'edited');
@@ -224,6 +301,9 @@ mod tests {
                 '','comment','subject:former-author',3,
                 '{"principal_kind":"user","principal_id":"reader","conversation":{"post_ref":"t:3","original_digest":"0a16953ce953ef9d11b9bb0d4fc6938c04fc0b89139d0c650b37ed419f9caadf"}}',
                 'conversation_user');
+            INSERT INTO notification_decisions VALUES (1,
+                'conversation-user-notification:f4759b58e1de065ae10806698f553263d5d6211a9ad51a3fa88d946145f1f977',
+                'deliver');
             INSERT INTO user_notifications VALUES (2,'{"kind":"ticket_post","ticket_id":"t","event_ref":"t:3"}');
         "#).unwrap();
         conn
@@ -244,6 +324,107 @@ mod tests {
                 .to_string()
                 .contains("missing same-Workspace Ticket comment")
         );
+    }
+
+    fn source_free_post() -> Connection {
+        let conn = fixture();
+        conn.execute_batch("DELETE FROM user_notifications;
+             DELETE FROM notification_decisions;
+             DELETE FROM notification_sources;
+             INSERT INTO typed_ticket_events VALUES ('w','t',0,'t:0','comment','legacy-author',1,'old post');")
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn rejects_unexpected_reply_on_source_free_post() {
+        let conn = source_free_post();
+        validate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO typed_ticket_event_references VALUES ('w','t',3,'reply_to','t:0');",
+        )
+        .unwrap();
+        assert!(
+            validate(&conn)
+                .unwrap_err()
+                .to_string()
+                .contains("stored conversation references differ")
+        );
+    }
+
+    #[test]
+    fn validates_source_free_conversation_against_all_retained_post_evidence() {
+        for (fault, reason) in [
+            (
+                "DELETE FROM typed_ticket_event_references WHERE kind='reply_to'",
+                "stored conversation references differ",
+            ),
+            (
+                "DELETE FROM typed_ticket_event_references WHERE kind='mention_subject'",
+                "stored conversation references differ",
+            ),
+            (
+                "DELETE FROM typed_ticket_event_references WHERE kind='mention_user'",
+                "stored conversation references differ",
+            ),
+            (
+                "UPDATE typed_ticket_event_references SET target='reader' WHERE kind='mention_subject'",
+                "stored conversation references differ",
+            ),
+            (
+                "INSERT INTO typed_ticket_event_references VALUES ('w','t',3,'reply_to','t:0')",
+                "stored conversation references differ",
+            ),
+            (
+                "UPDATE typed_ticket_events SET kind='other' WHERE event_index=0",
+                "reply target is not an earlier same-Ticket comment",
+            ),
+            (
+                "UPDATE typed_ticket_events SET workspace_id='foreign' WHERE event_index=0",
+                "reply target is not an earlier same-Ticket comment",
+            ),
+            (
+                "DELETE FROM typed_ticket_event_attributes WHERE key='conversation_comment_input'",
+                "missing original comment input",
+            ),
+            (
+                "DELETE FROM typed_ticket_event_attributes WHERE key='operation_key'",
+                "saved author or operation key differs",
+            ),
+        ] {
+            let conn = source_free_post();
+            conn.execute_batch(r#"
+                UPDATE typed_ticket_event_attributes
+                  SET value=json_set(value,'$.reply_to','t:0','$.mentions[1]',json('{"kind":"subject","subject_id":"departed-recipient"}'))
+                  WHERE key='conversation_comment_input';
+                INSERT INTO typed_ticket_event_references VALUES
+                    ('w','t',3,'reply_to','t:0'), ('w','t',3,'mention_subject','departed-recipient');
+            "#).unwrap();
+            validate(&conn).unwrap();
+            conn.execute_batch(fault).unwrap();
+            let error = validate(&conn).unwrap_err();
+            assert!(error.to_string().contains(reason), "{fault}: {error}");
+        }
+    }
+
+    #[test]
+    fn does_not_retrofit_legacy_add_event_references_or_provenance() {
+        let conn = source_free_post();
+        conn.execute_batch("DELETE FROM typed_ticket_event_attributes WHERE key<>'operation_key';
+            INSERT INTO typed_ticket_event_references VALUES ('w','t',3,'reply_to','legacy-external-ref');")
+            .unwrap();
+        validate(&conn).unwrap();
+    }
+
+    #[test]
+    fn validates_canonical_suppression_without_an_inbox_row() {
+        let conn = fixture();
+        conn.execute_batch(
+            "UPDATE notification_decisions SET disposition='suppress';
+            DELETE FROM user_notifications;",
+        )
+        .unwrap();
+        validate(&conn).unwrap();
     }
 
     #[test]
@@ -267,15 +448,23 @@ mod tests {
             ),
             (
                 "UPDATE notification_sources SET actor='subject:other'",
-                "saved author or operation key differs",
+                "source actor differs from saved post author",
+            ),
+            (
+                "UPDATE notification_decisions SET delivery_id='unrelated'",
+                "decision delivery ID does not match canonical User source",
+            ),
+            (
+                "DELETE FROM notification_decisions",
+                "decision delivery ID does not match canonical User source",
             ),
             (
                 "DELETE FROM typed_ticket_event_references",
-                "stored User mention references differ",
+                "stored conversation references differ",
             ),
             (
                 "UPDATE typed_ticket_event_references SET workspace_id='foreign'",
-                "stored User mention references differ",
+                "stored conversation references differ",
             ),
             (
                 "DELETE FROM workspace_resource_keys",

@@ -45,6 +45,8 @@ fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connectio
            ('gone-ws','gone-runtime','consumed-orphan',9999999999,'t3');
          INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('workspace','ticket','test','Original','open','task','P2','open',1);
+         INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
+           VALUES ('workspace','ticket',-1,'ticket:-1','comment','t0','current body');
          INSERT INTO workspace_membership_changes VALUES ('workspace','grant-01');
          INSERT INTO workspace_membership_operations
            SELECT 'workspace','grant-01',account_id,'{}','{ \"ok\" : true }','t1' FROM accounts;
@@ -54,7 +56,8 @@ fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connectio
          INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','ticket',2,'T-2','t0');
          INSERT INTO typed_ticket_service_outbox VALUES (4,
            '00000000000000000000000000000001','workspace','ticket','changed','t0','ticket:-1',
-           '0000000000000000000000000000000000000000000000000000000000000001','c','c');
+           '0000000000000000000000000000000000000000000000000000000000000001',
+           '00000000000000000000000000000001','ticket:-1');
          UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox';",
     )
     .unwrap();
@@ -776,8 +779,6 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
            '{{}}','t0',NULL);
          UPDATE user_notifications SET read_at='t2' WHERE id=22;
          DELETE FROM user_notifications WHERE id=22;
-         INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,body)
-           VALUES ('workspace','ticket',-1,'ticket:-1','comment','current body');
          INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
          INSERT INTO typed_ticket_content_changes VALUES
            ('00000000000000000000000000000002','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
