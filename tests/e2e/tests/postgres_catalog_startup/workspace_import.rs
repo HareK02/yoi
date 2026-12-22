@@ -748,7 +748,7 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
         [CONTROL_WS],
     )
     .unwrap();
-    db.execute("INSERT INTO typed_ticket_service_outbox VALUES (4,'00000000000000000000000000000001',?1,?2,'changed',?3,?4,?5,'fixture-correlation','fixture-cause')", params![CONTROL_WS,CONTROL_TICKET,at,event,"1".repeat(64)]).unwrap();
+    db.execute("INSERT INTO typed_ticket_service_outbox VALUES (4,'00000000000000000000000000000001',?1,?2,'changed',?3,?4,?5,'00000000000000000000000000000001',?4)", params![CONTROL_WS,CONTROL_TICKET,at,event,"1".repeat(64)]).unwrap();
     db.execute_batch(
         "UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox'; COMMIT",
     )
@@ -883,3 +883,9 @@ async fn supported_synthetic_slice_import_starts_restarts_and_continues_numberin
         .await
         .expect("supported slice rehearsal deadline exceeded");
 }
+
+#[path = "ticket_metadata_import.rs"]
+mod ticket_metadata_import;
+
+#[path = "ticket_history_import.rs"]
+mod ticket_history_import;

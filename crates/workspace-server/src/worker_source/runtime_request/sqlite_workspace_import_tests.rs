@@ -17,10 +17,15 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
 fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.db");
-    let store = SqliteWorkspaceStore::open(&file).unwrap();
+    let archive = archive_at(&dir, &file, seed);
+    (dir, archive)
+}
+
+fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connection)) -> PathBuf {
+    let store = SqliteWorkspaceStore::open(file).unwrap();
     store.setup_hosting_admin("rehearsal-admin", true).unwrap();
     drop(store);
-    let db = Connection::open(&file).unwrap();
+    let db = Connection::open(file).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     db.execute_batch(
         "INSERT INTO workspaces SELECT 'workspace','Rehearsal','active','t0','t0',account_id FROM accounts;
@@ -40,6 +45,8 @@ fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) 
            ('gone-ws','gone-runtime','consumed-orphan',9999999999,'t3');
          INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('workspace','ticket','test','Original','open','task','P2','open',1);
+         INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
+           VALUES ('workspace','ticket',-1,'ticket:-1','comment','t0','current body');
          INSERT INTO workspace_membership_changes VALUES ('workspace','grant-01');
          INSERT INTO workspace_membership_operations
            SELECT 'workspace','grant-01',account_id,'{}','{ \"ok\" : true }','t1' FROM accounts;
@@ -49,7 +56,8 @@ fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) 
          INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','ticket',2,'T-2','t0');
          INSERT INTO typed_ticket_service_outbox VALUES (4,
            '00000000000000000000000000000001','workspace','ticket','changed','t0','ticket:-1',
-           '0000000000000000000000000000000000000000000000000000000000000001','c','c');
+           '0000000000000000000000000000000000000000000000000000000000000001',
+           '00000000000000000000000000000001','ticket:-1');
          UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox';",
     )
     .unwrap();
@@ -57,10 +65,14 @@ fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) 
     let archive = dir.path().join("archive.db");
     db.execute("VACUUM main INTO ?1", [archive.to_str().unwrap()])
         .unwrap();
-    (dir, archive)
+    archive
 }
 
 fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
+    archive_with(|db| seed_worker(db, |db| db.execute_batch(fault).unwrap()))
+}
+
+fn seed_worker(db: &Connection, seed: impl FnOnce(&Connection)) {
     use worker_runtime::config_bundle::{
         ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
     };
@@ -87,7 +99,7 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
     }
     .with_computed_digest();
     let bundle_json = serde_json::to_string_pretty(&bundle).unwrap();
-    archive_with(|db| {
+    {
         db.execute_batch("INSERT INTO workspace_runtime_bindings VALUES
               ('workspace','external','External','http://127.0.0.1:12345','public-external','fp-external','original','workspace_identity','t0','t1',NULL),
               ('workspace','revoked','Revoked','http://127.0.0.1:12346','public-other','fp-other','revoked-original','workspace_identity','t0','t4','t4');
@@ -145,8 +157,8 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
                 (grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at)
             VALUES ('live','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-live','t0',NULL),
                    ('revoked','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-revoked','t0','t4');").unwrap();
-        db.execute_batch(fault).unwrap();
-    })
+        seed(db);
+    }
 }
 
 #[test]
@@ -622,6 +634,23 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
             "unsupported SQLite Runtime binding identity or mode",
         ),
         (
+            "INSERT INTO notification_sources VALUES
+             (1,'workspace','ticket','unrouted','conversation_subject','','comment','author',NULL,'{}')",
+            "unsupported unsettled SQLite Ticket notification",
+        ),
+        (
+            "INSERT INTO notification_sources VALUES
+             (1,'workspace','ticket','pending','conversation_subject','','comment','author',NULL,'{}');
+             INSERT INTO notification_decisions VALUES (1,'workspace','delivery','deliver','attention','attention',0)",
+            "unsupported unsettled SQLite Ticket notification",
+        ),
+        (
+            "INSERT INTO notification_sources VALUES
+             (1,'workspace','ticket','source','conversation_subject','','comment','author',NULL,'{}');
+             INSERT INTO notification_decisions VALUES (1,'also-rehearsal','delivery','suppress','explicit','attention',0)",
+            "notification decision belongs to a different Workspace than its source",
+        ),
+        (
             "UPDATE typed_tickets SET workflow_state_explicit=2",
             "unrepresentable SQLite value in typed_tickets.workflow_state_explicit",
         ),
@@ -649,12 +678,128 @@ fn drive_audit_watermark_survives_missing_row_and_does_not_seed_an_unused_alloca
     );
 }
 
+fn seed_personal_notice(db: &Connection) {
+    use sha2::{Digest, Sha256};
+    use ticket::{TicketConversationComment, TicketConversationPrincipal};
+
+    let author = TicketConversationPrincipal::User {
+        account_id: "author".into(),
+    };
+    let recipient = TicketConversationPrincipal::User {
+        account_id: "recipient".into(),
+    };
+    let input = TicketConversationComment {
+        operation_key: "fixture-post".into(),
+        body: "Original personal notice fixture".into(),
+        mentions: vec![recipient.clone()],
+        reply_to: None,
+        author: Some(author.clone()),
+    };
+    let digest = |bytes: String| {
+        Sha256::digest(bytes.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let original = serde_json::to_string(&input).unwrap();
+    let source_digest =
+        digest(serde_json::to_string(&("workspace", "ticket", "ticket:0", &recipient)).unwrap());
+    let facts = serde_json::json!({
+        "principal_kind": "user", "principal_id": "recipient", "runtime_id": null,
+        "worker_id": null, "status": null, "case_state": "open", "released": false,
+        "conversation": {"post_ref": "ticket:0", "original_digest": digest(original.clone())},
+    });
+    db.execute_batch("INSERT INTO typed_ticket_events
+        (workspace_id,ticket_id,event_index,event_ref,kind,author,at,body)
+        VALUES ('workspace','ticket',0,'ticket:0','comment','user:author','t0','Original personal notice fixture');
+        INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',0,0,'mention_user','recipient');")
+        .unwrap();
+    db.execute(
+        "INSERT INTO typed_ticket_event_attributes VALUES
+        ('workspace','ticket',0,'operation_key','fixture-post'),
+        ('workspace','ticket',0,'conversation_author',?1),
+        ('workspace','ticket',0,'conversation_comment_input',?2)",
+        rusqlite::params![serde_json::to_string(&author).unwrap(), original],
+    )
+    .unwrap();
+    let source = format!("conversation-user-post:{source_digest}");
+    db.execute(
+        "INSERT INTO notification_sources VALUES
+        (9,'workspace','ticket',?1,'conversation_user','','comment','user:author',0,?2)",
+        rusqlite::params![source, facts.to_string()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO notification_decisions VALUES (9,'workspace',?1,'deliver','attention','attention',0)",
+        [format!("conversation-user-notification:{source_digest}")]).unwrap();
+    db.execute(
+        r#"INSERT INTO user_notifications VALUES
+        (3,'workspace','recipient','ticket_user_mention',?1,
+        '{"kind":"ticket_post","ticket_id":"ticket","event_ref":"ticket:0"}','t0',NULL)"#,
+        [source],
+    )
+    .unwrap();
+    db.execute_batch("UPDATE user_notifications SET read_at='t1' WHERE id=3;")
+        .unwrap();
+}
+
+#[test]
+fn personal_notice_preflight_rejects_missing_receipts_and_cross_recipient_changes() {
+    for (fault, expected) in [
+        (
+            "DELETE FROM user_notifications",
+            "unsupported unsettled SQLite Ticket notification",
+        ),
+        (
+            "UPDATE user_notification_changes SET account_id='another-user' WHERE sequence=1",
+            "SQLite User notification change scope or sequence mismatch",
+        ),
+        (
+            "DELETE FROM user_notification_changes WHERE sequence=2",
+            "SQLite User notification change history mismatch",
+        ),
+    ] {
+        let (_dir, path) = archive_with(|db| {
+            seed_personal_notice(db);
+            db.execute_batch(fault).unwrap();
+        });
+        let error = Snapshot::read(&path).err().expect("unsupported archive");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     // The highest surviving Worker key is not the allocator's high-water mark.
-    let (_dir, path) = archive(&format!(
+    let (_dir, path) = archive_with(|db| {
+        seed_personal_notice(db);
+        db.execute_batch(&format!(
         "{WORKDIR_CREATE_HISTORY}
+         INSERT INTO user_notifications VALUES (22,'workspace','deleted-recipient','ticket_user_mention','removed-source',
+           '{{}}','t0',NULL);
+         UPDATE user_notifications SET read_at='t2' WHERE id=22;
+         DELETE FROM user_notifications WHERE id=22;
+         INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
+         UPDATE typed_ticket_events SET edited_at='t1' WHERE workspace_id='workspace' AND ticket_id='ticket' AND event_index=-1;
+         INSERT INTO typed_ticket_content_changes VALUES
+           ('00000000000000000000000000000002','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
+           ('00000000000000000000000000000003','workspace','ticket','content_edit',NULL,'t2',1,0,0,NULL);
+         INSERT INTO typed_ticket_service_outbox VALUES
+           (5,'00000000000000000000000000000004','workspace','ticket','changed','t1',
+             '00000000000000000000000000000002',printf('%064d',1),
+             '00000000000000000000000000000004','00000000000000000000000000000002'),
+           (6,'00000000000000000000000000000005','workspace','ticket','changed','t2',
+             '00000000000000000000000000000003',printf('%064d',2),
+             '00000000000000000000000000000005','00000000000000000000000000000003');
+         INSERT INTO typed_ticket_artifacts VALUES ('workspace','ticket','evidence.bin',X'00FF017F');
+         INSERT INTO ticket_objective_origins VALUES ('workspace','retired','ticket','O-1','done','t0','t1');
+         INSERT INTO typed_ticket_legacy_workflow_snapshot VALUES ('workspace','ticket','{{\"workflow_state\":\"queued\",\"workflow_state_explicit\":true,\"status\":\"open\",\"queued_by\":null,\"queued_at\":null,\"resolution\":null}}');
+         INSERT INTO typed_ticket_related_workers VALUES
+           ('workspace','history','ticket','removed-runtime','removed-worker','old-actor','t0','{{\"kind\":\"historical\"}}',NULL,NULL,NULL);
+         INSERT INTO notification_sources VALUES
+           (7,'workspace','ticket','post-source','conversation_subject','','comment','author',-1,'{{\"principal_kind\":\"subject\"}}');
+         INSERT INTO notification_decisions VALUES (7,'workspace','delivery','suppress','explicit','attention',4);
+         UPDATE sqlite_sequence SET seq=15 WHERE name='notification_sources';
          UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
          INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0');
          INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);
@@ -662,16 +807,52 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
          VALUES ('workspace',5,'removed-runtime','removed-worker','read_only',1,'original','t0','server:worker-removal','t1'),
                 ('workspace',17,'another-removed-runtime','removed-worker','read_write',1,'original','t1','original','t2');
          DELETE FROM workspace_drive_grants WHERE grant_id=17;",
-    ));
+        )).unwrap();
+    });
     let archive_bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid source archive");
     assert_eq!(state.outbox_next, 11);
+    assert_eq!(state.notification_next, 16);
+    assert_eq!(state.user_notification_next, 23);
+    assert_eq!(state.user_notification_change_next, 5);
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
 
     for (sql, mismatch) in [
+        (
+            "DELETE FROM yoi_catalog.user_notification_changes WHERE sequence=2",
+            Some("user_notification_changes"),
+        ),
+        (
+            "ALTER SEQUENCE yoi_catalog.user_notifications_id_seq RESTART WITH 4",
+            Some("User notification allocator"),
+        ),
+        (
+            "ALTER SEQUENCE yoi_catalog.user_notification_changes_sequence_seq RESTART WITH 3",
+            Some("User notification change allocator"),
+        ),
+        (
+            "UPDATE yoi_catalog.typed_ticket_artifacts SET content=decode('00ff01','hex')",
+            Some("typed_ticket_artifacts"),
+        ),
+        (
+            "UPDATE yoi_catalog.notification_decisions SET last_offered=0",
+            Some("notification_decisions"),
+        ),
+        (
+            "ALTER SEQUENCE yoi_catalog.notification_sources_sequence_seq RESTART WITH 8",
+            Some("notification source allocator"),
+        ),
+        (
+            "UPDATE yoi_catalog.typed_ticket_event_references SET target='wrong-history'",
+            Some("typed_ticket_event_references"),
+        ),
+        (
+            "DELETE FROM yoi_catalog.typed_ticket_content_changes WHERE source_event_ref IS NULL",
+            Some("typed_ticket_content_changes"),
+        ),
         (
             "UPDATE yoi_catalog.legacy_drive_grant_allocator SET sqlite_high_watermark=5",
             Some("legacy Drive grant allocator"),
@@ -757,6 +938,57 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    let notification = observer.query_one("SELECT s.sequence,d.disposition,d.last_offered,a.last_value,a.is_called
+        FROM yoi_catalog.notification_sources s JOIN yoi_catalog.notification_decisions d ON d.source_sequence=s.sequence
+        CROSS JOIN yoi_catalog.notification_sources_sequence_seq a WHERE s.sequence=7", &[]).await.unwrap();
+    assert_eq!(
+        (
+            notification.get::<_, i64>(0),
+            notification.get::<_, &str>(1),
+            notification.get::<_, i64>(2),
+            notification.get::<_, i64>(3),
+            notification.get::<_, bool>(4)
+        ),
+        (7, "suppress", 4, 16, false)
+    );
+    let saved = observer
+        .query_one("SELECT id,read_at FROM yoi_catalog.user_notifications", &[])
+        .await
+        .unwrap();
+    assert_eq!((saved.get::<_, i64>(0), saved.get::<_, &str>(1)), (3, "t1"));
+    let retained = observer
+        .query(
+            "SELECT sequence FROM yoi_catalog.user_notification_changes ORDER BY sequence",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retained
+            .iter()
+            .map(|r| r.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let next = observer.query_one("SELECT i.last_value,i.is_called,c.last_value,c.is_called FROM
+        yoi_catalog.user_notifications_id_seq i CROSS JOIN yoi_catalog.user_notification_changes_sequence_seq c", &[]).await.unwrap();
+    assert_eq!(
+        (
+            next.get::<_, i64>(0),
+            next.get::<_, bool>(1),
+            next.get::<_, i64>(2),
+            next.get::<_, bool>(3)
+        ),
+        (23, false, 5, false)
+    );
+    let bytes = observer
+        .query_one(
+            "SELECT content FROM yoi_catalog.typed_ticket_artifacts",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes.get::<_, Vec<u8>>(0), [0, 255, 1, 127]);
     // A separate SQL oracle checks representative values independently of
     // the import projection (including the non-current generations/facts).
     let keys = observer.query_one(
@@ -859,7 +1091,32 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             .to_string()
             .contains("comparison mismatch in workspace_worker_retention_policies")
     );
+    observer
+        .batch_execute("SET search_path = yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    let inserted = observer
+        .query_one(
+            "INSERT INTO yoi_catalog.user_notifications
+        (workspace_id,account_id,source_domain,source_event_id,target_json,at)
+        VALUES('workspace','fresh-recipient','fixture','fresh-source','{}','t2') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted.get::<_, i64>(0), 23);
+    let change = observer
+        .query_one(
+            "SELECT sequence FROM yoi_catalog.user_notification_changes WHERE notification_id=23",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(change.get::<_, i64>(0), 5);
     drop(observer);
     driver.abort();
     fixture.stop();
 }
+
+#[path = "sqlite_subject_import_tests.rs"]
+mod subject_tests;
