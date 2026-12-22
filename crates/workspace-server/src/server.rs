@@ -46772,7 +46772,13 @@ mod tests {
     #[tokio::test]
     async fn worker_workdir_projection_fences_delayed_attachment_observations() {
         let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
+        let mut api = test_api(dir.path()).await;
+        // Exercise two real handles to the same Host-managed catalog.
+        api.store = Arc::new(
+            SqliteWorkspaceStore::open(&api.config.database_path)
+                .unwrap()
+                .with_db_executor(api.store.db_executor()),
+        );
         let workspace = api.workspace_id();
         let worker = WorkerRegistryRecord {
             workspace_id: workspace.into(),
@@ -46822,7 +46828,7 @@ mod tests {
         let released_attributes = load("released");
         let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
         let mut delayed = worker_summary_from_registry(&worker);
-        for id in ["released", "reconnected", "introduced"] {
+        for id in ["released", "reconnected", "introduced", "busy"] {
             let mut summary = runtime_workdir_summary_from_record(&released_attributes);
             summary.working_directory_id = id.into();
             summary.display_name = Some("Runtime report".into());
@@ -46861,9 +46867,14 @@ mod tests {
             .upsert_workdir_registry(&successor_attributes)
             .unwrap();
 
+        let admission = api
+            .config_store
+            .try_admit_workdir_connections(workspace, ["busy"])
+            .unwrap();
         let result = project_observed_workspace_workers(&api, vec![delayed], snapshot)
             .unwrap()
             .remove(0);
+        drop(admission);
         let link_for = |alias: &str| {
             api.store
                 .list_worker_workdir_links(workspace, &worker.worker)
@@ -46876,6 +46887,7 @@ mod tests {
         assert_eq!(link_for("reconnected"), Some(successor));
         assert_eq!(load("reconnected"), successor_attributes);
         assert!(link_for("introduced").is_some());
+        assert!(link_for("busy").is_none());
         let mut projected = result
             .workdir_attachments
             .into_iter()

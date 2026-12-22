@@ -32,6 +32,7 @@ struct RuntimeState {
     dispatched: Vec<WorkerWorkdirAttachmentsOperationRequest>,
     observed: Vec<WorkerWorkdirAttachmentsOperationRequest>,
     on_reserve: Option<ReserveHook>,
+    on_refused_replace: Option<ReplaceHook>,
     lose_apply_ack: bool,
     delay_apply_until_cancel: bool,
     delayed_apply: Option<WorkerWorkdirAttachmentsOperationRequest>,
@@ -47,6 +48,7 @@ struct RuntimeState {
 }
 
 type ReserveHook = Box<dyn FnOnce(&WorkerWorkdirAttachmentsOperationRequest) + Send>;
+type ReplaceHook = Box<dyn FnOnce(&str, &[LogicalWorkdirAttachment]) + Send>;
 
 /// The ordinary deterministic Runtime supplies Worker creation/lookup/Restore;
 /// this extension models exact attachment receipts and lost acknowledgements.
@@ -215,7 +217,17 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         worker: &str,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> host::RuntimeOperationResponse {
-        self.state.lock().unwrap().calls.push("legacy_replace");
+        let on_refused_replace = {
+            let mut state = self.state.lock().unwrap();
+            state.calls.push("legacy_replace");
+            state.on_refused_replace.take()
+        };
+        if let Some(hook) = on_refused_replace {
+            hook(worker, &attachments);
+            let mut response = self.response(worker, host::RuntimeOperationStatus::Rejected);
+            response.cause = Some(Cause::PersistenceFailed);
+            return response;
+        }
         self.inner
             .replace_worker_workdir_attachments(worker, attachments)
     }
@@ -1701,36 +1713,31 @@ async fn reservation_refusal_closes_only_the_new_unpublished_source() {
     assert_eq!(f.runtime.count("apply"), 0);
 }
 
+async fn spawn_child(f: &Fixture, operation: &str, workdir: Option<&str>) -> (StatusCode, Value) {
+    let attachments: Vec<_> = workdir
+        .into_iter()
+        .map(|id| json!({"alias":"checkout", "working_directory_id":id}))
+        .collect();
+    let assignment = test_operation_assignment(&f.api, &["filesystem.read", "filesystem.write"]);
+    let body = json!({"runtime_id":f.runtime.runtime_id(), "display_name":"Competing child",
+        "profile":"builtin:coder", "initial_submit":[], "workdir_attachments":attachments,
+        "feature_connections":[], "control_operation_id":operation,
+        "authorization":{"kind":"assignment","assignment":assignment}});
+    request(
+        &f.api,
+        runtime_source_request(
+            &f.identity,
+            Some(&f.source.worker_id),
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers"),
+            serde_json::to_vec(&body).unwrap(),
+        ),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn workdir_destination_claim_excludes_other_worker_and_ordinary_spawn_through_commit() {
-    async fn spawn_child(
-        f: &Fixture,
-        operation: &str,
-        workdir: Option<&str>,
-    ) -> (StatusCode, Value) {
-        let attachments: Vec<_> = workdir
-            .into_iter()
-            .map(|id| json!({"alias":"checkout", "working_directory_id":id}))
-            .collect();
-        let assignment =
-            test_operation_assignment(&f.api, &["filesystem.read", "filesystem.write"]);
-        let body = json!({"runtime_id":f.runtime.runtime_id(), "display_name":"Competing child",
-            "profile":"builtin:coder", "initial_submit":[], "workdir_attachments":attachments,
-            "feature_connections":[], "control_operation_id":operation,
-            "authorization":{"kind":"assignment","assignment":assignment}});
-        request(
-            &f.api,
-            runtime_source_request(
-                &f.identity,
-                Some(&f.source.worker_id),
-                "POST",
-                &format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers"),
-                serde_json::to_vec(&body).unwrap(),
-            ),
-        )
-        .await
-    }
-
     let mut fixture = Fixture::new(true).await;
     // The fast API fixture seeds its primary store with a raw connection.
     // Use independent Host-managed handles for the canonical catalog as in production.
@@ -1870,6 +1877,219 @@ async fn workdir_destination_claim_excludes_other_worker_and_ordinary_spawn_thro
     ));
     assert_eq!(f.inspect("checkout").await.connection, Some(winning_link));
     assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_self_detach_holds_admission_through_refused_sync_and_restore() {
+    let mut fixture = Fixture::new(true).await;
+    let path = &fixture.api.config.database_path;
+    // Use independent Host-managed handles for the catalog and SQL observations.
+    fixture.api.store = Arc::new(
+        SqliteWorkspaceStore::open(path)
+            .unwrap()
+            .with_db_executor(fixture.api.store.db_executor()),
+    );
+    let observer = SqliteWorkspaceStore::open(path).unwrap();
+    let f = Arc::new(fixture);
+    let (status, body) = spawn_child(&f, "self-detach-competitor", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = RuntimeWorkerRef::new(
+        body["runtime_id"].as_str().unwrap(),
+        body["worker_id"].as_str().unwrap(),
+    );
+    assert!(matches!(
+        f.change(&Mutation {
+            operation_id: "free-competitor-starting-workdir".into(),
+            target: f.target(),
+            alias: "docs".into(),
+            expected_connection: f.inspect("docs").await.connection,
+            desired: None,
+        })
+        .await
+        .state,
+        OperationState::Applied { connection: None }
+    ));
+    let mut compete = Mutation {
+        operation_id: "attach-competitor-starting-workdir".into(),
+        target: Target {
+            runtime_id: other.runtime_id.clone(),
+            worker_id: other.worker_id.clone(),
+        },
+        alias: "checkout".into(),
+        expected_connection: None,
+        desired: Some(Desired {
+            working_directory_id: f.docs.clone(),
+            capabilities: Caps::READ_ONLY,
+        }),
+    };
+    let starting = f.change(&compete).await;
+    let OperationState::Applied {
+        connection: Some(other_original),
+    } = starting.state
+    else {
+        panic!("{starting:?}");
+    };
+    compete.operation_id = "compete-during-ordinary-detach".into();
+    compete.expected_connection = Some(other_original);
+    compete.desired.as_mut().unwrap().working_directory_id = f.main.clone();
+
+    let original = observer
+        .latest_workdir_worker_link(TEST_WORKSPACE_ID, &f.main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.worker, f.child);
+    assert!(original.unlinked_at.is_none());
+    let owner_runtime = f.runtime.inner.logical_attachments(&f.child.worker_id);
+    let other_runtime = f.runtime.inner.logical_attachments(&other.worker_id);
+    let other_links = observer
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &other)
+        .unwrap();
+    let detach_request = |f: &Fixture, link: &WorkerWorkdirLinkRecord| {
+        runtime_source_request(
+            &f.identity,
+            Some(&f.child.worker_id),
+            "DELETE",
+            &format!(
+                "/api/w/{TEST_WORKSPACE_ID}/workers/self/workdir-attachments/{}?expected_connection_id={}",
+                link.alias, link.connection_id,
+            ),
+            Vec::new(),
+        )
+    };
+    let dispatch_counts = || ["reserve", "apply", "settle"].map(|name| f.runtime.count(name));
+    let assert_no_reservations = || {
+        assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
+        let reservations = observer
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM worker_workdir_attachment_reservations",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(reservations, 0);
+    };
+    let before = dispatch_counts();
+    let replaces = f.runtime.count("legacy_replace");
+    let (enter, held) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let owner_id = f.child.worker_id.clone();
+    f.runtime.state.lock().unwrap().on_refused_replace =
+        Some(Box::new(move |worker, attachments| {
+            assert_eq!(worker, owner_id);
+            assert!(attachments.is_empty());
+            enter.send(()).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+        }));
+    let detach = tokio::spawn({
+        let f = f.clone();
+        let req = detach_request(&f, &original);
+        async move { request(&f.api, req).await }
+    });
+    tokio::time::timeout(LIMIT, held).await.unwrap().unwrap();
+    let mut unlinked = observer
+        .latest_workdir_worker_link(TEST_WORKSPACE_ID, &f.main)
+        .unwrap()
+        .unwrap();
+    assert!(
+        unlinked.unlinked_at.take().is_some(),
+        "SQL unlink precedes sync"
+    );
+    assert_eq!(unlinked, original);
+    assert_eq!(
+        f.runtime.inner.logical_attachments(&f.child.worker_id),
+        owner_runtime
+    );
+
+    let refused = f.change(&compete).await;
+    assert!(
+        matches!(refused.state, OperationState::Failed { ref reason } if reason == "connection_admission_refused"),
+        "{refused:?}"
+    );
+    let failure = refused.failure.unwrap();
+    assert_eq!(failure.stage, ChangeStage::ResourceRecheck);
+    assert_eq!(
+        failure.cause,
+        ChangeCause::Control(Cause::ExecutionRejected)
+    );
+    assert_eq!(
+        refused.current_connection,
+        confirmed(compete.expected_connection.clone())
+    );
+    assert_eq!(
+        dispatch_counts(),
+        before,
+        "loser never reaches Reserve or Apply"
+    );
+    assert_no_reservations();
+
+    release.send(()).unwrap();
+    let (status, body) = tokio::time::timeout(LIMIT, detach).await.unwrap().unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["detail"], Cause::PersistenceFailed.explanation());
+    assert_eq!(f.runtime.count("legacy_replace"), replaces + 1);
+    assert_eq!(
+        observer
+            .list_workdir_worker_links(TEST_WORKSPACE_ID, &f.main)
+            .unwrap(),
+        vec![original.clone()],
+        "compensation restores the exact old lifetime"
+    );
+    assert_eq!(
+        observer
+            .list_worker_workdir_links(TEST_WORKSPACE_ID, &other)
+            .unwrap(),
+        other_links
+    );
+    assert_eq!(
+        f.runtime.inner.logical_attachments(&f.child.worker_id),
+        owner_runtime
+    );
+    assert_eq!(
+        f.runtime.inner.logical_attachments(&other.worker_id),
+        other_runtime
+    );
+    assert_no_reservations();
+
+    let (status, body) = request(&f.api, detach_request(&f, &original)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attached"], false);
+    compete.operation_id = "attach-after-successful-ordinary-detach".into();
+    let successor = f.change(&compete).await;
+    let OperationState::Applied {
+        connection: Some(link),
+    } = successor.state
+    else {
+        panic!("{successor:?}");
+    };
+    assert_eq!(link.working_directory_id, f.main);
+    assert_ne!(link.connection_id, original.connection_id);
+    let successor_runtime = f.runtime.inner.logical_attachments(&other.worker_id);
+    assert_eq!(successor_runtime.len(), 1);
+    assert_eq!(successor_runtime[0].working_directory_id, f.main);
+
+    // The fixture has no retention Runtime, but can exercise real catalog deletion.
+    WorkerRemovalService::new(&f.api)
+        .commit_catalog_removal(&f.child)
+        .unwrap();
+    assert!(
+        observer
+            .get_worker_registry(TEST_WORKSPACE_ID, &f.child)
+            .unwrap()
+            .is_none()
+    );
+    let links = observer
+        .list_workdir_worker_links(TEST_WORKSPACE_ID, &f.main)
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].worker, other);
+    assert_eq!(links[0].connection_id, link.connection_id);
+    assert_eq!(
+        f.runtime.inner.logical_attachments(&other.worker_id),
+        successor_runtime
+    );
+    assert_no_reservations();
 }
 
 #[tokio::test]

@@ -9800,6 +9800,20 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 "Worker observation must be a repository Workdir of that Runtime".into(),
             ));
         }
+        // An observation without a known generation can create a link. Do not
+        // let that import take a destination held by another live workflow.
+        // Generation-bound observations only update attributes, never acquire.
+        let _admission = if observed_connection.is_none() {
+            match self
+                .try_admit_workdir_connections(&record.workspace_id, [record.workdir_id.as_str()])
+            {
+                Ok(admission) => Some(admission),
+                Err(Error::WorkdirAttachmentConflict(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         self.with_immediate_transaction(|tx| {
             if let Some(connection) = observed_connection {
                 // Only the generation read before calling Runtime may supply

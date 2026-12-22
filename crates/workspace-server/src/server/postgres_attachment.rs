@@ -421,6 +421,13 @@ impl RequestStages<'_> {
 
 #[async_trait::async_trait]
 impl AttachmentStages for RequestStages<'_> {
+    type DetachAdmission = ();
+
+    fn admit_detach(&self, _link: &WorkerWorkdirLinkRecord) -> Result<Self::DetachAdmission> {
+        // The SQLite managed Change path is not dispatched against this catalog.
+        Ok(())
+    }
+
     fn workspace(&self) -> &str {
         &self.host.binding.workspace_id
     }
@@ -530,7 +537,12 @@ impl AttachmentStages for RequestStages<'_> {
         .await
     }
 
-    async fn restore(&self, link: &WorkerWorkdirLinkRecord, fence: &Fence) -> Result<()> {
+    async fn restore(
+        &self,
+        link: &WorkerWorkdirLinkRecord,
+        fence: &Fence,
+        _admission: &Self::DetachAdmission,
+    ) -> Result<()> {
         let link = link.clone();
         self.saved(fence, async move |store, _, source| {
             store.restore_self_workdir_link(&source, &link).await
