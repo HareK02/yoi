@@ -10,6 +10,8 @@ mod activation;
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
+#[path = "postgres_config_adoption.rs"]
+mod config_adoption;
 #[path = "postgres_drive.rs"]
 mod drive;
 #[path = "postgres_drive_grants.rs"]

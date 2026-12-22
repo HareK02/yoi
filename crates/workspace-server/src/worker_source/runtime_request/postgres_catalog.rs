@@ -59,7 +59,9 @@ const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sq
 const LOCAL_SHARED_STORES: &str = concat!(
     include_str!("postgres_flow_sources.sql"),
     "\n",
-    include_str!("postgres_runtime_enrollment.sql")
+    include_str!("postgres_runtime_enrollment.sql"),
+    "\n",
+    include_str!("postgres_config_adoption.sql")
 );
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.

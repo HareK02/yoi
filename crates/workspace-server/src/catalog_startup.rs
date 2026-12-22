@@ -345,7 +345,14 @@ impl CatalogLaunch {
                             router = router
                                 .merge(workspace_routes.postgres_drive_routes(listen, detached));
                         }
-                        return Ok((router, CatalogServices::Postgres(None)));
+                        return Ok((
+                            router.merge(super::configuration_adoption::postgres_routes(
+                                workspace_routes,
+                                postgres,
+                                None,
+                            )),
+                            CatalogServices::Postgres(None),
+                        ));
                     }
                 }
                 let (creation, observation_source) = match (sources.as_slice(), endpoint) {
@@ -366,6 +373,11 @@ impl CatalogLaunch {
                     }
                     _ => return Err(unsupported_runtime_startup()),
                 };
+                let router = router.merge(super::configuration_adoption::postgres_routes(
+                    workspace_routes.clone(),
+                    postgres.clone(),
+                    creation.clone(),
+                ));
                 let runtime_detached = creation.is_none();
                 let attachments = creation.as_ref().map(|native| {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(

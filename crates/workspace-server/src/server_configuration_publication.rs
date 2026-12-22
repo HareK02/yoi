@@ -211,3 +211,139 @@ pub(super) fn publication_to_api(
         observations,
     })
 }
+
+#[cfg(unix)]
+async fn record_postgres(
+    api: &PostgresAdoptionApi,
+    identity: &PublicationIdentity,
+    stage: Stage,
+    runtime_id: Option<&str>,
+    projection_digest: Option<&str>,
+    cause: Result<Option<BackgroundFailure>>,
+) {
+    let stored = match cause {
+        Ok(cause) => {
+            let outcome = if cause.is_some() {
+                Outcome::Unconfirmed
+            } else {
+                Outcome::Observed
+            };
+            api.store
+                .record_configuration_publication(
+                    identity,
+                    stage,
+                    runtime_id,
+                    projection_digest,
+                    outcome,
+                    cause.as_ref(),
+                )
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    if stored.is_err() {
+        tracing::warn!(operation_id = %identity.receipt.operation_id, ?stage,
+            "Configuration publication observation could not be retained; consult the adoption receipt separately");
+    }
+}
+
+/// Independent bounded async work; an admitted job neither holds a catalog
+/// transaction across an external call nor becomes a retryable outbox entry.
+#[cfg(unix)]
+pub(super) async fn dispatch_postgres_publication(
+    api: PostgresAdoptionApi,
+    account: String,
+    identity: PublicationIdentity,
+) {
+    let admission = api.publication_slots.clone().try_acquire_owned();
+    let cause = match admission {
+        Ok(permit) => {
+            let continuation = api.clone();
+            let observed = identity.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                run_postgres_publication(continuation, account, observed).await;
+            });
+            Ok(None)
+        }
+        Err(_) => config_cause(ConfigurationFailure::from_publication(
+            FailureReason::PublicationDispatchUnavailable,
+            Error::DbExecutorUnavailable,
+        ))
+        .map(Some),
+    };
+    // Queue acceptance is not a projection or Runtime observation.
+    record_postgres(&api, &identity, Stage::Dispatch, None, None, cause).await;
+}
+
+#[cfg(unix)]
+async fn run_postgres_publication(
+    api: PostgresAdoptionApi,
+    account: String,
+    identity: PublicationIdentity,
+) {
+    let workspace = &identity.receipt.workspace_id;
+    let projection = async {
+        let state = api
+            .store
+            .configuration_publication_state(&account, &identity)
+            .await?;
+        let cache = api.prompt_cache.clone();
+        let workspace = workspace.clone();
+        tokio::task::spawn_blocking(move || cache.resolve(&workspace, &state))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?
+    }
+    .await;
+    match projection {
+        Ok(projection) => {
+            let digest = &projection.projection_digest;
+            record_postgres(
+                &api,
+                &identity,
+                Stage::Projection,
+                None,
+                Some(digest),
+                Ok(None),
+            )
+            .await;
+            if let Some(runtime) = api
+                .runtime
+                .as_ref()
+                .filter(|runtime| runtime.binding.workspace_id == *workspace)
+            {
+                let result = runtime
+                    .runtime
+                    .post_postgres_workspace_prompt_projection((*projection).clone())
+                    .await;
+                record_postgres(
+                    &api,
+                    &identity,
+                    Stage::Runtime,
+                    Some(&runtime.binding.runtime_id),
+                    Some(digest),
+                    result.err().map(runtime_cause).transpose(),
+                )
+                .await;
+            }
+        }
+        Err(error) => {
+            let cause = match error {
+                Error::Configuration(cause) => cause.with_operation(FailureOperation::Publication),
+                error => ConfigurationFailure::from_publication(
+                    FailureReason::PublicationProjectionUnavailable,
+                    error,
+                ),
+            };
+            record_postgres(
+                &api,
+                &identity,
+                Stage::Projection,
+                None,
+                None,
+                config_cause(cause).map(Some),
+            )
+            .await;
+        }
+    }
+}

@@ -1775,3 +1775,121 @@ async fn shared_store_runtime_enrollment_signed_http() {
     drop(app);
     fixture.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_configuration_receipt_and_publication_http() {
+    use axum::http::StatusCode as Status;
+    use serde_json::{Value, json};
+    let (mut fixture, _dir, workspace, app) = shared_store_http_fixture().await;
+    let path = format!("/api/w/{workspace}/config/adoption");
+    let owner = Some("fixture-owner-token");
+    let (code, source) = shared_store_http(&app, "GET", &path, owner, Value::Null).await;
+    assert_eq!(code, Status::OK, "{source}");
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "GET",
+            &path,
+            Some("fixture-outside-token"),
+            Value::Null
+        )
+        .await
+        .0,
+        Status::FORBIDDEN
+    );
+    let request = json!({"operation_id":"configuration-http", "expected_head":source["history_head"],
+        "expected_catalog_digest":source["catalog_digest"],"source":{"base_digest":source["state"]["snapshot"]["digest"],
+            "entrypoints":source["state"]["contract"]["entrypoints"],"changes":[]}});
+    let preview = format!("{path}/preview");
+    let commit = format!("{path}/commit");
+    let reconcile = format!("{path}/reconcile");
+    let publication = format!("{path}/publication/configuration-http");
+    let (status, body) = shared_store_http(&app, "POST", &preview, owner, request.clone()).await;
+    assert_eq!(status, Status::OK, "{body}");
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1["status"],
+        "not_observed"
+    );
+    let db = PgSession::connect(&fixture.config()).await.unwrap();
+    db.client.batch_execute("ALTER TABLE yoi_catalog.workspace_configuration_receipts ADD CONSTRAINT injected_adopt_failure CHECK (FALSE)").await.unwrap();
+    assert!(
+        shared_store_http(&app, "POST", &commit, owner, request.clone())
+            .await
+            .0
+            .is_server_error()
+    );
+    assert_eq!(
+        shared_store_http(&app, "GET", &path, owner, Value::Null)
+            .await
+            .1,
+        source
+    );
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1["status"],
+        "not_observed"
+    );
+    db.client.batch_execute("ALTER TABLE yoi_catalog.workspace_configuration_receipts DROP CONSTRAINT injected_adopt_failure").await.unwrap();
+    let (status, receipt) = shared_store_http(&app, "POST", &commit, owner, request.clone()).await;
+    assert_eq!(status, Status::OK, "{receipt}");
+    assert!(receipt["history_head"].is_string());
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1,
+        json!({"status":"adopted","receipt":receipt})
+    );
+    let mut changed = request.clone();
+    changed["expected_catalog_digest"] = json!("different");
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, changed)
+            .await
+            .0,
+        Status::CONFLICT
+    );
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let (code, body) =
+                shared_store_http(&app, "GET", &publication, owner, Value::Null).await;
+            assert_eq!(code, Status::OK, "{body}");
+            let observation = &body["publication"];
+            if observation["observations"]
+                .as_array()
+                .is_some_and(|rows| rows.len() >= 2)
+            {
+                break observation.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed["history_head"], receipt["history_head"]);
+    assert_eq!(
+        observed["source_digest"],
+        receipt["state"]["snapshot"]["digest"]
+    );
+    assert_eq!(observed["observations"][0]["stage"], "dispatch");
+    assert_eq!(observed["observations"][1]["stage"], "projection");
+    assert_eq!(observed["observations"][1]["outcome"], "observed");
+    let fingerprint: String = db.client.query_one("SELECT request_fingerprint FROM yoi_catalog.workspace_configuration_receipts WHERE workspace_id=$1 AND operation_id='configuration-http'", &[&workspace]).await.unwrap().get(0);
+    assert_eq!(observed["request_fingerprint"], fingerprint);
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "GET",
+            &publication,
+            Some("fixture-outside-token"),
+            Value::Null
+        )
+        .await
+        .0,
+        Status::FORBIDDEN
+    );
+    drop(app);
+    fixture.stop();
+}

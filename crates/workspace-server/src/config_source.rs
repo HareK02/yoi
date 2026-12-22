@@ -610,7 +610,7 @@ pub(crate) fn evaluate_candidate_in_transaction(
     Ok(candidate)
 }
 
-fn evaluate_candidate(
+pub(crate) fn evaluate_candidate(
     current: WorkspaceConfigState,
     base_identity: (String, String),
     changes: &[ConfigTreeChange],
