@@ -1,7 +1,7 @@
 //! Formal review HTTP uses the shared MR Runtime proof path for launch and
 //! revoke. Verdict submission instead consumes the exact privately bound grant.
 use super::*;
-use crate::worker_source::ReviewSourceWorkdirs;
+use crate::worker_source::{ReviewSourceEvidence, ReviewSourceWorkdirs};
 use server_api::server_api_operations::{
     MergeRequestReviewCapabilityRegister, MergeRequestReviewRevoke, MergeRequestReviewSubmit,
     MergeRequestReviewerChildRegister,
@@ -27,14 +27,14 @@ pub(super) fn routes() -> Router<MrRoutes> {
         )
 }
 
-pub(super) async fn review_source(
+async fn review_source(
     native: &VerifiedWorkerRuntime,
     record: crate::store::RepositoryRecord,
     digest: String,
     worker: RuntimeWorkerRef,
     selector: String,
     workdirs: Option<ReviewSourceWorkdirs>,
-) -> Result<String> {
+) -> Result<ReviewSourceEvidence> {
     if worker.runtime_id != native.binding.runtime_id {
         return Err(Error::WorkspacePermissionDenied(
             "Coder Runtime is not available".into(),
@@ -51,8 +51,8 @@ pub(super) async fn review_source(
     )
     .await
     .map_err(|e| e.error)?;
-    if let Some(workdirs) = workdirs {
-        catalog_mr_provider::require_worker_workdir_source(
+    let checkout = if let Some(workdirs) = workdirs {
+        catalog_mr_provider::check_worker_workdir_source(
             native,
             &ws,
             &worker,
@@ -62,9 +62,15 @@ pub(super) async fn review_source(
             workdirs,
         )
         .await
-        .map_err(|e| e.error)?;
-    }
-    Ok(observation.resolved_ref)
+        .map_err(|e| e.error)?
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+    Ok(ReviewSourceEvidence {
+        subject_ref: observation.resolved_ref,
+        checkout,
+    })
 }
 
 async fn register_child(

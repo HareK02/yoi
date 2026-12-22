@@ -43,7 +43,9 @@ mod mr_completion;
 mod mr_read;
 #[path = "postgres_mr_source.rs"]
 mod mr_source;
-pub(crate) use catalog_review::ReviewSourceWorkdirs;
+pub(crate) use catalog_review::{
+    ReviewSourceEvidence, ReviewSourceWorkdirs, SourceWorkdirMismatch,
+};
 #[path = "postgres_mr_review.rs"]
 mod mr_review;
 #[path = "postgres_mr_write.rs"]

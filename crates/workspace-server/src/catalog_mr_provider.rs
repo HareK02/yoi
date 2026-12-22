@@ -3,7 +3,7 @@
 //! connection fence. This adapter neither reads nor records MR state.
 
 use super::{catalog_worker_create::VerifiedWorkerRuntime, *};
-use crate::hosts::WorkspaceWorkerRuntime;
+use crate::{hosts::WorkspaceWorkerRuntime, worker_source::SourceWorkdirMismatch};
 use workdir::WorkdirSessionCapabilities;
 
 fn require_runtime(native: &VerifiedWorkerRuntime, workspace_id: &str) -> ApiResult<()> {
@@ -220,6 +220,31 @@ pub(super) async fn require_worker_workdir_source(
     source: &RepositoryRefObservation,
     links: Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
 ) -> ApiResult<WorkerWorkdirLinkRecord> {
+    check_worker_workdir_source(
+        native,
+        workspace_id,
+        worker,
+        repository,
+        selector,
+        source,
+        links,
+    )
+    .await?
+    .map_err(|mismatch| mismatch.into_error().into())
+}
+
+type CheckoutMatch<T> = std::result::Result<T, SourceWorkdirMismatch>;
+
+/// Distinguish a checked but mismatched checkout from an unproven check.
+pub(super) async fn check_worker_workdir_source(
+    native: &VerifiedWorkerRuntime,
+    workspace_id: &str,
+    worker: &RuntimeWorkerRef,
+    repository: &ConfiguredRepository,
+    selector: &str,
+    source: &RepositoryRefObservation,
+    links: Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
+) -> ApiResult<CheckoutMatch<WorkerWorkdirLinkRecord>> {
     require_runtime(native, workspace_id)?;
     if worker.runtime_id != native.binding.runtime_id || !safe_runtime_segment(&worker.worker_id) {
         return Err(Error::WorkspacePermissionDenied(
@@ -252,7 +277,7 @@ pub(super) async fn require_worker_workdir_source(
             &links,
             None,
         )
-        .map(|(link, _)| link)
+        .map(|checked| checked.map(|(link, _)| link))
     })
     .await
 }
@@ -275,10 +300,12 @@ fn resolve_source(
     resolved_ref: &str,
     links: &[(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)],
     complete_plan: Option<Vec<LogicalWorkdirAttachment>>,
-) -> ApiResult<(
-    WorkerWorkdirLinkRecord,
-    worker_runtime::catalog::WorkingDirectorySummary,
-)> {
+) -> ApiResult<
+    CheckoutMatch<(
+        WorkerWorkdirLinkRecord,
+        worker_runtime::catalog::WorkingDirectorySummary,
+    )>,
+> {
     let detail = current_worker(runtime, workspace_id, worker)?;
     if links.is_empty() {
         return Err(conflict(
@@ -364,17 +391,11 @@ fn resolve_source(
         }
     }
 
-    let link = selected.ok_or_else(|| {
-        if let Some(diagnostic) = last_diagnostic {
-            ApiError::from(Error::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: diagnostic.code,
-                message: diagnostic.message,
-            })
-        } else {
-            conflict("source_workdir_repository_mismatch: no available connection for this Repository and Runtime")
-        }
-    })?;
+    if candidates.is_empty() {
+        return Err(conflict(
+            "source_workdir_repository_mismatch: no available connection for this Repository and Runtime",
+        ));
+    }
     if let Some(generation) = generation {
         if logical_generation(runtime, worker, &plan)? != generation {
             return Err(conflict(
@@ -391,7 +412,22 @@ fn resolve_source(
             "merge_request_source_connection_changed: local attachment changed",
         ));
     }
-    Ok((link.0.clone(), link.1))
+    if let Some(link) = selected {
+        return Ok(Ok((link.0.clone(), link.1)));
+    }
+    // Only an actual selector/HEAD comparison on a still-current connection
+    // can take the review handoff's evidence-only commit path.
+    let diagnostic = last_diagnostic.ok_or_else(|| {
+        conflict("source_workdir_repository_mismatch: no available connection for this Repository and Runtime")
+    })?;
+    let mismatch = SourceWorkdirMismatch {
+        runtime_id: worker.runtime_id.clone(),
+        diagnostic,
+    };
+    if mismatch.diagnostic.code == "source_workdir_ref_mismatch" {
+        return Ok(Err(mismatch));
+    }
+    Err(mismatch.into_error().into())
 }
 
 pub(super) fn publication_request(
@@ -501,6 +537,7 @@ pub(super) async fn observe_publication(
         )
     })
     .await
+    .and_then(|checked| checked.map_err(|mismatch| mismatch.into_error().into()))
     .map_err(|e| Failure::Provider(mr_publication::workdir_problem(e)))?;
     let target = observe_published_ref(
         &native,

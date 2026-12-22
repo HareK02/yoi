@@ -34,16 +34,42 @@ pub(crate) async fn lock_open_ticket(
     Ok(())
 }
 
-/// Caller admits the authenticated Worker, validates the Ticket's live target
-/// and the published selectors, and fences the current source Workdir in `tx`.
-/// `initial_subject_ref` is the caller's verified published source, not a claim
-/// taken from user input. OPEN does not use a Ticket assignment or replay key.
-/// Ticket targets read by the caller must be checked after `lock_open_ticket`.
+pub(super) enum OpenOutcome {
+    Opened(MergeRequest),
+    /// Only the explicit duplicate check before any new MR writes.
+    AlreadyOpen,
+}
+
+impl OpenOutcome {
+    pub(super) fn into_result(self) -> Result<MergeRequest> {
+        match self {
+            Self::Opened(mr) => Ok(mr),
+            Self::AlreadyOpen => Err(OpenMergeRequest::open_conflict().into()),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn open(
     tx: &Transaction<'_>,
     i: OpenMergeRequest,
     initial_subject_ref: &str,
 ) -> Result<MergeRequest> {
+    try_open(tx, i, initial_subject_ref).await?.into_result()
+}
+
+/// Caller admits the authenticated Worker, validates the Ticket's live target
+/// and the published selectors, and fences the current source Workdir in `tx`.
+/// `initial_subject_ref` is the caller's verified published source, not a claim
+/// taken from user input. OPEN does not use a Ticket assignment or replay key.
+/// Ticket targets read by the caller must be checked after `lock_open_ticket`.
+/// Only `AlreadyOpen` may preserve the caller's earlier source observations;
+/// every actual error still requires rollback.
+pub(super) async fn try_open(
+    tx: &Transaction<'_>,
+    i: OpenMergeRequest,
+    initial_subject_ref: &str,
+) -> Result<OpenOutcome> {
     i.validate()?;
     i.auth.require_repository_scope(&i.repository_id)?;
     i.auth.validate_open_actor(&i.ticket_id)?;
@@ -66,7 +92,7 @@ pub(crate) async fn open(
         .try_get(0)
         .map_err(unavailable)?;
     if conflict {
-        return Err(OpenMergeRequest::open_conflict().into());
+        return Ok(OpenOutcome::AlreadyOpen);
     }
     let now = i.now.to_rfc3339();
     tx.execute(
@@ -99,7 +125,7 @@ pub(crate) async fn open(
     )
     .await
     .map_err(unavailable)?;
-    mr_read::get(tx, ws, id).await
+    mr_read::get(tx, ws, id).await.map(OpenOutcome::Opened)
 }
 
 pub(super) type SourceHeads = BTreeMap<String, Option<i64>>;

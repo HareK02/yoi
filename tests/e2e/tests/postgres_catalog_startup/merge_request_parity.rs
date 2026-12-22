@@ -109,13 +109,13 @@ async fn review_response(
     response
 }
 
-struct ReviewAttempt {
-    request_event_id: String,
+struct RegisteredReviewer {
+    child: String,
     capability: String,
 }
 
-impl ReviewAttempt {
-    async fn launch(owner: &SignedWorker<'_>, ticket: &str, mr_path: &str) -> Self {
+impl RegisteredReviewer {
+    async fn register(owner: &SignedWorker<'_>) -> Self {
         // A private synthetic launch at the trusted Runtime boundary. Only the
         // registered parent Worker can register the child and issue the grant.
         let child = uuid::Uuid::now_v7().to_string();
@@ -134,16 +134,32 @@ impl ReviewAttempt {
             "register trusted Reviewer child",
         )
         .await;
+        Self { child, capability }
+    }
+
+    fn handoff(&self, owner: &SignedWorker<'_>, ticket: &str, mr_path: &str) -> RequestBuilder {
+        owner.request(
+            Method::POST,
+            &format!("{mr_path}/review-capabilities"),
+            Some(&json!({
+                "ticket_id":ticket,
+                "child_session_id":self.child,
+                "capability_token":self.capability,
+            })),
+        )
+    }
+}
+
+struct ReviewAttempt {
+    request_event_id: String,
+    capability: String,
+}
+
+impl ReviewAttempt {
+    async fn launch(owner: &SignedWorker<'_>, ticket: &str, mr_path: &str) -> Self {
+        let registered = RegisteredReviewer::register(owner).await;
         let issued = review_response(
-            owner.request(
-                Method::POST,
-                &format!("{mr_path}/review-capabilities"),
-                Some(&json!({
-                    "ticket_id":ticket,
-                    "child_session_id":child,
-                    "capability_token":capability,
-                })),
-            ),
+            registered.handoff(owner, ticket, mr_path),
             StatusCode::OK,
             "register review capability",
         )
@@ -154,7 +170,7 @@ impl ReviewAttempt {
         assert!(!issued.request_event_id.is_empty());
         Self {
             request_event_id: issued.request_event_id,
-            capability,
+            capability: registered.capability,
         }
     }
 
@@ -990,33 +1006,72 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
     assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), revised);
     assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+    let legacy_db = || {
+        rusqlite::Connection::open_with_flags(
+            sqlite_home.join("yoi/server/server.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    };
     let assert_source_group_capture = async |previous: &str, current: &str| {
+        for (mr, ticket, owner) in [
+            (id, ticket_id, &reassigned),
+            (
+                other_id,
+                other_ticket["id"].as_str().unwrap(),
+                &other_before[0],
+            ),
+        ] {
+            let op = owner["operation_id"].as_str().unwrap();
+            let sql = "SELECT count(DISTINCT s.sequence), count(n.sequence)
+                         FROM merge_request_source_observations s
+                         LEFT JOIN notification_sources n
+                           ON n.workspace_id=s.workspace_id
+                          AND n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
+                          AND n.kind='mr_source_changed' AND n.ticket_id=$4
+                          AND n.mr_owner_operation_id=$5
+                        WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND s.previous_subject_ref=$3";
+            let counts: (i64, i64) = if let Some((db, _)) = &pg_database {
+                let row = db
+                    .query_one(sql, &[&mr, &current, &previous, &ticket, &op])
+                    .await
+                    .unwrap();
+                (row.get(0), row.get(1))
+            } else {
+                legacy_db()
+                    .query_row(
+                        &sql.replace('$', "?"),
+                        [mr, current, previous, ticket, op],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(
+                counts,
+                (1, 1),
+                "source observation and notification for {mr}"
+            );
+        }
+    };
+    let mr_state_counts = async || {
+        let sql = "SELECT (SELECT count(*) FROM merge_requests),
+                          (SELECT count(*) FROM merge_request_ticket_relations),
+                          (SELECT count(*) FROM merge_request_thread_events),
+                          (SELECT count(*) FROM notification_sources WHERE substr(kind, 1, 3)='mr_')";
         if let Some((db, _)) = &pg_database {
-            for (mr, ticket, owner) in [
-                (id, ticket_id, &reassigned),
-                (
-                    other_id,
-                    other_ticket["id"].as_str().unwrap(),
-                    &other_before[0],
-                ),
-            ] {
-                let counts = db.query_one(
-                    "SELECT count(DISTINCT s.sequence), count(n.sequence)
-                       FROM merge_request_source_observations s
-                       LEFT JOIN notification_sources n
-                         ON n.workspace_id=s.workspace_id
-                        AND n.input_event_id='mr-source:' || s.merge_request_id || ':' || s.sequence
-                        AND n.kind='mr_source_changed' AND n.ticket_id=$4
-                        AND n.mr_owner_operation_id=$5
-                      WHERE s.merge_request_id=$1 AND s.subject_ref=$2 AND s.previous_subject_ref=$3",
-                    &[&mr, &current, &previous, &ticket, &owner["operation_id"].as_str().unwrap()],
-                ).await.unwrap();
-                assert_eq!(
-                    (counts.get::<_, i64>(0), counts.get::<_, i64>(1)),
-                    (1, 1),
-                    "source observation and notification for {mr}"
-                );
-            }
+            let row = db.query_one(sql, &[]).await.unwrap();
+            (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, i64>(3),
+            )
+        } else {
+            legacy_db()
+                .query_row(sql, [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
         }
     };
     // The Worker GET must both observe and save this move before any MR
@@ -1082,6 +1137,109 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         after_cancel.as_array().unwrap().len(),
         pending.as_array().unwrap().len() + 1,
     );
+
+    // OPEN, not a subsequent GET, must be the first observer of this push.
+    // Its duplicate rejection may retain only the two group movements/outbox rows.
+    let duplicate_source = advance_source(&checkout, "Observe source on duplicate MR open");
+    fixture_git(&checkout, &["push", "--", remote.to_str().unwrap(), SOURCE]);
+    assert_eq!(
+        fixture_git(&remote, &["rev-parse", SOURCE]),
+        duplicate_source
+    );
+    assert!(fixture_git(&checkout, &["status", "--porcelain"]).is_empty());
+    let (mrs, relations, events, notifications) = mr_state_counts().await;
+    let duplicate = scenario_json(
+        signed.request(Method::POST, &open_path, Some(&open)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(
+        duplicate["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ticket already has an open Merge Request for this repository")
+    );
+    assert_source_group_capture(&revised, &duplicate_source).await;
+    assert_eq!(
+        mr_state_counts().await,
+        (mrs, relations, events, notifications + 2),
+        "the 409 keeps only the two source-change notification rows, no new MR, relation or thread event"
+    );
+
+    // Advance the author checkout only: the Coder remains clean but stale.
+    // No product GET or Show may be the first observer of this movement.
+    fixture_git(
+        &repo,
+        &["fetch", "--no-tags", "--", remote.to_str().unwrap(), SOURCE],
+    );
+    fixture_git(&repo, &["merge", "--ff-only", "FETCH_HEAD"]);
+    let handoff_source = advance_source(&repo, "Advance past the Coder checkout");
+    fixture_git(&repo, &["push", "--", remote.to_str().unwrap(), SOURCE]);
+    assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), handoff_source);
+    assert_eq!(
+        fixture_git(&checkout, &["rev-parse", "HEAD"]),
+        duplicate_source
+    );
+    assert!(fixture_git(&checkout, &["status", "--porcelain"]).is_empty());
+    let reviewer = RegisteredReviewer::register(&signed).await;
+    let review_state = async || {
+        let sql = "SELECT (SELECT count(*) FROM merge_request_thread_events
+                           WHERE workspace_id=$1 AND merge_request_id=$2 AND kind='review_requested'),
+                          (SELECT count(*) FROM merge_request_review_grants
+                           WHERE workspace_id=$1 AND merge_request_id=$2),
+                          (SELECT status FROM merge_request_reviewer_child_sessions
+                           WHERE workspace_id=$1 AND child_session_id=$3)";
+        if let Some((db, _)) = &pg_database {
+            let row = db
+                .query_one(sql, &[&workspace, &id, &reviewer.child])
+                .await
+                .unwrap();
+            (
+                row.get::<_, i64>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, String>(2),
+            )
+        } else {
+            legacy_db()
+                .query_row(
+                    &sql.replace('$', "?"),
+                    [workspace, id, reviewer.child.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        }
+    };
+    let before_handoff = review_state().await;
+    let (mrs, relations, events, notifications) = mr_state_counts().await;
+    assert_eq!(before_handoff.2, "active");
+    let refusal = review_response(
+        reviewer.handoff(&signed, ticket_id, &mr_path),
+        StatusCode::BAD_GATEWAY,
+        "stale Coder checkout cannot issue a review request",
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("source_workdir_ref_mismatch"))
+    );
+    assert_source_group_capture(&duplicate_source, &handoff_source).await;
+    assert_eq!(
+        review_state().await,
+        before_handoff,
+        "rejected handoff changes no request, grant or child state"
+    );
+    assert_eq!(
+        mr_state_counts().await,
+        (mrs, relations, events, notifications + 2),
+        "the rejected handoff keeps only the movement notifications"
+    );
+    fixture_git(&checkout, &["fetch", "--no-tags", "origin", SOURCE]);
+    fixture_git(&checkout, &["merge", "--ff-only", "FETCH_HEAD"]);
+    let revised = handoff_source;
 
     let revised = if let Some((db, _)) = &pg_database {
         let concurrent_source = advance_source(&checkout, "Observe source during MR discussion");

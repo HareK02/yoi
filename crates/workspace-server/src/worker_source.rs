@@ -29,7 +29,7 @@ pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 pub(crate) use runtime_request::{
     AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
     CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
-    ReviewSourceWorkdirs, SubjectBodyStartAdmission,
+    ReviewSourceEvidence, ReviewSourceWorkdirs, SourceWorkdirMismatch, SubjectBodyStartAdmission,
 };
 #[cfg(unix)]
 #[doc(hidden)]
