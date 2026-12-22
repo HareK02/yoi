@@ -20,6 +20,9 @@ struct History {
     archive: PathBuf,
     related: Value,
     outsider_token: String,
+    recipient: String,
+    author: String,
+    read_receipt: Value,
 }
 
 fn text(value: &Value) -> &str {
@@ -59,6 +62,19 @@ async fn patch_post(
     .await
 }
 
+async fn mention(http: &Client, url: &str, token: &str, recipient: &str, key: &str) -> Value {
+    workspace_json(
+        http.post(format!("{url}/conversation-comments"))
+            .bearer_auth(token)
+            .json(
+                &json!({"operation_key":key,"body":"Synthetic personal notification",
+            "mentions":[{"kind":"user","account_id":recipient}]}),
+            ),
+        StatusCode::OK,
+    )
+    .await
+}
+
 async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> History {
     let home = legacy.fixture.root().join("ticket-history-source");
     let owner = bootstrap_owner(product, legacy, &home);
@@ -66,6 +82,10 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
     let outsider = ordinary_user(
         &SqliteWorkspaceStore::open(&legacy_db(&home)).unwrap(),
         "ticket-history-outsider",
+    );
+    let recipient = ordinary_user(
+        &SqliteWorkspaceStore::open(&legacy_db(&home)).unwrap(),
+        MEMBER,
     );
     let old = legacy.serve(product, &home, http).await;
     let created = workspace_json(
@@ -76,6 +96,13 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
     )
     .await;
     let workspace = text(&created["workspace"]["workspace_id"]);
+    workspace_json(
+        http.post(format!("{}/api/w/{workspace}/members", old.url))
+            .bearer_auth(token)
+            .json(&membership_intent()),
+        StatusCode::OK,
+    )
+    .await;
     let collection = ticket_collection(&old.url, workspace);
     let ticket = create_ticket(
         http,
@@ -178,9 +205,74 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
         json!([format!("post:{post_ref}"), format!("post:{initial_ref}")])
     );
 
+    let first = mention(
+        http,
+        &url,
+        token,
+        &recipient.account,
+        "sqlite-personal-first",
+    )
+    .await;
+    let second = mention(
+        http,
+        &url,
+        token,
+        &recipient.account,
+        "sqlite-personal-second",
+    )
+    .await;
+    let inbox = format!("{}/api/w/{workspace}/user-notifications", old.url);
+    let before = workspace_json(
+        http.get(&inbox).bearer_auth(&recipient.token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(before["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        before["items"][0]["target"]["event_ref"],
+        second["event_ref"]
+    );
+    assert_eq!(
+        before["items"][1]["target"]["event_ref"],
+        first["event_ref"]
+    );
+    assert!(before["items"][1]["read_at"].is_null());
+    let other = workspace_json(http.get(&inbox).bearer_auth(token), StatusCode::OK).await;
+    assert_eq!(other["items"], json!([]));
+    let read_url = format!("{inbox}/{}/read", text(&before["items"][1]["id"]));
+    denied(
+        http.post(&read_url).bearer_auth(token),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let read_receipt = workspace_json(
+        http.post(&read_url).bearer_auth(&recipient.token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(read_receipt["id"], "1");
+    assert!(read_receipt["read_at"].is_string());
+    let mut after = reqwest::Url::parse(&inbox).unwrap();
+    after
+        .query_pairs_mut()
+        .append_pair("after", text(&before["sync_cursor"]));
+    let incremental = workspace_json(
+        http.get(after).bearer_auth(&recipient.token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(incremental["items"], json!([read_receipt]));
+
     old.fence(false).await;
-    let archive = legacy.fixture.root().join("ticket-history.db");
-    backup(&legacy_db(&home), &archive, "ticket-history.db");
+    let archive = legacy
+        .fixture
+        .root()
+        .join("ticket-personal-notifications.db");
+    backup(
+        &legacy_db(&home),
+        &archive,
+        "ticket-personal-notifications.db",
+    );
     fs::rename(
         &home,
         legacy.fixture.root().join("parked-ticket-history-source"),
@@ -197,6 +289,9 @@ async fn legacy_history(product: &Product, legacy: &Legacy, http: &Client) -> Hi
         archive,
         related,
         outsider_token: outsider.token,
+        recipient: recipient.account,
+        author: text(&owner["user"]["account_id"]).into(),
+        read_receipt,
     }
 }
 
@@ -280,9 +375,115 @@ async fn assert_history_reads(http: &Client, url: &str, source: &History) {
     }
 }
 
+async fn assert_personal_notifications_after_restart(
+    http: &Client,
+    url: &str,
+    source: &History,
+    db: &tokio_postgres::Client,
+) {
+    let read_at = text(&source.read_receipt["read_at"]);
+    let histories = async || {
+        db.query(
+        "SELECT sequence,notification_id FROM yoi_catalog.user_notification_changes WHERE workspace_id=$1 AND account_id=$2 ORDER BY sequence",
+        &[&source.workspace,&source.recipient],
+    ).await.unwrap().iter().map(|r| (r.get::<_,i64>(0),r.get::<_,i64>(1))).collect::<Vec<_>>()
+    };
+    let rows = db.query("SELECT n.id,n.read_at,s.sequence,d.disposition
+        FROM yoi_catalog.user_notifications n
+        JOIN yoi_catalog.notification_sources s ON s.workspace_id=n.workspace_id AND s.input_event_id=n.source_event_id
+        JOIN yoi_catalog.notification_decisions d ON d.source_sequence=s.sequence
+        WHERE n.workspace_id=$1 AND n.account_id=$2 ORDER BY n.id", &[&source.workspace,&source.recipient]).await.unwrap();
+    let joined = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<_, i64>(0),
+                r.get::<_, Option<String>>(1),
+                r.get::<_, i64>(2),
+                r.get::<_, &str>(3),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        joined,
+        [
+            (1, Some(read_at.to_owned()), 1, "deliver"),
+            (2, None, 2, "deliver")
+        ]
+    );
+    assert_eq!(histories().await, [(1, 1), (2, 2), (3, 1)]);
+    let next = db.query_one("SELECT a.last_value,a.is_called,b.last_value,b.is_called FROM
+        yoi_catalog.user_notifications_id_seq a CROSS JOIN yoi_catalog.user_notification_changes_sequence_seq b", &[]).await.unwrap();
+    assert_eq!(
+        (
+            next.get::<_, i64>(0),
+            next.get::<_, bool>(1),
+            next.get::<_, i64>(2),
+            next.get::<_, bool>(3)
+        ),
+        (3, false, 4, false)
+    );
+
+    // The adopted PG catalog has the read-change trigger, but no PG personal
+    // feed HTTP handler in v12. Exercise the scoped update, not a new route.
+    db.batch_execute("SET search_path = yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    let read = "UPDATE yoi_catalog.user_notifications SET read_at=$4 WHERE workspace_id=$1 AND account_id=$2 AND id=$3 AND read_at IS NULL";
+    let now = chrono::Utc::now().to_rfc3339();
+    assert_eq!(
+        db.execute(read, &[&source.workspace, &source.author, &2_i64, &now])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.execute(read, &[&source.workspace, &source.recipient, &2_i64, &now])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(histories().await, [(1, 1), (2, 2), (3, 1), (4, 2)]);
+    let post = mention(
+        http,
+        &source.ticket_url(url),
+        &source.token,
+        &source.recipient,
+        "pg-personal-new",
+    )
+    .await;
+    let created = db
+        .query_one(
+            "SELECT n.id,n.target_json::jsonb->>'event_ref',s.sequence
+        FROM yoi_catalog.user_notifications n JOIN yoi_catalog.notification_sources s
+        ON s.workspace_id=n.workspace_id AND s.input_event_id=n.source_event_id
+        WHERE n.workspace_id=$1 AND n.account_id=$2 AND n.read_at IS NULL",
+            &[&source.workspace, &source.recipient],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            created.get::<_, i64>(0),
+            created.get::<_, &str>(1),
+            created.get::<_, i64>(2)
+        ),
+        (3, text(&post["event_ref"]), 3)
+    );
+    assert_eq!(histories().await, [(1, 1), (2, 2), (3, 1), (4, 2), (5, 3)]);
+    let receipts = db.query("SELECT read_at FROM yoi_catalog.user_notifications WHERE workspace_id=$1 AND account_id=$2 ORDER BY id", &[&source.workspace,&source.recipient]).await.unwrap();
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| r.get::<_, Option<String>>(0))
+            .collect::<Vec<_>>(),
+        [Some(read_at.to_owned()), Some(now), None]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_ticket_history_migrates_and_edits_continue_after_restart() {
-    tokio::time::timeout(Duration::from_secs(110), async {
+async fn legacy_ticket_history_and_personal_notifications_migrate_together() {
+    tokio::time::timeout(Duration::from_secs(145), async {
         let product = Product::new();
         let legacy = Legacy::new();
         let mut sqlite_product = Product::new();
@@ -322,6 +523,7 @@ async fn legacy_ticket_history_migrates_and_edits_continue_after_restart() {
         first.fence(false).await;
         let restarted = Listener::ready(product.serve(&cfg, false), &http).await;
         assert_history_reads(&http, &restarted.url, &source).await;
+        assert_personal_notifications_after_restart(&http, &restarted.url, &source, &observer).await;
         let ticket = source.ticket_url(&restarted.url);
         let current_post = read_post(&http, &ticket, &source.token, post_ref).await;
         patch_post(&http, &ticket, &source.token, &current_post, POST_V3).await;

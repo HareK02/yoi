@@ -666,12 +666,52 @@ fn drive_audit_watermark_survives_missing_row_and_does_not_seed_an_unused_alloca
     );
 }
 
+const PERSONAL_NOTICE: &str = r#"
+    INSERT INTO notification_sources VALUES (9,'workspace','ticket','user-source','conversation_user','','comment','author',0,
+        '{"principal_kind":"user","principal_id":"recipient","conversation":{"post_ref":"ticket:0"}}');
+    INSERT INTO notification_decisions VALUES (9,'workspace','user-delivery','deliver','attention','attention',0);
+    INSERT INTO user_notifications VALUES (3,'workspace','recipient','ticket_user_mention','user-source',
+        '{"kind":"ticket_post","ticket_id":"ticket","event_ref":"ticket:0"}','t0',NULL);
+    UPDATE user_notifications SET read_at='t1' WHERE id=3;
+"#;
+const PERSONAL_POST: &str =
+    "INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
+    VALUES ('workspace','ticket',0,'ticket:0','comment','t0','Personal notice fixture')";
+
+#[test]
+fn personal_notice_preflight_rejects_missing_receipts_and_cross_recipient_changes() {
+    for (fault, expected) in [
+        (
+            "DELETE FROM user_notifications",
+            "unsupported unsettled SQLite Ticket notification",
+        ),
+        (
+            "UPDATE user_notification_changes SET account_id='another-user' WHERE sequence=1",
+            "SQLite User notification change scope or sequence mismatch",
+        ),
+        (
+            "DELETE FROM user_notification_changes WHERE sequence=2",
+            "SQLite User notification change history mismatch",
+        ),
+    ] {
+        let (_dir, path) = archive(&format!("{PERSONAL_POST}; {PERSONAL_NOTICE} {fault}"));
+        let error = Snapshot::read(&path).err().expect("unsupported archive");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     // The highest surviving Worker key is not the allocator's high-water mark.
     let (_dir, path) = archive(&format!(
         "{WORKDIR_CREATE_HISTORY}
+         {PERSONAL_POST};
+         {PERSONAL_NOTICE}
+         INSERT INTO user_notifications VALUES (22,'workspace','deleted-recipient','ticket_user_mention','removed-source',
+           '{{}}','t0',NULL);
+         UPDATE user_notifications SET read_at='t2' WHERE id=22;
+         DELETE FROM user_notifications WHERE id=22;
          INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,body)
            VALUES ('workspace','ticket',-1,'ticket:-1','comment','current body');
          INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
@@ -699,12 +739,26 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     let state = Snapshot::read(&path).expect("valid source archive");
     assert_eq!(state.outbox_next, 11);
     assert_eq!(state.notification_next, 16);
+    assert_eq!(state.user_notification_next, 23);
+    assert_eq!(state.user_notification_change_next, 5);
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
 
     for (sql, mismatch) in [
+        (
+            "DELETE FROM yoi_catalog.user_notification_changes WHERE sequence=2",
+            Some("user_notification_changes"),
+        ),
+        (
+            "ALTER SEQUENCE yoi_catalog.user_notifications_id_seq RESTART WITH 4",
+            Some("User notification allocator"),
+        ),
+        (
+            "ALTER SEQUENCE yoi_catalog.user_notification_changes_sequence_seq RESTART WITH 3",
+            Some("User notification change allocator"),
+        ),
         (
             "UPDATE yoi_catalog.typed_ticket_artifacts SET content=decode('00ff01','hex')",
             Some("typed_ticket_artifacts"),
@@ -812,7 +866,7 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
         .unwrap();
     let notification = observer.query_one("SELECT s.sequence,d.disposition,d.last_offered,a.last_value,a.is_called
         FROM yoi_catalog.notification_sources s JOIN yoi_catalog.notification_decisions d ON d.source_sequence=s.sequence
-        CROSS JOIN yoi_catalog.notification_sources_sequence_seq a", &[]).await.unwrap();
+        CROSS JOIN yoi_catalog.notification_sources_sequence_seq a WHERE s.sequence=7", &[]).await.unwrap();
     assert_eq!(
         (
             notification.get::<_, i64>(0),
@@ -822,6 +876,36 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             notification.get::<_, bool>(4)
         ),
         (7, "suppress", 4, 16, false)
+    );
+    let saved = observer
+        .query_one("SELECT id,read_at FROM yoi_catalog.user_notifications", &[])
+        .await
+        .unwrap();
+    assert_eq!((saved.get::<_, i64>(0), saved.get::<_, &str>(1)), (3, "t1"));
+    let retained = observer
+        .query(
+            "SELECT sequence FROM yoi_catalog.user_notification_changes ORDER BY sequence",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retained
+            .iter()
+            .map(|r| r.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let next = observer.query_one("SELECT i.last_value,i.is_called,c.last_value,c.is_called FROM
+        yoi_catalog.user_notifications_id_seq i CROSS JOIN yoi_catalog.user_notification_changes_sequence_seq c", &[]).await.unwrap();
+    assert_eq!(
+        (
+            next.get::<_, i64>(0),
+            next.get::<_, bool>(1),
+            next.get::<_, i64>(2),
+            next.get::<_, bool>(3)
+        ),
+        (23, false, 5, false)
     );
     let bytes = observer
         .query_one(
@@ -933,6 +1017,28 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
             .to_string()
             .contains("comparison mismatch in workspace_worker_retention_policies")
     );
+    observer
+        .batch_execute("SET search_path = yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    let inserted = observer
+        .query_one(
+            "INSERT INTO yoi_catalog.user_notifications
+        (workspace_id,account_id,source_domain,source_event_id,target_json,at)
+        VALUES('workspace','fresh-recipient','fixture','fresh-source','{}','t2') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted.get::<_, i64>(0), 23);
+    let change = observer
+        .query_one(
+            "SELECT sequence FROM yoi_catalog.user_notification_changes WHERE notification_id=23",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(change.get::<_, i64>(0), 5);
     drop(observer);
     driver.abort();
     fixture.stop();

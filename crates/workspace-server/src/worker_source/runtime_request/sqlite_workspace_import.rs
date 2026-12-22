@@ -23,6 +23,11 @@ use crate::{
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const NOTIFICATION_SOURCE: &str = "notification_sources";
+const USER_NOTIFICATIONS: &str = "user_notifications";
+const USER_NOTIFICATION_CHANGES: &str = "user_notification_changes";
+const USER_NOTIFICATION_SEQUENCE: &str = "yoi_catalog.user_notifications_id_seq";
+const USER_NOTIFICATION_CHANGE_SEQUENCE: &str =
+    "yoi_catalog.user_notification_changes_sequence_seq";
 const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_seq";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
@@ -45,7 +50,7 @@ impl PostgresCatalog {
 
     /// Compare the archive with the committed catalog on a fresh read-only
     /// connection, before any product request is admitted. In addition to the
-    /// rows this checks the next outbox allocation without consuming a value.
+    /// rows this checks the next Ticket and notification IDs without consuming them.
     pub async fn verify_synthetic_sqlite_workspace(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -217,6 +222,8 @@ const TABLES: &[Table] = &[
     table!(typed_ticket_related_workers: workspace_id Text, record_id Text, ticket_id Text, runtime_id Text, worker_id Text, actor Text, at Text, provenance_json Text, operation_key Text, input_json Text, source_context_json Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
+    table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
+    table!(user_notification_changes: sequence Int, notification_id Int, workspace_id Text, account_id Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
 ];
 
@@ -333,7 +340,10 @@ impl Table {
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let identity = if matches!(self.name, OUTBOX | NOTIFICATION_SOURCE) {
+        let identity = if matches!(
+            self.name,
+            OUTBOX | NOTIFICATION_SOURCE | USER_NOTIFICATIONS | USER_NOTIFICATION_CHANGES
+        ) {
             " OVERRIDING SYSTEM VALUE"
         } else {
             ""
@@ -663,11 +673,58 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
 }
 
+fn validate_user_notifications(conn: &Connection) -> Result<()> {
+    // A personal delivery is already settled only when the original Inbox row
+    // exists and matches the saved Ticket facts. Do not turn an unpaired
+    // delivery into a new notification, even when the recipient still exists.
+    let mismatch: Option<String> = conn.query_row(
+        "WITH matched AS (
+            SELECT n.id,s.sequence
+            FROM main.user_notifications n
+            JOIN main.notification_sources s ON s.workspace_id=n.workspace_id AND s.input_event_id=n.source_event_id
+            JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+            JOIN main.typed_ticket_events e ON e.workspace_id=s.workspace_id AND e.ticket_id=s.ticket_id AND e.event_index=s.event_index
+            WHERE n.source_domain='ticket_user_mention' AND s.role='conversation_user'
+              AND s.kind='comment' AND s.mr_owner_operation_id='' AND d.disposition IN ('deliver','suppress')
+              AND json_extract(s.facts_json,'$.principal_kind')='user'
+              AND json_extract(s.facts_json,'$.principal_id')=n.account_id
+              AND json_extract(s.facts_json,'$.conversation.post_ref')=e.event_ref AND e.kind='comment'
+              AND json_extract(n.target_json,'$.kind')='ticket_post'
+              AND json_extract(n.target_json,'$.ticket_id')=s.ticket_id
+              AND json_extract(n.target_json,'$.event_ref')=e.event_ref AND n.at=e.at
+        ), change_counts AS (
+            SELECT notification_id,count(*) AS entries FROM main.user_notification_changes GROUP BY notification_id
+        )
+        SELECT CASE
+          WHEN EXISTS(SELECT 1 FROM main.notification_sources s
+             LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+             WHERE d.disposition IS NULL OR (d.disposition<>'suppress' AND
+                (d.disposition<>'deliver' OR s.role<>'conversation_user' OR NOT EXISTS(
+                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence))))
+          THEN 'unsupported unsettled SQLite Ticket notification; missing compatible saved User notification'
+          WHEN EXISTS(SELECT 1 FROM main.user_notifications n
+             WHERE n.id<=0 OR (SELECT count(*) FROM matched m WHERE m.id=n.id)<>1)
+          THEN 'unsupported SQLite User notification source or target'
+          WHEN EXISTS(SELECT 1 FROM main.user_notification_changes c JOIN main.user_notifications n ON n.id=c.notification_id
+             WHERE c.sequence<=0 OR c.workspace_id<>n.workspace_id OR c.account_id<>n.account_id)
+          THEN 'SQLite User notification change scope or sequence mismatch'
+          WHEN EXISTS(SELECT 1 FROM main.user_notifications n
+             LEFT JOIN change_counts c ON c.notification_id=n.id
+             WHERE COALESCE(c.entries,0) <> CASE WHEN n.read_at IS NULL THEN 1 ELSE 2 END)
+          THEN 'SQLite User notification change history mismatch'
+        END",
+        [], |row| row.get(0),
+    )?;
+    mismatch.map_or(Ok(()), |reason| Err(reject(reason)))
+}
+
 struct Snapshot {
     tables: Vec<Rows>,
     ticket_operations: Vec<Rows>,
     outbox_next: i64,
     notification_next: i64,
+    user_notification_next: i64,
+    user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
 }
 
@@ -682,7 +739,17 @@ impl Snapshot {
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        require_supported_inventory(&conn, &mapped, &[OUTBOX, DRIVE_GRANTS, NOTIFICATION_SOURCE])?;
+        require_supported_inventory(
+            &conn,
+            &mapped,
+            &[
+                OUTBOX,
+                DRIVE_GRANTS,
+                NOTIFICATION_SOURCE,
+                USER_NOTIFICATIONS,
+                USER_NOTIFICATION_CHANGES,
+            ],
+        )?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
@@ -737,14 +804,6 @@ impl Snapshot {
                         WHERE d.workspace_id<>s.workspace_id)",
                 "notification decision belongs to a different Workspace than its source",
             ),
-            (
-                // v12 does not resume the old dispatcher. Do not accept live
-                // or unresolved deliveries as if copying their facts settled them.
-                "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
-                    LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
-                    WHERE d.disposition IS NULL OR d.disposition <> 'suppress')",
-                "unsupported unsettled SQLite Ticket notification; only retained suppression evidence is supported",
-            ),
         ] {
             if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
                 return Err(reject(reason));
@@ -772,6 +831,7 @@ impl Snapshot {
             .iter()
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
+        validate_user_notifications(&conn)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
@@ -793,6 +853,8 @@ impl Snapshot {
                 .collect::<Result<_>>()?,
             outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
             notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
+            user_notification_next: watermark(USER_NOTIFICATIONS)?.unwrap_or(0) + 1,
+            user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
         })
     }
@@ -810,7 +872,17 @@ impl Snapshot {
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
-                    table.insert(tx, rows).await?;
+                    if table.name == USER_NOTIFICATIONS && !rows.is_empty() {
+                        // On this fresh, uncommitted catalog, import the exact
+                        // old change rows instead of generating new ones.
+                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications DISABLE TRIGGER user_notification_created")
+                            .await.map_err(unavailable)?;
+                        table.insert(tx, rows).await?;
+                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications ENABLE TRIGGER user_notification_created")
+                            .await.map_err(unavailable)?;
+                    } else {
+                        table.insert(tx, rows).await?;
+                    }
                 }
                 if has_ticket_operations {
                     for (table, rows) in TICKET_OPERATION_TABLES.iter().zip(&self.ticket_operations)
@@ -880,13 +952,23 @@ impl Snapshot {
         Ok(())
     }
 
-    fn ticket_allocators(&self) -> [(&'static str, i64, &'static str); 2] {
+    fn ticket_allocators(&self) -> [(&'static str, i64, &'static str); 4] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
             (
                 NOTIFICATION_SEQUENCE,
                 self.notification_next,
                 "notification source",
+            ),
+            (
+                USER_NOTIFICATION_SEQUENCE,
+                self.user_notification_next,
+                "User notification",
+            ),
+            (
+                USER_NOTIFICATION_CHANGE_SEQUENCE,
+                self.user_notification_change_next,
+                "User notification change",
             ),
         ]
     }
