@@ -349,6 +349,56 @@ async fn assert_invalid_ticket_facts(
             "UPDATE typed_ticket_service_outbox SET correlation_id='unrelated'
                WHERE domain_event_ref=(SELECT change_id FROM typed_ticket_content_changes WHERE kind='comment_edit')",
         ),
+        (
+            "related-worker-provenance-shape",
+            "invalid provenance",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET provenance_json=json_set(provenance_json,'$.extra',1)
+               WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "related-worker-replay-input",
+            "replay input differs from the saved association",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET worker_id='other' WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "related-worker-replay-source",
+            "invalid source context",
+            Some("typed_ticket_related_workers_no_update"),
+            "UPDATE typed_ticket_related_workers SET source_context_json='{}' WHERE operation_key='history-related-worker'",
+        ),
+        (
+            "duplicate-conversation-receipt",
+            "duplicate conversation replay key",
+            None,
+            "UPDATE typed_ticket_event_attributes SET value=CASE key WHEN 'operation_key' THEN 'sqlite-personal-first'
+                 ELSE json_set(value,'$.operation_key','sqlite-personal-first') END
+             WHERE event_index=0 AND (key='operation_key' AND value='history-reply'
+                 OR key='conversation_comment_input' AND json_extract(value,'$.operation_key')='history-reply')",
+        ),
+        (
+            "edit-retargeted-to-unedited-post",
+            "Ticket edit history post mismatch",
+            Some("typed_ticket_content_changes_no_update"),
+            "UPDATE typed_ticket_content_changes SET source_event_ref=ticket_id || ':2'
+               WHERE kind='comment_edit'",
+        ),
+        (
+            "edit-by-other-actor",
+            "Ticket edit history post mismatch",
+            Some("typed_ticket_content_changes_no_update"),
+            "UPDATE typed_ticket_content_changes SET actor='other' WHERE kind='comment_edit'",
+        ),
+        (
+            "retained-outbox-post-edit-order",
+            "Ticket post/edit outbox order mismatch",
+            None,
+            "WITH retained AS MATERIALIZED (SELECT * FROM typed_ticket_service_outbox WHERE sequence IN (2,6))
+             UPDATE typed_ticket_service_outbox AS o SET (occurred_at,domain_event_ref,causation_id) = (
+               SELECT occurred_at,domain_event_ref,causation_id FROM retained WHERE sequence=8-o.sequence
+             ) WHERE o.sequence IN (2,6)",
+        ),
     ] {
         let fault = product.fixture.root().join(format!("{case}.db"));
         fs::copy(path, &fault).unwrap();
@@ -367,7 +417,10 @@ async fn assert_invalid_ticket_facts(
                     .unwrap();
                 definition
             });
-            let expected_rows = if case == "notification-creation-order" { 2 } else { 1 };
+            let expected_rows = match case {
+                "notification-creation-order" | "duplicate-conversation-receipt" | "retained-outbox-post-edit-order" => 2,
+                _ => 1,
+            };
             assert_eq!(sqlite.execute(sql, []).unwrap(), expected_rows, "{case}");
             if let Some(definition) = definition {
                 sqlite.execute_batch(&definition).unwrap();

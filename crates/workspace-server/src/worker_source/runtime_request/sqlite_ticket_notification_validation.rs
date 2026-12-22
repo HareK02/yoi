@@ -1,5 +1,7 @@
 //! Cross-check immutable Ticket conversation posts and personal notification evidence.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +80,7 @@ fn validate_conversation_posts(conn: &Connection) -> Result<()> {
     // Only the conversation writer stamps either reserved attribute, and it
     // always saves both. Legacy AddEvent can carry arbitrary references or
     // provenance; neither a reference spelling nor a display author proves a receipt.
+    let mut replay_keys = BTreeSet::new();
     let mut posts = conn.prepare(CONVERSATION_POSTS)?;
     let mut rows = posts.query([])?;
     let mut references = conn.prepare(
@@ -134,6 +137,12 @@ fn validate_conversation_posts(conn: &Connection) -> Result<()> {
             return Err(invalid(
                 "saved author or operation key differs from original input",
             ));
+        }
+
+        // Unlike general metadata events (e.g. tag deletion fanout), a
+        // conversation receipt has exactly one owning post per Workspace/key.
+        if !replay_keys.insert((workspace.clone(), original.operation_key.clone())) {
+            return Err(invalid("duplicate conversation replay key"));
         }
 
         let mut expected: Vec<_> = original

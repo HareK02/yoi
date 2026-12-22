@@ -720,6 +720,58 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
     serde_json::from_str(raw).map_err(|_| reject(format!("invalid SQLite JSON in {column}")))
 }
 
+fn validate_related_workers(conn: &Connection) -> Result<()> {
+    use ticket::{TicketRelatedWorkerAddRequest, TicketRelatedWorkerProvenance};
+
+    let mut stmt = conn.prepare(
+        "SELECT workspace_id,record_id,runtime_id,worker_id,provenance_json,operation_key,
+                input_json,source_context_json FROM main.typed_ticket_related_workers",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let workspace: String = row.get(0)?;
+        let record: String = row.get(1)?;
+        let invalid = |reason: &str| {
+            reject(format!(
+                "SQLite related Worker {workspace:?}/{record:?}: {reason}"
+            ))
+        };
+        let provenance: TicketRelatedWorkerProvenance =
+            serde_json::from_str(&row.get::<_, String>(4)?)
+                .map_err(|_| invalid("invalid provenance"))?;
+        let TicketRelatedWorkerProvenance::Added { operation_key } = provenance else {
+            // The source schema excludes replay evidence on Historical records.
+            // Their association is deliberately independent of live Workers.
+            continue;
+        };
+        let runtime_id: String = row.get(2)?;
+        let worker_id: String = row.get(3)?;
+        let stored_key: Option<String> = row.get(5)?;
+        let input: String = row.get(6)?;
+        let source: String = row.get(7)?;
+        let request: TicketRelatedWorkerAddRequest =
+            serde_json::from_str(&input).map_err(|_| invalid("invalid replay input"))?;
+        if stored_key.as_deref() != Some(&operation_key)
+            || request.operation_key != operation_key
+            || request.runtime_id != runtime_id
+            || request.worker_id != worker_id
+            || serde_json::to_string(&request).ok().as_deref() != Some(&input)
+        {
+            return Err(invalid("replay input differs from the saved association"));
+        }
+        // The old backend stores exactly the serialized object supplied by its
+        // authenticated caller. Compare the encoding, not current authority.
+        let context: serde_json::Value =
+            serde_json::from_str(&source).map_err(|_| invalid("invalid source context"))?;
+        if !context.as_object().is_some_and(|fields| !fields.is_empty())
+            || serde_json::to_string(&context).ok().as_deref() != Some(&source)
+        {
+            return Err(invalid("invalid source context"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_user_notifications(conn: &Connection) -> Result<()> {
     // A personal delivery is already settled only when the original Inbox row
     // exists and matches the saved Ticket facts. Do not turn an unpaired
@@ -896,6 +948,7 @@ impl Snapshot {
         subject_import::validate(&conn, native_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
+        validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
         validate_worker_snapshot(&conn)?;

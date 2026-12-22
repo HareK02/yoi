@@ -780,6 +780,7 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
          UPDATE user_notifications SET read_at='t2' WHERE id=22;
          DELETE FROM user_notifications WHERE id=22;
          INSERT INTO typed_ticket_event_references VALUES ('workspace','ticket',-1,0,'ticket','historical-target');
+         UPDATE typed_ticket_events SET edited_at='t1' WHERE workspace_id='workspace' AND ticket_id='ticket' AND event_index=-1;
          INSERT INTO typed_ticket_content_changes VALUES
            ('00000000000000000000000000000002','workspace','ticket','content_edit',NULL,'t1',0,1,0,'ticket:-1'),
            ('00000000000000000000000000000003','workspace','ticket','content_edit',NULL,'t2',1,0,0,NULL);

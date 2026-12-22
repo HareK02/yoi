@@ -9,9 +9,10 @@ const INVALID_EDIT_POST: &str = "SELECT EXISTS (
     WHERE c.body_changed = 1 AND NOT EXISTS (
         SELECT 1 FROM main.typed_ticket_events e
         WHERE e.workspace_id = c.workspace_id AND e.ticket_id = c.ticket_id
-          AND e.event_ref = c.source_event_ref AND e.kind = 'comment'
+          AND e.event_ref = c.source_event_ref AND e.kind = 'comment' AND e.edited_at IS NOT NULL
           AND ((c.kind = 'content_edit' AND e.event_index = -1)
-            OR (c.kind = 'comment_edit' AND e.event_index >= 0))
+            OR (c.kind = 'comment_edit' AND e.event_index >= 0 AND c.actor IS NOT NULL
+                AND c.actor = e.author AND c.actor = e.edited_by))
     )
 )";
 
@@ -43,10 +44,23 @@ const DUPLICATE_CHANGED_OUTBOX: &str = "SELECT EXISTS (
     GROUP BY o.workspace_id,o.ticket_id,o.domain_event_ref HAVING count(*) > 1
 )";
 
+const REVERSED_POST_EDIT_OUTBOX: &str = "SELECT EXISTS (
+    SELECT 1 FROM main.typed_ticket_content_changes c
+    JOIN main.typed_ticket_service_outbox edit
+      ON (edit.workspace_id,edit.ticket_id,edit.domain_event_ref)=(c.workspace_id,c.ticket_id,c.change_id)
+    JOIN main.typed_ticket_service_outbox post
+      ON (post.workspace_id,post.ticket_id,post.domain_event_ref)=(c.workspace_id,c.ticket_id,c.source_event_ref)
+    WHERE c.body_changed = 1 AND edit.event_type = 'changed' AND post.event_type = 'changed'
+      AND edit.sequence <= post.sequence
+)";
+
 pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
     // The source schema checks the flags and requires NULL for title/targets-only
     // edits. Body edits point to a post, not a snapshot of its text or metadata;
     // hiding that post from the current view does not erase its earlier edits.
+    // Discussion edits belong to the original author; initial requirements
+    // have separate authority. Do not require an old edit's time to match the
+    // latest edit, or infer write order from wall time.
     // The composite FK already checks the edit's Ticket and cascades its deletion.
     if conn.query_row(INVALID_EDIT_POST, [], |row| row.get::<_, bool>(0))? {
         return Err(reject("SQLite Ticket edit history post mismatch"));
@@ -65,6 +79,9 @@ pub(super) fn validate(conn: &Connection) -> crate::Result<()> {
     }
     if conn.query_row(DUPLICATE_CHANGED_OUTBOX, [], |row| row.get::<_, bool>(0))? {
         return Err(reject("duplicate SQLite Ticket changed outbox entry"));
+    }
+    if conn.query_row(REVERSED_POST_EDIT_OUTBOX, [], |row| row.get::<_, bool>(0))? {
+        return Err(reject("SQLite Ticket post/edit outbox order mismatch"));
     }
     Ok(())
 }
@@ -97,7 +114,11 @@ mod tests {
                  ('w','t',1,'t:1','commit','not a post',0),
                  ('w','t',2,'t:2','comment','archived post',1),
                  ('other-w','t',3,'t:3','comment','another workspace',0),
-                 ('w','other-t',0,'other-t:0','comment','another ticket',0);",
+                 ('w','other-t',0,'other-t:0','comment','another ticket',0);
+             UPDATE typed_ticket_events SET edited_at='later'
+             WHERE workspace_id='w' AND ticket_id='t' AND event_index IN (-1,0,2);
+             UPDATE typed_ticket_events SET author='original-author',edited_by='original-author'
+             WHERE workspace_id='w' AND ticket_id='t' AND event_index IN (0,2);",
         )
         .unwrap();
         conn
@@ -105,8 +126,20 @@ mod tests {
 
     fn edit(conn: &Connection, id: &str, kind: &str, at: &str, post: Option<&str>) {
         conn.execute(
-            "INSERT INTO typed_ticket_content_changes VALUES (?1,'w','t',?2,NULL,?3,?4,?5,0,?6)",
-            params![id, kind, at, post.is_none(), post.is_some(), post],
+            "INSERT INTO typed_ticket_content_changes VALUES (?1,'w','t',?2,?3,?4,?5,?6,0,?7)",
+            params![
+                id,
+                kind,
+                if kind == "comment_edit" {
+                    "original-author"
+                } else {
+                    "item-editor"
+                },
+                at,
+                post.is_none(),
+                post.is_some(),
+                post
+            ],
         )
         .unwrap();
     }
@@ -146,8 +179,9 @@ mod tests {
             Some("t:2"),
         );
         edit(&conn, "latest-edit", "comment_edit", "after", Some("t:0"));
+        outbox(&conn, ("w", "t"), "changed", "created", "t:0");
         outbox(&conn, ("w", "t"), "changed", "before", "older-edit");
-        for reference in ["title-edit", "initial-edit", "latest-edit", "t:0"] {
+        for reference in ["title-edit", "initial-edit", "latest-edit"] {
             outbox(&conn, ("w", "t"), "changed", "after", reference);
         }
         validate(&conn).unwrap();
