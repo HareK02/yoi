@@ -8060,12 +8060,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let previous_id = attempt_id(job_id, job.current_attempt);
             let previous = read_backend_job_attempt(&tx, workspace_id, job_id, &previous_id)?
                 .ok_or_else(|| Error::Store("Backend Job current attempt is missing".to_string()))?;
-            if job.state != BackendJobState::Failed || previous.state != BackendJobAttemptState::Failed {
-                return Err(Error::InvalidInput(
-                    "Backend Job re-evaluation requires a definitively failed current attempt; unknown execution outcomes cannot be retried"
-                        .to_string(),
-                ));
-            }
+            crate::backend_job::require_failed_retry_owner(&job, &previous)?;
             if backend_job_has_unfinished_execution(&tx, workspace_id, job_id)? {
                 return Err(Error::InvalidInput(
                     "Backend Job retry requires finished execution for every prior attempt".into(),
@@ -8079,12 +8074,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     "Backend Job retry resource is reserved by another Job".into(),
                 ));
             }
-            if job.current_attempt >= job.request.limits.max_attempts {
-                return Err(Error::InvalidInput(format!(
-                    "Backend Job `{job_id}` reached its attempt limit"
-                )));
-            }
-            let next = job.current_attempt + 1;
+            let next = crate::backend_job::next_retry_number(&job)?;
             let next_id = attempt_id(job_id, next);
             let deadline = backend_job_deadline(now, job.request.limits.timeout_seconds)?;
             let changed = tx.execute(

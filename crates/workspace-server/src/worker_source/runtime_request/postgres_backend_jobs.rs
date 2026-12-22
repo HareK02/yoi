@@ -4,7 +4,7 @@
 use tokio_postgres::{Row, Transaction};
 use worker_runtime::identity::RuntimeWorkerRef;
 
-use super::unavailable;
+use super::{backend_job_settlement::execution_finished, unavailable};
 use crate::{
     Error, Result,
     backend_job::{
@@ -108,7 +108,7 @@ fn job_and_attempt(
     Ok((job, attempt))
 }
 
-async fn read_job_inner(
+pub(super) async fn read_job_inner(
     tx: &Transaction<'_>,
     workspace: &str,
     job_id: &str,
@@ -303,24 +303,53 @@ async fn resource_owner(
     workspace: &str,
     key: &str,
 ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
-    // No PostgreSQL recovery fence ledger is consulted here. A terminal Job
-    // lacking the durable cleanup checkpoint on any attempt still owns its key;
-    // never infer finished execution from a terminal outcome or absent Worker.
-    tx.query_opt(
-        &format!("SELECT a.job_id,a.attempt_id,{JOB_COLUMNS},{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
-          WHERE j.workspace_id=$1 AND j.resource_key=$2 AND (
-            j.state IN ('pending','finalizing') OR EXISTS (
-              SELECT 1 FROM backend_job_attempts prior WHERE (prior.workspace_id,prior.job_id)=(j.workspace_id,j.job_id)
-                AND (prior.state NOT IN ('completed','failed') OR prior.worker_cleanup_state IS DISTINCT FROM 'completed')
-            )
-          ) ORDER BY j.created_at COLLATE \"C\",j.job_id COLLATE \"C\" LIMIT 1"),
-        &[&workspace, &key],
-    )
-    .await
-    .map_err(unavailable)?
-    .as_ref()
-    .map(|row| job_and_attempt(row, workspace))
-    .transpose()
+    // As with settlement, mere existence of a fence row cannot release a
+    // resource. Validate the exact retained binding for all prior attempts.
+    let rows = tx
+        .query(
+            "SELECT job_id FROM backend_jobs WHERE workspace_id=$1 AND resource_key=$2
+         ORDER BY created_at COLLATE \"C\",job_id COLLATE \"C\"",
+            &[&workspace, &key],
+        )
+        .await
+        .map_err(unavailable)?;
+    for row in rows {
+        let id: &str = row.try_get(0).map_err(unavailable)?;
+        let (job, attempt) = read_current_job_attempt(tx, workspace, id)
+            .await?
+            .ok_or_else(|| Error::Store("Backend Job resource owner is missing".into()))?;
+        if matches!(
+            job.state,
+            BackendJobState::Pending | BackendJobState::Finalizing
+        ) || !history_finished(tx, workspace, id).await?
+        {
+            return Ok(Some((job, attempt)));
+        }
+    }
+    Ok(None)
+}
+
+async fn history_finished(tx: &Transaction<'_>, workspace: &str, id: &str) -> Result<bool> {
+    let history = list_backend_job_attempts(tx, workspace, id).await?;
+    if history.is_empty() {
+        return Err(Error::Store(
+            "Backend Job attempt history is missing".into(),
+        ));
+    }
+    for attempt in &history {
+        if !execution_finished(tx, workspace, &history, attempt).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn deadline(now: &str, timeout_seconds: u32) -> Result<String> {
+    Ok(chrono::DateTime::parse_from_rfc3339(now)
+        .map_err(|e| Error::InvalidInput(format!("invalid Backend Job timestamp: {e}")))?
+        .checked_add_signed(chrono::Duration::seconds(i64::from(timeout_seconds)))
+        .ok_or_else(|| Error::InvalidInput("Backend Job deadline is out of range".into()))?
+        .to_rfc3339())
 }
 
 /// Under READ COMMITTED, keyed transaction locks linearize same-ID replay and
@@ -336,13 +365,7 @@ pub(super) async fn reserve_backend_job(
     require_generic(request)?;
     let request_json = serde_json::to_string(request)
         .map_err(|e| Error::InvalidInput(format!("serialize Backend Job request: {e}")))?;
-    let deadline = chrono::DateTime::parse_from_rfc3339(now)
-        .map_err(|e| Error::InvalidInput(format!("invalid Backend Job timestamp: {e}")))?
-        .checked_add_signed(chrono::Duration::seconds(i64::from(
-            request.limits.timeout_seconds,
-        )))
-        .ok_or_else(|| Error::InvalidInput("Backend Job deadline is out of range".into()))?
-        .to_rfc3339();
+    let deadline = deadline(now, request.limits.timeout_seconds)?;
     let job_id = request.job_id.as_str();
     lock_namespace(tx, "yoi-backend-job-id", workspace, job_id).await?;
     if let Some((job, attempt)) = read_current_job_attempt(tx, workspace, job_id).await? {
@@ -486,4 +509,75 @@ pub(super) async fn claim_backend_job_attempt_dispatch(
         },
         true,
     ))
+}
+
+/// Explicit retry reservation only. Startup never calls it. The same resource
+/// lock as first admission prevents a new intent from racing the successor.
+pub(super) async fn reserve_backend_job_retry(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+    now: &str,
+) -> Result<BackendJobReservation> {
+    if id.contains('\0') {
+        return Err(Error::InvalidInput("invalid Backend Job identity".into()));
+    }
+    lock_namespace(tx, "yoi-backend-job-id", workspace, id).await?;
+    let unknown = || Error::InvalidInput("unknown Backend Job".into());
+    let observed = read_job(tx, workspace, id).await?.ok_or_else(unknown)?;
+    require_generic(&observed.request)?;
+    let key = observed.request.resource_key();
+    if let Some(key) = &key {
+        lock_namespace(tx, "yoi-backend-job-resource", workspace, key).await?;
+    }
+    let job = read_job_inner(tx, workspace, id, true)
+        .await?
+        .ok_or_else(unknown)?;
+    require_generic(&job.request)?;
+    job.load_executable_request()?;
+    let previous = read_attempt(tx, workspace, id, &attempt_id(id, job.current_attempt))
+        .await?
+        .ok_or_else(|| Error::Store("Backend Job current attempt is missing".into()))?;
+    crate::backend_job::require_failed_retry_owner(&job, &previous)?;
+    if !history_finished(tx, workspace, id).await? {
+        return Err(Error::InvalidInput(
+            "Backend Job retry requires finished execution for every prior attempt".into(),
+        ));
+    }
+    if let Some(key) = &key
+        && let Some((owner, _)) = resource_owner(tx, workspace, key).await?
+        && owner.request.job_id != id
+    {
+        return Err(Error::InvalidInput(
+            "Backend Job retry resource is reserved by another Job".into(),
+        ));
+    }
+    let next = crate::backend_job::next_retry_number(&job)?;
+    let next_id = attempt_id(id, next);
+    let deadline = deadline(now, job.request.limits.timeout_seconds)?;
+    let changed = tx.execute(
+        "UPDATE backend_jobs SET state='pending',current_attempt=$3,result_json=NULL,result_digest=NULL,
+         failure_category=NULL,failure_detail=NULL,failure_cause=NULL,completed_at=NULL,updated_at=$4
+         WHERE workspace_id=$1 AND job_id=$2 AND current_attempt=$5 AND state='failed'",
+        &[&workspace,&id,&i64::from(next),&now,&i64::from(job.current_attempt)],
+    ).await.map_err(unavailable)?;
+    if changed != 1 {
+        return Err(Error::Store(
+            "Backend Job retry compare-and-set failed".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,$5,'reserved',$6,$7,$7)",
+        &[&workspace,&id,&next_id,&i64::from(next),&job.input_digest,&deadline,&now],
+    ).await.map_err(unavailable)?;
+    let (job, attempt) = read_current_job_attempt(tx, workspace, id)
+        .await?
+        .ok_or_else(|| Error::Store("Backend Job retry history is missing".into()))?;
+    Ok(BackendJobReservation {
+        job,
+        attempt,
+        replayed: false,
+        resource_reused: false,
+    })
 }

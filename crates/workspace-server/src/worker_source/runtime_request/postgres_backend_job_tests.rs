@@ -177,6 +177,7 @@ async fn rejected_attempt_insert_rolls_back_job_and_upgrade_failure_preserves_v1
 
     // Restore the exact pre-Job DDL boundary in this synthetic catalog. A
     // collision in the second table must roll the first table and marker back.
+    remove_settlement_schema(&db).await;
     db.client.batch_execute("DROP TABLE backend_job_attempts, backend_jobs;
         DROP FUNCTION backend_job_reject_identity_update(), backend_job_require_input_retirement(), backend_job_guard_attempt_evidence();
         UPDATE catalog_identity SET schema_version=16 WHERE singleton;
@@ -260,5 +261,251 @@ async fn completed_receipt_read_requires_exact_worker_and_keeps_retained_result(
         .await
         .unwrap();
     assert_eq!(history, [attempt]);
+    fixture.stop();
+}
+
+// Restore the v17 DDL preimage in the isolated fixture only.
+async fn remove_settlement_schema(db: &PgSession) {
+    db.client
+        .batch_execute(
+            "DROP TRIGGER notification_job_source_guard ON notification_sources;
+        DROP FUNCTION require_backend_job_notification_outcome();
+        DROP INDEX notification_job_identity;
+        ALTER TABLE notification_sources DROP CONSTRAINT notification_source_job_ticket;
+        ALTER TABLE notification_sources ALTER COLUMN ticket_id SET NOT NULL;
+        DROP TABLE backend_job_execution_fences, backend_job_result_handling;",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn product_restart_settles_only_fenced_history_and_captures_ledger_atomically() {
+    use crate::backend_job::{
+        BackendJobState, delivery_id, execution_evidence::ExecutionBinding, result_digest,
+    };
+    use crate::backend_job_host_effects::JobHostOwner;
+    use crate::server::{CatalogLaunch, postgres_flow_test_router};
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let config = fixture.config();
+    let dir = tempfile::tempdir().unwrap();
+    let result = json!({"fixture_result":true});
+    let (digest, text) =
+        result_digest(&result, BackendJobLimits::default().max_result_bytes).unwrap();
+    for id in ["fenced", "unconfirmed"] {
+        catalog
+            .pool()
+            .transact(async |tx| {
+                backend_jobs::reserve_backend_job(tx, WS, &intent(id, Some(id)), NOW).await
+            })
+            .await
+            .unwrap();
+        db.client.execute("UPDATE backend_jobs SET state='finalizing',result_json=$2,result_digest=$3 WHERE job_id=$1",
+            &[&id,&text,&digest]).await.unwrap();
+        db.client.execute("UPDATE backend_job_attempts SET state='completed',runtime_id='test-runtime',worker_id=$1,
+            runtime_run_id='test-run',result_json=$2,result_digest=$3,completed_at=$4 WHERE job_id=$1",
+            &[&id,&text,&digest,&NOW]).await.unwrap();
+    }
+    let (job, attempt) = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::read_current_job_attempt(tx, WS, "fenced").await)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = JobHostOwner::try_from(&attempt).unwrap();
+    let owner_json = serde_json::to_string(&owner).unwrap();
+    let stopped = json!({"normal_stopped":true,"worker":owner.worker,"observation_token":"saved-lifecycle-fixture"}).to_string();
+    let history = serde_json::to_string(&[ExecutionBinding::from(&attempt)]).unwrap();
+    db.client
+        .execute(
+            "INSERT INTO backend_job_execution_fences VALUES ($1,$2,$3,$4,$5,$6,$4,$7)",
+            &[
+                &WS,
+                &job.request.job_id,
+                &attempt.attempt_id,
+                &owner_json,
+                &history,
+                &stopped,
+                &NOW,
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Fail after the Job and receiver row have been written in the transaction.
+    // No execution, result POST or delivery is needed to observe the rollback.
+    db.client.batch_execute("ALTER TABLE notification_sources ADD CONSTRAINT synthetic_ledger_failure CHECK(role <> 'backend_job')").await.unwrap();
+    assert!(catalog.recover_settleable_backend_jobs(WS).await.is_err());
+    let row = db
+        .client
+        .query_one(
+            "SELECT state, (SELECT count(*) FROM backend_job_result_handling),
+        (SELECT count(*) FROM notification_sources) FROM backend_jobs WHERE job_id='fenced'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "finalizing");
+    assert_eq!((row.get::<_, i64>(1), row.get::<_, i64>(2)), (0, 0));
+    db.client
+        .batch_execute("ALTER TABLE notification_sources DROP CONSTRAINT synthetic_ledger_failure")
+        .await
+        .unwrap();
+    drop(catalog);
+
+    let open = async || {
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let app = postgres_flow_test_router(CatalogLaunch::postgres(
+            open().await,
+            dir.path().join("signers"),
+            None,
+        ))
+        .await;
+        drop(app);
+    }
+    let catalog = open().await;
+    let pair = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::read_current_job_attempt(tx, WS, "fenced").await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pair.0.state, BackendJobState::Completed);
+    assert_eq!(pair.1, attempt);
+    let id = delivery_id("fenced", &attempt.attempt_id);
+    let row = db.client.query_one("SELECT input_event_id, facts_json, (SELECT count(*) FROM backend_job_result_handling),
+        (SELECT state FROM backend_jobs WHERE job_id='unconfirmed'), (SELECT count(*) FROM backend_job_attempts)
+        FROM notification_sources WHERE workspace_id=$1 AND role='backend_job'", &[&WS]).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), id);
+    let facts: serde_json::Value = serde_json::from_str(row.get(1)).unwrap();
+    assert_eq!(
+        facts,
+        crate::backend_job::job_notification_facts(
+            "fenced",
+            &attempt.attempt_id,
+            &id,
+            &job.request.purpose,
+            &None,
+            Some(&digest)
+        )
+    );
+    assert!(facts.get("fixture_result").is_none());
+    assert_eq!(row.get::<_, i64>(2), 1);
+    assert_eq!(row.get::<_, &str>(3), "finalizing");
+    assert_eq!(row.get::<_, i64>(4), 2);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn explicit_successor_and_new_intent_serialize_without_releasing_unknown_history() {
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let initial = intent("old", Some("shared"));
+    let competing = intent("new", Some("shared"));
+    let old = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::reserve_backend_job(tx, WS, &initial, NOW).await)
+        .await
+        .unwrap();
+    db.client
+        .batch_execute(
+            "UPDATE backend_jobs SET state='failed' WHERE job_id='old';
+        UPDATE backend_job_attempts SET state='failed' WHERE job_id='old';",
+        )
+        .await
+        .unwrap();
+    let retry = async || {
+        catalog
+            .pool()
+            .transact(async |tx| backend_jobs::reserve_backend_job_retry(tx, WS, "old", NOW).await)
+            .await
+    };
+    let reserve = async || {
+        catalog
+            .pool()
+            .transact(async |tx| backend_jobs::reserve_backend_job(tx, WS, &competing, NOW).await)
+            .await
+    };
+    assert!(matches!(retry().await, Err(Error::InvalidInput(_))));
+    let held = reserve().await.unwrap();
+    assert!(held.resource_reused);
+    assert_eq!(held.attempt.attempt_id, old.attempt.attempt_id);
+    db.client
+        .batch_execute(
+            "UPDATE backend_job_attempts SET worker_cleanup_state='completed' WHERE job_id='old'",
+        )
+        .await
+        .unwrap();
+    let (retry, reserved) = tokio::join!(retry(), reserve());
+    let reserved = reserved.unwrap();
+    if let Ok(successor) = retry {
+        assert!(reserved.resource_reused);
+        assert_eq!(reserved.attempt.attempt_id, successor.attempt.attempt_id);
+        assert_eq!(successor.attempt.attempt, 2);
+    } else {
+        assert!(!reserved.resource_reused);
+        assert_eq!(reserved.job.request.job_id, "new");
+    }
+    let row = db
+        .client
+        .query_one(
+            "SELECT count(*) FROM backend_job_attempts WHERE workspace_id=$1 AND state='reserved'",
+            &[&WS],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v17_upgrade_preserves_job_preimage_and_rolls_back_ledger_ddl_on_conflict() {
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let request = intent("retained", None);
+    let before = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::reserve_backend_job(tx, WS, &request, NOW).await)
+        .await
+        .unwrap();
+    drop(catalog);
+    remove_settlement_schema(&db).await;
+    db.client
+        .batch_execute(
+            "UPDATE catalog_identity SET schema_version=17 WHERE singleton;
+        CREATE INDEX notification_job_identity ON notification_sources (workspace_id)",
+        )
+        .await
+        .unwrap();
+    let config = fixture.config();
+    let open = || PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing);
+    assert!(open().await.is_err());
+    let row = db.client.query_one("SELECT schema_version,to_regclass('backend_job_result_handling') IS NULL,
+        (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
+        FROM catalog_identity",&[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 17);
+    assert!(row.get::<_, bool>(1));
+    assert_eq!(row.get::<_, &str>(2), "NO");
+    db.client
+        .batch_execute("DROP INDEX notification_job_identity")
+        .await
+        .unwrap();
+    let catalog = open().await.unwrap();
+    let retained = catalog
+        .pool()
+        .transact(async |tx| backend_jobs::read_current_job_attempt(tx, WS, "retained").await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.0, before.job);
+    assert_eq!(retained.1, before.attempt);
     fixture.stop();
 }

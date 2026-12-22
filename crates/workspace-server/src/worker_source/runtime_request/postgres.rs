@@ -8,6 +8,8 @@
 mod activation;
 #[path = "postgres_backend_job_receipt.rs"]
 mod backend_job_receipt;
+#[path = "postgres_backend_job_settlement.rs"]
+mod backend_job_settlement;
 #[cfg(test)]
 #[path = "postgres_backend_job_tests.rs"]
 mod backend_job_tests;

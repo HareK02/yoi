@@ -69,6 +69,7 @@ use crate::{Error, Result};
 
 pub use protocol::background_failure::{BackgroundFailure, StoredFailure};
 
+pub(crate) mod execution_evidence;
 pub(crate) mod observation;
 mod record_codec;
 pub(crate) use record_codec::{decode_attempt_row, decode_job_row};
@@ -1154,6 +1155,41 @@ pub fn allocation_key(attempt_id: &str) -> String {
 /// embed them directly in tracked Runtime identities.
 pub fn runtime_run_id(attempt_id: &str) -> String {
     tracked_request_id("run", attempt_id.as_bytes())
+}
+
+/// Immutable source facts, not a notification routing decision.
+pub(crate) fn job_notification_facts(
+    job: &str,
+    attempt: &str,
+    id: &str,
+    purpose: &str,
+    target: &Option<RuntimeWorkerRef>,
+    result_digest: Option<&str>,
+) -> serde_json::Value {
+    let source = serde_json::json!({"job_id":job,"attempt_id":attempt,"delivery_id":id});
+    serde_json::json!({"principal_kind":if target.is_some(){Some("worker")}else{None}, "principal_id":null,"runtime_id":target.as_ref().map(|w|&w.runtime_id),"worker_id":target.as_ref().map(|w|&w.worker_id),"status":null,"case_state":"open","released":false,"backend_job":source,"recipient_kind":"fixed_worker","job_purpose":purpose,"result_digest":result_digest})
+}
+
+pub(crate) fn require_failed_retry_owner(
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+) -> crate::Result<()> {
+    if job.state != BackendJobState::Failed || attempt.state != BackendJobAttemptState::Failed {
+        return Err(crate::Error::InvalidInput(
+            "Backend Job re-evaluation requires a definitively failed current attempt; unknown execution outcomes cannot be retried".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn next_retry_number(job: &BackendJobRecord) -> crate::Result<u8> {
+    if job.current_attempt >= job.request.limits.max_attempts {
+        return Err(crate::Error::InvalidInput(format!(
+            "Backend Job `{}` reached its attempt limit",
+            job.request.job_id
+        )));
+    }
+    Ok(job.current_attempt + 1)
 }
 
 /// Fixed-size durable delivery identity, also reused as the Worker's tracked
