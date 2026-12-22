@@ -203,7 +203,7 @@ mod repository_unregistration;
 mod retire_assignment_routing;
 mod retire_ticket_assignments;
 #[path = "runtime_enrollment_store.rs"]
-mod runtime_enrollment_store;
+pub(crate) mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
 #[path = "store/ticket_comment_inputs.rs"]

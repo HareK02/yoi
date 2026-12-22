@@ -1558,3 +1558,220 @@ async fn product_flow_sources_preserve_existing_routes_and_pinned_revisions() {
     drop(app);
     fixture.stop();
 }
+
+/// Reuse CatalogLaunch, the generated routes, and the real key material store.
+async fn shared_store_http_fixture() -> (PgFixture, tempfile::TempDir, String, axum::Router) {
+    use crate::{
+        server::{CatalogLaunch, postgres_flow_test_router},
+        workspace_signing_identity::FsWorkspaceSigningMaterialStore,
+    };
+    let fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let catalog =
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client.batch_execute("SET search_path=yoi_catalog;
+        INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'), ('outside','user','fixture-outside','Outside','1','1');
+        INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1'), ('outside-user','outside','fixture-outside','Outside','1','1');").await.unwrap();
+    for (user, token) in [
+        ("owner-user", "fixture-owner-token"),
+        ("outside-user", "fixture-outside-token"),
+    ] {
+        db.client.execute("INSERT INTO api_tokens(token_id,token_hash,user_id,label,created_at) VALUES ($1,$2,$3,'fixture','1')",
+            &[&user,&token_hash(token),&user]).await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("signers");
+    let created = catalog
+        .create_workspace(
+            server_api::WorkspaceCreateRequest {
+                operation_key: "shared-store-fixture".into(),
+                display_name: "Fixture".into(),
+                repository: None,
+            },
+            "owner".into(),
+            std::sync::Arc::new(FsWorkspaceSigningMaterialStore::new(keys.clone())),
+        )
+        .await
+        .unwrap();
+    let app = postgres_flow_test_router(CatalogLaunch::postgres(catalog, keys, None)).await;
+    (fixture, dir, created.workspace.workspace_id, app)
+}
+
+async fn shared_store_http(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_runtime_enrollment_signed_http() {
+    use axum::http::StatusCode as Status;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use chrono::{SecondsFormat, Utc};
+    use serde_json::{Value, json};
+    use server_api::{
+        RuntimeEnrollmentIntent, RuntimePublicIdentityBundle, SignedRuntimeEnrollmentRequest,
+        WorkspacePublicIdentityBundle,
+    };
+    use worker_runtime::auth::RuntimeIdentityMaterial;
+    let (mut fixture, _dir, workspace, app) = shared_store_http_fixture().await;
+    let enrollment = format!("/api/w/{workspace}/runtime-enrollment");
+    let (code, identity) = shared_store_http(
+        &app,
+        "GET",
+        &format!("{enrollment}/identity"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{identity}");
+    let identity: WorkspacePublicIdentityBundle = serde_json::from_value(identity).unwrap();
+    let runtime = RuntimeIdentityMaterial::generate("fixture-runtime").unwrap();
+    let signing = runtime.signing_key().unwrap();
+    let now = Utc::now();
+    let intent = RuntimeEnrollmentIntent {
+        requested_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        workspace_id: workspace.clone(),
+        workspace_key_id: identity.key_id,
+        public_bundle: RuntimePublicIdentityBundle {
+            identity_id: runtime.identity_id,
+            public_key: runtime.public_key,
+        },
+        endpoint: "http://127.0.0.1:3139".into(),
+        display_name: None,
+    };
+    let issued = now.timestamp();
+    let expires = issued + 120;
+    let signature = URL_SAFE_NO_PAD.encode(
+        signing
+            .sign(&server_api::runtime_enrollment_signing_bytes(
+                &intent, issued, expires,
+            ))
+            .as_ref(),
+    );
+    let request = serde_json::to_value(SignedRuntimeEnrollmentRequest {
+        intent,
+        issued_at_unix: issued,
+        expires_at_unix: expires,
+        signature,
+    })
+    .unwrap();
+    let mut altered = request.clone();
+    altered["intent"]["endpoint"] = json!("http://127.0.0.1:3140");
+    assert!(
+        shared_store_http(&app, "POST", &enrollment, None, altered)
+            .await
+            .0
+            .is_client_error()
+    );
+    let (code, pending) = shared_store_http(&app, "POST", &enrollment, None, request.clone()).await;
+    assert_eq!(code, Status::OK, "{pending}");
+    assert_eq!(pending["state"], "pending");
+    let status = format!("{enrollment}/status");
+    assert_eq!(
+        shared_store_http(&app, "POST", &status, None, request.clone())
+            .await
+            .1,
+        pending
+    );
+    let id = pending["enrollment_id"].as_str().unwrap();
+    let decision = format!("{enrollment}s/{id}/decision");
+    assert!(
+        shared_store_http(
+            &app,
+            "POST",
+            &decision,
+            Some("fixture-outside-token"),
+            json!({"decision":"approve"})
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    let db = PgSession::connect(&fixture.config()).await.unwrap();
+    db.client.batch_execute("ALTER TABLE yoi_catalog.runtime_enrollments ADD CONSTRAINT injected_decision_failure CHECK (state!='approved')").await.unwrap();
+    let (code, _) = shared_store_http(
+        &app,
+        "POST",
+        &decision,
+        Some("fixture-owner-token"),
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert!(code.is_server_error());
+    let bindings: i64 = db
+        .client
+        .query_one(
+            "SELECT count(*) FROM yoi_catalog.workspace_runtime_bindings",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(bindings, 0);
+    db.client
+        .batch_execute(
+            "ALTER TABLE yoi_catalog.runtime_enrollments DROP CONSTRAINT injected_decision_failure",
+        )
+        .await
+        .unwrap();
+    let (code, approved) = shared_store_http(
+        &app,
+        "POST",
+        &decision,
+        Some("fixture-owner-token"),
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{approved}");
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["binding_current"], true);
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "POST",
+            &decision,
+            Some("fixture-owner-token"),
+            json!({"decision":"reject"})
+        )
+        .await
+        .1,
+        approved
+    );
+    db.client.execute("UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='fixture' WHERE workspace_id=$1", &[&workspace]).await.unwrap();
+    let (code, retained) = shared_store_http(&app, "POST", &status, None, request).await;
+    assert_eq!(code, Status::OK, "{retained}");
+    assert_eq!(retained["binding_id"], approved["binding_id"]);
+    assert_eq!(retained["binding_current"], false);
+    drop(app);
+    fixture.stop();
+}

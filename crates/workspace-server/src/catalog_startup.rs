@@ -305,6 +305,14 @@ impl CatalogLaunch {
                     postgres.clone(),
                     listen,
                 ));
+                let router = router.merge(
+                    super::runtime_enrollment::PostgresRuntimeEnrollment::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                        signing_materials.clone(),
+                        listen,
+                    ),
+                );
                 let (product, endpoint) = match runtime {
                     PostgresRuntime::Product(endpoint) => (true, endpoint),
                     PostgresRuntime::Validation(endpoint) => (false, endpoint),

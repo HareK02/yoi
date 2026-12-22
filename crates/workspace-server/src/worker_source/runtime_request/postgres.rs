@@ -24,6 +24,8 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_runtime_enrollment.rs"]
+pub(super) mod runtime_enrollment;
 #[path = "postgres_subject_body.rs"]
 mod subject_body;
 #[path = "postgres_subject_core_grant.rs"]

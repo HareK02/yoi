@@ -54,40 +54,17 @@ impl PostgresProofStore {
             .transact(async move |tx| {
                 require_current_owner(tx, &proposed.workspace_id, actor).await?;
                 if let Some(materials) = first_registration {
-                    require_registration_signing_identity(tx, &proposed.workspace_id, materials).await?;
+                    require_registration_signing_identity(tx, &proposed.workspace_id, materials)
+                        .await?;
                 }
-                let actor = actor.account_id.as_str();
-                let existing = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await?;
-                if let Some(existing) = existing {
-                    return admitted_existing_key(tx, existing, proposed, expected, actor, first_registration.is_some()).await;
-                }
-                if expected.is_some() {
-                    return Err(generation_conflict(expected, None));
-                }
-                proposed.binding_id = new_runtime_binding_id();
-                proposed.revoked_at = None;
-                let created = tx.execute(
-                    "INSERT INTO workspace_runtime_bindings (
-                       workspace_id, runtime_id, display_name, base_url, public_key,
-                       public_key_fingerprint, binding_id, authentication_mode, created_at, updated_at
-                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
-                    &[&proposed.workspace_id, &proposed.runtime_id, &proposed.display_name,
-                      &proposed.base_url, &proposed.public_key, &proposed.public_key_fingerprint,
-                      &proposed.binding_id, &proposed.authentication_mode.as_str(),
-                      &proposed.created_at, &proposed.updated_at],
-                ).await.map_err(unavailable)?;
-                if created == 1 {
-                    audit(tx, &proposed, actor, Mutation::Created, None).await?;
-                    return Ok((Mutation::Created, proposed));
-                }
-                // A conflicting insert was not applied. A fresh READ COMMITTED
-                // statement can see the winner of the runtime-key conflict;
-                // the same-value case still returns its generation, no audit.
-                if let Some(existing) = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await? {
-                    return admitted_existing_key(tx, existing, proposed, expected, actor, first_registration.is_some()).await;
-                }
-                // The only other unique key is the Workspace fingerprint.
-                Err(fingerprint_conflict(&proposed.public_key_fingerprint))
+                put_binding_in_transaction(
+                    tx,
+                    proposed,
+                    expected,
+                    &actor.account_id,
+                    first_registration.is_some(),
+                )
+                .await
             })
             .await
     }
@@ -164,11 +141,53 @@ impl PostgresProofStore {
     }
 }
 
+pub(super) async fn put_binding_in_transaction(
+    tx: &Transaction<'_>,
+    mut proposed: WorkspaceRuntimeBinding,
+    expected: Option<&str>,
+    actor: &str,
+    first_registration: bool,
+) -> Result<MutationResult> {
+    let existing = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await?;
+    if let Some(existing) = existing {
+        return admitted_existing_key(tx, existing, proposed, expected, actor, first_registration)
+            .await;
+    }
+    if expected.is_some() {
+        return Err(generation_conflict(expected, None));
+    }
+    proposed.binding_id = new_runtime_binding_id();
+    proposed.revoked_at = None;
+    let created = tx.execute(
+                    "INSERT INTO workspace_runtime_bindings (
+                       workspace_id, runtime_id, display_name, base_url, public_key,
+                       public_key_fingerprint, binding_id, authentication_mode, created_at, updated_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+                    &[&proposed.workspace_id, &proposed.runtime_id, &proposed.display_name,
+                      &proposed.base_url, &proposed.public_key, &proposed.public_key_fingerprint,
+                      &proposed.binding_id, &proposed.authentication_mode.as_str(),
+                      &proposed.created_at, &proposed.updated_at],
+                ).await.map_err(unavailable)?;
+    if created == 1 {
+        audit(tx, &proposed, actor, Mutation::Created, None).await?;
+        return Ok((Mutation::Created, proposed));
+    }
+    // A conflicting insert was not applied. A fresh READ COMMITTED
+    // statement can see the winner of the runtime-key conflict;
+    // the same-value case still returns its generation, no audit.
+    if let Some(existing) = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await? {
+        return admitted_existing_key(tx, existing, proposed, expected, actor, first_registration)
+            .await;
+    }
+    // The only other unique key is the Workspace fingerprint.
+    Err(fingerprint_conflict(&proposed.public_key_fingerprint))
+}
+
 /// Mirror the Host's active user-owner policy, not membership or the audit FK.
 /// Check it before exposing even an unchanged binding or a CAS conflict. Take
 /// shared locks in catalog order and keep them through binding/audit commit;
 /// a different Runtime owned by the same actor can take those locks too.
-async fn require_current_owner(
+pub(super) async fn require_current_owner(
     tx: &Transaction<'_>,
     workspace: &str,
     actor: &RequestActor,
@@ -391,6 +410,15 @@ async fn require_registration_signing_identity(
     workspace: &str,
     materials: &dyn crate::workspace_signing_identity::WorkspaceSigningMaterialStore,
 ) -> Result<()> {
+    let identity = active_signing_identity(tx, workspace).await?;
+    crate::workspace_signing_identity::validated_signing_key(materials, &identity)?;
+    Ok(())
+}
+
+pub(super) async fn active_signing_identity(
+    tx: &Transaction<'_>,
+    workspace: &str,
+) -> Result<WorkspaceSigningIdentityRecord> {
     let row = tx
         .query_opt(
             "SELECT key_id,algorithm,public_key,public_key_fingerprint,private_material_ref,
@@ -406,7 +434,7 @@ async fn require_registration_signing_identity(
                     .into(),
             )
         })?;
-    let identity = WorkspaceSigningIdentityRecord {
+    Ok(WorkspaceSigningIdentityRecord {
         workspace_id: workspace.into(),
         key_id: row.try_get(0).map_err(unavailable)?,
         algorithm: row.try_get(1).map_err(unavailable)?,
@@ -417,9 +445,7 @@ async fn require_registration_signing_identity(
         created_at: row.try_get(6).map_err(unavailable)?,
         provisioned_at: row.try_get(7).map_err(unavailable)?,
         updated_at: row.try_get(8).map_err(unavailable)?,
-    };
-    crate::workspace_signing_identity::validated_signing_key(materials, &identity)?;
-    Ok(())
+    })
 }
 
 impl PostgresCatalog {

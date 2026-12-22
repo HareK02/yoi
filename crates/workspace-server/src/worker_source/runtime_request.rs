@@ -659,6 +659,8 @@ pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
 pub(crate) use postgres::classification_authorization_pair;
 #[cfg(unix)]
+pub(crate) use postgres::runtime_enrollment::EnrollmentReader;
+#[cfg(unix)]
 pub(crate) use postgres::{
     AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
 };

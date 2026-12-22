@@ -56,7 +56,11 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 );
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
-const FLOW_SOURCE_SCHEMA: &str = include_str!("postgres_flow_sources.sql");
+const LOCAL_SHARED_STORES: &str = concat!(
+    include_str!("postgres_flow_sources.sql"),
+    "\n",
+    include_str!("postgres_runtime_enrollment.sql")
+);
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -500,7 +504,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(FLOW_SOURCE_SCHEMA)
+    tx.batch_execute(LOCAL_SHARED_STORES)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -619,7 +623,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
     tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
         .await
         .map_err(unavailable)?;
-    tx.batch_execute(FLOW_SOURCE_SCHEMA)
+    tx.batch_execute(LOCAL_SHARED_STORES)
         .await
         .map_err(unavailable)?;
     tx.execute(

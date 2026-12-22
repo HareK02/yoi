@@ -40,6 +40,12 @@ pub(super) fn public_request(method: &Method, path: &str, workspace_id: &str) ->
 }
 
 pub(super) fn routes(service: Arc<ServerApiContractService>) -> Router {
+    public_routes(service.clone())
+        .merge(owner_routes(service))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_ENROLLMENT_BODY))
+}
+
+fn public_routes(service: Arc<ServerApiContractService>) -> Router {
     Router::new()
         .merge(server_api::server_api_axum::runtime_enrollment_identity(
             service.clone(),
@@ -48,15 +54,18 @@ pub(super) fn routes(service: Arc<ServerApiContractService>) -> Router {
             service.clone(),
         ))
         .merge(server_api::server_api_axum::runtime_enrollment_status(
-            service.clone(),
+            service,
         ))
+}
+
+fn owner_routes(service: Arc<ServerApiContractService>) -> Router {
+    Router::new()
         .merge(server_api::server_api_axum::runtime_enrollment_list(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::runtime_enrollment_decide(
             service,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_ENROLLMENT_BODY))
 }
 
 fn require_scope(api: &WorkspaceApi, workspace_id: &str) -> ApiResult<()> {
@@ -367,17 +376,7 @@ pub(super) async fn decide(
         "manage Workspace Runtime enrollments",
     )
     .await?;
-    if path.enrollment_id.len() != 64
-        || !path
-            .enrollment_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(settings_bad_request(
-            "invalid_runtime_enrollment_id",
-            "enrollment_id must be a SHA256 hex identifier",
-        ));
-    }
+    validate_enrollment_id(&path.enrollment_id)?;
     let store = api.config_store.clone();
     let workspace_id = path.workspace_id.clone();
     let id = path.enrollment_id.clone();
@@ -390,17 +389,9 @@ pub(super) async fn decide(
                 .ok_or_else(|| ApiError::from(Error::InvalidRecordId(id)))
         })
         .await?;
-    let binding = if request.decision == RuntimeEnrollmentDecision::Approve
-        && saved.state == RuntimeEnrollmentState::Pending
-    {
+    let binding = if preparing_approval(request.decision, &saved) {
         let intent = &saved.intent;
-        validate_runtime_connection_request(&CreateRemoteRuntimeRequest {
-            public_bundle: intent.public_bundle.clone(),
-            display_name: intent.display_name.clone(),
-            endpoint: intent.endpoint.clone(),
-            expected_binding_id: None,
-        })
-        .await?;
+        validate_enrollment_endpoint(intent).await?;
         // This validates material as well as the public metadata. SQL rechecks the current
         // active signer together with the atomic decision and binding write below.
         let identities = api.signing_identities.clone();
@@ -419,23 +410,7 @@ pub(super) async fn decide(
                 Ok(())
             })
             .await?;
-        let now = Utc::now().to_rfc3339();
-        Some(WorkspaceRuntimeBinding {
-            workspace_id: path.workspace_id.clone(),
-            runtime_id: intent.public_bundle.identity_id.clone(),
-            display_name: intent
-                .display_name
-                .clone()
-                .unwrap_or_else(|| intent.public_bundle.identity_id.clone()),
-            base_url: intent.endpoint.clone(),
-            public_key: intent.public_bundle.public_key.clone(),
-            public_key_fingerprint: String::new(),
-            binding_id: Uuid::now_v7().to_string(),
-            authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
-            created_at: now.clone(),
-            updated_at: now,
-            revoked_at: None,
-        })
+        Some(proposed_binding(intent))
     } else {
         None
     };
@@ -484,4 +459,313 @@ pub(super) async fn decide(
         Ok(Json(enrollment))
     })
     .await
+}
+
+fn validate_enrollment_id(id: &str) -> ApiResult<()> {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(settings_bad_request(
+            "invalid_runtime_enrollment_id",
+            "enrollment_id must be a SHA256 hex identifier",
+        ));
+    }
+    Ok(())
+}
+
+fn preparing_approval(decision: RuntimeEnrollmentDecision, saved: &RuntimeEnrollment) -> bool {
+    decision == RuntimeEnrollmentDecision::Approve && saved.state == RuntimeEnrollmentState::Pending
+}
+
+async fn validate_enrollment_endpoint(
+    intent: &server_api::RuntimeEnrollmentIntent,
+) -> ApiResult<()> {
+    validate_runtime_connection_request(&CreateRemoteRuntimeRequest {
+        public_bundle: intent.public_bundle.clone(),
+        display_name: intent.display_name.clone(),
+        endpoint: intent.endpoint.clone(),
+        expected_binding_id: None,
+    })
+    .await?;
+    Ok(())
+}
+
+fn proposed_binding(intent: &server_api::RuntimeEnrollmentIntent) -> WorkspaceRuntimeBinding {
+    let now = Utc::now().to_rfc3339();
+    WorkspaceRuntimeBinding {
+        workspace_id: intent.workspace_id.clone(),
+        runtime_id: intent.public_bundle.identity_id.clone(),
+        display_name: intent
+            .display_name
+            .clone()
+            .unwrap_or_else(|| intent.public_bundle.identity_id.clone()),
+        base_url: intent.endpoint.clone(),
+        public_key: intent.public_bundle.public_key.clone(),
+        public_key_fingerprint: String::new(),
+        binding_id: String::new(),
+        authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
+        created_at: now.clone(),
+        updated_at: now,
+        revoked_at: None,
+    }
+}
+
+#[cfg(unix)]
+pub(super) use postgres::PostgresRuntimeEnrollment;
+
+#[cfg(unix)]
+mod postgres {
+    use super::super::catalog_hosting_routes::{
+        WorkspaceCatalogRoutes, catalog_actor_for_browser_mutation,
+    };
+    use super::*;
+    use crate::worker_source::{EnrollmentReader, PostgresCatalog};
+
+    pub(in super::super) struct PostgresRuntimeEnrollment {
+        catalog: Arc<PostgresCatalog>,
+        materials: Arc<dyn WorkspaceSigningMaterialStore>,
+        backend_url: String,
+    }
+
+    impl PostgresRuntimeEnrollment {
+        pub(in super::super) fn router(
+            routes: WorkspaceCatalogRoutes,
+            catalog: Arc<PostgresCatalog>,
+            materials: Arc<dyn WorkspaceSigningMaterialStore>,
+            listen: std::net::SocketAddr,
+        ) -> Router {
+            let service = Arc::new(ServerApiContractService::PostgresRuntimeEnrollment(
+                Arc::new(Self {
+                    catalog,
+                    materials,
+                    backend_url: format!("http://{listen}"),
+                }),
+            ));
+            public_routes(service.clone())
+                .merge(
+                    owner_routes(service).route_layer(middleware::from_fn_with_state(
+                        routes,
+                        authenticate_owner_request,
+                    )),
+                )
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_ENROLLMENT_BODY))
+        }
+
+        pub(in super::super) async fn identity(
+            &self,
+            workspace: &str,
+        ) -> ApiResult<WorkspacePublicIdentityBundle> {
+            let identity = self
+                .catalog
+                .enrollment_identity(workspace, self.materials.as_ref())
+                .await?;
+            project_workspace_signing_identity_at_url(Some(&self.backend_url), identity)?
+                .public_bundle
+                .ok_or_else(|| {
+                    settings_bad_request(
+                        "workspace_signing_identity_unavailable",
+                        "an existing active Workspace signer is required",
+                    )
+                })
+        }
+
+        async fn verify(
+            &self,
+            workspace: &str,
+            request: &SignedRuntimeEnrollmentRequest,
+        ) -> ApiResult<()> {
+            validate_proof_input(workspace, request, Utc::now().timestamp())?;
+            let identity = self
+                .catalog
+                .enrollment_identity(workspace, self.materials.as_ref())
+                .await?;
+            if identity.key_id != request.intent.workspace_key_id {
+                return Err(settings_bad_request(
+                    "runtime_enrollment_signer_changed",
+                    "enrollment must name the current active Workspace signer",
+                ));
+            }
+            Ok(())
+        }
+
+        pub(in super::super) async fn submit(
+            &self,
+            workspace: &str,
+            request: SignedRuntimeEnrollmentRequest,
+        ) -> ApiResult<RuntimeEnrollment> {
+            self.verify(workspace, &request).await?;
+            validate_enrollment_metadata(&request.intent)?;
+            Ok(self
+                .catalog
+                .submit_runtime_enrollment(request.intent)
+                .await?)
+        }
+
+        pub(in super::super) async fn status(
+            &self,
+            workspace: &str,
+            request: SignedRuntimeEnrollmentRequest,
+        ) -> ApiResult<RuntimeEnrollment> {
+            self.verify(workspace, &request).await?;
+            let intent = request.intent;
+            let id = server_api::runtime_enrollment_id(&intent);
+            let mut saved = self
+                .catalog
+                .load_runtime_enrollment(workspace, &id, EnrollmentReader::Signer(&intent))
+                .await?
+                .filter(|saved| saved.intent == intent)
+                .ok_or(Error::InvalidRecordId(id))?;
+            if saved.binding_current {
+                match self.observe(&saved).await {
+                    Ok(Some(test)) => saved.connection_test = Some(test),
+                    Ok(None) => saved.binding_current = false,
+                    Err(follow_up) => saved.follow_up = Some(follow_up),
+                }
+            }
+            Ok(saved)
+        }
+
+        async fn observe(
+            &self,
+            saved: &RuntimeEnrollment,
+        ) -> std::result::Result<Option<RuntimeConnectionTestResponse>, RuntimeEnrollmentFollowUp>
+        {
+            let unavailable = RuntimeEnrollmentFollowUp::BindingObservationUnavailable;
+            let connection_failed = RuntimeEnrollmentFollowUp::ConnectionObservationUnavailable;
+            let workspace = &saved.intent.workspace_id;
+            let Some(binding) = self
+                .catalog
+                .list_startup_bindings(workspace)
+                .await
+                .map_err(|_| unavailable.clone())?
+                .into_iter()
+                .find(|binding| Some(&binding.binding_id) == saved.binding_id.as_ref())
+            else {
+                return Ok(None);
+            };
+            if !crate::hosts::is_local_catalog_runtime_origin(&binding.base_url) {
+                return Err(connection_failed);
+            }
+            let mut remote = remote_runtime_config_from_binding(&binding)
+                .map_err(|_| connection_failed.clone())?;
+            remote.workspace_authorization = Some(WorkspaceRuntimeAuthorization::postgres(
+                self.catalog.clone(),
+                self.materials.clone(),
+                self.backend_url.clone(),
+                binding.clone(),
+            ));
+            let runtime = crate::hosts::RemoteWorkerRuntime::new(
+                remote,
+                workspace.clone(),
+                self.backend_url.clone(),
+            )
+            .map_err(|_| connection_failed.clone())?;
+            let checked_at = Utc::now().to_rfc3339();
+            let ping = runtime.ping_postgres().await;
+            if self
+                .catalog
+                .outbound_runtime_signing_identity(&binding)
+                .await
+                .map_err(|_| unavailable)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let ping = ping.map_err(|_| connection_failed)?;
+            let mut response = runtime_connection_test_response(
+                workspace,
+                &binding.runtime_id,
+                checked_at,
+                Ok(worker_runtime::http_server::RuntimeHttpPingResponse {
+                    runtime_id: ping.runtime_id,
+                    protocol_version: ping.protocol_version,
+                }),
+            );
+            response.binding_id = binding.binding_id;
+            Ok(Some(response))
+        }
+
+        pub(in super::super) async fn list(
+            &self,
+            workspace: &str,
+            actor: &RequestActor,
+        ) -> ApiResult<RuntimeEnrollmentListResponse> {
+            Ok(RuntimeEnrollmentListResponse {
+                items: self
+                    .catalog
+                    .list_runtime_enrollments(workspace, actor)
+                    .await?,
+            })
+        }
+
+        pub(in super::super) async fn decide(
+            &self,
+            workspace: &str,
+            id: &str,
+            request: RuntimeEnrollmentDecisionRequest,
+            actor: &RequestActor,
+        ) -> ApiResult<RuntimeEnrollment> {
+            validate_enrollment_id(id)?;
+            let saved = self
+                .catalog
+                .load_runtime_enrollment(workspace, id, EnrollmentReader::Owner(actor))
+                .await?
+                .ok_or_else(|| Error::InvalidRecordId(id.into()))?;
+            let binding = if preparing_approval(request.decision, &saved) {
+                // The current PG product admits only local Runtime origins. Do
+                // not perform DNS/egress checks or a remote callback for others.
+                if !crate::hosts::is_local_catalog_runtime_origin(&saved.intent.endpoint) {
+                    return Err(Error::InvalidInput("The local catalog requires a loopback HTTP Runtime origin with a nonzero, non-default port".into()).into());
+                }
+                validate_enrollment_endpoint(&saved.intent).await?;
+                Some(proposed_binding(&saved.intent))
+            } else {
+                None
+            };
+            // The PG product uses explicit startup attachment, not implicit hot
+            // registration. The saved binding is not a live dispatch grant.
+            Ok(self
+                .catalog
+                .decide_runtime_enrollment(
+                    workspace,
+                    id,
+                    actor,
+                    request.decision,
+                    binding,
+                    self.materials.as_ref(),
+                )
+                .await?)
+        }
+    }
+
+    async fn authenticate_owner_request(
+        State(routes): State<WorkspaceCatalogRoutes>,
+        mut request: Request,
+        next: middleware::Next,
+    ) -> Response {
+        if request
+            .headers()
+            .contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::FORBIDDEN,
+                "Runtime is not a Workspace enrollment owner",
+            );
+        }
+        let actor =
+            match catalog_actor_for_browser_mutation(&routes, request.headers(), request.method())
+                .await
+            {
+                Ok(Some(actor)) => actor,
+                Ok(None) => {
+                    return repository_api_rejection(
+                        request.uri().path(),
+                        StatusCode::UNAUTHORIZED,
+                        "authentication required",
+                    );
+                }
+                Err(rejection) => return *rejection,
+            };
+        request.extensions_mut().insert(actor);
+        next.run(request).await
+    }
 }

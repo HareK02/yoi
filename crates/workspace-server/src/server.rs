@@ -2408,6 +2408,8 @@ enum ServerApiContractService {
     ),
     #[cfg(unix)]
     PostgresFlowSources(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresRuntimeEnrollment(Arc<runtime_enrollment::PostgresRuntimeEnrollment>),
 }
 
 impl ServerApiContractService {
@@ -2422,7 +2424,8 @@ impl ServerApiContractService {
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
-            | Self::PostgresFlowSources(_) => {
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2447,7 +2450,8 @@ impl ServerApiContractService {
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
-            | Self::PostgresFlowSources(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2464,7 +2468,8 @@ impl ServerApiContractService {
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
             | Self::PostgresUserNotifications(..)
-            | Self::PostgresFlowSources(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -12812,6 +12817,13 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         workspace_id: String,
     ) -> std::result::Result<WorkspacePublicIdentityBundle, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .identity(&workspace_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::identity(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12826,6 +12838,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::SignedRuntimeEnrollmentRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .submit(&workspace_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::submit(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12841,6 +12860,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::SignedRuntimeEnrollmentRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .status(&workspace_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::status(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12859,6 +12885,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RuntimeEnrollmentListResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .list(&workspace_id, &actor)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::list(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12876,6 +12909,13 @@ impl server_api::ServerApi for ServerApiContractService {
         enrollment_id: String,
         request: server_api::RuntimeEnrollmentDecisionRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .decide(&workspace_id, &enrollment_id, request, &actor)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::decide(
             State(self.workspace_api()?.clone()),
             AxumPath(runtime_enrollment::DecisionPath {
@@ -17293,6 +17333,13 @@ fn project_workspace_signing_identity(
     api: &WorkspaceApi,
     identity: crate::store::WorkspaceSigningIdentityRecord,
 ) -> Result<WorkspaceSigningIdentityResponse> {
+    project_workspace_signing_identity_at_url(api.config.backend_base_url.as_deref(), identity)
+}
+
+fn project_workspace_signing_identity_at_url(
+    backend_url: Option<&str>,
+    identity: crate::store::WorkspaceSigningIdentityRecord,
+) -> Result<WorkspaceSigningIdentityResponse> {
     let state = match identity.state.as_str() {
         "pending_provisioning" => WorkspaceSigningIdentityState::PendingProvisioning,
         "active" => WorkspaceSigningIdentityState::Active,
@@ -17316,10 +17363,7 @@ fn project_workspace_signing_identity(
                 "Active Workspace signing identity has no public key fingerprint",
             )
         })?;
-        let backend_url = api
-            .config
-            .backend_base_url
-            .as_deref()
+        let backend_url = backend_url
             .ok_or_else(|| {
                 crate::workspace_signing_identity::identity_error(
                     "workspace_signing_identity_backend_url_unavailable",
