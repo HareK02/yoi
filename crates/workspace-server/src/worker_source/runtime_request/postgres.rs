@@ -45,6 +45,10 @@ mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
 pub(crate) use ticket_store::classification_authorization_pair;
+#[path = "postgres_external_grant_cleanup.rs"]
+mod external_grant_cleanup;
+#[path = "postgres_external_grant_write.rs"]
+mod external_grant_write;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]

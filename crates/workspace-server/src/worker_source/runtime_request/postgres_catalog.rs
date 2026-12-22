@@ -57,6 +57,7 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
+const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -493,6 +494,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                       AND attname = 'dispatch_phase' AND attnum > 0 AND NOT attisdropped
                 )) AND ($1 < 15 OR (
                     to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+                    AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
                 ))",
@@ -514,6 +516,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .map_err(unavailable)?;
     }
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -633,6 +638,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
         .await
         .map_err(unavailable)?;
     tx.execute(

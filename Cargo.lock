@@ -7797,6 +7797,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite 0.29.0",
  "toml",
  "tungstenite 0.29.0",
  "uuid",

@@ -287,10 +287,12 @@ impl CatalogLaunch {
                     browser_origins: browser_origins.clone(),
                     notification_changes: Default::default(),
                 };
+                let external = external_sharing::PostgresExternalSharing::new(postgres.clone());
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(workspace_routes.postgres_external_workdir_inspection())
+                    .merge(external.router(workspace_routes.clone()))
                     .merge(workspace_routes.postgres_ticket_routes());
                 let listen = listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
@@ -333,6 +335,7 @@ impl CatalogLaunch {
                             router = router
                                 .merge(workspace_routes.postgres_drive_routes(listen, detached));
                         }
+                        external.recover(&workspaces).await?;
                         return Ok((router, CatalogServices::Postgres(None)));
                     }
                 }
@@ -359,6 +362,7 @@ impl CatalogLaunch {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
                         postgres.clone(),
                         native,
+                        external.clone(),
                     ))
                 });
                 let mut create = catalog_worker_create::PostgresWorkerCreate::new(
@@ -376,6 +380,10 @@ impl CatalogLaunch {
                     .transpose()?;
                 let create = Arc::new(create);
                 let mut create_router = create.clone().router(workspace_routes.clone());
+                if let Some(attachments) = &attachments {
+                    external.bind_attachments(attachments);
+                }
+                external.recover(&workspaces).await?;
                 let workdir_enabled = attachments.is_some();
                 if let Some(attachments) = attachments {
                     create_router = create_router.merge(

@@ -639,7 +639,6 @@ async fn inspect_external_grant(
     AxumPath((workspace, grant_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    use crate::worker_source::ExternalGrantInspection;
     use workdir::management_failure::WorkdirManagementOperation as Op;
     let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
         return StatusCode::NOT_FOUND.into_response();
@@ -657,58 +656,66 @@ async fn inspect_external_grant(
     let Some(actor) = actor else {
         return repository_api_rejection("", StatusCode::UNAUTHORIZED, "authentication required");
     };
-    let result = async {
-        match store
-            .inspect_external_workdir_grant(&workspace, &grant_id, &actor)
-            .await?
-        {
-            ExternalGrantInspection::Missing => Err(external_workdir_inspection_missing()),
-            ExternalGrantInspection::NotCreator { retired } => {
-                Err(external_workdir_inspection_creator_error(retired))
-            }
-            ExternalGrantInspection::Live {
-                grant,
-                cleanup_state,
-                cleanup_document,
-                observations,
-            } => {
-                let failures = cleanup_document
-                    .as_deref()
-                    .map(crate::grant_cleanup_operation::diagnostic_failures)
-                    .unwrap_or_default();
-                Ok(project_external_workdir_grant(
-                    &grant,
-                    cleanup_state,
-                    failures
-                        .iter()
-                        .filter_map(external_grant_failure::publish)
-                        .collect(),
-                    external_grant_failure::project_connection_observations(
-                        observations,
-                        grant.generation,
-                    ),
-                )?)
-            }
-            ExternalGrantInspection::Retired {
-                mut response,
-                observations,
-            } => {
-                response.connection_observations =
-                    external_grant_failure::project_connection_observations(
-                        observations,
-                        response.generation,
-                    );
-                Ok(response)
-            }
-        }
-    }
-    .await;
+    let result = external_workdir_inspection(&store, &workspace, &grant_id, &actor).await;
     match result {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
         Err(error) => {
             let error = error.into_workdir_management_api_error(Op::GrantInspect);
             let status = api_macros::HttpError::status_code(&error);
             api_macros::axum::http_error_response(api_macros::axum::status(status), error)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn external_workdir_inspection(
+    store: &crate::worker_source::PostgresCatalog,
+    workspace: &str,
+    grant_id: &str,
+    actor: &RequestActor,
+) -> ApiResult<ExternalWorkdirGrantResponse> {
+    use crate::worker_source::ExternalGrantInspection;
+    match store
+        .inspect_external_workdir_grant(workspace, grant_id, actor)
+        .await?
+    {
+        ExternalGrantInspection::Missing => Err(external_workdir_inspection_missing()),
+        ExternalGrantInspection::NotCreator { retired } => {
+            Err(external_workdir_inspection_creator_error(retired))
+        }
+        ExternalGrantInspection::Live {
+            grant,
+            cleanup_state,
+            cleanup_document,
+            observations,
+        } => {
+            let failures = cleanup_document
+                .as_deref()
+                .map(crate::grant_cleanup_operation::diagnostic_failures)
+                .unwrap_or_default();
+            Ok(project_external_workdir_grant(
+                &grant,
+                cleanup_state,
+                failures
+                    .iter()
+                    .filter_map(external_grant_failure::publish)
+                    .collect(),
+                external_grant_failure::project_connection_observations(
+                    observations,
+                    grant.generation,
+                ),
+            )?)
+        }
+        ExternalGrantInspection::Retired {
+            mut response,
+            observations,
+        } => {
+            response.connection_observations =
+                external_grant_failure::project_connection_observations(
+                    observations,
+                    response.generation,
+                );
+            Ok(response)
         }
     }
 }

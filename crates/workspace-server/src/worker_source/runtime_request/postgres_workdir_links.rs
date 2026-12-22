@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
     Error, Result,
-    store::{WorkdirRegistryRecord, WorkdirRegistrySource, WorkerWorkdirLinkRecord},
+    store::{
+        ExternalWorkdirGrantRecord, WorkdirRegistryRecord, WorkdirRegistrySource,
+        WorkerWorkdirLinkRecord,
+    },
     worker_source::VerifiedRuntimeRequestSource,
 };
 
@@ -607,8 +610,8 @@ async fn require_current_workdir_worker(
 
 // SQLite attachment preflight and session-open search the newest 10,000
 // eligible registrations. Hold the requested Workdir lock across the membership
-// test and exact read. External grants cannot participate until that catalog is
-// ported; retained config rows still count toward the bound.
+// test and exact read. As in SQLite, terminal grants do not count toward the
+// bound. Nonterminal registration is not authority to use a provider.
 async fn load_bounded_attachment_registry_on(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -617,9 +620,14 @@ async fn load_bounded_attachment_registry_on(
     if !exists(
         tx,
         "SELECT EXISTS (SELECT 1 FROM (
-            SELECT workdir_id FROM workdir_registry
-            WHERE workspace_id=$1 AND source_kind <> 'external_grant'
-            ORDER BY updated_at COLLATE \"C\" DESC, workdir_id COLLATE \"C\"
+            SELECT r.workdir_id FROM workdir_registry r
+            WHERE r.workspace_id=$1 AND (r.source_kind <> 'external_grant' OR EXISTS (
+                SELECT 1 FROM external_workdir_grants g
+                WHERE (g.workspace_id,g.workdir_id,g.grant_id) =
+                      (r.workspace_id,r.workdir_id,r.external_grant_id)
+                  AND g.status NOT IN ('revoked','expired')
+            ))
+            ORDER BY r.updated_at COLLATE \"C\" DESC, r.workdir_id COLLATE \"C\"
             LIMIT 10000
          ) AS bounded WHERE workdir_id=$2)",
         workspace,
@@ -646,21 +654,109 @@ async fn require_link_registry_on(
         })
 }
 
-fn repository_binding_capabilities(
-    source: &WorkdirRegistrySource,
-    linked: Capabilities,
-) -> Result<Capabilities> {
-    match source {
-        // Both of SQLite's source ceilings are ALL for repository registrations;
-        // the link still limits capabilities. Host/provider limits remain separate.
-        WorkdirRegistrySource::Repository { .. } => Ok(linked),
-        WorkdirRegistrySource::WorkspaceConfig { .. } => Err(Error::WorkspacePermissionDenied(
-            "Logical config has no filesystem session".into(),
-        )),
-        WorkdirRegistrySource::ExternalGrant { .. } => Err(Error::WorkspacePermissionDenied(
-            "External Workdir grant authority is not available in this catalog".into(),
-        )),
+fn external_binding_unavailable() -> Error {
+    Error::RuntimeOperationFailed {
+        runtime_id: "external-workdir-provider".into(),
+        code: "external_workdir_unavailable".into(),
+        message: "External Workdir grant is unavailable or its connection changed".into(),
     }
+}
+
+// Take membership authority before Workdir/grant locks. The provider registry
+// check is deliberately outside this transaction; it is not proof of DB authority.
+async fn require_external_creator_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    expected: Option<&ExternalWorkdirGrantRecord>,
+) -> Result<()> {
+    if let Some(grant) = expected
+        && (grant.workspace_id != workspace
+            || !super::membership::workspace_access_in_transaction(
+                tx,
+                workspace,
+                &grant.created_by,
+            )
+            .await?)
+    {
+        return Err(external_binding_unavailable());
+    }
+    Ok(())
+}
+
+async fn require_live_external_binding_on(
+    tx: &Transaction<'_>,
+    record: &WorkdirRegistryRecord,
+    grant_id: &str,
+    expected: &ExternalWorkdirGrantRecord,
+) -> Result<()> {
+    if record.materialization_status != "present"
+        || expected.workspace_id != record.workspace_id
+        || expected.workdir_id != record.workdir_id
+        || expected.grant_id != grant_id
+    {
+        return Err(external_binding_unavailable());
+    }
+    let generation =
+        i64::try_from(expected.generation).map_err(|_| external_binding_unavailable())?;
+    if tx.query_opt(
+        "SELECT 1 FROM external_workdir_grants
+         WHERE workspace_id=$1 AND grant_id=$2 AND workdir_id=$3 AND provider_instance_id=$4
+           AND generation=$5 AND permissions=$6 AND created_by=$7 AND status='online'
+           AND expires_at IS NOT DISTINCT FROM $8 AND reconnect_deadline_at IS NOT DISTINCT FROM $9
+           AND (expires_at IS NULL OR expires_at::timestamptz > clock_timestamp())
+           AND (reconnect_deadline_at IS NULL OR reconnect_deadline_at::timestamptz > clock_timestamp())
+         FOR SHARE",
+        &[&record.workspace_id, &grant_id, &record.workdir_id, &expected.provider_instance_id,
+          &generation, &expected.permissions, &expected.created_by, &expected.expires_at,
+          &expected.reconnect_deadline_at],
+    ).await.map_err(unavailable)?.is_none() {
+        return Err(external_binding_unavailable());
+    }
+    Ok(())
+}
+
+async fn require_self_binding_source_on(
+    tx: &Transaction<'_>,
+    record: &WorkdirRegistryRecord,
+    expected_source: &WorkdirRegistrySource,
+    expected_grant: Option<&ExternalWorkdirGrantRecord>,
+) -> Result<()> {
+    if &record.source != expected_source {
+        return Err(Error::WorkdirAttachmentConflict(
+            "Workdir registration source changed during attachment preparation".into(),
+        ));
+    }
+    match (&record.source, expected_grant) {
+        (WorkdirRegistrySource::Repository { .. }, None) => Ok(()),
+        (WorkdirRegistrySource::ExternalGrant { grant_id }, Some(expected)) => {
+            require_live_external_binding_on(tx, record, grant_id, expected).await
+        }
+        (WorkdirRegistrySource::WorkspaceConfig { .. }, _) => Err(
+            Error::WorkspacePermissionDenied("Logical config has no filesystem session".into()),
+        ),
+        _ => Err(external_binding_unavailable()),
+    }
+}
+
+async fn require_self_attach_source_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+    expected_source: &WorkdirRegistrySource,
+    expected_grant: Option<&ExternalWorkdirGrantRecord>,
+) -> Result<()> {
+    let record = load_bounded_attachment_registry_on(tx, workspace, workdir)
+        .await?
+        .ok_or_else(|| {
+            Error::WorkdirAttachmentConflict(
+                "Workdir registration changed during attachment preparation".into(),
+            )
+        })?;
+    require_self_binding_source_on(tx, &record, expected_source, expected_grant).await?;
+    if expected_grant.is_some() {
+        require_no_pending_removal(tx, workspace, workdir).await?;
+    }
+    Ok(())
 }
 
 impl super::catalog::PostgresCatalog {
@@ -719,10 +815,13 @@ impl super::catalog::PostgresCatalog {
         source: &VerifiedRuntimeRequestSource,
         worker: &RuntimeWorkerRef,
         expected: &WorkerWorkdirLinkRecord,
+        expected_source: &WorkdirRegistrySource,
+        expected_grant: Option<&ExternalWorkdirGrantRecord>,
     ) -> Result<(WorkdirRegistryRecord, Capabilities)> {
         self.pool()
             .transact(async |tx| {
                 require_current_workdir_worker(tx, workspace, source, worker).await?;
+                require_external_creator_on(tx, workspace, expected_grant).await?;
                 let changed = || {
                     Error::WorkdirAttachmentConflict(format!(
                         "Workdir attachment `{}` connection changed during session open",
@@ -735,16 +834,16 @@ impl super::catalog::PostgresCatalog {
                 {
                     return Err(changed());
                 }
-                let active =
-                    lock_worker_workdirs_on(tx, workspace, worker, &[expected.workdir_id.as_str()])
-                        .await?
-                        .into_iter()
-                        .find(|link| {
-                            link.alias == expected.alias
-                                && link.workdir_id == expected.workdir_id
-                                && link.connection_id == expected.connection_id
-                        })
-                        .ok_or_else(changed)?;
+                lock_worker_workdirs_on(tx, workspace, worker, &[expected.workdir_id.as_str()])
+                    .await?;
+                let active = active_workdir_link_on(tx, workspace, &expected.workdir_id)
+                    .await?
+                    .filter(|link| {
+                        link.worker == *worker
+                            && link.alias == expected.alias
+                            && link.connection_id == expected.connection_id
+                    })
+                    .ok_or_else(changed)?;
                 let record = load_bounded_attachment_registry_on(tx, workspace, &active.workdir_id)
                     .await?
                     .ok_or_else(|| Error::RuntimeOperationFailed {
@@ -755,8 +854,12 @@ impl super::catalog::PostgresCatalog {
                             active.workdir_id
                         ),
                     })?;
-                let caps = repository_binding_capabilities(&record.source, active.capabilities)?;
-                Ok((record, caps))
+                require_self_binding_source_on(tx, &record, expected_source, expected_grant)
+                    .await?;
+                if expected_grant.is_some() {
+                    require_no_pending_removal(tx, workspace, &active.workdir_id).await?;
+                }
+                Ok((record, active.capabilities))
             })
             .await
     }
@@ -768,26 +871,55 @@ impl super::catalog::PostgresCatalog {
         workspace: &str,
         source: &VerifiedRuntimeRequestSource,
         worker: &RuntimeWorkerRef,
-        excluded_workdir: Option<&str>,
+        expected_grant: Option<&ExternalWorkdirGrantRecord>,
+        external_capabilities: fn(&str) -> Result<Capabilities>,
     ) -> Result<Vec<LogicalWorkdirAttachment>> {
         self.pool()
             .transact(async |tx| {
                 require_current_workdir_worker(tx, workspace, source, worker).await?;
+                if let Some(expected) = expected_grant
+                    && active_workdir_link_on(tx, workspace, &expected.workdir_id)
+                        .await?
+                        .is_some_and(|link| link.worker == *worker)
+                {
+                    require_external_creator_on(tx, workspace, Some(expected)).await?;
+                }
                 let active = lock_worker_workdirs_on(tx, workspace, worker, &[]).await?;
                 let mut attachments = Vec::new();
                 for link in active {
-                    if Some(link.workdir_id.as_str()) == excluded_workdir {
-                        continue;
-                    }
                     let record = require_link_registry_on(tx, &link).await?;
-                    if matches!(
-                        &record.source,
-                        WorkdirRegistrySource::WorkspaceConfig { .. }
-                    ) {
-                        continue;
-                    }
-                    let capabilities =
-                        repository_binding_capabilities(&record.source, link.capabilities)?;
+                    let capabilities = match &record.source {
+                        WorkdirRegistrySource::Repository { .. } => link.capabilities,
+                        WorkdirRegistrySource::WorkspaceConfig { .. } => continue,
+                        WorkdirRegistrySource::ExternalGrant { grant_id } => {
+                            let expected =
+                                expected_grant.filter(|g| g.workdir_id == link.workdir_id);
+                            if let Some(expected) = expected {
+                                require_live_external_binding_on(tx, &record, grant_id, expected)
+                                    .await?;
+                                link.capabilities
+                                    .intersection(external_capabilities(&expected.permissions)?)
+                            } else {
+                                // Whole-set projection includes retained offline links, but
+                                // never grants access: all dispatch uses exact live admission.
+                                let row = tx
+                                    .query_opt(
+                                        "SELECT permissions FROM external_workdir_grants
+                                     WHERE workspace_id=$1 AND grant_id=$2 AND workdir_id=$3
+                                       AND status NOT IN ('revoked','expired') FOR SHARE",
+                                        &[&workspace, grant_id, &link.workdir_id],
+                                    )
+                                    .await
+                                    .map_err(unavailable)?;
+                                let Some(row) = row else {
+                                    continue;
+                                };
+                                link.capabilities.intersection(external_capabilities(
+                                    row.try_get(0).map_err(unavailable)?,
+                                )?)
+                            }
+                        }
+                    };
                     attachments.push(LogicalWorkdirAttachment {
                         alias: WorkdirAttachmentAlias::new(link.alias)
                             .map_err(|error| Error::InvalidInput(error.to_string()))?,
@@ -987,11 +1119,14 @@ impl super::catalog::PostgresCatalog {
         alias: &str,
         workdir: &str,
         requested: Capabilities,
+        expected_source: &WorkdirRegistrySource,
+        expected_grant: Option<&ExternalWorkdirGrantRecord>,
     ) -> Result<Option<(WorkerWorkdirLinkRecord, Capabilities)>> {
         use crate::server::attachment_workflow::{reattach_capabilities, require_available_alias};
         self.pool()
             .transact(async |tx| {
                 require_current_workdir_worker(tx, workspace, source, worker).await?;
+                require_external_creator_on(tx, workspace, expected_grant).await?;
                 let active = list_worker_workdir_links_on(tx, workspace, worker).await?;
                 let mut touched = active
                     .iter()
@@ -999,6 +1134,14 @@ impl super::catalog::PostgresCatalog {
                     .collect::<Vec<_>>();
                 touched.push(workdir);
                 lock_workdirs_on(tx, workspace, &mut touched).await?;
+                require_self_attach_source_on(
+                    tx,
+                    workspace,
+                    workdir,
+                    expected_source,
+                    expected_grant,
+                )
+                .await?;
                 if let Some(existing) = active_workdir_link_on(tx, workspace, workdir).await? {
                     let effective = reattach_capabilities(&existing, worker, requested)?;
                     if effective != existing.capabilities {
@@ -1039,11 +1182,37 @@ impl super::catalog::PostgresCatalog {
         &self,
         source: &VerifiedRuntimeRequestSource,
         link: &WorkerWorkdirLinkRecord,
+        expected_source: &WorkdirRegistrySource,
+        expected_grant: Option<&ExternalWorkdirGrantRecord>,
     ) -> Result<WorkerWorkdirLinkRecord> {
         self.pool()
             .transact(async |tx| {
                 require_current_workdir_worker(tx, &link.workspace_id, source, &link.worker)
                     .await?;
+                let workspace = &link.workspace_id;
+                let workdir = &link.workdir_id;
+                require_external_creator_on(tx, workspace, expected_grant).await?;
+                lock_worker_workdirs_on(tx, workspace, &link.worker, &[workdir.as_str()]).await?;
+                require_self_attach_source_on(
+                    tx,
+                    workspace,
+                    workdir,
+                    expected_source,
+                    expected_grant,
+                )
+                .await?;
+                if let Some(prior) = active_workdir_link_on(tx, workspace, workdir).await? {
+                    if prior.worker != link.worker {
+                        return Err(Error::WorkdirOccupied {
+                            workdir_id: workdir.clone(),
+                            runtime_id: prior.worker.runtime_id,
+                            worker_id: prior.worker.worker_id,
+                        });
+                    }
+                    // AttachmentStages compensates only lifetimes it created. Do not
+                    // let a concurrent attach's existing connection stand in for ours.
+                    return Err(new_lifetime_conflict());
+                }
                 attach_worker_workdir_on(tx, link).await
             })
             .await

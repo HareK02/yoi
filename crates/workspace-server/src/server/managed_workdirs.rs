@@ -1540,7 +1540,7 @@ async fn prepare_provider_source(
                 ExternalProviderWorkdirSession::new(
                     connection,
                     Some(ExternalProviderAuditContext {
-                        store: api.store.clone(),
+                        store: ExternalProviderAuditStore::Sqlite(api.store.clone()),
                         workspace_id: api.workspace_id().to_owned(),
                         actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
                         attachment_alias: binding.alias.clone(),
