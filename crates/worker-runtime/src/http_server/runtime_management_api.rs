@@ -1097,6 +1097,47 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         })
     }
 
+    async fn observe_managed_worker_workdir_attachments(
+        &self,
+        worker_id: String,
+        value: runtime_api::WorkerWorkdirAttachmentsRequest,
+    ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, runtime_api::RuntimeApiError>
+    {
+        let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
+            .map_err(api_error)?
+            .ok_or_else(|| {
+                runtime_api::RuntimeApiError::new(
+                    403,
+                    "workspace_scope_required",
+                    "Managed Workdir observations require an authenticated Workspace",
+                )
+            })?;
+        let attachments = request(value.logical_workdir_attachments.clone())?;
+        let runtime = self.state.runtime.clone();
+        let worker_ref = worker_ref_for(&runtime, worker_id).map_err(api_error)?;
+        let result = tokio::task::spawn_blocking(move || {
+            runtime.observe_managed_worker_workdir_attachments_scoped(
+                &scope,
+                &worker_ref,
+                attachments,
+            )
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_workdir_observation_task_failed",
+                "Workdir route state is unconfirmed",
+            )
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)?;
+        Ok(runtime_api::WorkerWorkdirAttachmentsObservation {
+            request: value,
+            ..result
+        })
+    }
+
     async fn apply_worker_workdir_attachments_operation(
         &self,
         worker_id: String,
@@ -1199,7 +1240,7 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
     async fn settle_reserved_worker_workdir_change(
         &self,
         worker_id: String,
-        request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        request: runtime_api::WorkerWorkdirRouteSettlementRequest,
     ) -> Result<runtime_api::WorkerWorkdirChangeSettled, runtime_api::RuntimeApiError> {
         let scope = auth_workspace_scope(&self.state, auth_extension().as_ref())
             .map_err(api_error)?
@@ -1232,17 +1273,29 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         runtime_api::WorkerWorkdirAttachmentsOperationObservation,
         runtime_api::RuntimeApiError,
     > {
-        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
-        match auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)? {
-            Some(scope) => self
-                .state
-                .runtime
-                .observe_worker_workdir_attachments_operation_scoped(&scope, &worker_ref, request),
-            None => self
-                .state
-                .runtime
-                .observe_worker_workdir_attachments_operation(&worker_ref, request),
-        }
+        let runtime = self.state.runtime.clone();
+        let worker_ref = worker_ref_for(&runtime, worker_id).map_err(api_error)?;
+        let scope =
+            auth_workspace_scope(&self.state, auth_extension().as_ref()).map_err(api_error)?;
+        // A Reserve may still be finishing inside the Worker operation lock
+        // after the Host loses its response. Do not park an HTTP reactor thread
+        // while its authenticated callbacks complete.
+        tokio::task::spawn_blocking(move || match scope {
+            Some(scope) => runtime.observe_worker_workdir_attachments_operation_scoped(
+                &scope,
+                &worker_ref,
+                request,
+            ),
+            None => runtime.observe_worker_workdir_attachments_operation(&worker_ref, request),
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                500,
+                "runtime_workdir_observation_task_failed",
+                "Workdir operation state is unconfirmed",
+            )
+        })?
         .map_err(RuntimeHttpRestError::runtime_control)
         .map_err(api_error)
     }

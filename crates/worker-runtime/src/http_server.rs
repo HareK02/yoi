@@ -4161,6 +4161,7 @@ mod tests {
         );
         for path in [
             "/v1/workers/7/workdir-attachments/changes/apply",
+            "/v1/workers/7/workdir-attachments/changes/observe",
             "/v1/workers/7/workdir-attachments/changes/settle",
         ] {
             assert_eq!(

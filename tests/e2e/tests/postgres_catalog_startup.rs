@@ -54,7 +54,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 14;
+const CURRENT_CATALOG_VERSION: i32 = 15;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
     "PostgreSQL Runtime recovery is not available for pending removal operations";
@@ -925,47 +925,37 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rejects_retired_v11_without_modification() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV11).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v13_preserving_receipts_and_installs_mr() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV13).await;
+async fn postgres_selection_rejects_retired_v12_without_modification() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV12).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::PendingRemovalV12).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV13).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn validation_upgrades_v12_preserving_the_drive_watermark() {
-    product_opens_prior_catalog(CatalogSelector::Validation, PriorCatalog::UpgradeV12).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_drive_v12_preserving_history_and_counters() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV12).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rolls_back_drive_v12_if_ticket_receipt_ddl_fails() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ReceiptConflictV12).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rolls_back_v12_through_v14_on_late_mr_failure() {
+async fn validation_upgrades_v13_without_inventing_a_drive_watermark() {
     product_opens_prior_catalog(
-        CatalogSelector::Product,
-        PriorCatalog::NotificationConflictV12,
+        CatalogSelector::Validation,
+        PriorCatalog::UpgradeV13WithoutWatermark,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rolls_back_v13_through_v14_on_late_mr_failure() {
+async fn postgres_selection_upgrades_v13_preserving_catalog_history() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV13).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_upgrades_adopted_v14_preserving_catalog_history() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV14).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_rolls_back_v13_through_v15_on_late_mr_failure() {
     product_opens_prior_catalog(
         CatalogSelector::Product,
         PriorCatalog::NotificationConflictV13,
@@ -975,23 +965,20 @@ async fn postgres_selection_rolls_back_v13_through_v14_on_late_mr_failure() {
 
 #[derive(Clone, Copy)]
 enum PriorCatalog {
-    RetiredV11,
+    RetiredV12,
     UpgradeV13,
-    NotificationConflictV12,
+    UpgradeV14,
+    #[cfg(feature = "postgres-catalog-validation")]
+    UpgradeV13WithoutWatermark,
+    ExecutingRemovalV13,
     NotificationConflictV13,
-    PendingRemovalV12,
-    UpgradeV12,
-    ReceiptConflictV12,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
     let version: i32 = match scenario {
-        PriorCatalog::RetiredV11 => 11,
-        PriorCatalog::UpgradeV13 | PriorCatalog::NotificationConflictV13 => 13,
-        PriorCatalog::PendingRemovalV12
-        | PriorCatalog::UpgradeV12
-        | PriorCatalog::ReceiptConflictV12
-        | PriorCatalog::NotificationConflictV12 => 12,
+        PriorCatalog::RetiredV12 => 12,
+        PriorCatalog::UpgradeV14 => 14,
+        _ => 13,
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1123,24 +1110,14 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         ).await.unwrap().get::<_, String>(0)
     };
     let retained_ticket = snapshot_ticket().await;
-    let expected_watermark = if version >= 12 {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"),
-            "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 42);",
-        )).await.unwrap();
-        Some(42_i64)
-    } else {
-        None
-    };
-    let read_watermark = async || {
-        db.query_opt(
-            "SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator",
-            &[],
-        )
-        .await
-        .unwrap()
-        .map(|row| row.get::<_, i64>(0))
-    };
+    db.batch_execute(concat!(
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
+        "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
+    )).await.unwrap();
     let snapshot_drive = async || {
         db.query_one(
             "SELECT to_jsonb(g)::text FROM workspace_drive_grants g WHERE grant_id=17",
@@ -1150,26 +1127,46 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_drive = if version >= 11 {
-        db.batch_execute(concat!(
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v11.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_policy.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_feature_worker_launch.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_lifecycle.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_subject_plugin_read.sql"),
-            "INSERT INTO workspace_drive_grants VALUES ('old-w',17,'old-runtime','removed-worker','read_only',TRUE,'creator','1','revoker','2');",
-        )).await.unwrap();
-        Some(snapshot_drive().await)
-    } else {
-        None
+    let retained_drive = snapshot_drive().await;
+    db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"
+        ))
+        .await
+        .unwrap();
+    let expected_watermark = match scenario {
+        #[cfg(feature = "postgres-catalog-validation")]
+        PriorCatalog::UpgradeV13WithoutWatermark => None,
+        _ => Some(42_i64),
     };
-    if version == 13 {
+    if let Some(watermark) = expected_watermark {
+        db.execute(
+            "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, $1)",
+            &[&watermark],
+        )
+        .await
+        .unwrap();
+    }
+    let read_watermark = async || {
+        db.query_opt(
+            "SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get::<_, i64>(0))
+    };
+    if version >= 13 {
         db.batch_execute(concat!(
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v13.sql"),
             "INSERT INTO workspace_tag_operations VALUES ('old-w','tag-op','attach','old-tag',' { } ','{}','[]','[]','1');",
         )).await.unwrap();
     }
-    if matches!(scenario, PriorCatalog::PendingRemovalV12) {
+    if version == 14 {
+        db.batch_execute(include_str!(
+            "../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v14.sql"
+        )).await.unwrap();
+    }
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1193,16 +1190,17 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     };
     let retained_workdir = snapshot_workdir().await;
     let snapshot_removal = async || {
-        db.query_one(
-            "SELECT to_jsonb(o)::text FROM worker_removal_operations o
-                      WHERE operation_id='retained-removal'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0)
+        let row = db
+            .query_one(
+                "SELECT (to_jsonb(o) - 'dispatch_phase')::text, to_jsonb(o)->>'dispatch_phase'
+                 FROM worker_removal_operations o WHERE operation_id='retained-removal'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::PendingRemovalV12) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV13) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1256,7 +1254,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     product.refused(product.serve(&config, true), "empty dedicated database");
     assert_eq!(catalog_version(&db).await, version);
     assert_eq!(snapshot_admin().await, before);
-    if matches!(scenario, PriorCatalog::RetiredV11) {
+    if matches!(scenario, PriorCatalog::RetiredV12) {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
@@ -1268,13 +1266,17 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert_eq!(snapshot_retention().await, retained_policy);
         assert_eq!(snapshot_workdir().await, retained_workdir);
         assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(snapshot_drive().await, retained_drive);
+        assert_eq!(read_watermark().await, expected_watermark);
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
                 "SELECT to_regclass('yoi_catalog.merge_request_source_observations') IS NULL,
-                    to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NULL,
                     to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL",
+                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL,
+                    NOT EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema='yoi_catalog' AND table_name='worker_removal_operations'
+                          AND column_name='dispatch_phase')",
                 &[],
             )
             .await
@@ -1286,12 +1288,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         product.finish();
         return;
     }
-    if let Some(expected) = retained_removal {
-        // The v12 upgrade preserves the admitted operation, but detached startup
-        // cannot resume it or begin serving requests.
+    if let Some((expected, prior_phase)) = retained_removal {
+        // Adopted v13 has no dispatch evidence for an executing removal. Upgrade
+        // the schema, but do not infer that it is safe to resume during startup.
+        assert_eq!(prior_phase, None);
         product.refused(product.serve(&config, false), PENDING_REMOVAL);
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
-        assert_eq!(snapshot_removal().await, expected);
+        assert_eq!(
+            snapshot_removal().await,
+            (expected, Some("legacy_completed_only".to_owned())),
+        );
         assert_eq!(snapshot_workdir().await, retained_workdir);
         assert_eq!(read_watermark().await, expected_watermark);
         assert!(last_used(&db, &hash).await.is_none());
@@ -1301,38 +1307,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         product.finish();
         return;
     }
-    if matches!(scenario, PriorCatalog::ReceiptConflictV12) {
-        // Force failure on the second v13 table, after creating the first.
-        db.batch_execute("CREATE TABLE typed_ticket_parent_operations (injected_fault BOOL)")
-            .await
-            .unwrap();
-        product.refused(product.serve(&config, false), "DB executor unavailable");
-        assert_eq!(catalog_version(&db).await, version);
-        let row = db
-            .query_one(
-                "SELECT to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
-                    (SELECT count(*) FROM typed_ticket_parent_operations WHERE injected_fault)",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert!(row.get::<_, bool>(0));
-        assert_eq!(row.get::<_, i64>(1), 0);
-        assert_eq!(snapshot_ticket().await, retained_ticket);
-        assert_eq!(Some(snapshot_drive().await), retained_drive);
-        assert_eq!(read_watermark().await, expected_watermark);
-        assert_eq!(snapshot_admin().await, before);
-        assert!(last_used(&db, &hash).await.is_none());
-        drop(db);
-        driver.abort();
-        pg.stop();
-        product.finish();
-        return;
-    }
-    if matches!(
-        scenario,
-        PriorCatalog::NotificationConflictV12 | PriorCatalog::NotificationConflictV13
-    ) {
+    if matches!(scenario, PriorCatalog::NotificationConflictV13) {
         // This collision is after all MR tables and before the notification triggers.
         db.batch_execute("CREATE FUNCTION capture_merge_request_notification() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;").await.unwrap();
         product.refused(product.serve(&config, false), "DB executor unavailable");
@@ -1341,14 +1316,17 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .query_one(
                 "SELECT to_regclass('merge_request_source_observations') IS NULL,
              to_regclass('merge_request_review_grants') IS NULL,
-             to_regclass('workspace_tag_operations') IS NOT NULL",
+             to_regclass('workspace_tag_operations') IS NOT NULL,
+             NOT EXISTS (SELECT 1 FROM pg_constraint
+               WHERE conrelid='worker_removal_operations'::regclass
+                 AND conname='worker_removal_dispatch_matches_state')",
                 &[],
             )
             .await
             .unwrap();
         assert!(stage.get::<_, bool>(0) && stage.get::<_, bool>(1));
-        assert_eq!(stage.get::<_, bool>(2), version == 13);
-        if version == 13 {
+        assert!(stage.get::<_, bool>(2) && stage.get::<_, bool>(3));
+        {
             assert_eq!(
                 db.query_one(
                     "SELECT input_json FROM workspace_tag_operations WHERE operation_key='tag-op'",
@@ -1377,9 +1355,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     assert!(installed.get::<_, bool>(0) && installed.get::<_, bool>(1));
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy);
-    if let Some(expected) = retained_drive {
-        assert_eq!(snapshot_drive().await, expected);
-    }
+    assert_eq!(snapshot_drive().await, retained_drive);
     assert_eq!(snapshot_ticket().await, retained_ticket);
     assert_eq!(read_watermark().await, expected_watermark);
     let receipts = db
@@ -1392,9 +1368,9 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .unwrap();
     assert_eq!(
         (receipts.get::<_, i64>(0), receipts.get::<_, i64>(1)),
-        (i64::from(version == 13), 0)
+        (1, 0)
     );
-    if version == 13 {
+    {
         assert_eq!(
             db.query_one(
                 "SELECT input_json FROM workspace_tag_operations WHERE operation_key='tag-op'",

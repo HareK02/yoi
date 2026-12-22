@@ -1093,10 +1093,10 @@ impl WorkerOperation {
                 "Inspect one managed Runtime Worker's Workdir connection by exact target runtime_id/worker_id and alias. Returns the current connection observation for a deliberate change; null means no connection, while a null environment is unknown, not unrestricted. Backend checks current target observation authority. This read never attaches, opens a provider, grants access, or manages internal SubWorkers."
             }
             Self::WorkdirChange => {
-                "Request a managed Runtime Worker's Workdir connection change independently of Ticket lifecycle. Inspect first; provide a stable operation_id, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. Preserve the exact full input and operation_id for replay; stale conflicts require rereading and deliberate new intent. Accepted, settling, failed and unknown are not completed application and settlement. After an uncertain outcome inspect WorkerWorkdirStatus with target and change_operation_id; never blindly resend or mint another operation. No scope/cwd/Profile changes or internal SubWorker management."
+                "Request a managed Runtime Worker's Workdir connection change independently of Ticket lifecycle. Inspect first; provide an operation_id for correlation, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. The response distinguishes dispatch errors, application, reservation release and the independently read current connection. After any uncertainty or stale observation, use WorkerWorkdirInspect to check current state. Do not resend a mutation for confirmation; a later change requires a fresh observation and deliberate intent. No scope/cwd/Profile changes or internal SubWorker management."
             }
             Self::WorkdirStatus => {
-                "Read saved Worker Workdir evidence without a live Controller. Use target and change_operation_id for your own change (saved checkpoint; only application_unknown additionally looks up its exact Runtime receipt, admission_pending confirms a fence only), or target and removal_operation_id (also requires remove authority; optionally pin correlation, otherwise last recorded conflict) for the removal plan and any visible linked change. Missing or denied evidence does not revoke earlier confirmed results. For journal-only exact request matching use the full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket case state, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
+                "Read legacy Workdir change history and saved Worker removal evidence. For the current connection use WorkerWorkdirInspect; new changes are not persisted in this history. Use target and change_operation_id for your own legacy change (saved checkpoint; only application_unknown additionally looks up its exact Runtime receipt, admission_pending confirms a fence only), or target and removal_operation_id (also requires remove authority; optionally pin correlation, otherwise last recorded conflict) for the removal plan and any visible linked change. Missing or denied evidence does not revoke earlier confirmed results. For journal-only exact request matching use the full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no matching legacy record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket case state, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
             }
             Self::Spawn => {
                 "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, Ticket participation and WorkerSendInput are independent operations. Record Ticket involvement with TicketRelatedWorkerAdd without granting resources or starting work; manage Workdir connections with WorkerWorkdirInspect/Change/Status under current control and resource grants. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of Ticket involvement records; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
@@ -1976,11 +1976,20 @@ fn targeted_tool_output(
         };
         let Some(receipt) = receipt else {
             return Ok(ToolOutput {
-                summary: "WorkerWorkdirStatus found no accepted operation record; no application outcome inferred".into(),
+                summary: "WorkerWorkdirStatus found no matching legacy operation record; use WorkerWorkdirInspect for current state".into(),
                 content: Some(response.body),
                 attachments: Vec::new(),
             });
         };
+        if operation == WorkerOperation::WorkdirChange
+            && let Some(failure) = receipt.failure
+        {
+            let cause = match failure.cause {
+                server_api::worker_workdirs::ChangeCause::Control(cause) => cause,
+                server_api::worker_workdirs::ChangeCause::Parent { .. } => C::ResultUnavailable,
+            };
+            return Err(worker_tool_failure(cause, B::Execution, &receipt));
+        }
         let summary = match &receipt.state {
             ManagedWorkerWorkdirOperationState::Accepted => {
                 "accepted; application unconfirmed, retain the exact original request for status"
@@ -1989,7 +1998,25 @@ fn targeted_tool_output(
                 "application confirmed; reservation settlement unconfirmed, retain the exact original request"
             }
             ManagedWorkerWorkdirOperationState::Applied { .. } => {
-                "applied; connection and reservation settlement confirmed"
+                match &receipt.current_connection {
+                    Some(
+                        server_api::worker_workdirs::CurrentConnectionObservation::Confirmed {
+                            ..
+                        },
+                    ) => {
+                        "applied; reservation settlement confirmed; see the independent current connection observation"
+                    }
+                    Some(
+                        server_api::worker_workdirs::CurrentConnectionObservation::Unconfirmed {
+                            ..
+                        },
+                    ) => {
+                        "applied; reservation settlement confirmed; current connection unconfirmed, inspect again"
+                    }
+                    None => {
+                        "historical application and reservation settlement confirmed; no current connection observation"
+                    }
+                }
             }
             ManagedWorkerWorkdirOperationState::Failed { .. } => {
                 return Err(worker_tool_failure(
@@ -3047,6 +3074,41 @@ mod tests {
         // Restore may prefix its recovery identity; the projected explanation stays intact.
         assert!(output.summary.ends_with(cause.explanation()));
         report.result
+    }
+
+    #[test]
+    fn workdir_change_rejection_keeps_current_link_with_distinct_tool_diagnostic() {
+        use protocol::control_failure::RuntimeControlCause as C;
+        use tools::failure::ToolFailureBoundary as B;
+        let connection = serde_json::json!({
+            "connection_id": "connection-before",
+            "working_directory_id": "workdir-before",
+            "capabilities": workdir::WorkdirSessionCapabilities::READ_ONLY,
+        });
+        let input = serde_json::json!({
+            "workspace_id":"workspace",
+            "request":{"target":{"runtime_id":"runtime","worker_id":"worker"},
+                "operation_id":"change","alias":"checkout","expected_connection":connection,
+                "desired":null},
+            "state":{"state":"failed","reason":"reservation_rejected"},
+            "failure":{"stage":"reservation","cause":"execution_rejected",
+                "confirmed":"reservation_rejected"},
+            "current_connection":{"state":"confirmed","connection":connection},
+        });
+        let receipt: ManagedWorkerWorkdirOperation = serde_json::from_value(input).unwrap();
+        let error = targeted_tool_output(
+            WorkerOperation::WorkdirChange,
+            WorkspaceResponse {
+                content_type: None,
+                status: 200,
+                body: serde_json::to_string(&receipt).unwrap(),
+            },
+            None,
+        )
+        .unwrap_err();
+        let result = assert_control_failure(error, B::Execution, C::ExecutionRejected);
+        assert_eq!(result["current_connection"]["connection"], connection);
+        assert_eq!(result["failure"]["confirmed"], "reservation_rejected");
     }
 
     #[tokio::test]
@@ -4397,7 +4459,7 @@ mod tests {
                 ),
                 (
                     serde_json::json!({"state":"applied", "connection":null}),
-                    "applied; connection and reservation settlement confirmed",
+                    "historical application and reservation settlement confirmed",
                     None,
                 ),
                 (
@@ -4460,7 +4522,16 @@ mod tests {
             body: "null".into(),
         };
         let output = tool_output(WorkerOperation::WorkdirStatus, response()).unwrap();
-        assert!(output.summary.contains("no accepted operation record"));
+        assert!(
+            output
+                .summary
+                .contains("no matching legacy operation record")
+        );
+        assert!(
+            output
+                .summary
+                .contains("WorkerWorkdirInspect for current state")
+        );
         assert_eq!(output.content.as_deref(), Some("null"));
         for operation in [
             WorkerOperation::WorkdirChange,

@@ -446,8 +446,8 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
         "hold",
         "prepare",
         "commit",
-        "managed_prepare",
-        "managed_detach",
+        "historical_prepare",
+        "historical_detach",
     ] {
         let root = tempfile::tempdir().unwrap();
         init_clean_git_workspace(root.path());
@@ -473,14 +473,14 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
             confirm_dirty_discard_target_ids: vec![],
             confirm_unrecorded_discard_target_ids: vec![],
         };
-        // Inject a hold or a managed change at the corresponding production boundary.
-        // Only the pin-at-commit case reaches a Runtime removal receipt.
+        // A live hold still refuses admission or commit. Old Workdir history,
+        // inserted at either boundary without a Runtime reservation, is inert.
         api.config_store.with_conn(|conn| {
             match stage {
                 "hold" => conn.execute_batch("UPDATE worker_registry SET retention_state='pinned'")?,
                 "prepare" => conn.execute_batch("CREATE TRIGGER pin_planned AFTER INSERT ON worker_removal_operations BEGIN UPDATE worker_registry SET retention_state='pinned' WHERE worker_id=NEW.worker_id; END;")?,
-                "managed_prepare" | "managed_detach" => {
-                    let (event, predicate) = if stage == "managed_prepare" {
+                "historical_prepare" | "historical_detach" => {
+                    let (event, predicate) = if stage == "historical_prepare" {
                         ("INSERT", "NEW.state='planned'")
                     } else {
                         ("UPDATE OF state", "NEW.state='executing'")
@@ -494,7 +494,7 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
                                     json_object('runtime_id',NEW.runtime_id,'worker_id',NEW.worker_id),
                                     'alias','source','expected_connection',NULL,'desired',NULL),
                                 '{{"request_id":"private-child","expected_generation":"private-generation","logical_workdir_attachments":[]}}',
-                                '{{"state":"settling","connection":null}}'
+                                '{{"state":"unknown","reason":"fixture-only"}}'
                             );
                         END;
                         CREATE TRIGGER no_conflict_diagnostics BEFORE INSERT ON worker_retention_audit_events
@@ -537,10 +537,43 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
         .unwrap();
         let row = &batch.results[1];
         assert_eq!(batch.results[0].status, "deleted");
+        if stage.starts_with("historical_") {
+            assert_eq!(row.status, "deleted", "{stage}: {}", row.message);
+            let saved = api
+                .config_store
+                .recover_worker_removal_plan(api.workspace_id(), &worker)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                saved.state,
+                crate::retention::WorkerRemovalPlanState::Succeeded
+            );
+            assert!(api.runtime.worker(&worker).is_err());
+            assert!(
+                api.store
+                    .get_worker_registry(api.workspace_id(), &worker)
+                    .unwrap()
+                    .is_none()
+            );
+            let history: String = api
+                .config_store
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT state_json FROM managed_worker_workdir_operations
+                    WHERE workspace_id=?1 AND operation_id='private-change'",
+                        [api.workspace_id()],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+            assert_eq!(history["state"], "unknown");
+            continue;
+        }
         assert_eq!(batch.results[2].status, "not_started");
         assert_eq!(
             row.status,
-            if matches!(stage, "commit" | "managed_detach") {
+            if stage == "commit" {
                 "unknown"
             } else {
                 "rejected"
@@ -552,33 +585,11 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
             row.message.contains(match stage {
                 "hold" => "removal_held",
                 "prepare" => "worker_removal_conflict",
-                "managed_prepare" => "removal_managed_workdir_conflict (prepare)",
-                "managed_detach" => "removal_managed_workdir_conflict (detach)",
                 _ => WORKER_COMMIT_MESSAGE,
             }),
             "{stage}: {}",
             row.message
         );
-        if stage.starts_with("managed_") {
-            let saved = api
-                .config_store
-                .recover_worker_removal_plan(api.workspace_id(), &worker)
-                .unwrap()
-                .unwrap();
-            use crate::retention::WorkerRemovalPlanState;
-            assert_eq!(
-                saved.state,
-                if stage == "managed_prepare" {
-                    WorkerRemovalPlanState::Planned
-                } else {
-                    WorkerRemovalPlanState::Failed
-                }
-            );
-            assert!(row.message.contains(&saved.operation_id));
-            assert!(
-                !row.message.contains("Support reference:") && !row.message.contains("private-")
-            );
-        }
         assert_eq!(api.runtime.worker(&worker).is_err(), stage == "commit");
         assert!(
             api.store

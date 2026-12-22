@@ -74,6 +74,7 @@ async fn prepared_source_preserves_supplied_coordinates_and_pins_future_connecti
     let preparation: server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest =
         serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(preparation.child, reservation().request);
+    assert!(preparation.prepare_source);
     let dispatch: workdir::workspace::WorkspaceWorkdirSessionOperationRequest =
         serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
     assert_eq!(dispatch.expected_connection_id, "prospective-connection");
@@ -127,5 +128,24 @@ fn mismatched_prepared_proof_is_not_replaced_by_inventory_or_an_unfenced_handle(
                 .is_err()
         );
         assert_eq!(client.requests().len(), 1);
+    }
+}
+
+#[test]
+fn authorization_only_sends_exact_child_and_accepts_only_null_proof() {
+    let mut child = reservation().request;
+    child.logical_workdir_attachments.clear();
+    let client = Arc::new(RecordingWorkspaceClient::new(vec![
+        response(serde_json::Value::Null),
+        response(proof()),
+    ]));
+    let opener = WorkspaceAttachmentOpener::new(client.clone());
+    opener.authorize_managed_admission(&child).unwrap();
+    assert!(opener.authorize_managed_admission(&child).is_err());
+    for sent in client.requests() {
+        let input: server_api::worker_workdirs::ManagedWorkerWorkdirSourceRequest =
+            serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+        assert_eq!(input.child, child);
+        assert!(!input.prepare_source);
     }
 }

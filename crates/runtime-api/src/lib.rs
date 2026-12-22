@@ -501,13 +501,29 @@ pub struct WorkerWorkdirAttachmentsRequest {
     pub logical_workdir_attachments: Vec<LogicalWorkdirAttachment>,
 }
 
+/// The Host distinguishes cancellation before apply from release after its
+/// canonical link commit. Neither disposition authorizes applying the route.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerWorkdirRouteSettlementRequest {
+    pub request: WorkerWorkdirAttachmentsOperationRequest,
+    pub disposition: WorkerWorkdirRouteSettlementDisposition,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerWorkdirRouteSettlementDisposition {
+    Unapplied,
+    Applied { resulting_generation: String },
+}
+
 /// Confirmation of one exact live reservation settlement, not a new attachment
 /// receipt or proof of the Backend's canonical link commit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerWorkdirChangeSettled {
     pub worker_ref: WorkerRef,
-    pub request: WorkerWorkdirAttachmentsOperationRequest,
+    pub request: WorkerWorkdirRouteSettlementRequest,
 }
 
 /// Exact-request observation, not an acknowledgement or permission to resend.
@@ -2241,6 +2257,19 @@ pub trait RuntimeApi {
         #[body] request: WorkerWorkdirAttachmentsRequest,
     ) -> Result<WorkerWorkdirAttachmentsObservation, RuntimeApiError>;
 
+    /// Confirm the canonical set against the live managed routes and reservation.
+    #[post(
+        "/v1/workers/{worker_id}/workdir-attachments/changes/observe",
+        status = 200,
+        error_status = 400,
+        client_error_hook = true
+    )]
+    async fn observe_managed_worker_workdir_attachments(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerWorkdirAttachmentsRequest,
+    ) -> Result<WorkerWorkdirAttachmentsObservation, RuntimeApiError>;
+
     /// Apply a generation-fenced operation, or replay its immutable receipt.
     /// This must not be dispatched through the legacy unfenced replacement.
     #[post(
@@ -2311,7 +2340,7 @@ pub trait RuntimeApi {
     async fn settle_reserved_worker_workdir_change(
         &self,
         #[path] worker_id: String,
-        #[body] request: WorkerWorkdirAttachmentsOperationRequest,
+        #[body] request: WorkerWorkdirRouteSettlementRequest,
     ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError>;
 
     /// Observe the same full operation and Worker identity without admitting work.
@@ -3209,6 +3238,14 @@ mod tests {
                 current_generation: Some("fixture-generation-current".into()),
             })
         }
+        async fn observe_managed_worker_workdir_attachments(
+            &self,
+            worker_id: String,
+            request: WorkerWorkdirAttachmentsRequest,
+        ) -> Result<WorkerWorkdirAttachmentsObservation, RuntimeApiError> {
+            self.observe_worker_workdir_attachments(worker_id, request)
+                .await
+        }
         async fn apply_worker_workdir_attachments_operation(
             &self,
             worker_id: String,
@@ -3263,7 +3300,7 @@ mod tests {
         async fn settle_reserved_worker_workdir_change(
             &self,
             worker_id: String,
-            request: WorkerWorkdirAttachmentsOperationRequest,
+            request: WorkerWorkdirRouteSettlementRequest,
         ) -> Result<WorkerWorkdirChangeSettled, RuntimeApiError> {
             Ok(WorkerWorkdirChangeSettled {
                 worker_ref: WorkerRef {
@@ -3635,12 +3672,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reserved_applied, applied);
+        let settlement = WorkerWorkdirRouteSettlementRequest {
+            request: operation.clone(),
+            disposition: WorkerWorkdirRouteSettlementDisposition::Applied {
+                resulting_generation: reserved_applied.resulting_generation,
+            },
+        };
         let settled = client
-            .settle_reserved_worker_workdir_change(worker_id.clone(), operation.clone())
+            .settle_reserved_worker_workdir_change(worker_id.clone(), settlement.clone())
             .await
             .unwrap();
         assert_eq!(settled.worker_ref.worker_id.to_string(), worker_id);
-        assert_eq!(settled.request, operation);
+        assert_eq!(settled.request, settlement);
         let observed = client
             .observe_worker_workdir_attachments_operation(worker_id, operation.clone())
             .await

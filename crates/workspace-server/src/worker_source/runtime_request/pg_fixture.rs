@@ -172,7 +172,9 @@ impl PgFixture {
             .and_then(Path::parent)
             .expect("workspace-server must be under <workdir>/crates")
             .canonicalize()
-            .expect("resolve Workdir for PostgreSQL fixture");
+            .expect("resolve Workdir for PostgreSQL fixture")
+            .join("target/pg");
+        fs::create_dir_all(&root).expect("create ignored PostgreSQL fixture root");
         let dir = tempfile::Builder::new()
             .prefix(".pg-")
             .permissions(fs::Permissions::from_mode(0o700))

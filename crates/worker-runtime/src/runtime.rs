@@ -1278,6 +1278,15 @@ impl Runtime {
                     "working directory {working_directory_id} is assigned to worker {worker_id}"
                 )));
             }
+            if state.workers.values().any(|worker| {
+                worker
+                    .workdir_attachments_guard
+                    .reserves_workdir(working_directory_id)
+            }) {
+                return Err(RuntimeError::InvalidRequest(format!(
+                    "working directory {working_directory_id} has a reserved Worker route"
+                )));
+            }
             let backend = state.execution_backend.clone().ok_or_else(|| {
                 RuntimeError::ExecutionBackendUnavailable {
                     message: "working directory cleanup requires an execution backend".to_string(),
@@ -2276,7 +2285,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsMatch, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None)
+        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, None, false)
             .map(|observation| observation.result)
     }
 
@@ -2286,8 +2295,27 @@ impl Runtime {
         worker_ref: &WorkerRef,
         attachments: Vec<LogicalWorkdirAttachment>,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsMatch, RuntimeError> {
-        self.observe_worker_workdir_attachments_with_scope(worker_ref, attachments, Some(scope))
-            .map(|observation| observation.result)
+        self.observe_worker_workdir_attachments_with_scope(
+            worker_ref,
+            attachments,
+            Some(scope),
+            false,
+        )
+        .map(|observation| observation.result)
+    }
+
+    pub fn observe_managed_worker_workdir_attachments_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        attachments: Vec<LogicalWorkdirAttachment>,
+    ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
+        self.observe_worker_workdir_attachments_with_scope(
+            worker_ref,
+            attachments,
+            Some(scope),
+            true,
+        )
     }
 
     fn observe_worker_workdir_attachments_with_scope(
@@ -2295,6 +2323,7 @@ impl Runtime {
         worker_ref: &WorkerRef,
         mut attachments: Vec<LogicalWorkdirAttachment>,
         scope: Option<&RuntimeWorkspaceScope>,
+        managed: bool,
     ) -> Result<runtime_api::WorkerWorkdirAttachmentsObservation, RuntimeError> {
         use runtime_api::WorkerWorkdirAttachmentsMatch as Observation;
         let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
@@ -2321,6 +2350,31 @@ impl Runtime {
         if let Some(store) = state.fs_store() {
             // Read and sync without adopting canonical memory or an owner.
             consistent = store.reconcile_worker_record(&worker.persisted_record())?.1;
+        }
+        if managed {
+            let generation = worker.workdir_attachments_guard.generation.clone();
+            let logical_matches = worker.logical_workdir_attachments == attachments;
+            let current = consistent && !worker.has_pending_lifecycle_operation();
+            let canonical = worker.logical_workdir_attachments.clone();
+            let guard = worker.workdir_attachments_guard.clone();
+            let backend = state.execution_backend.clone();
+            drop(state);
+            let confirmed =
+                current && guard.managed_routes_confirmed(worker_ref, backend, &canonical);
+            return Ok(runtime_api::WorkerWorkdirAttachmentsObservation {
+                worker_ref: runtime_api::WorkerRef {
+                    worker_id: worker_ref.worker_id,
+                },
+                request,
+                result: if !confirmed {
+                    Observation::Unconfirmed
+                } else if logical_matches {
+                    Observation::Matching
+                } else {
+                    Observation::Different
+                },
+                current_generation: confirmed.then_some(generation),
+            });
         }
         let logical_matches = worker.logical_workdir_attachments == attachments;
         let generation = worker.workdir_attachments_guard.generation.clone();
@@ -5479,6 +5533,12 @@ impl Runtime {
                 worker_ref.worker_id
             )));
         }
+        if worker.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::RecordingExecutionUnconfirmed {
+                message: "Worker deletion is blocked by an unresolved Workdir route reservation"
+                    .into(),
+            });
+        }
         // The canonical lifecycle already owns termination and cleanup. Keep the
         // lifecycle lease through deletion; current resource conflicts are not
         // historical Stop evidence and never cause a replacement to be stopped.
@@ -7329,6 +7389,16 @@ impl Runtime {
             return Err(RuntimeError::InvalidRequest(
                 "Worker retention requires a settled NotStarted or Stopped Worker".to_string(),
             ));
+        }
+        // A stopped Controller does not prove an unresolved route is released.
+        // Check the current exclusion under the same lock as application, not
+        // replay receipts or historical rejection entries.
+        if worker.workdir_attachments_guard.has_pending_route() {
+            return Err(RuntimeError::RecordingExecutionUnconfirmed {
+                message:
+                    "Worker retention cannot proceed with an unresolved Workdir route reservation"
+                        .into(),
+            });
         }
         // Keep accepted submissions and diagnostics as history, not as a second
         // eligibility check. Cold settled Workers need no execution owner.
@@ -12398,6 +12468,7 @@ mod tests {
             &self,
             _: &WorkerRef,
             reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+            _existing_only: bool,
         ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
             if reservation.expected_runtime_owner == "refusing-fixture" {
                 Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected)
@@ -14275,7 +14346,7 @@ mod tests {
 
     #[cfg(feature = "fs-store")]
     #[test]
-    fn attachment_operation_reopens_refusal_and_pending_admission_without_a_controller() {
+    fn reservation_failure_does_not_write_worker_aggregate_or_reopen_as_pending() {
         use runtime_api::WorkerWorkdirAttachmentsOperationOutcome as Outcome;
         let dir = tempfile::tempdir().unwrap();
         let options = || {
@@ -14317,11 +14388,20 @@ mod tests {
                 },
             )
         };
+        let store = runtime.test_runtime_store();
+        let before = store.read_durable_worker_record(&worker).unwrap();
+        store.fail_next_worker_write(crate::fs_store::AtomicWriteFault::BeforeRename);
         assert_eq!(
             reserve("refusing-fixture").unwrap().outcome,
             runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected
         );
         assert!(reserve("missing-controller").is_err());
+        assert!(store.reconcile_worker_record(&before).unwrap().1);
+        assert!(
+            store.write_worker_record(&before).is_err(),
+            "reservation must not have consumed the write fault"
+        );
+        drop(store);
         drop(runtime);
         let runtime = Runtime::with_fs_store(options()).unwrap();
         let observe = |query| {
@@ -14331,14 +14411,11 @@ mod tests {
                 .result
         };
         assert_eq!(observe(request("no-record")), Outcome::Absent);
-        for (id, expected) in [
-            ("refusing-fixture", Outcome::ReservationRejected),
-            ("missing-controller", Outcome::ReservationPending),
-        ] {
+        for id in ["refusing-fixture", "missing-controller"] {
             let mut query = request(id);
-            assert_eq!(observe(query.clone()), expected);
+            assert_eq!(observe(query.clone()), Outcome::Absent);
             query.expected_generation.push('x');
-            assert_eq!(observe(query), Outcome::Conflict);
+            assert_eq!(observe(query), Outcome::Absent);
         }
     }
 

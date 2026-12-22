@@ -434,7 +434,17 @@ async fn attachment_operation_http_signed_scope_binds_worker_workspace_operation
             "/v1/workers/{}/workdir-attachments{suffix}",
             worker.worker_id
         );
-        let body = serde_json::to_vec(&operation).unwrap();
+        let body = if suffix == "/changes/settle" {
+            serde_json::to_vec(&runtime_api::WorkerWorkdirRouteSettlementRequest {
+                request: operation.clone(),
+                disposition: runtime_api::WorkerWorkdirRouteSettlementDisposition::Applied {
+                    resulting_generation: receipt.as_ref().unwrap().resulting_generation.clone(),
+                },
+            })
+            .unwrap()
+        } else {
+            serde_json::to_vec(&operation).unwrap()
+        };
         let claims = signed_claims(&trust, "POST", &path, &body);
         let response = signed_request(app.clone(), &identity, &claims, body, "workspace-a").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

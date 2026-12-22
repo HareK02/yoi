@@ -5,7 +5,7 @@ use tokio_postgres::{Client, error::SqlState};
 
 use super::{
     CATALOG_ID, Error, OpenCatalog, PgFixture, PgSession, PostgresCatalog, endpoint,
-    seed_v12_catalog,
+    seed_v13_catalog,
 };
 
 async fn seed_linked_mr(db: &Client) {
@@ -47,12 +47,13 @@ async fn retained_mr(db: &Client) -> (String, String, String) {
     (row.get(0), row.get(1), row.get(2))
 }
 
-async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
+async fn catalog_shape(db: &Client) -> (i32, [bool; 4]) {
     let row = db
         .query_one(
             "SELECT schema_version,
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid='worker_removal_operations'::regclass
+                          AND conname='worker_removal_dispatch_matches_state'),
                     to_regprocedure('yoi_catalog.merge_request_lifecycle_valid(text)') IS NOT NULL,
                     to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL,
                     to_regprocedure('yoi_catalog.capture_merge_request_notification()') IS NOT NULL
@@ -64,29 +65,33 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
     (row.get(0), std::array::from_fn(|index| row.get(index + 1)))
 }
 
+async fn seed_v14_catalog(db: &Client, schema: &str) {
+    seed_v13_catalog(db).await;
+    db.batch_execute(schema).await.unwrap();
+    db.execute("UPDATE catalog_identity SET schema_version = 14", &[])
+        .await
+        .unwrap();
+}
+
+async fn seed_supported_catalog(db: &Client, version: i32) {
+    match version {
+        13 => seed_v13_catalog(db).await,
+        14 => seed_v14_catalog(db, include_str!("postgres_catalog_v14.sql")).await,
+        _ => unreachable!(),
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn fresh_and_upgraded_catalogs_enforce_v14_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(12), Some(13)] {
+async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
+    for source in [None, Some(13), Some(14)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let observer = PgSession::connect(&config).await.unwrap();
         let db = &observer.client;
         let open = |mode| PostgresCatalog::open(endpoint(&config, CATALOG_ID), mode);
         if let Some(version) = source {
-            seed_v12_catalog(db).await;
-            if version == 13 {
-                db.batch_execute(include_str!("postgres_catalog_v13.sql"))
-                    .await
-                    .unwrap();
-                db.batch_execute(
-                    "UPDATE catalog_identity SET schema_version = 13;
-                     INSERT INTO workspace_tag_operations VALUES
-                         ('existing','tag-op','create','tag','{ \"name\": \"retained\" }','{}','{}','{}','1');",
-                )
-                .await
-                .unwrap();
-            }
+            seed_supported_catalog(db, version).await;
             seed_linked_mr(db).await;
             let before = retained_mr(db).await;
             drop(open(OpenCatalog::Existing).await.unwrap());
@@ -101,21 +106,9 @@ async fn fresh_and_upgraded_catalogs_enforce_v14_mr_constraints_and_capture_noti
         drop(open(OpenCatalog::Existing).await.unwrap());
         assert_eq!(
             catalog_shape(db).await,
-            (14, [true; 5]),
+            (15, [true; 4]),
             "source: {source:?}"
         );
-        if source == Some(13) {
-            let receipt: String = db
-                .query_one(
-                    "SELECT input_json FROM workspace_tag_operations WHERE operation_key='tag-op'",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            assert_eq!(receipt, "{ \"name\": \"retained\" }");
-        }
-
         let error = db
             .execute("UPDATE merge_requests SET lifecycle = '{\"kind\":\"integration\",\"started_by\":\"missing\"}'", &[])
             .await
@@ -176,10 +169,10 @@ async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_v12_catalog(db).await;
+    seed_v13_catalog(db).await;
     seed_linked_mr(db).await;
     let before = retained_mr(db).await;
-    for version in [11_i32, 15] {
+    for version in [12_i32, 16] {
         db.execute(
             "UPDATE catalog_identity SET schema_version = $1",
             &[&version],
@@ -192,7 +185,7 @@ async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
             result,
             Err(Error::Config(message)) if message == "unsupported PostgreSQL catalog schema version"
         ));
-        assert_eq!(catalog_shape(db).await, (version, [false; 5]));
+        assert_eq!(catalog_shape(db).await, (version, [false; 4]));
         assert_eq!(retained_mr(db).await, before);
     }
     fixture.stop();
@@ -200,33 +193,66 @@ async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v12_catalog_upgrade_rolls_back_v13_and_v14_when_notification_install_fails() {
+async fn candidate_only_v14_is_not_the_adopted_catalog() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_v12_catalog(db).await;
+    seed_v14_catalog(
+        db,
+        concat!(
+            include_str!("postgres_mr_schema.sql"),
+            "\n",
+            include_str!("postgres_mr_notifications.sql")
+        ),
+    )
+    .await;
     seed_linked_mr(db).await;
     let before = retained_mr(db).await;
-    db.batch_execute(
-        "CREATE FUNCTION fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN RETURN NULL; END;
-         $$;
-         CREATE TRIGGER notification_mr_event AFTER INSERT ON merge_request_thread_events
-             FOR EACH ROW EXECUTE FUNCTION fixture_trigger();",
-    )
-    .await
-    .unwrap();
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(catalog_shape(db).await, (12, [false; 5]));
-    assert_eq!(retained_mr(db).await, before);
-
-    db.batch_execute("DROP TRIGGER notification_mr_event ON merge_request_thread_events; DROP FUNCTION fixture_trigger();")
-        .await
-        .unwrap();
-    drop(open().await.unwrap());
-    assert_eq!(catalog_shape(db).await, (14, [true; 5]));
+    let result = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing).await;
+    assert!(matches!(
+        result,
+        Err(Error::Config(message)) if message == "unsupported PostgreSQL catalog schema version"
+    ));
+    assert_eq!(catalog_shape(db).await, (14, [false, true, true, true]));
     assert_eq!(retained_mr(db).await, before);
     fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v13_and_adopted_v14_roll_back_on_late_v15_failure() {
+    for version in [13, 14] {
+        let mut fixture = PgFixture::start().await;
+        let config = fixture.config();
+        let observer = PgSession::connect(&config).await.unwrap();
+        let db = &observer.client;
+        seed_supported_catalog(db, version).await;
+        seed_linked_mr(db).await;
+        let before = retained_mr(db).await;
+        db.batch_execute(
+            "CREATE FUNCTION fixture_trigger() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RETURN NULL; END;
+             $$;
+             CREATE TRIGGER notification_mr_event AFTER INSERT ON merge_request_thread_events
+                 FOR EACH ROW EXECUTE FUNCTION fixture_trigger();",
+        )
+        .await
+        .unwrap();
+        let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+        assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+        assert_eq!(
+            catalog_shape(db).await,
+            (version, [version == 14, false, false, false])
+        );
+        assert_eq!(retained_mr(db).await, before);
+
+        db.batch_execute("DROP TRIGGER notification_mr_event ON merge_request_thread_events; DROP FUNCTION fixture_trigger();")
+            .await
+            .unwrap();
+        drop(open().await.unwrap());
+        assert_eq!(catalog_shape(db).await, (15, [true; 4]));
+        assert_eq!(retained_mr(db).await, before);
+        fixture.stop();
+    }
 }

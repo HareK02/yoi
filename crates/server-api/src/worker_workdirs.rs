@@ -94,12 +94,13 @@ impl ManagedWorkerWorkdirMutationRequest {
     }
 }
 
-/// Runtime-only source preparation repeats the saved child, not a model-selected
-/// provider, principal, environment or connection identity.
+/// Runtime-only admission repeats the exact active child. A validation-only
+/// callback acquires no provider resource; it is required for disconnects too.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedWorkerWorkdirSourceRequest {
     pub child: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+    pub prepare_source: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -124,11 +125,12 @@ where
     Option::deserialize(deserializer)
 }
 
-/// Status lookup repeats the full original request. It cannot adopt another
-/// caller's operation ID and never dispatches or retries a Runtime mutation.
+/// Read retained legacy evidence for the exact original request and caller.
+/// New changes are not recorded here. Use inspection to read the current
+/// connection; neither read dispatches or retries a mutation.
 pub type ManagedWorkerWorkdirStatusRequest = ManagedWorkerWorkdirMutationRequest;
 
-/// Null means no accepted record, not rejection or permission to resend.
+/// Null means no matching legacy record, not rejection or permission to resend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ManagedWorkerWorkdirStatusResponse(pub Option<ManagedWorkerWorkdirOperation>);
@@ -136,11 +138,10 @@ pub struct ManagedWorkerWorkdirStatusResponse(pub Option<ManagedWorkerWorkdirOpe
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagedWorkerWorkdirOperationState {
-    /// Saved intent, not proof of dispatch or application.
+    /// Legacy saved intent, not proof of dispatch or application.
     Accepted,
-    /// Runtime application is confirmed; the canonical link and this checkpoint
-    /// are committed atomically. The live reservation is not yet confirmed released; retry
-    /// may settle only this saved child, never apply another route mutation.
+    /// Runtime application and canonical link publication are confirmed, but
+    /// release of the exact live reservation is not confirmed.
     Settling {
         connection: Option<ManagedWorkerWorkdirConnection>,
     },
@@ -150,7 +151,8 @@ pub enum ManagedWorkerWorkdirOperationState {
     },
     /// Known not applied. Transport errors and missing receipts are not failures.
     Failed { reason: String },
-    /// May have taken effect. Reconcile the saved child request; do not resend.
+    /// May have taken effect. Inspect the current connection; do not resend
+    /// a mutation to confirm its outcome.
     Unknown { reason: String },
 }
 
@@ -164,6 +166,22 @@ pub struct ManagedWorkerWorkdirOperation {
     pub failure: Option<ChangeFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_observation: Option<ChangeObservation>,
+    /// Fresh read after a change response, independent of application and release.
+    /// Legacy history/Status does not populate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_connection: Option<CurrentConnectionObservation>,
+}
+
+/// Current state is not a receipt for the requested mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CurrentConnectionObservation {
+    Confirmed {
+        connection: Option<ManagedWorkerWorkdirConnection>,
+    },
+    Unconfirmed {
+        cause: protocol::control_failure::RuntimeControlCause,
+    },
 }
 
 /// This response only; never part of a journal checkpoint. A confirmed Runtime

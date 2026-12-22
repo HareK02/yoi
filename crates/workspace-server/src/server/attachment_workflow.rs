@@ -17,7 +17,10 @@ pub(super) type Fence = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 #[async_trait::async_trait]
 pub(super) trait AttachmentStages: Sync {
+    type DetachAdmission: Send + Sync;
+
     fn workspace(&self) -> &str;
+    fn admit_detach(&self, link: &WorkerWorkdirLinkRecord) -> Result<Self::DetachAdmission>;
     fn lock(&self, worker: &RuntimeWorkerRef) -> Arc<tokio::sync::Mutex<()>>;
     async fn import_observation(&self, worker: &RuntimeWorkerRef, fence: &Fence) -> ApiResult<()>;
     async fn inspect_attach(
@@ -40,7 +43,12 @@ pub(super) trait AttachmentStages: Sync {
         fence: &Fence,
     ) -> Result<WorkerWorkdirLinkRecord>;
     async fn save_detach(&self, link: &WorkerWorkdirLinkRecord, fence: &Fence) -> Result<()>;
-    async fn restore(&self, link: &WorkerWorkdirLinkRecord, fence: &Fence) -> Result<()>;
+    async fn restore(
+        &self,
+        link: &WorkerWorkdirLinkRecord,
+        fence: &Fence,
+        admission: &Self::DetachAdmission,
+    ) -> Result<()>;
     async fn close_attachment(&self, worker: &RuntimeWorkerRef) -> Result<()>;
     async fn close_detached_sessions(
         &self,
@@ -167,10 +175,13 @@ pub(super) async fn detach(
     let link = stages
         .inspect_detach(worker, alias, expected_connection)
         .await?;
+    // Do not expose space freed by the unlink to competing writers while
+    // this request may still restore the previous connection.
+    let admission = stages.admit_detach(&link)?;
     stages.close_detached_sessions(worker, &link).await?;
     // Even unconditional HTTP requests condition the mutation on the inspected lifetime.
     stages.save_detach(&link, &fence).await?;
-    let undo = Compensation::RestorePreviousLink;
+    let undo = Compensation::RestorePreviousLink(admission);
     if let Err(error) = stages.synchronize(worker, &fence).await {
         return Err(compensate(stages, worker, &link, &fence, undo, false, false, error).await);
     }
@@ -206,18 +217,17 @@ pub(super) async fn detach(
     })
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Compensation {
+pub(super) enum Compensation<Admission> {
     DetachNewLink,
-    RestorePreviousLink,
+    RestorePreviousLink(Admission),
 }
 
-pub(super) async fn compensate(
-    stages: &impl AttachmentStages,
+pub(super) async fn compensate<S: AttachmentStages>(
+    stages: &S,
     worker: &RuntimeWorkerRef,
     link: &WorkerWorkdirLinkRecord,
     fence: &Fence,
-    action: Compensation,
+    action: Compensation<S::DetachAdmission>,
     synchronize_runtime: bool,
     refresh_session: bool,
     mut primary: ApiError,
@@ -225,14 +235,15 @@ pub(super) async fn compensate(
     if primary.attachment_outcome_unknown() {
         return primary;
     }
-    let (stage, outcome) = match action {
+    let (stage, outcome) = match &action {
         Compensation::DetachNewLink => (
             Stage::DetachBackendLink,
             stages.save_detach(link, fence).await,
         ),
-        Compensation::RestorePreviousLink => {
-            (Stage::RestoreBackendLink, stages.restore(link, fence).await)
-        }
+        Compensation::RestorePreviousLink(admission) => (
+            Stage::RestoreBackendLink,
+            stages.restore(link, fence, admission).await,
+        ),
     };
     if let Err(error) = outcome {
         primary.attachment_failures.push((stage, error.into()));
@@ -310,6 +321,14 @@ pub(crate) fn select_detach_link(
 
 #[async_trait::async_trait]
 impl AttachmentStages for WorkspaceApi {
+    type DetachAdmission = Arc<crate::store::managed_workdirs::WorkdirConnectionAdmission>;
+
+    fn admit_detach(&self, link: &WorkerWorkdirLinkRecord) -> Result<Self::DetachAdmission> {
+        self.config_store
+            .try_admit_workdir_connections(&link.workspace_id, [link.workdir_id.as_str()])
+            .map(Arc::new)
+    }
+
     fn workspace(&self) -> &str {
         self.workspace_id()
     }
@@ -410,9 +429,18 @@ impl AttachmentStages for WorkspaceApi {
         .await
     }
 
-    async fn restore(&self, link: &WorkerWorkdirLinkRecord, fence: &Fence) -> Result<()> {
+    async fn restore(
+        &self,
+        link: &WorkerWorkdirLinkRecord,
+        fence: &Fence,
+        admission: &Self::DetachAdmission,
+    ) -> Result<()> {
         let link = link.clone();
+        let admission = admission.clone();
         run_worker_workdir_db_stage_locked(self, fence, move |api| {
+            // A queued restore can outlive its HTTP waiter. Keep the Workdir
+            // claim alongside the Worker fence until the write finishes.
+            let _admission = admission;
             api.store.restore_worker_workdir_connection(&link)
         })
         .await

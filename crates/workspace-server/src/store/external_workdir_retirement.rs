@@ -85,8 +85,7 @@ impl SqliteWorkspaceStore {
             {
                 return Err(Error::WorkdirAttachmentConflict("External cleanup retirement preimage changed".into()));
             }
-            managed_workdirs::require_managed_workdir_admission_on(&tx, &request.workspace_id,
-                request.target.as_ref().map(|target| &target.worker), &[request.working_directory_id.as_str()], None)?;
+
             let occupied: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM worker_workdir_links WHERE workspace_id=?1 AND workdir_id=?2 AND unlinked_at IS NULL)
                  OR EXISTS(SELECT 1 FROM worker_workdir_attachment_reservations WHERE workspace_id=?1 AND workdir_id=?2)",
