@@ -30,7 +30,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 13;
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 14;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -54,6 +54,11 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 );
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
+const MERGE_REQUEST_SCHEMA_V14: &str = concat!(
+    include_str!("postgres_mr_schema.sql"),
+    "\n",
+    include_str!("postgres_mr_notifications.sql")
+);
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -470,30 +475,28 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        11 | 12 => (),
+        12 | 13 => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 11 {
-        tx.batch_execute(DRIVE_AUDIT_WATERMARK_SCHEMA)
-            .await
-            .map_err(unavailable)?;
-    } else {
-        // A v12 marker without the Drive watermark table is not a Drive v12
-        // catalog. Do not repair it or reinterpret it as an earlier version.
-        let has_drive_watermark_table: bool = tx
-            .query_one(
-                "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL",
-                &[],
-            )
-            .await
-            .map_err(unavailable)?
-            .try_get(0)
-            .map_err(unavailable)?;
-        if !has_drive_watermark_table {
-            return Err(unsupported_version());
-        }
+    // Both supported upgrade sources already have the v12 Drive watermark table.
+    let has_drive_watermark_table: bool = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if !has_drive_watermark_table {
+        return Err(unsupported_version());
     }
-    tx.batch_execute(TICKET_CLASSIFICATION_SCHEMA)
+    if version == 12 {
+        tx.batch_execute(TICKET_CLASSIFICATION_SCHEMA)
+            .await
+            .map_err(unavailable)?;
+    }
+    tx.batch_execute(MERGE_REQUEST_SCHEMA_V14)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -607,6 +610,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(TICKET_CLASSIFICATION_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(MERGE_REQUEST_SCHEMA_V14)
         .await
         .map_err(unavailable)?;
     tx.execute(

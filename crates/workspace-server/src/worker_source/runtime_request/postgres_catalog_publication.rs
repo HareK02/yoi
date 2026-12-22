@@ -179,7 +179,7 @@ impl PostgresCatalog {
             approval_event_id.to_owned(),
             operation_id.to_owned(),
         );
-        let result = self.with_mr_worker_identity(ws, source, async move |tx, authority| {
+        let result = self.with_mr_worker_identity(ws, source, move |tx, authority| Box::pin(async move {
             let ws = ws_owned.as_str();
             let authority = authority.ok_or_else(mr::denied)?;
             authority.require(&[OperationAuthorizationRequest {
@@ -360,7 +360,7 @@ impl PostgresCatalog {
             };
             let ticket_content_digest = mr_completion::validate_publication(tx, &binding).await?;
             Ok(Ready(PreparedCatalogPublication { binding, repository, config_digest, ticket_content_digest }))
-        }).await;
+        })).await;
         result.unwrap_or_else(|error| NotDispatched(validation_failure(&error)))
     }
 

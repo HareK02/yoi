@@ -334,16 +334,12 @@ impl CatalogLaunch {
                     _ => return Err(unsupported_runtime_startup()),
                 };
                 let router = if let Some(native) = &creation {
-                    if postgres.mr_storage_available().await? {
-                        router.merge(super::catalog_mr_routes::router(
-                            workspace_routes.clone(),
-                            postgres.clone(),
-                            listen,
-                            native.clone(),
-                        ))
-                    } else {
-                        router
-                    }
+                    router.merge(super::catalog_mr_routes::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                        listen,
+                        native.clone(),
+                    ))
                 } else {
                     router
                 };

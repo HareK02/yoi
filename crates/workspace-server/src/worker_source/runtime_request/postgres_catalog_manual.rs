@@ -296,31 +296,34 @@ impl PostgresCatalog {
         let (workspace, mr_id) = coords.clone();
         let request = input.clone();
         let preflight = self
-            .with_mr_authority(ws, Some(source), async move |tx, authority| {
-                let worker = require_operations(authority, &workspace, &mr_id).await?;
-                let current = mr_completion::lock_publication_mr(tx, &workspace, &mr_id).await?;
-                require_owner(&current, &worker, &request)?;
-                if let Some(event) = replay(tx, &current, &worker, &request).await? {
-                    return Ok(Preflight::Replay(event));
-                }
-                approval_digest(&current, &request.approval_event_id)?;
-                if !matches!(current.state, MergeRequestState::Integration { .. }) {
-                    return Err(not_ready("MR is not in integration"));
-                }
-                let from = current
-                    .selector_from
-                    .clone()
-                    .ok_or_else(|| Error::InvalidInput("MR source requires repair".into()))?;
-                let config_digest = workspace_bootstrap::read_config(tx, &workspace)
-                    .await?
-                    .projection_digest;
-                Ok(Preflight::Observe(ObservationPlan {
-                    repository: mr::repository_for_mr(tx, &current).await?,
-                    config_digest,
-                    to: current.selector_to.clone(),
-                    source_heads: source_heads(tx, &current, &from).await?,
-                    from,
-                }))
+            .with_mr_authority(ws, Some(source), move |tx, authority| {
+                Box::pin(async move {
+                    let worker = require_operations(authority, &workspace, &mr_id).await?;
+                    let current =
+                        mr_completion::lock_publication_mr(tx, &workspace, &mr_id).await?;
+                    require_owner(&current, &worker, &request)?;
+                    if let Some(event) = replay(tx, &current, &worker, &request).await? {
+                        return Ok(Preflight::Replay(event));
+                    }
+                    approval_digest(&current, &request.approval_event_id)?;
+                    if !matches!(current.state, MergeRequestState::Integration { .. }) {
+                        return Err(not_ready("MR is not in integration"));
+                    }
+                    let from = current
+                        .selector_from
+                        .clone()
+                        .ok_or_else(|| Error::InvalidInput("MR source requires repair".into()))?;
+                    let config_digest = workspace_bootstrap::read_config(tx, &workspace)
+                        .await?
+                        .projection_digest;
+                    Ok(Preflight::Observe(ObservationPlan {
+                        repository: mr::repository_for_mr(tx, &current).await?,
+                        config_digest,
+                        to: current.selector_to.clone(),
+                        source_heads: source_heads(tx, &current, &from).await?,
+                        from,
+                    }))
+                })
             })
             .await?;
         let plan = Arc::new(match preflight {
@@ -344,18 +347,20 @@ impl PostgresCatalog {
         let capture_plan = Arc::clone(&plan);
         let capture_ref = ref_seen.clone();
         let needs_target = self
-            .with_mr_authority(ws, Some(source), async move |tx, authority| {
-                let worker = require_operations(authority, &workspace, &mr_id).await?;
-                capture_source(
-                    tx,
-                    &workspace,
-                    &mr_id,
-                    &worker,
-                    &request,
-                    &capture_plan,
-                    &capture_ref,
-                )
-                .await
+            .with_mr_authority(ws, Some(source), move |tx, authority| {
+                Box::pin(async move {
+                    let worker = require_operations(authority, &workspace, &mr_id).await?;
+                    capture_source(
+                        tx,
+                        &workspace,
+                        &mr_id,
+                        &worker,
+                        &request,
+                        &capture_plan,
+                        &capture_ref,
+                    )
+                    .await
+                })
             })
             .await?;
 
@@ -379,24 +384,26 @@ impl PostgresCatalog {
         };
 
         let (workspace, mr_id) = coords;
-        self.with_mr_authority(ws, Some(source), async move |tx, authority| {
-            let worker = require_operations(authority, &workspace, &mr_id).await?;
-            let current = mr_completion::lock_publication_mr(tx, &workspace, &mr_id).await?;
-            require_owner(&current, &worker, &input)?;
-            if let Some(event) = replay(tx, &current, &worker, &input).await? {
-                return Ok(event);
-            }
-            let target = target.ok_or_else(|| not_ready(UNCONFIRMED))?;
-            plan.require_current(tx, &current).await?;
-            mr_completion::require_manual_completion_source(
-                tx,
-                &current,
-                &input.expected_source_ref,
-            )
-            .await?;
-            // Manual verification observes one target, which may be a
-            // descendant of the approved source rather than that exact commit.
-            save(tx, &current, worker, &input, target.clone(), target).await
+        self.with_mr_authority(ws, Some(source), move |tx, authority| {
+            Box::pin(async move {
+                let worker = require_operations(authority, &workspace, &mr_id).await?;
+                let current = mr_completion::lock_publication_mr(tx, &workspace, &mr_id).await?;
+                require_owner(&current, &worker, &input)?;
+                if let Some(event) = replay(tx, &current, &worker, &input).await? {
+                    return Ok(event);
+                }
+                let target = target.ok_or_else(|| not_ready(UNCONFIRMED))?;
+                plan.require_current(tx, &current).await?;
+                mr_completion::require_manual_completion_source(
+                    tx,
+                    &current,
+                    &input.expected_source_ref,
+                )
+                .await?;
+                // Manual verification observes one target, which may be a
+                // descendant of the approved source rather than that exact commit.
+                save(tx, &current, worker, &input, target.clone(), target).await
+            })
         })
         .await
     }

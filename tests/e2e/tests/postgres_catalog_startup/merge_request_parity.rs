@@ -4,41 +4,15 @@
 use super::*;
 use reqwest::Method;
 
+#[path = "merge_request_subject_scope.rs"]
+mod subject_scope;
+
 const REPOSITORY: &str = "private";
 const TARGET: &str = "refs/heads/main";
 const SOURCE: &str = "refs/heads/candidate";
 const OPEN_SUMMARY: &str = "Synthetic MR open";
 const COMMENT: &str = "Discussion from the synthetic Runtime Worker";
 const AUTOMATIC_MARKER: &str = "Content published by the synthetic Runtime";
-const MR_SCHEMA: &str = include_str!(
-    "../../../../crates/workspace-server/src/worker_source/runtime_request/postgres_mr_schema.sql"
-);
-const MR_NOTIFICATIONS: &str = include_str!(
-    "../../../../crates/workspace-server/src/worker_source/runtime_request/postgres_mr_notifications.sql"
-);
-
-async fn install_unnumbered_mr_schema(db: &mut tokio_postgres::Client) {
-    // Temporary fixture bridge until the product migrations install these exact
-    // SQL files. Do not change the catalog version or create any MR records.
-    let installed: bool = db
-        .query_one(
-            "SELECT to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    if !installed {
-        let transaction = db.transaction().await.unwrap();
-        transaction
-            .batch_execute("SET LOCAL search_path = yoi_catalog, pg_catalog")
-            .await
-            .unwrap();
-        transaction.batch_execute(MR_SCHEMA).await.unwrap();
-        transaction.batch_execute(MR_NOTIFICATIONS).await.unwrap();
-        transaction.commit().await.unwrap();
-    }
-}
 
 fn advance_source(repo: &Path, message: &str) -> String {
     fixture_git(
@@ -262,32 +236,43 @@ fn review_event<'a>(history: &'a Value, kind: &str, request_id: &str) -> &'a Val
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PublicationCase {
+enum Scenario {
     Manual,
     Automatic,
+    SubjectScope,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_selection_signed_merge_request_parity() {
-    run_scenario(Some(PgFixture::start().await), PublicationCase::Manual).await;
+    run_scenario(Some(PgFixture::start().await), Scenario::Manual).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_selection_signed_merge_request_parity() {
-    run_scenario(None, PublicationCase::Manual).await;
+    run_scenario(None, Scenario::Manual).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_selection_signed_merge_request_parity_automatic() {
-    run_scenario(Some(PgFixture::start().await), PublicationCase::Automatic).await;
+    run_scenario(Some(PgFixture::start().await), Scenario::Automatic).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_selection_signed_merge_request_parity_automatic() {
-    run_scenario(None, PublicationCase::Automatic).await;
+    run_scenario(None, Scenario::Automatic).await;
 }
 
-async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_selection_signed_merge_request_parity_subject_scope_and_revoke() {
+    run_scenario(Some(PgFixture::start().await), Scenario::SubjectScope).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_selection_signed_merge_request_parity_subject_scope_and_revoke() {
+    run_scenario(None, Scenario::SubjectScope).await;
+}
+
+async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     let product = Product::with_selector(CatalogSelector::Product);
     let pg_config = pg.as_ref().map(PgFixture::config);
     let mut pg_database = if let Some(config) = &pg_config {
@@ -309,6 +294,21 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
         fs::create_dir(&sqlite_home).unwrap();
         config
     };
+    let subject_catalog = (case == Scenario::SubjectScope).then(|| {
+        if pg_config.is_some() {
+            let data = product
+                .fixture
+                .root()
+                .canonicalize()
+                .unwrap()
+                .join("native-data");
+            fs::create_dir_all(data.join("server/feature-storage")).unwrap();
+            Product::set_drive_root(&config, &data);
+            data.join("server/server.db")
+        } else {
+            sqlite_home.join("yoi/server/server.db")
+        }
+    });
     let http = Client::builder()
         .timeout(WAIT)
         .no_proxy()
@@ -368,7 +368,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     let target_commit = fixture_git(&repo, &["rev-parse", TARGET]);
     fixture_git(&repo, &["branch", "alternate"]);
     fixture_git(&repo, &["switch", "-c", "candidate"]);
-    if case == PublicationCase::Automatic {
+    if case == Scenario::Automatic {
         fs::write(repo.join("marker.txt"), format!("{AUTOMATIC_MARKER}\n")).unwrap();
         fixture_git(&repo, &["add", "--", "marker.txt"]);
     }
@@ -409,6 +409,12 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     let ticket_key = ticket["resource_key"].as_str().unwrap();
 
     let git_workdirs = product.fixture.root().join("workdirs");
+    let profile_capture =
+        (case == Scenario::SubjectScope).then(subject_scope::ProfileCapture::default);
+    let runtime_layer = |app| match &profile_capture {
+        Some(capture) => capture.clone().layer(app),
+        None => app,
+    };
     let runtime = if let Some((db, _)) = &pg_database {
         IsolatedWorkerRuntime::launch(
             db,
@@ -416,7 +422,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
             &backend,
             true,
             Some(git_workdirs.clone()),
-            |app| app,
+            runtime_layer,
         )
         .await
     } else {
@@ -438,7 +444,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
             ),
             true,
             Some(git_workdirs.clone()),
-            |app| app,
+            runtime_layer,
         )
         .await
     };
@@ -457,15 +463,29 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     .await;
     assert_eq!(registration["runtime_id"], RUNTIME_ID);
     let listen = backend.strip_prefix("http://").unwrap();
-    let server = if let Some((db, _)) = &mut pg_database {
+    let (server, subject) = if using_postgres {
         bootstrap.shutdown().unwrap();
-        install_unnumbered_mr_schema(db).await;
+        let subject = subject_catalog
+            .as_deref()
+            .map(|catalog| subject_scope::create_subject(catalog, workspace));
         IsolatedWorkerRuntime::configure_endpoint(&config, "runtime_endpoint", runtime.endpoint);
         let server = serve(listen);
         assert_eq!(ready(&server, &http).await, backend);
-        server
+        (server, subject)
+    } else if case == Scenario::SubjectScope {
+        let created = scenario_json(
+            http.post(format!("{base}/subjektiv/subjects"))
+                .bearer_auth(token)
+                .json(&json!({
+                    "operation_id":"exact-mr-scope-subject",
+                    "role":"mr-scope-fixture", "behavior_md":"",
+                })),
+            StatusCode::CREATED,
+        )
+        .await;
+        (bootstrap, Some(created["id"].as_str().unwrap().to_owned()))
     } else {
-        bootstrap
+        (bootstrap, None)
     };
 
     let workdir = scenario_json(
@@ -513,12 +533,13 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     ];
     let mut filesystem_permissions = vec!["filesystem.read"];
     match case {
-        PublicationCase::Manual => mr_permissions.extend([
+        Scenario::Manual => mr_permissions.extend([
             "merge_request.comment",
             "merge_request.assign",
             "merge_request.complete",
         ]),
-        PublicationCase::Automatic => {
+        Scenario::SubjectScope => mr_permissions.push("merge_request.assign"),
+        Scenario::Automatic => {
             // Automatic publication must not need a manual completion grant.
             mr_permissions.push("merge_request.publish");
             filesystem_permissions.push("filesystem.write");
@@ -528,7 +549,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
         json!({"kind":"namespace","value":{"namespace":"merge_request","keys":mr_permissions}}),
         json!({"kind":"namespace","value":{"namespace":"filesystem","keys":filesystem_permissions}}),
     ];
-    if case == PublicationCase::Automatic {
+    if case == Scenario::Automatic {
         grants
             .push(json!({"kind":"namespace","value":{"namespace":"bash","keys":["bash.execute"]}}));
     }
@@ -584,7 +605,28 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: PublicationCase) {
     assert_eq!(opened["selector_to"], TARGET);
     assert_eq!(opened["state"], json!({"kind":"implementation"}));
     assert_eq!(opened["ticket_ids"], json!([ticket["id"]]));
-    if case == PublicationCase::Automatic {
+    if case == Scenario::SubjectScope {
+        subject_scope::Case {
+            admin: token,
+            subject: subject.as_deref().unwrap(),
+            catalog: subject_catalog.as_deref().unwrap(),
+            db: pg_database.as_ref().map(|(db, _)| db),
+        }
+        .run(
+            &signed,
+            &opened,
+            &open,
+            &runtime,
+            profile_capture.as_ref().unwrap(),
+        )
+        .await;
+        assert_eq!(fixture_git(&remote, &["rev-parse", TARGET]), target_commit);
+        assert_eq!(fixture_git(&remote, &["rev-parse", SOURCE]), source_commit);
+        server.shutdown().unwrap();
+        finish_scenario(runtime, pg_database, pg, product, &sqlite_home).await;
+        return;
+    }
+    if case == Scenario::Automatic {
         // The fixture never updates the target or calls /complete in this case.
         // An inline publication receipt alone is not proof that the ref moved.
         let mr_path = format!("/merge-requests/{id}");

@@ -189,23 +189,25 @@ impl PostgresCatalog {
     ) -> Result<()> {
         let workspace = ws.to_owned();
         let ws = workspace.clone();
-        self.with_mr_authority(&workspace, Some(source), async move |tx, authority| {
-            let ws = ws.as_str();
-            let authority = authority.ok_or_else(mr::denied)?;
-            authority.require_current_origin().await?;
-            let worker = authority.worker().clone();
-            mr_review::register_reviewer_child_session(
-                tx,
-                RegisterReviewerChildSession {
-                    workspace_id: ws.into(),
-                    parent_runtime_id: worker.runtime_id,
-                    parent_worker_id: worker.worker_id,
-                    child_session_id: input.child_session_id,
-                    reviewer_profile: "builtin:reviewer".into(),
-                    now: Utc::now(),
-                },
-            )
-            .await
+        self.with_mr_authority(&workspace, Some(source), move |tx, authority| {
+            Box::pin(async move {
+                let ws = ws.as_str();
+                let authority = authority.ok_or_else(mr::denied)?;
+                authority.require_current_origin().await?;
+                let worker = authority.worker().clone();
+                mr_review::register_reviewer_child_session(
+                    tx,
+                    RegisterReviewerChildSession {
+                        workspace_id: ws.into(),
+                        parent_runtime_id: worker.runtime_id,
+                        parent_worker_id: worker.worker_id,
+                        child_session_id: input.child_session_id,
+                        reviewer_profile: "builtin:reviewer".into(),
+                        now: Utc::now(),
+                    },
+                )
+                .await
+            })
         })
         .await
     }
@@ -233,7 +235,7 @@ impl PostgresCatalog {
         let workspace = ws.to_owned();
         let ws = workspace.clone();
         let id = id.to_owned();
-        self.with_mr_authority(&workspace, Some(source), async move |tx, authority| {
+        self.with_mr_authority(&workspace, Some(source), move |tx, authority| Box::pin(async move {
                 let ws = ws.as_str();
                 let id = id.as_str();
                 let authority = authority.ok_or_else(mr::denied)?;
@@ -304,7 +306,7 @@ impl PostgresCatalog {
                     },
                 )
                 .await
-            })
+            }))
             .await
     }
 
@@ -401,26 +403,28 @@ impl PostgresCatalog {
         let workspace = ws.to_owned();
         let ws = workspace.clone();
         let id = id.to_owned();
-        self.with_mr_authority(&workspace, Some(source), async move |tx, authority| {
-            let ws = ws.as_str();
-            let id = id.as_str();
-            let authority = authority.ok_or_else(mr::denied)?;
-            authority.require_current_origin().await?;
-            let worker = authority.worker().clone();
-            mr_write::lock_mr(tx, ws, id).await?;
-            let mr = mr_read::get(tx, ws, id).await?;
-            mr_review::revoke_review(
-                tx,
-                RevokeMergeRequestReview {
-                    merge_request_id: id.into(),
-                    ticket_id: primary_ticket(&mr)?.into(),
-                    review_event_id: input.review_event_id,
-                    reason: input.reason,
-                    auth: owner_auth(&mr, worker)?,
-                    now: Utc::now(),
-                },
-            )
-            .await
+        self.with_mr_authority(&workspace, Some(source), move |tx, authority| {
+            Box::pin(async move {
+                let ws = ws.as_str();
+                let id = id.as_str();
+                let authority = authority.ok_or_else(mr::denied)?;
+                authority.require_current_origin().await?;
+                let worker = authority.worker().clone();
+                mr_write::lock_mr(tx, ws, id).await?;
+                let mr = mr_read::get(tx, ws, id).await?;
+                mr_review::revoke_review(
+                    tx,
+                    RevokeMergeRequestReview {
+                        merge_request_id: id.into(),
+                        ticket_id: primary_ticket(&mr)?.into(),
+                        review_event_id: input.review_event_id,
+                        reason: input.reason,
+                        auth: owner_auth(&mr, worker)?,
+                        now: Utc::now(),
+                    },
+                )
+                .await
+            })
         })
         .await
     }

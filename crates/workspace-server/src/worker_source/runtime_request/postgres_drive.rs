@@ -502,27 +502,30 @@ impl PostgresCatalog {
         + Send
         + 'static,
     ) -> Result<T> {
-        self.with_worker_policy_effect_async(
+        self.with_worker_policy_effect_for(
             workspace,
             source,
             allow_saved_scoped,
             allow_reserved_account,
             denied_worker_drive,
-            async move |tx, authority| effect(tx, authority).await,
+            effect,
         )
         .await
     }
 
     /// Authority routing is not admission. Pin native Subject state before
     /// touching the catalog again, and check live policy in the effect transaction.
-    pub(super) async fn with_worker_policy_effect_async<T: Send + 'static>(
+    pub(super) async fn with_worker_policy_effect_for<T: Send + 'static>(
         self: &Arc<Self>,
         workspace: String,
         source: ServerRuntimeSource,
         allow_saved_scoped: bool,
         allow_reserved_account: bool,
         denied: fn() -> Error,
-        effect: impl for<'a> AsyncFnOnce(&'a Transaction<'_>, WorkerPolicyEffect<'a>) -> Result<T>
+        effect: impl for<'a> FnOnce(
+            &'a Transaction<'_>,
+            WorkerPolicyEffect<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
         + Send
         + 'static,
     ) -> Result<T> {
@@ -667,13 +670,7 @@ impl PostgresCatalog {
                     }
                     if let Some(grant) = saved_scoped_grant(native, &worker, denied)? {
                         return check_saved_scoped_operations(
-                            tx,
-                            self,
-                            workspace,
-                            native,
-                            grant,
-                            requests,
-                            denied,
+                            tx, self, workspace, native, grant, requests, denied,
                         )
                         .await
                         .map(Some);
@@ -878,8 +875,15 @@ impl BoundWorkerPolicyEffect<'_, '_> {
             let native = effect.native.ok_or_else(self.denied)?;
             // This validates the current lineage and issuing ceilings. The leaf
             // does not need worker.create on a route with no operation key.
-            delegated_key_allowed(self.tx, effect.catalog, effect.workspace, native, grant, "worker.create")
-                .await?;
+            delegated_key_allowed(
+                self.tx,
+                effect.catalog,
+                effect.workspace,
+                native,
+                grant,
+                "worker.create",
+            )
+            .await?;
         }
         self.require_validated(&[]).await?;
         Ok(())

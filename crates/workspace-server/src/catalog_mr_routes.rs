@@ -1,5 +1,5 @@
 //! The catalog serves the same MR API with current account and Runtime grants.
-//! The unnumbered schema is never installed by this router.
+//! The catalog version boundary installs schema before mounting these routes.
 use super::*;
 use super::{
     catalog_hosting_routes::WorkspaceCatalogRoutes, catalog_worker_create::VerifiedWorkerRuntime,
@@ -212,7 +212,7 @@ async fn open(
                 &ticket,
                 &source,
                 input,
-                async move |repo, digest, worker, workdirs| {
+                move |repo, digest, worker, workdirs| async move {
                     let ws = repo.workspace_id.clone();
                     let repo = configured_repository(repo);
                     let observed = catalog_mr_provider::observe_published_source_ref(
@@ -315,7 +315,7 @@ async fn assign(
     response(
         routes
             .store
-            .assign_catalog_mr(&ws, &id, &source, input, async move |target| {
+            .assign_catalog_mr(&ws, &id, &source, input, move |target| async move {
                 catalog_mr_provider::require_assignment_target(&native, &target_ws, target)
                     .await
                     .map_err(|e| e.error)
@@ -558,7 +558,7 @@ async fn observe_source(
             caller.worker.as_ref(),
             &routes.native.binding.runtime_id,
             &routes.native.binding.binding_id,
-            async move |repo, digest, selector| {
+            move |repo, digest, selector| async move {
                 let observation = catalog_mr_provider::observe_published_source_ref(
                     &native,
                     &workspace,

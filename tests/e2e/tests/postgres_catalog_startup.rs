@@ -54,7 +54,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 13;
+const CURRENT_CATALOG_VERSION: i32 = 14;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
     "PostgreSQL Runtime recovery is not available for pending removal operations";
@@ -925,24 +925,24 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rejects_retired_v10_without_modification() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV10).await;
+async fn postgres_selection_rejects_retired_v11_without_modification() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RetiredV11).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v11_and_installs_ticket_receipts() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV11).await;
+async fn postgres_selection_upgrades_v13_preserving_receipts_and_installs_mr() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV13).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::PendingRemovalV11).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::PendingRemovalV12).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_upgrades_v11_without_inventing_a_drive_watermark() {
-    product_opens_prior_catalog(CatalogSelector::Validation, PriorCatalog::UpgradeV11).await;
+async fn validation_upgrades_v12_preserving_the_drive_watermark() {
+    product_opens_prior_catalog(CatalogSelector::Validation, PriorCatalog::UpgradeV12).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -955,20 +955,43 @@ async fn postgres_selection_rolls_back_drive_v12_if_ticket_receipt_ddl_fails() {
     product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ReceiptConflictV12).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_rolls_back_v12_through_v14_on_late_mr_failure() {
+    product_opens_prior_catalog(
+        CatalogSelector::Product,
+        PriorCatalog::NotificationConflictV12,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_rolls_back_v13_through_v14_on_late_mr_failure() {
+    product_opens_prior_catalog(
+        CatalogSelector::Product,
+        PriorCatalog::NotificationConflictV13,
+    )
+    .await;
+}
+
 #[derive(Clone, Copy)]
 enum PriorCatalog {
-    RetiredV10,
-    UpgradeV11,
-    PendingRemovalV11,
+    RetiredV11,
+    UpgradeV13,
+    NotificationConflictV12,
+    NotificationConflictV13,
+    PendingRemovalV12,
     UpgradeV12,
     ReceiptConflictV12,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
     let version: i32 = match scenario {
-        PriorCatalog::RetiredV10 => 10,
-        PriorCatalog::UpgradeV11 | PriorCatalog::PendingRemovalV11 => 11,
-        PriorCatalog::UpgradeV12 | PriorCatalog::ReceiptConflictV12 => 12,
+        PriorCatalog::RetiredV11 => 11,
+        PriorCatalog::UpgradeV13 | PriorCatalog::NotificationConflictV13 => 13,
+        PriorCatalog::PendingRemovalV12
+        | PriorCatalog::UpgradeV12
+        | PriorCatalog::ReceiptConflictV12
+        | PriorCatalog::NotificationConflictV12 => 12,
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1100,7 +1123,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         ).await.unwrap().get::<_, String>(0)
     };
     let retained_ticket = snapshot_ticket().await;
-    let expected_watermark = if version == 12 {
+    let expected_watermark = if version >= 12 {
         db.batch_execute(concat!(
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v12.sql"),
             "INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 42);",
@@ -1140,7 +1163,13 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     } else {
         None
     };
-    if matches!(scenario, PriorCatalog::PendingRemovalV11) {
+    if version == 13 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v13.sql"),
+            "INSERT INTO workspace_tag_operations VALUES ('old-w','tag-op','attach','old-tag',' { } ','{}','[]','[]','1');",
+        )).await.unwrap();
+    }
+    if matches!(scenario, PriorCatalog::PendingRemovalV12) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1173,7 +1202,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .unwrap()
         .get::<_, String>(0)
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::PendingRemovalV11) {
+    let retained_removal = if matches!(scenario, PriorCatalog::PendingRemovalV12) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1227,13 +1256,14 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     product.refused(product.serve(&config, true), "empty dedicated database");
     assert_eq!(catalog_version(&db).await, version);
     assert_eq!(snapshot_admin().await, before);
-    if matches!(scenario, PriorCatalog::RetiredV10) {
+    if matches!(scenario, PriorCatalog::RetiredV11) {
         product.refused(
             product.serve(&config, false),
             "unsupported PostgreSQL catalog schema version",
         );
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(snapshot_admin().await, before);
+        assert_eq!(Some(snapshot_drive().await), retained_drive);
         assert_eq!(snapshot_launch().await, retained_launch);
         assert_eq!(snapshot_retention().await, retained_policy);
         assert_eq!(snapshot_workdir().await, retained_workdir);
@@ -1241,7 +1271,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert!(last_used(&db, &hash).await.is_none());
         let row = db
             .query_one(
-                "SELECT to_regclass('yoi_catalog.workspace_drive_grants') IS NULL,
+                "SELECT to_regclass('yoi_catalog.merge_request_source_observations') IS NULL,
                     to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NULL,
                     to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
                     to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL",
@@ -1257,7 +1287,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         return;
     }
     if let Some(expected) = retained_removal {
-        // The v11 upgrade preserves the admitted operation, but detached startup
+        // The v12 upgrade preserves the admitted operation, but detached startup
         // cannot resume it or begin serving requests.
         product.refused(product.serve(&config, false), PENDING_REMOVAL);
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
@@ -1299,9 +1329,52 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         product.finish();
         return;
     }
+    if matches!(
+        scenario,
+        PriorCatalog::NotificationConflictV12 | PriorCatalog::NotificationConflictV13
+    ) {
+        // This collision is after all MR tables and before the notification triggers.
+        db.batch_execute("CREATE FUNCTION capture_merge_request_notification() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$;").await.unwrap();
+        product.refused(product.serve(&config, false), "DB executor unavailable");
+        assert_eq!(catalog_version(&db).await, version);
+        let stage = db
+            .query_one(
+                "SELECT to_regclass('merge_request_source_observations') IS NULL,
+             to_regclass('merge_request_review_grants') IS NULL,
+             to_regclass('workspace_tag_operations') IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(stage.get::<_, bool>(0) && stage.get::<_, bool>(1));
+        assert_eq!(stage.get::<_, bool>(2), version == 13);
+        if version == 13 {
+            assert_eq!(
+                db.query_one(
+                    "SELECT input_json FROM workspace_tag_operations WHERE operation_key='tag-op'",
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+                " { } "
+            );
+        }
+        assert_eq!(snapshot_ticket().await, retained_ticket);
+        assert_eq!(read_watermark().await, expected_watermark);
+        assert_eq!(snapshot_admin().await, before);
+        drop(db);
+        driver.abort();
+        pg.stop();
+        product.finish();
+        return;
+    }
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    let installed = db.query_one("SELECT to_regclass('merge_request_thread_events') IS NOT NULL,
+        EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='merge_request_thread_events'::regclass AND tgname='notification_mr_event')", &[]).await.unwrap();
+    assert!(installed.get::<_, bool>(0) && installed.get::<_, bool>(1));
     assert_eq!(snapshot_admin().await, before);
     assert_eq!(snapshot_retention().await, retained_policy);
     if let Some(expected) = retained_drive {
@@ -1319,8 +1392,20 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .unwrap();
     assert_eq!(
         (receipts.get::<_, i64>(0), receipts.get::<_, i64>(1)),
-        (0, 0)
+        (i64::from(version == 13), 0)
     );
+    if version == 13 {
+        assert_eq!(
+            db.query_one(
+                "SELECT input_json FROM workspace_tag_operations WHERE operation_key='tag-op'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+            " { } "
+        );
+    }
     assert_eq!(snapshot_workdir().await, retained_workdir);
     assert_eq!(snapshot_launch().await, retained_launch);
     assert_eq!(db.query_one("SELECT is_nullable FROM information_schema.columns
@@ -1597,6 +1682,9 @@ async fn ticket_create_and_read_after_restart(selector: CatalogSelector) {
                 VALUES ($1,'retained-worker',$2,'r','w','worker:r/w','2026-01-01T00:00:00Z','{\"kind\":\"historical\"}')",
         &[a,&id]).await.unwrap();
     let date = "2026-01-01T00:00:00Z";
+    db.batch_execute("SET search_path = yoi_catalog, pg_catalog")
+        .await
+        .unwrap();
     db.execute("INSERT INTO yoi_catalog.merge_requests
                    (workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at,lifecycle)
                 SELECT $1,'fixture-mr',repository_id,'refs/heads/fixture','refs/heads/main',$2,$2,'{\"kind\":\"implementation\"}'
@@ -1728,6 +1816,8 @@ async fn ticket_create_and_read_after_restart(selector: CatalogSelector) {
 
     // A completed MR is anchored to its retained merge result, not a Runtime.
     // A later revoke invalidates the approval without erasing the saved result.
+    db.execute("UPDATE yoi_catalog.merge_requests SET lifecycle=$2 WHERE workspace_id=$1 AND merge_request_id='fixture-mr'",
+        &[a,&r#"{"kind":"integration","started_by":"review"}"#]).await.unwrap();
     let merge = json!({"event_id":"merge", "sequence":3, "operation_id":"fixture-merge",
         "approval_event_id":"review", "approved_source_ref":source,
         "target_ref_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "target_ref_after":source,
@@ -1742,7 +1832,7 @@ async fn ticket_create_and_read_after_restart(selector: CatalogSelector) {
     .await
     .unwrap();
     db.execute("UPDATE yoi_catalog.merge_requests SET lifecycle=$2 WHERE workspace_id=$1 AND merge_request_id='fixture-mr'",
-        &[a,&r#"{"kind":"completed","completion":{"kind":"published","started_by":"fixture","merge_event_id":"merge"}}"#]).await.unwrap();
+        &[a,&r#"{"kind":"completed","completion":{"kind":"published","started_by":"review","merge_event_id":"merge"}}"#]).await.unwrap();
     let integrated = workspace_json(
         http.get(&endpoint_detail).bearer_auth(owner_token),
         StatusCode::OK,

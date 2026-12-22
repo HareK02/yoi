@@ -1,6 +1,6 @@
 //! Product MR admission and persistence share the same catalog transaction.
 //! Runtime reads provide evidence; they never confer a catalog grant.
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use chrono::Utc;
 use merge_request::{MergeRequest, MergeRequestAuth, MergeRequestError, OpenMergeRequest};
@@ -115,31 +115,26 @@ pub(super) async fn repository_for_mr(
 }
 
 impl PostgresCatalog {
-    /// No unnumbered DDL executes on startup. This is a read-only availability
-    /// check during the independent MR/numbered Ticket migration combination.
-    pub(crate) async fn mr_storage_available(&self) -> Result<bool> {
-        self.pool().transact(async |tx| {
-            tx.query_one("SELECT to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL AND to_regclass('yoi_catalog.merge_request_review_grants') IS NOT NULL", &[]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
-        }).await
-    }
-
-    pub(crate) async fn open_catalog_mr(
+    pub(crate) async fn open_catalog_mr<F>(
         self: &Arc<Self>,
         ws: &str,
         reference: &str,
         source: &VerifiedRuntimeRequestSource,
         request: OpenMergeRequestRequest,
-        observe: impl AsyncFnOnce(
+        observe: impl FnOnce(
             RepositoryRecord,
             String,
             RuntimeWorkerRef,
             Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>,
-        ) -> Result<String>
+        ) -> F
         + Send
         + 'static,
-    ) -> Result<(MergeRequest, String)> {
+    ) -> Result<(MergeRequest, String)>
+    where
+        F: Future<Output = Result<String>> + Send,
+    {
         let (workspace, reference) = (ws.to_owned(), reference.to_owned());
-        self.with_mr_authority(ws, Some(source), async move |tx, authority| {
+        self.with_mr_authority(ws, Some(source), move |tx, authority| Box::pin(async move {
             let ws = workspace.as_str();
             let authority = authority.ok_or_else(denied)?;
             let worker = authority.worker().clone();
@@ -179,7 +174,7 @@ impl PostgresCatalog {
                 auth: MergeRequestAuth { workspace_id: ws.into(), repository_id: id, runtime_id: worker.runtime_id, worker_id: worker.worker_id, assignment_id: String::new() }, now: Utc::now(),
             }, &observed).await?;
             Ok((result, key))
-        }).await
+        })).await
     }
 
     pub(crate) async fn comment_catalog_mr(
@@ -190,74 +185,81 @@ impl PostgresCatalog {
         request: server_api::CommentMergeRequestRequest,
     ) -> Result<merge_request::CommentEvent> {
         let (workspace, mr_id) = (ws.to_owned(), id.to_owned());
-        self.with_mr_authority(ws, Some(source), async move |tx, authority| {
-            let (ws, id) = (workspace.as_str(), mr_id.as_str());
-            let authority = authority.ok_or_else(denied)?;
-            authority
-                .require(&[mr_operation(ws, id, "merge_request.comment")])
-                .await?;
-            let worker = authority.worker().clone();
-            let mr = mr_read::get(tx, ws, id).await?;
-            mr_write::comment(
-                tx,
-                &MergeRequestAuth {
-                    workspace_id: ws.into(),
-                    repository_id: mr.repository_id,
-                    runtime_id: worker.runtime_id,
-                    worker_id: worker.worker_id,
-                    assignment_id: request.expected_owner_operation_id,
-                },
-                id,
-                &request.operation_id,
-                &request.body,
-                Utc::now(),
-            )
-            .await
+        self.with_mr_authority(ws, Some(source), move |tx, authority| {
+            Box::pin(async move {
+                let (ws, id) = (workspace.as_str(), mr_id.as_str());
+                let authority = authority.ok_or_else(denied)?;
+                authority
+                    .require(&[mr_operation(ws, id, "merge_request.comment")])
+                    .await?;
+                let worker = authority.worker().clone();
+                let mr = mr_read::get(tx, ws, id).await?;
+                mr_write::comment(
+                    tx,
+                    &MergeRequestAuth {
+                        workspace_id: ws.into(),
+                        repository_id: mr.repository_id,
+                        runtime_id: worker.runtime_id,
+                        worker_id: worker.worker_id,
+                        assignment_id: request.expected_owner_operation_id,
+                    },
+                    id,
+                    &request.operation_id,
+                    &request.body,
+                    Utc::now(),
+                )
+                .await
+            })
         })
         .await
     }
 
-    pub(crate) async fn assign_catalog_mr(
+    pub(crate) async fn assign_catalog_mr<F>(
         self: &Arc<Self>,
         ws: &str,
         id: &str,
         source: &VerifiedRuntimeRequestSource,
         request: server_api::SetMergeRequestWorkerRequest,
-        check_target: impl AsyncFnOnce(RuntimeWorkerRef) -> Result<()> + Send + 'static,
-    ) -> Result<merge_request::WorkerAssignedEvent> {
+        check_target: impl FnOnce(RuntimeWorkerRef) -> F + Send + 'static,
+    ) -> Result<merge_request::WorkerAssignedEvent>
+    where
+        F: Future<Output = Result<()>> + Send,
+    {
         let (workspace, mr_id) = (ws.to_owned(), id.to_owned());
-        self.with_mr_authority(ws, Some(source), async move |tx, authority| {
-            let (ws, id) = (workspace.as_str(), mr_id.as_str());
-            let authority = authority.ok_or_else(denied)?;
-            authority
-                .require(&[mr_operation(ws, id, "merge_request.assign")])
-                .await?;
-            let worker = authority.worker().clone();
-            let target = request
-                .worker
-                .map(|w| RuntimeWorkerRef::new(w.runtime_id, w.worker_id));
-            if let Some(target) = &target {
-                check_target(target.clone()).await?;
-            }
-            mr_write::set_worker(
-                tx,
-                merge_request::SetMergeRequestWorker {
-                    workspace_id: ws.into(),
-                    merge_request_id: id.into(),
-                    operation_id: request.operation_id,
-                    expected_operation_id: request.expected_operation_id,
-                    worker: target.map(|w| merge_request::WorkerIdentity {
-                        runtime_id: w.runtime_id,
-                        worker_id: w.worker_id,
-                    }),
-                    assigned_by: merge_request::WorkerIdentity {
-                        runtime_id: worker.runtime_id,
-                        worker_id: worker.worker_id,
+        self.with_mr_authority(ws, Some(source), move |tx, authority| {
+            Box::pin(async move {
+                let (ws, id) = (workspace.as_str(), mr_id.as_str());
+                let authority = authority.ok_or_else(denied)?;
+                authority
+                    .require(&[mr_operation(ws, id, "merge_request.assign")])
+                    .await?;
+                let worker = authority.worker().clone();
+                let target = request
+                    .worker
+                    .map(|w| RuntimeWorkerRef::new(w.runtime_id, w.worker_id));
+                if let Some(target) = &target {
+                    check_target(target.clone()).await?;
+                }
+                mr_write::set_worker(
+                    tx,
+                    merge_request::SetMergeRequestWorker {
+                        workspace_id: ws.into(),
+                        merge_request_id: id.into(),
+                        operation_id: request.operation_id,
+                        expected_operation_id: request.expected_operation_id,
+                        worker: target.map(|w| merge_request::WorkerIdentity {
+                            runtime_id: w.runtime_id,
+                            worker_id: w.worker_id,
+                        }),
+                        assigned_by: merge_request::WorkerIdentity {
+                            runtime_id: worker.runtime_id,
+                            worker_id: worker.worker_id,
+                        },
+                        now: Utc::now(),
                     },
-                    now: Utc::now(),
-                },
-            )
-            .await
+                )
+                .await
+            })
         })
         .await
     }
@@ -265,85 +267,88 @@ impl PostgresCatalog {
     /// The SQL lock precedes the provider read so a delayed response from a
     /// competing reader cannot append an older source after a newer one.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn capture_catalog_mr_source<T: Send + 'static>(
+    pub(crate) async fn capture_catalog_mr_source<T: Send + 'static, F>(
         self: &Arc<Self>,
         expected: &MergeRequest,
         actor: Option<&RequestActor>,
         source: Option<&VerifiedRuntimeRequestSource>,
         runtime: &str,
         binding: &str,
-        observe: impl AsyncFnOnce(RepositoryRecord, String, String) -> Result<(String, T)>
-        + Send
-        + 'static,
-    ) -> Result<T> {
+        observe: impl FnOnce(RepositoryRecord, String, String) -> F + Send + 'static,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<(String, T)>> + Send,
+    {
         let expected = expected.clone();
         let workspace = expected.workspace_id.clone();
         let (runtime, binding, actor) = (runtime.to_owned(), binding.to_owned(), actor.cloned());
-        self.with_mr_authority(&workspace, source, async move |tx, authority| {
-            let (ws, id) = (&expected.workspace_id, &expected.merge_request_id);
-            require_reader(
-                tx,
-                ws,
-                actor.as_ref(),
-                authority.as_ref(),
-                mr_operation(ws, id, "merge_request.read"),
-            )
-            .await?;
-            tx.query_opt(
-                "SELECT 1 FROM workspace_runtime_bindings
+        self.with_mr_authority(&workspace, source, move |tx, authority| {
+            Box::pin(async move {
+                let (ws, id) = (&expected.workspace_id, &expected.merge_request_id);
+                require_reader(
+                    tx,
+                    ws,
+                    actor.as_ref(),
+                    authority.as_ref(),
+                    mr_operation(ws, id, "merge_request.read"),
+                )
+                .await?;
+                tx.query_opt(
+                    "SELECT 1 FROM workspace_runtime_bindings
                  WHERE workspace_id=$1 AND runtime_id=$2 AND binding_id=$3 AND revoked_at IS NULL
                    AND authentication_mode='workspace_identity' FOR SHARE",
-                &[ws, &runtime, &binding],
-            )
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(denied)?;
-            let selector = expected.selector_from.clone().ok_or_else(|| {
-                MergeRequestError::Conflict("selector_from requires repair".into())
-            })?;
-            let rows = tx
-                .query(
-                    "SELECT merge_request_id FROM merge_requests
+                    &[ws, &runtime, &binding],
+                )
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(denied)?;
+                let selector = expected.selector_from.clone().ok_or_else(|| {
+                    MergeRequestError::Conflict("selector_from requires repair".into())
+                })?;
+                let rows = tx
+                    .query(
+                        "SELECT merge_request_id FROM merge_requests
                  WHERE workspace_id=$1 AND repository_id=$2 AND selector_from=$3
                    AND lifecycle::json ->> 'kind' IN ('implementation','integration')
                  ORDER BY merge_request_id FOR NO KEY UPDATE",
-                    &[ws, &expected.repository_id, &selector],
-                )
-                .await
-                .map_err(unavailable)?;
-            let mut records = Vec::with_capacity(rows.len());
-            for row in rows {
-                let other_id: String = row.try_get(0).map_err(unavailable)?;
-                records.push(mr_read::get(tx, ws, &other_id).await?);
-            }
-            let current = records
-                .iter()
-                .find(|mr| &mr.merge_request_id == id)
-                .ok_or_else(|| {
-                    MergeRequestError::Conflict(
-                        "MR is no longer open for source observation".into(),
+                        &[ws, &expected.repository_id, &selector],
                     )
-                })?;
-            if current.current_worker() != expected.current_worker()
-                || !current
-                    .current_worker()
-                    .and_then(|a| a.worker.as_ref())
-                    .is_some_and(|w| w.runtime_id == runtime)
-            {
-                return Err(MergeRequestError::Conflict(
-                    "MR Worker changed before source observation".into(),
-                )
-                .into());
-            }
-            let repo = repository_for_mr(tx, current).await?;
-            let digest = workspace_bootstrap::read_config(tx, ws)
-                .await?
-                .projection_digest;
-            let (resolved, output) = observe(repo, digest, selector).await?;
-            for mr in records {
-                mr_write::record_source(tx, &mr, &resolved).await?;
-            }
-            Ok(output)
+                    .await
+                    .map_err(unavailable)?;
+                let mut records = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let other_id: String = row.try_get(0).map_err(unavailable)?;
+                    records.push(mr_read::get(tx, ws, &other_id).await?);
+                }
+                let current = records
+                    .iter()
+                    .find(|mr| &mr.merge_request_id == id)
+                    .ok_or_else(|| {
+                        MergeRequestError::Conflict(
+                            "MR is no longer open for source observation".into(),
+                        )
+                    })?;
+                if current.current_worker() != expected.current_worker()
+                    || !current
+                        .current_worker()
+                        .and_then(|a| a.worker.as_ref())
+                        .is_some_and(|w| w.runtime_id == runtime)
+                {
+                    return Err(MergeRequestError::Conflict(
+                        "MR Worker changed before source observation".into(),
+                    )
+                    .into());
+                }
+                let repo = repository_for_mr(tx, current).await?;
+                let digest = workspace_bootstrap::read_config(tx, ws)
+                    .await?
+                    .projection_digest;
+                let (resolved, output) = observe(repo, digest, selector).await?;
+                for mr in records {
+                    mr_write::record_source(tx, &mr, &resolved).await?;
+                }
+                Ok(output)
+            })
         })
         .await
     }
@@ -360,130 +365,132 @@ impl PostgresCatalog {
         String,
     )> {
         let (workspace, actor) = (ws.to_owned(), actor.cloned());
-        self.with_mr_authority(ws, source, async move |tx, authority| {
-            let ws = workspace.as_str();
-            require_reader(
-                tx,
-                ws,
-                actor.as_ref(),
-                authority.as_ref(),
-                operation(
-                    "merge_request.query",
-                    PermissionResource::Workspace {
-                        workspace_id: ws.into(),
-                    },
-                ),
-            )
-            .await?;
-            let worker = authority
-                .as_ref()
-                .map(|authority| authority.worker().clone());
-            let limit = query.limit.unwrap_or(50);
-            if !(1..=100).contains(&limit) {
-                return Err(MergeRequestError::Validation(
-                    "limit must be between 1 and 100".into(),
+        self.with_mr_authority(ws, source, move |tx, authority| {
+            Box::pin(async move {
+                let ws = workspace.as_str();
+                require_reader(
+                    tx,
+                    ws,
+                    actor.as_ref(),
+                    authority.as_ref(),
+                    operation(
+                        "merge_request.query",
+                        PermissionResource::Workspace {
+                            workspace_id: ws.into(),
+                        },
+                    ),
                 )
-                .into());
-            }
-            let assigned_worker = if query.assigned_to_self == Some(true) {
-                let worker = worker.ok_or_else(|| {
-                    MergeRequestError::Validation(
-                        "assigned_to_self requires an authenticated Runtime Worker".into(),
-                    )
-                })?;
-                Some(merge_request::WorkerIdentity {
-                    runtime_id: worker.runtime_id,
-                    worker_id: worker.worker_id,
-                })
-            } else {
-                None
-            };
-            let ticket_id = match query.ticket_ref.as_deref() {
-                Some(reference) => Some(
-                    ticket_store::resolve_ticket_id(
-                        tx,
-                        ws,
-                        reference,
-                        ticket_store::AmbiguousReference::ReportConflict,
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            let repository_id = match query.repository_key.as_deref() {
-                Some(key) if !key.contains('\0') => Some(
-                    workspace_bootstrap::read_repository(tx, ws, key)
-                        .await?
-                        .ok_or_else(|| Error::UnknownRepository(key.into()))?
-                        .repository_id,
-                ),
-                Some(_) => {
-                    return Err(
-                        MergeRequestError::Validation("invalid Repository key".into()).into(),
-                    );
-                }
-                None => None,
-            };
-            let state = match query.state.as_deref() {
-                Some("open") => Some(merge_request::MergeRequestStateFilter::Open),
-                Some("merged") => Some(merge_request::MergeRequestStateFilter::Merged),
-                Some("closed") => Some(merge_request::MergeRequestStateFilter::Closed),
-                Some(_) => {
+                .await?;
+                let worker = authority
+                    .as_ref()
+                    .map(|authority| authority.worker().clone());
+                let limit = query.limit.unwrap_or(50);
+                if !(1..=100).contains(&limit) {
                     return Err(MergeRequestError::Validation(
-                        "state must be one of open, merged, or closed".into(),
+                        "limit must be between 1 and 100".into(),
                     )
                     .into());
                 }
-                None => None,
-            };
-            let phase = query.phase.map(|p| match p {
-                server_api::MergeRequestPhaseFilter::Implementation => {
-                    merge_request::MergeRequestPhase::Implementation
+                let assigned_worker = if query.assigned_to_self == Some(true) {
+                    let worker = worker.ok_or_else(|| {
+                        MergeRequestError::Validation(
+                            "assigned_to_self requires an authenticated Runtime Worker".into(),
+                        )
+                    })?;
+                    Some(merge_request::WorkerIdentity {
+                        runtime_id: worker.runtime_id,
+                        worker_id: worker.worker_id,
+                    })
+                } else {
+                    None
+                };
+                let ticket_id = match query.ticket_ref.as_deref() {
+                    Some(reference) => Some(
+                        ticket_store::resolve_ticket_id(
+                            tx,
+                            ws,
+                            reference,
+                            ticket_store::AmbiguousReference::ReportConflict,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let repository_id = match query.repository_key.as_deref() {
+                    Some(key) if !key.contains('\0') => Some(
+                        workspace_bootstrap::read_repository(tx, ws, key)
+                            .await?
+                            .ok_or_else(|| Error::UnknownRepository(key.into()))?
+                            .repository_id,
+                    ),
+                    Some(_) => {
+                        return Err(
+                            MergeRequestError::Validation("invalid Repository key".into()).into(),
+                        );
+                    }
+                    None => None,
+                };
+                let state = match query.state.as_deref() {
+                    Some("open") => Some(merge_request::MergeRequestStateFilter::Open),
+                    Some("merged") => Some(merge_request::MergeRequestStateFilter::Merged),
+                    Some("closed") => Some(merge_request::MergeRequestStateFilter::Closed),
+                    Some(_) => {
+                        return Err(MergeRequestError::Validation(
+                            "state must be one of open, merged, or closed".into(),
+                        )
+                        .into());
+                    }
+                    None => None,
+                };
+                let phase = query.phase.map(|p| match p {
+                    server_api::MergeRequestPhaseFilter::Implementation => {
+                        merge_request::MergeRequestPhase::Implementation
+                    }
+                    server_api::MergeRequestPhaseFilter::Integration => {
+                        merge_request::MergeRequestPhase::Integration
+                    }
+                    server_api::MergeRequestPhaseFilter::Completed => {
+                        merge_request::MergeRequestPhase::Completed
+                    }
+                    server_api::MergeRequestPhaseFilter::Canceled => {
+                        merge_request::MergeRequestPhase::Canceled
+                    }
+                });
+                let page = mr_read::list(
+                    tx,
+                    ws,
+                    &merge_request::MergeRequestListQuery {
+                        repository_id,
+                        ticket_id,
+                        assigned_worker,
+                        state,
+                        phase,
+                        selector_from: query.selector_from,
+                        selector_to: query.selector_to,
+                        cursor: query.cursor,
+                        limit,
+                    },
+                )
+                .await?;
+                if let Some(authority) = authority.as_ref().filter(|_| !page.items.is_empty()) {
+                    let reads: Vec<_> = page
+                        .items
+                        .iter()
+                        .map(|mr| mr_operation(ws, &mr.merge_request_id, "merge_request.read"))
+                        .collect();
+                    authority.require(&reads).await?;
                 }
-                server_api::MergeRequestPhaseFilter::Integration => {
-                    merge_request::MergeRequestPhase::Integration
+                let digest = workspace_bootstrap::read_config(tx, ws)
+                    .await?
+                    .projection_digest;
+                let mut items = Vec::with_capacity(page.items.len());
+                for mr in page.items {
+                    let repository = repository_for_mr(tx, &mr).await?;
+                    let worker = worker_key(tx, &mr).await?;
+                    items.push((mr, repository, worker));
                 }
-                server_api::MergeRequestPhaseFilter::Completed => {
-                    merge_request::MergeRequestPhase::Completed
-                }
-                server_api::MergeRequestPhaseFilter::Canceled => {
-                    merge_request::MergeRequestPhase::Canceled
-                }
-            });
-            let page = mr_read::list(
-                tx,
-                ws,
-                &merge_request::MergeRequestListQuery {
-                    repository_id,
-                    ticket_id,
-                    assigned_worker,
-                    state,
-                    phase,
-                    selector_from: query.selector_from,
-                    selector_to: query.selector_to,
-                    cursor: query.cursor,
-                    limit,
-                },
-            )
-            .await?;
-            if let Some(authority) = authority.as_ref().filter(|_| !page.items.is_empty()) {
-                let reads: Vec<_> = page
-                    .items
-                    .iter()
-                    .map(|mr| mr_operation(ws, &mr.merge_request_id, "merge_request.read"))
-                    .collect();
-                authority.require(&reads).await?;
-            }
-            let digest = workspace_bootstrap::read_config(tx, ws)
-                .await?
-                .projection_digest;
-            let mut items = Vec::with_capacity(page.items.len());
-            for mr in page.items {
-                let repository = repository_for_mr(tx, &mr).await?;
-                let worker = worker_key(tx, &mr).await?;
-                items.push((mr, repository, worker));
-            }
-            Ok((items, page.next_cursor, digest))
+                Ok((items, page.next_cursor, digest))
+            })
         })
         .await
     }
@@ -496,7 +503,7 @@ impl PostgresCatalog {
         source: Option<&VerifiedRuntimeRequestSource>,
     ) -> Result<CatalogMrSnapshot> {
         let (workspace, mr_id, actor) = (ws.to_owned(), id.to_owned(), actor.cloned());
-        self.with_mr_authority(ws, source, async move |tx, authority| {
+        self.with_mr_authority(ws, source, move |tx, authority| Box::pin(async move {
                 let (ws,id) = (workspace.as_str(), mr_id.as_str());
                 require_reader(tx, ws, actor.as_ref(), authority.as_ref(), mr_operation(ws,id,"merge_request.read")).await?;
                 let mr = mr_read::get(tx, ws, id).await?;
@@ -548,7 +555,7 @@ impl PostgresCatalog {
                     review_grant,
                     review_links,
                 })
-            })
+            }))
             .await
     }
 
@@ -562,17 +569,19 @@ impl PostgresCatalog {
         limit: usize,
     ) -> Result<Vec<merge_request::MergeRequestThreadEvent>> {
         let (workspace, mr_id, actor) = (ws.to_owned(), id.to_owned(), actor.cloned());
-        self.with_mr_authority(ws, source, async move |tx, authority| {
-            let (ws, id) = (workspace.as_str(), mr_id.as_str());
-            require_reader(
-                tx,
-                ws,
-                actor.as_ref(),
-                authority.as_ref(),
-                mr_operation(ws, id, "merge_request.read"),
-            )
-            .await?;
-            mr_read::thread_page(tx, ws, id, after, limit).await
+        self.with_mr_authority(ws, source, move |tx, authority| {
+            Box::pin(async move {
+                let (ws, id) = (workspace.as_str(), mr_id.as_str());
+                require_reader(
+                    tx,
+                    ws,
+                    actor.as_ref(),
+                    authority.as_ref(),
+                    mr_operation(ws, id, "merge_request.read"),
+                )
+                .await?;
+                mr_read::thread_page(tx, ws, id, after, limit).await
+            })
         })
         .await
     }

@@ -4,9 +4,13 @@
 //! MR ownership, review and Git evidence. This does not admit a Reviewer bearer
 //! or an account user.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use server_api::{
@@ -87,19 +91,27 @@ impl PostgresCatalog {
         self: &Arc<Self>,
         workspace: &str,
         source: Option<&VerifiedRuntimeRequestSource>,
-        effect: impl AsyncFnOnce(&Transaction<'_>, Option<MrWorkerAuthority<'_, '_>>) -> Result<T>
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            Option<MrWorkerAuthority<'a, 'client>>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
         + Send
         + 'static,
     ) -> Result<T> {
         let Some(source) = source else {
-            return self.pool().transact(async |tx| effect(tx, None).await).await;
+            return self
+                .pool()
+                .transact(async |tx| effect(tx, None).await)
+                .await;
         };
         let source = ServerRuntimeSource {
             runtime_id: source.runtime_id.clone(),
             worker_id: source.worker_id.clone(),
             authentication_binding_id: source.authentication_binding_id.clone(),
         };
-        self.with_mr_worker_identity(workspace, source, effect).await
+        self.with_mr_worker_identity(workspace, source, effect)
+            .await
     }
 
     /// Internal Backend publication uses the retained current Coder plus the
@@ -108,28 +120,38 @@ impl PostgresCatalog {
         self: &Arc<Self>,
         workspace: &str,
         source: ServerRuntimeSource,
-        effect: impl AsyncFnOnce(&Transaction<'_>, Option<MrWorkerAuthority<'_, '_>>) -> Result<T>
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            Option<MrWorkerAuthority<'a, 'client>>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
         + Send
         + 'static,
     ) -> Result<T> {
         if workspace.contains('\0') {
             return Err(Error::WorkspaceIdMismatch);
         }
-        self.with_worker_policy_effect_async(
+        self.with_worker_policy_effect_for(
             workspace.to_owned(),
             source,
             true,
             false, // MR requires a live registered origin, not a reserved account Worker.
             denied,
-            async move |tx, policy| {
-                let policy = policy.bind(tx, denied).await?;
-                let checked = AtomicBool::new(false);
-                let authority = MrWorkerAuthority { tx, policy, checked: &checked };
-                let output = effect(tx, Some(authority)).await?;
-                if !checked.load(Ordering::Relaxed) {
-                    return Err(denied());
-                }
-                Ok(output)
+            move |tx, policy| {
+                Box::pin(async move {
+                    let policy = policy.bind(tx, denied).await?;
+                    let checked = AtomicBool::new(false);
+                    let authority = MrWorkerAuthority {
+                        tx,
+                        policy,
+                        checked: &checked,
+                    };
+                    let output = effect(tx, Some(authority)).await?;
+                    if !checked.load(Ordering::Relaxed) {
+                        return Err(denied());
+                    }
+                    Ok(output)
+                })
             },
         )
         .await

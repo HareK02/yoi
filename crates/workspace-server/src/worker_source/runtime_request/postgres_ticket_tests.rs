@@ -685,9 +685,7 @@ async fn objective_origin_key_is_only_a_workspace_local_fallback_for_ticket_deta
     pg.stop();
 }
 
-// Keep the unnumbered MR fragment off the v12 startup path. This test applies
-// both halves in a private catalog transaction and exercises the real Ticket
-// reader; it is not a test of a numbered upgrade or of an MR HTTP operation.
+// Exercise the installed MR notification triggers and the real Ticket reader.
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket_projection() {
@@ -702,12 +700,6 @@ async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket
             .await
             .unwrap();
         let tx = db.client.transaction().await.unwrap();
-        tx.batch_execute(include_str!("postgres_mr_schema.sql"))
-            .await
-            .unwrap();
-        tx.batch_execute(include_str!("postgres_mr_notifications.sql"))
-            .await
-            .unwrap();
         tx.execute(
             "INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
              VALUES ($1,'synthetic-repo','fixture','git','fixture-repo.git',$2,$2,'local','fixture-repo.git','fixture')",
@@ -808,8 +800,6 @@ async fn mr_catalog_adapter_open_comment_list_and_ticket_projection() {
         let actor = seed(&db.client).await;
         let ticket = catalog.create_ticket(A, &actor, NewTicket::new("Synthetic MR")).await.unwrap();
         let tx = db.client.transaction().await.unwrap();
-        tx.batch_execute(include_str!("postgres_mr_schema.sql")).await.unwrap();
-        tx.batch_execute(include_str!("postgres_mr_notifications.sql")).await.unwrap();
         tx.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
         VALUES($1,'synthetic-repo','fixture','git','fixture.git',$2,$2,'local_path','fixture.git','fixture')", &[&A,&AT]).await.unwrap();
         tx.commit().await.unwrap();
@@ -861,8 +851,6 @@ async fn mr_catalog_formal_review_transactions() {
         let actor = seed(&db.client).await;
         let ticket = catalog.create_ticket(A, &actor, NewTicket::new("Review boundary")).await.unwrap();
         let tx = db.client.transaction().await.unwrap();
-        tx.batch_execute(include_str!("postgres_mr_schema.sql")).await.unwrap();
-        tx.batch_execute(include_str!("postgres_mr_notifications.sql")).await.unwrap();
         tx.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
         VALUES($1,'review-repo','fixture','git','fixture.git',$2,$2,'local_path','fixture.git','fixture')", &[&A,&AT]).await.unwrap();
         let now = AT.parse().unwrap();
