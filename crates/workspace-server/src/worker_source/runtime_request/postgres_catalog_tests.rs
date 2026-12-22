@@ -909,7 +909,7 @@ async fn seed_v12_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v12_upgrade_rolls_back_ticket_schema_and_preserves_catalog_data() {
+async fn flow_upgrade_rolls_back_on_ddl_failure_and_preserves_catalog_data() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
@@ -963,26 +963,34 @@ async fn v12_upgrade_rolls_back_ticket_schema_and_preserves_catalog_data() {
     };
     let retained = snapshot().await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // A failing v14 statement must roll back both v13 tables and the marker.
-    db.batch_execute("ALTER TABLE worker_removal_operations ADD COLUMN dispatch_phase INTEGER")
-        .await
-        .unwrap();
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    let rollback = db
-        .query_one(
-            "SELECT schema_version,
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL
-             FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(rollback.get::<_, i32>(0), 12);
-    assert!(rollback.get::<_, bool>(1));
-    assert!(rollback.get::<_, bool>(2));
+    assert!(
+        matches!(open().await, Err(Error::Config(_))),
+        "v12 is outside the local candidate window"
+    );
     assert_eq!(snapshot().await, retained);
-    db.batch_execute("ALTER TABLE worker_removal_operations DROP COLUMN dispatch_phase")
+    db.batch_execute(include_str!("postgres_catalog_v13.sql"))
+        .await
+        .unwrap();
+    db.batch_execute(
+        "UPDATE catalog_identity SET schema_version=13 WHERE singleton;
+                      CREATE TABLE flow_source_contents (sentinel text)",
+    )
+    .await
+    .unwrap();
+    // Failing during Flow DDL rolls back the earlier v14 step as well.
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    let row = db.query_one(
+        "SELECT schema_version,
+                to_regclass('yoi_catalog.flow_sources') IS NULL,
+                NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema='yoi_catalog'
+                            AND table_name='worker_removal_operations' AND column_name='dispatch_phase')
+         FROM catalog_identity", &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 13);
+    assert!(row.get::<_, bool>(1));
+    assert!(row.get::<_, bool>(2));
+    assert_eq!(snapshot().await, retained);
+    db.batch_execute("DROP TABLE flow_source_contents")
         .await
         .unwrap();
     drop(open().await.unwrap());
@@ -1333,5 +1341,220 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
         before,
         "samples are not grants or links"
     );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn product_flow_sources_preserve_existing_routes_and_pinned_revisions() {
+    use crate::server::{CatalogLaunch, flow_source_route_contract, postgres_flow_test_router};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let db = PgSession::connect(&config).await.unwrap();
+    seed_v12_catalog(&db.client).await;
+    for ddl in [
+        include_str!("postgres_catalog_v13.sql"),
+        include_str!("postgres_catalog_v14.sql"),
+    ] {
+        db.client.batch_execute(ddl).await.unwrap();
+    }
+    db.client
+        .batch_execute(
+            "UPDATE catalog_identity SET schema_version=14 WHERE singleton;
+         INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),
+                                     ('outsider','user','fixture-outsider','Outsider','1','1');
+         INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1'),
+                                  ('outside-user','outsider','fixture-outsider','Outsider','1','1');
+         INSERT INTO workspaces VALUES ('flows','Workspace','active','1','1','owner'),
+                                      ('other','Other','active','1','1','outsider');",
+        )
+        .await
+        .unwrap();
+    for (user, token) in [
+        ("owner-user", "flow-owner"),
+        ("outside-user", "flow-outsider"),
+    ] {
+        db.client
+            .execute(
+                "INSERT INTO api_tokens (token_id,token_hash,user_id,label,created_at)
+                           VALUES ($1,$2,$3,'fixture','1')",
+                &[&token, &token_hash(token), &user],
+            )
+            .await
+            .unwrap();
+    }
+    db.client
+        .execute(
+            "INSERT INTO browser_sessions (session_id,token_hash,user_id,created_at,expires_at)
+                       VALUES ('flow-ui',$1,'owner-user','1','2099-01-01T00:00:00Z')",
+            &[&token_hash("flow-cookie")],
+        )
+        .await
+        .unwrap();
+    let dirs = tempfile::tempdir().unwrap();
+    let open = async || {
+        let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        postgres_flow_test_router(
+            CatalogLaunch::postgres(catalog, dirs.path().join("signers"), None)
+                .with_browser_origins(&["https://flows.example.test".into()])
+                .unwrap(),
+        )
+        .await
+    };
+    let app = open().await;
+    flow_source_route_contract(app.clone(), "flows", Some("flow-owner")).await;
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        path: &str,
+        body: Value,
+        auth: (&str, &str),
+        origin: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if !auth.0.is_empty() {
+            req = req.header(auth.0, auth.1);
+        }
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let data = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&data).expect("existing JSON contract"),
+        )
+    }
+    let owner = ("authorization", "Bearer flow-owner");
+    let outsider = ("authorization", "Bearer flow-outsider");
+    let listing = "/api/w/flows/flows";
+    let resolve = "/api/w/flows/flows/resolve";
+    let (status, records) = call(&app, Method::GET, listing, Value::Null, owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial = records[0].clone();
+    let get = format!("{listing}/{}", initial["flow_id"].as_str().unwrap());
+    let update = json!({ "path": initial["path"], "content": initial["content"].as_str().unwrap().replace("Do the work.", "Do the revised work.") });
+    assert_eq!(
+        call(&app, Method::GET, &get, Value::Null, outsider, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, Method::GET, &get, Value::Null, ("", ""), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie_value = format!("{}=flow-cookie", crate::config::DEFAULT_AUTH_COOKIE_NAME);
+    let browser = ("cookie", cookie_value.as_str());
+    assert_eq!(
+        call(
+            &app,
+            Method::PUT,
+            listing,
+            update.clone(),
+            browser,
+            Some("https://other.example.test")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        listing,
+        update.clone(),
+        browser,
+        Some("https://flows.example.test"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["flow_id"], initial["flow_id"]);
+    assert_eq!(updated["created_at"], initial["created_at"]);
+    assert_ne!(updated["content_digest"], initial["content_digest"]);
+    assert_eq!(
+        call(&app, Method::PUT, listing, update.clone(), owner, None).await,
+        (StatusCode::OK, updated.clone())
+    );
+    let (left, right) = tokio::join!(
+        call(&app, Method::PUT, listing, update, owner, None),
+        call(
+            &app,
+            Method::PUT,
+            listing,
+            json!({"path": initial["path"],"content":initial["content"]}),
+            owner,
+            None
+        ),
+    );
+    assert_eq!((left.0, right.0), (StatusCode::OK, StatusCode::OK));
+    let revisions = db
+        .client
+        .query_one("SELECT count(*) FROM flow_source_contents", &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(
+        revisions, 2,
+        "reusing earlier source retains only the original pinned revision"
+    );
+    drop(app);
+    let app = open().await;
+    let (status, current) = call(&app, Method::GET, &get, Value::Null, owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, resolved) = call(
+        &app,
+        Method::POST,
+        resolve,
+        json!({"selector":"workspace:route-flow"}),
+        owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["flow_id"], initial["flow_id"]);
+    assert_eq!(resolved["content_digest"], current["content_digest"]);
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            resolve,
+            json!({"selector":"builtin:coder-review"}),
+            owner,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        db.client
+            .query_one("SELECT count(*) FROM flow_sources", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    drop(app);
     fixture.stop();
 }

@@ -300,6 +300,11 @@ impl CatalogLaunch {
                         listen,
                     ),
                 );
+                let router = router.merge(super::catalog_flow_routes::router(
+                    workspace_routes.clone(),
+                    postgres.clone(),
+                    listen,
+                ));
                 let (product, endpoint) = match runtime {
                     PostgresRuntime::Product(endpoint) => (true, endpoint),
                     PostgresRuntime::Validation(endpoint) => (false, endpoint),

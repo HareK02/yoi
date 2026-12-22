@@ -16,6 +16,8 @@ mod drive;
 mod drive_grants;
 #[path = "postgres_feature_worker_launch.rs"]
 mod feature_worker_launch;
+#[path = "postgres_flow_sources.rs"]
+mod flow_sources;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_managed_workdirs.rs"]

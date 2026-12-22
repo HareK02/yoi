@@ -547,7 +547,8 @@ impl PostgresCatalog {
             method,
             path,
             body_digest,
-            false,
+            worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
+            Some(false),
         )
         .await
     }
@@ -568,7 +569,30 @@ impl PostgresCatalog {
             method,
             path,
             body_digest,
-            true,
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            Some(true),
+        )
+        .await
+    }
+
+    pub(crate) async fn verify_flow_runtime_source(
+        &self,
+        audience: &str,
+        proof: &str,
+        workspace_id: &str,
+        method: &str,
+        path: &str,
+        body_digest: &str,
+    ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+        self.verify_catalog_source(
+            audience,
+            proof,
+            workspace_id,
+            method,
+            path,
+            body_digest,
+            worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            None,
         )
         .await
     }
@@ -584,7 +608,8 @@ impl PostgresCatalog {
         method: &str,
         path: &str,
         body_digest: &str,
-        worker_required: bool,
+        permission: &str,
+        worker_required: Option<bool>,
     ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
         let clock = || i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
         let consumed = verify_and_consume_proof(
@@ -592,18 +617,14 @@ impl PostgresCatalog {
             Some(audience),
             proof,
             workspace_id,
-            if worker_required {
-                worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION
-            } else {
-                worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION
-            },
+            permission,
             method,
             path,
             body_digest,
             &clock,
         )
         .await?;
-        if consumed.worker_id.is_some() != worker_required {
+        if worker_required.is_some_and(|required| consumed.worker_id.is_some() != required) {
             return Err(consumed.diagnostic.reason("worker_catalog_membership"));
         }
         // A replay-key wait can straddle expiry. Deny even after an acknowledged

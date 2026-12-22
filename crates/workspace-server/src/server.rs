@@ -2406,6 +2406,8 @@ enum ServerApiContractService {
         Arc<crate::worker_source::PostgresCatalog>,
         crate::user_notifications::Changes,
     ),
+    #[cfg(unix)]
+    PostgresFlowSources(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2419,7 +2421,8 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => {
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2443,7 +2446,8 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2459,7 +2463,8 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -5146,6 +5151,21 @@ pub async fn build_workspace_server_router(
 mod catalog_hosting_routes;
 #[cfg(unix)]
 pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
+
+#[cfg(unix)]
+#[path = "catalog_flow_routes.rs"]
+mod catalog_flow_routes;
+#[cfg(all(unix, test))]
+pub(crate) async fn postgres_flow_test_router(launch: CatalogLaunch) -> Router {
+    launch
+        .prepare(Some("127.0.0.1:3137".parse().unwrap()))
+        .await
+        .unwrap()
+        .0
+}
+
+#[cfg(all(unix, test))]
+pub(crate) use tests::flow_source_route_contract;
 
 #[path = "catalog_startup.rs"]
 mod catalog_startup;
@@ -8704,6 +8724,14 @@ fn generated_workspace_catalog_contract_router(service: ServerApiContractService
         ))
 }
 
+fn generated_flow_source_router(service: Arc<ServerApiContractService>) -> Router {
+    Router::new()
+        .merge(server_api::server_api_axum::flow_list(service.clone()))
+        .merge(server_api::server_api_axum::flow_put(service.clone()))
+        .merge(server_api::server_api_axum::flow_resolve(service.clone()))
+        .merge(server_api::server_api_axum::flow_get(service))
+}
+
 fn generated_workspace_contract_router(service: ServerApiContractService) -> Router {
     let service = Arc::new(service);
     Router::new()
@@ -8779,10 +8807,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::profile_settings(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::flow_list(service.clone()))
-        .merge(server_api::server_api_axum::flow_put(service.clone()))
-        .merge(server_api::server_api_axum::flow_resolve(service.clone()))
-        .merge(server_api::server_api_axum::flow_get(service.clone()))
+        .merge(generated_flow_source_router(service.clone()))
         .merge(server_api::server_api_axum::operation_authorize(
             service.clone(),
         ))
@@ -11035,9 +11060,26 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
     ) -> std::result::Result<server_api::FlowSourceListResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    Ok(server_api::FlowSourceListResponse(
+                        PostgresCatalog::list_flow_sources_pg(tx, &workspace_id)
+                            .await?
+                            .into_iter()
+                            .map(flow_source_record_to_api)
+                            .collect(),
+                    ))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_list_flows(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11056,9 +11098,32 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_put(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         request: server_api::PutFlowRequest,
     ) -> std::result::Result<server_api::FlowSourceRecord, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, true, async |tx| {
+                    let definition = prepare_scoped_flow(&request)?;
+                    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                    PostgresCatalog::put_flow_source_pg(
+                        tx,
+                        &workspace_id,
+                        &request.path,
+                        &request.content,
+                        &definition,
+                        &now,
+                    )
+                    .await
+                    .map(flow_source_record_to_api)
+                    .map_err(FlowSourceFailure::from_storage)
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_put_flow(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11071,11 +11136,43 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_resolve(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         request: server_api::FlowSourceResolveRequest,
     ) -> std::result::Result<server_api::ResolvedFlowSource, server_api::RepositoryApiError> {
         let request = flow_source_resolve_request_from_api(request)
             .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    let response = match &request.selector {
+                        flow::FlowSelector::Builtin { slug } => resolve_builtin_flow(
+                            &workspace_id,
+                            &request.selector,
+                            slug,
+                            flow::builtin_flow_source(slug),
+                        )?,
+                        flow::FlowSelector::Workspace { slug } => {
+                            let (flow_id, content_digest, definition) =
+                                PostgresCatalog::resolve_flow_source_pg(tx, &workspace_id, slug)
+                                    .await
+                                    .map_err(FlowSourceFailure::from_storage)?;
+                            ResolvedFlowSource {
+                                selector: request.selector.clone(),
+                                workspace_id: workspace_id.clone(),
+                                flow_id,
+                                content_digest,
+                                definition,
+                            }
+                        }
+                    };
+                    Ok(resolved_flow_source_to_api(response))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_resolve_flow_source(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11088,9 +11185,23 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_get(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         flow_id: String,
     ) -> std::result::Result<server_api::FlowSourceRecord, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    PostgresCatalog::get_flow_source_pg(tx, &workspace_id, &flow_id)
+                        .await?
+                        .map(flow_source_record_to_api)
+                        .ok_or(Error::InvalidRecordId(flow_id))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_get_flow(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedFlowPath {
@@ -16949,6 +17060,21 @@ async fn scoped_list_flows(
         .await
 }
 
+fn prepare_scoped_flow(
+    request: &server_api::PutFlowRequest,
+) -> Result<flow::CompiledFlowDefinition> {
+    let definition = flow::compile_flow_source(&request.content)
+        .map_err(FlowSourceFailure::InvalidSource)
+        .map_err(Error::from)?;
+    let expected_path = format!("flows/{}.dcdl", definition.name);
+    if request.path != expected_path {
+        return Err(
+            Error::InvalidInput(format!("Flow source path must be `{expected_path}`")).into(),
+        );
+    }
+    Ok(definition)
+}
+
 async fn scoped_put_flow(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
@@ -16958,16 +17084,7 @@ async fn scoped_put_flow(
         .db_executor()
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
-            let definition = flow::compile_flow_source(&request.content)
-                .map_err(FlowSourceFailure::InvalidSource)
-                .map_err(Error::from)?;
-            let expected_path = format!("flows/{}.dcdl", definition.name);
-            if request.path != expected_path {
-                return Err(Error::InvalidInput(format!(
-                    "Flow source path must be `{expected_path}`"
-                ))
-                .into());
-            }
+            prepare_scoped_flow(&request)?;
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
             let saved = api
                 .store
@@ -16982,6 +17099,25 @@ async fn scoped_put_flow(
             Ok(Json(saved))
         })
         .await
+}
+
+fn resolve_builtin_flow(
+    workspace_id: &str,
+    selector: &flow::FlowSelector,
+    slug: &str,
+    builtin: Option<flow::BuiltinFlowSource>,
+) -> Result<ResolvedFlowSource> {
+    let definition = builtin
+        .ok_or(FlowSourceFailure::SelectorNotFound)?
+        .compile()
+        .map_err(FlowSourceFailure::BuiltinEvaluationFailed)?;
+    Ok(ResolvedFlowSource {
+        selector: selector.clone(),
+        workspace_id: workspace_id.to_owned(),
+        flow_id: format!("builtin:{slug}"),
+        content_digest: definition.content_digest.clone(),
+        definition,
+    })
 }
 
 async fn scoped_resolve_flow_source(
@@ -17001,20 +17137,7 @@ async fn scoped_resolve_flow_source(
                         .flow_builtin_fixture
                         .filter(|source| source.slug == slug)
                         .or(builtin);
-                    let builtin = builtin
-                        .ok_or(FlowSourceFailure::SelectorNotFound)
-                        .map_err(Error::from)?;
-                    let definition = builtin
-                        .compile()
-                        .map_err(FlowSourceFailure::BuiltinEvaluationFailed)
-                        .map_err(Error::from)?;
-                    ResolvedFlowSource {
-                        selector: request.selector.clone(),
-                        workspace_id: path.workspace_id,
-                        flow_id: format!("builtin:{slug}"),
-                        content_digest: definition.content_digest.clone(),
-                        definition,
-                    }
+                    resolve_builtin_flow(&path.workspace_id, &request.selector, slug, builtin)?
                 }
                 flow::FlowSelector::Workspace { slug } => {
                     let source = api
@@ -72454,7 +72577,23 @@ mod tests {
     async fn scoped_flow_source_route_persists_compiled_dcdl() {
         let temp = tempfile::tempdir().unwrap();
         let app = test_app(temp.path()).await;
-        let workspace_id = test_workspace().workspace_id;
+        flow_source_route_contract(app, &test_workspace().workspace_id, None).await;
+    }
+
+    pub(crate) async fn flow_source_route_contract(
+        app: Router,
+        workspace_id: &str,
+        bearer: Option<&str>,
+    ) {
+        let request = || {
+            let builder = Request::builder();
+            match bearer {
+                Some(token) => {
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                }
+                None => builder,
+            }
+        };
         let source = r#"{
             schema_version = 1;
             name = "route-flow";
@@ -72475,7 +72614,7 @@ mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::PUT)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .header(CONTENT_TYPE, "application/json")
@@ -72495,7 +72634,7 @@ mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::GET)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .body(Body::empty())
@@ -72507,7 +72646,7 @@ mod tests {
 
         let response = app
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::PUT)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .header(CONTENT_TYPE, "application/json")

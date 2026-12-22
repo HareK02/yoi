@@ -406,18 +406,25 @@ async fn authenticate_catalog_user(
             "Runtime Ticket requests are not available on this PostgreSQL catalog",
         );
     }
-    let actor =
-        match catalog_actor_at_origin(&routes, headers, request.method(), notifications).await {
-            Ok(Some(actor)) => actor,
-            Ok(None) => {
-                return repository_api_rejection(
-                    request.uri().path(),
-                    StatusCode::UNAUTHORIZED,
-                    "authentication required",
-                );
-            }
-            Err(rejection) => return *rejection,
-        };
+    let actor = match catalog_actor_at_origin(
+        &routes,
+        headers,
+        request.method(),
+        notifications,
+        notifications,
+    )
+    .await
+    {
+        Ok(Some(actor)) => actor,
+        Ok(None) => {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            );
+        }
+        Err(rejection) => return *rejection,
+    };
     let context = server_request_context(
         Some(actor.clone()),
         None,
@@ -465,7 +472,7 @@ impl CatalogNotificationConnection {
             ));
         };
         if actor.account_id != self.account
-            || !notification_origin_allowed(&self.routes, &actor, &self.headers)
+            || !catalog_browser_origin_allowed(&self.routes, &actor, &self.headers)
         {
             return Err(Error::WorkspacePermissionDenied(
                 "Workspace connection authorization changed".into(),
@@ -570,10 +577,19 @@ pub(super) async fn catalog_actor_for_request(
     headers: &HeaderMap,
     method: &Method,
 ) -> std::result::Result<Option<RequestActor>, Box<Response>> {
-    catalog_actor_at_origin(catalog, headers, method, false).await
+    catalog_actor_at_origin(catalog, headers, method, false, false).await
 }
 
-fn notification_origin_allowed(
+#[cfg(unix)]
+pub(super) async fn catalog_actor_for_browser_mutation(
+    catalog: &WorkspaceCatalogRoutes,
+    headers: &HeaderMap,
+    method: &Method,
+) -> std::result::Result<Option<RequestActor>, Box<Response>> {
+    catalog_actor_at_origin(catalog, headers, method, true, false).await
+}
+
+fn catalog_browser_origin_allowed(
     catalog: &WorkspaceCatalogRoutes,
     actor: &RequestActor,
     headers: &HeaderMap,
@@ -592,23 +608,24 @@ async fn catalog_actor_at_origin(
     catalog: &WorkspaceCatalogRoutes,
     headers: &HeaderMap,
     method: &Method,
-    notifications: bool,
+    configured_postgres_origin: bool,
+    protect_upgrade: bool,
 ) -> std::result::Result<Option<RequestActor>, Box<Response>> {
     let actor = catalog
         .actor(headers)
         .await
         .map_err(|error| Box::new(server_error_response(error)))?;
-    // Enable the explicit PG origin policy only for notification operations.
-    // Other catalog mutation/upgrade capabilities are not enabled by this setting.
+    // Explicitly opt in per route group; configuring an origin does not enable
+    // unrelated catalog mutations or upgrades.
     let check_origin =
-        !method.is_safe() || (notifications && headers.contains_key(axum::http::header::UPGRADE));
+        !method.is_safe() || (protect_upgrade && headers.contains_key(axum::http::header::UPGRADE));
     if let Some(actor) = &actor
         && check_origin
         && matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
-        && ((!notifications && !matches!(catalog, WorkspaceCatalogRoutes::Current(_)))
-            || !notification_origin_allowed(catalog, actor, headers))
+        && ((!configured_postgres_origin && !matches!(catalog, WorkspaceCatalogRoutes::Current(_)))
+            || !catalog_browser_origin_allowed(catalog, actor, headers))
     {
-        return Err(Box::new(forbidden_server_response(if notifications {
+        return Err(Box::new(forbidden_server_response(if protect_upgrade {
             "cookie-authenticated mutations and upgrades require the configured Browser origin"
         } else {
             "cookie-authenticated mutations require the configured Browser origin"
