@@ -100,6 +100,48 @@ pub(crate) async fn open(
     mr_read::get(tx, ws, id).await
 }
 
+/// Capture a provider observation under the MR row lock. Source movement
+/// does not advance the MR thread or its pagination cursor.
+pub(super) async fn record_source(
+    tx: &Transaction<'_>,
+    mr: &MergeRequest,
+    subject: &str,
+) -> Result<()> {
+    let ws = &mr.workspace_id;
+    let id = &mr.merge_request_id;
+    let previous: Option<String> = tx
+        .query_opt(
+            "SELECT subject_ref FROM merge_request_source_observations
+         WHERE workspace_id=$1 AND merge_request_id=$2 ORDER BY sequence DESC LIMIT 1",
+            &[ws, id],
+        )
+        .await
+        .map_err(unavailable)?
+        .map(|row| row.try_get(0))
+        .transpose()
+        .map_err(unavailable)?;
+    let previous = match previous {
+        Some(previous) => Some(previous),
+        None => tx.query_opt(
+            "SELECT payload_json::jsonb ->> 'subject_ref' FROM merge_request_thread_events
+             WHERE workspace_id=$1 AND merge_request_id=$2
+               AND payload_json::jsonb ->> 'subject_ref' IS NOT NULL ORDER BY sequence DESC LIMIT 1",
+            &[ws, id],
+        ).await.map_err(unavailable)?.map(|row| row.try_get(0)).transpose().map_err(unavailable)?,
+    };
+    if previous.as_deref() != Some(subject) {
+        tx.execute(
+            "INSERT INTO merge_request_source_observations
+                 (workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
+             VALUES ($1,$2,$3,$4,$5)",
+            &[ws, id, &subject, &previous, &Utc::now().to_rfc3339()],
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
 /// Every writer of existing MR thread or ownership state must take this lock
 /// before reading the mutation preimage or allocating a sequence. If a caller
 /// needs both the Ticket and MR locks, acquire the Ticket lock first.

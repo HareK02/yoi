@@ -207,6 +207,122 @@ impl PostgresCatalog {
             .await
     }
 
+    pub(crate) async fn assign_catalog_mr(
+        &self,
+        ws: &str,
+        id: &str,
+        source: &VerifiedRuntimeRequestSource,
+        request: server_api::SetMergeRequestWorkerRequest,
+        check_target: impl AsyncFnOnce(RuntimeWorkerRef) -> Result<()> + Send,
+    ) -> Result<merge_request::WorkerAssignedEvent> {
+        self.pool()
+            .transact(async move |tx| {
+                let worker = require_worker(tx, ws, source, &["merge_request.assign"]).await?;
+                let target = request
+                    .worker
+                    .map(|w| RuntimeWorkerRef::new(w.runtime_id, w.worker_id));
+                if let Some(target) = &target {
+                    check_target(target.clone()).await?;
+                }
+                mr_write::set_worker(
+                    tx,
+                    merge_request::SetMergeRequestWorker {
+                        workspace_id: ws.into(),
+                        merge_request_id: id.into(),
+                        operation_id: request.operation_id,
+                        expected_operation_id: request.expected_operation_id,
+                        worker: target.map(|w| merge_request::WorkerIdentity {
+                            runtime_id: w.runtime_id,
+                            worker_id: w.worker_id,
+                        }),
+                        assigned_by: merge_request::WorkerIdentity {
+                            runtime_id: worker.runtime_id,
+                            worker_id: worker.worker_id,
+                        },
+                        now: Utc::now(),
+                    },
+                )
+                .await
+            })
+            .await
+    }
+
+    /// The SQL lock precedes the provider read so a delayed response from a
+    /// competing reader cannot append an older source after a newer one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn capture_catalog_mr_source<T>(
+        &self,
+        expected: &MergeRequest,
+        actor: Option<&RequestActor>,
+        source: Option<&VerifiedRuntimeRequestSource>,
+        runtime: &str,
+        binding: &str,
+        observe: impl AsyncFnOnce(RepositoryRecord, String, String) -> Result<(String, T)> + Send,
+    ) -> Result<T> {
+        let ws = &expected.workspace_id;
+        let id = &expected.merge_request_id;
+        self.pool()
+            .transact(async move |tx| {
+                require_reader(tx, ws, actor, source, &["merge_request.read"]).await?;
+                tx.query_opt(
+                    "SELECT 1 FROM workspace_runtime_bindings
+                 WHERE workspace_id=$1 AND runtime_id=$2 AND binding_id=$3 AND revoked_at IS NULL
+                   AND authentication_mode='workspace_identity' FOR SHARE",
+                    &[ws, &runtime, &binding],
+                )
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(denied)?;
+                let selector = expected.selector_from.clone().ok_or_else(|| {
+                    MergeRequestError::Conflict("selector_from requires repair".into())
+                })?;
+                let rows = tx
+                    .query(
+                        "SELECT merge_request_id FROM merge_requests
+                 WHERE workspace_id=$1 AND repository_id=$2 AND selector_from=$3
+                   AND lifecycle::json ->> 'kind' IN ('implementation','integration')
+                 ORDER BY merge_request_id FOR NO KEY UPDATE",
+                        &[ws, &expected.repository_id, &selector],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let mut records = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let other_id: String = row.try_get(0).map_err(unavailable)?;
+                    records.push(mr_read::get(tx, ws, &other_id).await?);
+                }
+                let current = records
+                    .iter()
+                    .find(|mr| &mr.merge_request_id == id)
+                    .ok_or_else(|| {
+                        MergeRequestError::Conflict(
+                            "MR is no longer open for source observation".into(),
+                        )
+                    })?;
+                if current.current_worker() != expected.current_worker()
+                    || !current
+                        .current_worker()
+                        .and_then(|a| a.worker.as_ref())
+                        .is_some_and(|w| w.runtime_id == runtime)
+                {
+                    return Err(MergeRequestError::Conflict(
+                        "MR Worker changed before source observation".into(),
+                    )
+                    .into());
+                }
+                let repo = repository_for_mr(tx, current).await?;
+                let digest = workspace_bootstrap::read_config(tx, ws)
+                    .await?
+                    .projection_digest;
+                let (resolved, output) = observe(repo, digest, selector).await?;
+                for mr in records {
+                    mr_write::record_source(tx, &mr, &resolved).await?;
+                }
+                Ok(output)
+            })
+            .await
+    }
+
     pub(crate) async fn list_catalog_mrs(
         &self,
         ws: &str,

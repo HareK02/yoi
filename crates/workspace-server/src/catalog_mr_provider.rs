@@ -160,6 +160,26 @@ fn current_worker(
     Ok(detail)
 }
 
+pub(super) async fn require_assignment_target(
+    native: &VerifiedWorkerRuntime,
+    workspace: &str,
+    worker: RuntimeWorkerRef,
+) -> ApiResult<()> {
+    require_runtime(native, workspace)?;
+    if worker.runtime_id != native.binding.runtime_id || !safe_runtime_segment(&worker.worker_id) {
+        return Err(Error::WorkspacePermissionDenied(
+            "MR Worker does not belong to the selected Runtime".into(),
+        )
+        .into());
+    }
+    let runtime = native.runtime.clone();
+    let workspace = workspace.to_owned();
+    RemoteWorkerRuntime::run_workdir_on_host(&HostExecutors::shared().host()?, move || {
+        current_worker(&runtime, &workspace, &worker).map(|_| ())
+    })
+    .await
+}
+
 fn local_matches(detail: &InternalWorkerSummary, link: &WorkerWorkdirLinkRecord) -> bool {
     detail.workdir_attachments.iter().any(|attachment| {
         attachment.alias.as_str() == link.alias

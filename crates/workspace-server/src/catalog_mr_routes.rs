@@ -8,6 +8,7 @@ use crate::worker_source::{CatalogMrSnapshot, PostgresCatalog, VerifiedRuntimeRe
 use api_macros::Operation;
 use server_api::server_api_operations::{
     MergeRequestComment, MergeRequestList, MergeRequestOpen, MergeRequestShow, MergeRequestThread,
+    MergeRequestWorkerSet,
 };
 
 #[derive(Clone)]
@@ -35,6 +36,10 @@ pub(super) fn router(
         .route(
             MergeRequestComment::METADATA.path,
             axum::routing::post(comment),
+        )
+        .route(
+            MergeRequestWorkerSet::METADATA.path,
+            axum::routing::put(assign),
         )
         .with_state(MrRoutes {
             catalog,
@@ -267,6 +272,39 @@ async fn comment(
     )
 }
 
+async fn assign(
+    State(routes): State<MrRoutes>,
+    AxumPath((ws, id)): AxumPath<(String, String)>,
+    mut request: Request,
+) -> Response {
+    let caller = match routes.caller(&ws, &mut request, true).await {
+        Ok(caller) => caller,
+        Err(error) => return error,
+    };
+    let input = match payload(request).await {
+        Ok(body) => body,
+        Err(error) => return error,
+    };
+    let Some(source) = caller.worker else {
+        return response::<()>(Err(Error::WorkspacePermissionDenied(
+            "signed Worker required".into(),
+        )
+        .into()));
+    };
+    response(
+        routes
+            .store
+            .assign_catalog_mr(&ws, &id, &source, input, async |target| {
+                catalog_mr_provider::require_assignment_target(&routes.native, &ws, target)
+                    .await
+                    .map_err(|e| e.error)
+            })
+            .await
+            .map(public_mr_worker_assignment)
+            .map_err(Into::into),
+    )
+}
+
 async fn list(
     State(routes): State<MrRoutes>,
     AxumPath(ws): AxumPath<String>,
@@ -278,7 +316,7 @@ async fn list(
         Err(error) => return error,
     };
     let result = async {
-        let (records, next_cursor, digest) = routes
+        let (records, next_cursor, _) = routes
             .store
             .list_catalog_mrs(&ws, caller.account.as_ref(), caller.worker.as_ref(), query)
             .await?;
@@ -293,15 +331,7 @@ async fn list(
             let mut ref_diagnostics = Vec::new();
             let key = repo.repository_key.clone();
             let observation = if mr.state.is_open() {
-                observe_ref(
-                    &routes.native,
-                    &ws,
-                    &mr,
-                    &configured_repository(repo),
-                    &digest,
-                    true,
-                )
-                .await
+                observe_source(&routes, &caller, &mr, &configured_repository(repo)).await
             } else {
                 unknown_merge_ref(
                     "source_ref_unavailable",
@@ -375,7 +405,7 @@ async fn show(
         let (source, target) = if let Some(refs) = integrated_merge_refs(&mr) {
             refs
         } else {
-            let source = observe_ref(&routes.native, &ws, &mr, &repo, &config_digest, true).await;
+            let source = observe_source(&routes, &caller, &mr, &repo).await;
             let target = observe_ref(&routes.native, &ws, &mr, &repo, &config_digest, false).await;
             (source, target)
         };
@@ -460,6 +490,46 @@ fn configured_repository(repo: crate::store::RepositoryRecord) -> ConfiguredRepo
         path: None,
         default_selector: repo.default_ref,
     }
+}
+
+async fn observe_source(
+    routes: &MrRoutes,
+    caller: &Caller,
+    mr: &merge_request::MergeRequest,
+    repo: &ConfiguredRepository,
+) -> server_api::MergeRequestRefResponse {
+    if mr.selector_from.is_none()
+        || !mr
+            .current_worker()
+            .and_then(|a| a.worker.as_ref())
+            .is_some_and(|w| w.runtime_id == routes.native.binding.runtime_id)
+    {
+        return observe_ref(&routes.native, &mr.workspace_id, mr, repo, "", true).await;
+    }
+    routes
+        .store
+        .capture_catalog_mr_source(
+            mr,
+            caller.account.as_ref(),
+            caller.worker.as_ref(),
+            &routes.native.binding.runtime_id,
+            &routes.native.binding.binding_id,
+            async |repo, digest, selector| {
+                let observation = catalog_mr_provider::observe_published_source_ref(
+                    &routes.native,
+                    &mr.workspace_id,
+                    &configured_repository(repo),
+                    &selector,
+                    &digest,
+                )
+                .await
+                .map_err(|e| e.error)?;
+                Ok((observation.resolved_ref.clone(), observation))
+            },
+        )
+        .await
+        .map(merge_ref_response)
+        .unwrap_or_else(|error| unknown_merge_ref_response(error.into()))
 }
 
 async fn observe_ref(

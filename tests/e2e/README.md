@@ -159,6 +159,47 @@ YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
   --test postgres_catalog_startup postgres_selection_ -- --test-threads=1
 ```
 
+### Signed Merge Request parity (T-1093 #88/#89/#93)
+
+Run the same HTTP scenario against ordinary PostgreSQL startup and the legacy
+SQLite selector, each with its own temporary state, loopback Server and Runtime,
+and a real local bare Git repository. The fixture registers a newly generated
+Runtime identity and creates the Worker and Repository Workdir through product
+HTTP. MR requests use the Runtime's signed Worker proof; Ticket projection uses
+the ordinary account read path. There are no preseeded MR rows or external Git
+operations. PostgreSQL runs with the shared SQLite path blocked. Until ordinary
+migrations install the MR storage, the test installs the exact unnumbered MR
+schema and notification SQL in its private cluster without changing its version.
+
+Use an already-built ordinary `yoi-server` with the MR routes, Git and the pinned
+PostgreSQL 17 tools on `PATH`. Select these cases with `e2e` only:
+
+```sh
+(
+  run="$(mktemp -d)"
+  trap 'rm -rf -- "$run"' EXIT
+  mkdir -m 700 "$run/home" "$run/config" "$run/data" "$run/cache" "$run/run" "$run/yoi"
+  # Compile first using the existing Cargo/Rustup installation and cache.
+  cargo test --offline --locked -p yoi-e2e --features e2e \
+    --test postgres_catalog_startup --no-run
+  # Use the executable path printed by Cargo, not a stale test binary.
+  HOME="$run/home" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" \
+    XDG_CACHE_HOME="$run/cache" XDG_RUNTIME_DIR="$run/run" YOI_RUNTIME_DIR="$run/yoi" \
+    YOI_E2E_SERVER_BIN=/absolute/path/to/yoi-server \
+    timeout -k 10s 180s /path/from/cargo/postgres_catalog_startup-HASH \
+    signed_merge_request_parity --test-threads=1
+)
+```
+
+The scenario verifies OPEN, the initial assignment and discussion, wrong-target
+and duplicate rejection, filtered list, summary/detail/thread, stale-owner
+rejection, exact comment replay, and two assignments competing for the same
+owner preimage. It advances only the synthetic source branch, checks the new SHA
+via MR list/show, and rereads the unchanged thread and linked Ticket evidence
+after restarting the Server. PG also verifies the single source movement and its
+notification source for the winning owner. This does not exercise formal review,
+publication, notification delivery, or legacy-data import.
+
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 
 これは Workspace 作成前の**合成管理者**を対象とする停止手順の検証であり、運用用の移行・自動切替ではない。製品 Server を opt-in の既存 PG カタログ構成で起動する。専用 checkout で CPU・利用可能メモリ・ディスク空き・並行ビルドを確認し、余力がなければ開始しない。パッケージ取得や既設 DB は使わず、固定の PostgreSQL 17 (`nix shell .#postgresql-test`) を PATH に用意する。出力はこの予行専用（`target/t1094-recovery`）、Cargo は 2 job、テストは直列に制限する。
