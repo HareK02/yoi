@@ -4522,7 +4522,16 @@ mod tests {
             body: "null".into(),
         };
         let output = tool_output(WorkerOperation::WorkdirStatus, response()).unwrap();
-        assert!(output.summary.contains("no accepted operation record"));
+        assert!(
+            output
+                .summary
+                .contains("no matching legacy operation record")
+        );
+        assert!(
+            output
+                .summary
+                .contains("WorkerWorkdirInspect for current state")
+        );
         assert_eq!(output.content.as_deref(), Some("null"));
         for operation in [
             WorkerOperation::WorkdirChange,
