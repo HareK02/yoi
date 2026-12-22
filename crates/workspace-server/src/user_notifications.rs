@@ -1,6 +1,8 @@
 //! Personal delivery storage. Source domains decide recipients and stable event
 //! identity inside their transaction. This store neither scans domain events nor
 //! turns a saved recipient into current read authority.
+pub(crate) mod projection;
+
 use crate::{Error, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};

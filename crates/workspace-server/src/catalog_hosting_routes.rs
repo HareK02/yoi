@@ -291,6 +291,9 @@ impl WorkspaceCatalogRoutes {
             TicketEventAppend, TicketGet, TicketList, TicketPostGet, TicketQuery,
             TicketRecordItemEdit, TicketRecordPostEdit, TicketShow,
         };
+        let Self::Postgres { store, .. } = self else {
+            unreachable!("PostgreSQL Ticket routes require a PostgreSQL catalog");
+        };
         Router::new()
             .route(TicketList::METADATA.path, axum::routing::get(list_tickets))
             .route(
@@ -331,11 +334,14 @@ impl WorkspaceCatalogRoutes {
                 axum::routing::post(update_case),
             )
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
+            .with_state(self.clone())
+            .merge(user_notifications::routes(Arc::new(
+                ServerApiContractService::PostgresUserNotifications(store.clone()),
+            )))
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 authenticate_ticket_request,
             ))
-            .with_state(self.clone())
     }
 }
 
@@ -371,6 +377,14 @@ async fn authenticate_ticket_request(
         }
         Err(rejection) => return *rejection,
     };
+    let context = server_request_context(
+        Some(actor.clone()),
+        None,
+        None,
+        request_origin(headers),
+        headers,
+    );
+    request.extensions_mut().insert(context);
     request.extensions_mut().insert(CatalogTicketActor(actor));
     next.run(request).await
 }

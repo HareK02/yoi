@@ -2401,6 +2401,8 @@ enum ServerApiContractService {
     PostgresWorkerCreate(Arc<catalog_worker_create::PostgresWorkerCreate>),
     #[cfg(unix)]
     PostgresSubjectBody(Arc<catalog_subject_body::PostgresSubjectBody>),
+    #[cfg(unix)]
+    PostgresUserNotifications(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2412,7 +2414,9 @@ impl ServerApiContractService {
             },
             Self::Workspace(api) => ServerAuthApi::from(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+            Self::PostgresWorkerCreate(_)
+            | Self::PostgresSubjectBody(_)
+            | Self::PostgresUserNotifications(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2434,9 +2438,9 @@ impl ServerApiContractService {
         match self {
             Self::Server(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
-                Err(Self::unavailable_contract())
-            }
+            Self::PostgresWorkerCreate(_)
+            | Self::PostgresSubjectBody(_)
+            | Self::PostgresUserNotifications(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2450,9 +2454,9 @@ impl ServerApiContractService {
         match self {
             Self::Workspace(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
-                Err(Self::unavailable_contract())
-            }
+            Self::PostgresWorkerCreate(_)
+            | Self::PostgresSubjectBody(_)
+            | Self::PostgresUserNotifications(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -8958,12 +8962,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_list_alias(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::user_notifications(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::user_notification_read(
-            service.clone(),
-        ))
+        .merge(user_notifications::routes(service.clone()))
         .merge(server_api::server_api_axum::ticket_mentions(
             service.clone(),
         ))
@@ -10448,6 +10447,15 @@ impl server_api::ServerApi for ServerApiContractService {
         query: server_api::UserNotificationsQuery,
     ) -> std::result::Result<server_api::UserNotificationsResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresUserNotifications(store) = self {
+            let account =
+                user_notifications::actor(&context).map_err(ApiError::into_repository_api_error)?;
+            return store
+                .user_notification_page(&workspace_id, &account, query)
+                .await
+                .map_err(user_notifications::catalog_error);
+        }
         user_notifications::list(self.workspace_api()?, context, workspace_id, query)
             .await
             .map_err(ApiError::into_repository_api_error)
@@ -10459,6 +10467,15 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         notification_id: String,
     ) -> std::result::Result<server_api::UserNotification, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresUserNotifications(store) = self {
+            let account =
+                user_notifications::actor(&context).map_err(ApiError::into_repository_api_error)?;
+            return store
+                .mark_user_notification_read(&workspace_id, &account, &notification_id)
+                .await
+                .map_err(user_notifications::catalog_error);
+        }
         user_notifications::read(
             self.workspace_api()?,
             context,

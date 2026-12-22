@@ -1,6 +1,8 @@
-//! Real public bootstrap -> HTTP post -> SQLite -> personal HTTP/WS. No model,
-//! Subject delivery or Runtime is replaced; User-only mentions need no execution.
+//! Real catalog and HTTP routes for conversation posts and personal notifications.
+//! SQLite also exercises the production subscription route; PostgreSQL covers HTTP only.
+//! User-only mentions need no Subject delivery or Runtime execution.
 use axum::{
+    Router,
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
@@ -26,16 +28,39 @@ use yoi_workspace_server::{
     build_router,
 };
 
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[path = "../src/worker_source/runtime_request/pg_fixture.rs"]
+mod pg_fixture;
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[path = "user_notifications/postgres.rs"]
+mod postgres;
+
 const W: &str = "0197a949-4b6b-7f2a-9d9a-1f87e3a4c501";
 const AT: &str = "2026-12-13T00:00:00Z";
+
 struct Fixture {
-    api: WorkspaceApi,
-    path: PathBuf,
+    backend: Backend,
     owner: String,
     member: String,
+}
+
+enum Backend {
+    Sqlite(SqliteFixture),
+    #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+    Postgres(postgres::Postgres),
+}
+
+struct SqliteFixture {
+    router: Router,
+    path: PathBuf,
     _root: tempfile::TempDir,
 }
-fn user(store: &SqliteWorkspaceStore, id: &str) -> String {
+
+fn test_token(id: &str) -> String {
+    format!("notification-test-{id}")
+}
+
+fn seed_sqlite_user(store: &SqliteWorkspaceStore, id: &str) {
     store
         .upsert_account(&AccountRecord {
             account_id: id.into(),
@@ -56,11 +81,10 @@ fn user(store: &SqliteWorkspaceStore, id: &str) -> String {
             updated_at: AT.into(),
         })
         .unwrap();
-    let token = format!("notification-test-{id}");
     store
         .create_api_token(&ApiTokenRecord {
             token_id: id.into(),
-            token_hash: yoi_workspace_server::auth::token_hash(&token),
+            token_hash: yoi_workspace_server::auth::token_hash(&test_token(id)),
             user_id: id.into(),
             label: "test".into(),
             created_at: AT.into(),
@@ -69,15 +93,15 @@ fn user(store: &SqliteWorkspaceStore, id: &str) -> String {
             revoked_at: None,
         })
         .unwrap();
-    token
 }
-impl Fixture {
+
+impl SqliteFixture {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("server.sqlite");
         let store = SqliteWorkspaceStore::open(&path).unwrap();
-        let owner = user(&store, "owner");
-        let member = user(&store, "member");
+        seed_sqlite_user(&store, "owner");
+        seed_sqlite_user(&store, "member");
         let workspace = WorkspaceRecord {
             workspace_id: W.into(),
             owner_account_id: "owner".into(),
@@ -115,18 +139,36 @@ impl Fixture {
         config.backend_base_url = Some("http://127.0.0.1:9".into());
         let api = WorkspaceApi::new(config, Arc::new(store)).await.unwrap();
         Self {
-            api,
+            router: build_router(api),
             path,
-            owner,
-            member,
             _root: root,
         }
     }
+
     fn conn(&self) -> Connection {
         let c = Connection::open(&self.path).unwrap();
         c.busy_timeout(Duration::from_secs(5)).unwrap();
         c
     }
+}
+
+impl Fixture {
+    fn new(backend: Backend) -> Self {
+        Self {
+            backend,
+            owner: test_token("owner"),
+            member: test_token("member"),
+        }
+    }
+
+    async fn socket_server(&self) -> Option<(String, Server)> {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => Some(socket_server(sqlite).await),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(_) => None,
+        }
+    }
+
     async fn request(
         &self,
         token: Option<&str>,
@@ -135,22 +177,34 @@ impl Fixture {
         body: Value,
         expected: StatusCode,
     ) -> Value {
-        let mut r = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("content-type", "application/json");
-        if let Some(token) = token {
-            r = r.header("authorization", format!("Bearer {token}"));
-        }
-        let r = r
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
-        let response = build_router(self.api.clone()).oneshot(r).await.unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-            .await
-            .unwrap();
-        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+        let (status, bytes) = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                let mut r = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json");
+                if let Some(token) = token {
+                    r = r.header("authorization", format!("Bearer {token}"));
+                }
+                let r = r
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap();
+                let response = sqlite.router.clone().oneshot(r).await.unwrap();
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                (status, bytes)
+            }
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.request(token, method, path, &body).await,
+        };
+        assert_eq!(
+            status,
+            expected,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
         if expected == StatusCode::OK {
             serde_json::from_slice(&bytes).unwrap()
         } else {
@@ -158,6 +212,83 @@ impl Fixture {
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         }
     }
+    async fn count(&self, query: &str) -> i64 {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => sqlite
+                .conn()
+                .query_row(query, [], |row| row.get(0))
+                .unwrap(),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.count(query).await,
+        }
+    }
+
+    async fn archive_post(&self, ticket: &str, event: &str) {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => assert_eq!(
+                sqlite.conn().execute(
+                    "UPDATE typed_ticket_events SET archived=1 WHERE workspace_id=?1 AND ticket_id=?2 AND event_ref=?3",
+                    params![W, ticket, event],
+                ).unwrap(),
+                1
+            ),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.archive_post(ticket, event).await,
+        }
+    }
+
+    async fn revoke_member(&self) {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => assert_eq!(
+                sqlite.conn().execute(
+                    "DELETE FROM workspace_members WHERE workspace_id=?1 AND account_id='member'",
+                    [W],
+                ).unwrap(),
+                1
+            ),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.revoke_member().await,
+        }
+    }
+
+    async fn inject_notification_failure(&self) -> StatusCode {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                sqlite
+                    .conn()
+                    .execute_batch(
+                        "CREATE TRIGGER fail_notification BEFORE INSERT ON user_notifications
+                     BEGIN SELECT RAISE(ABORT,'injected rollback'); END;",
+                    )
+                    .unwrap();
+                StatusCode::CONFLICT
+            }
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.inject_notification_failure().await,
+        }
+    }
+
+    async fn remove_notification_failure(&self) {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => sqlite
+                .conn()
+                .execute_batch("DROP TRIGGER fail_notification;")
+                .unwrap(),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.remove_notification_failure().await,
+        }
+    }
+
+    async fn reopen(&mut self) {
+        match &mut self.backend {
+            // Keep the live SQLite subscriptions to check that opening the same
+            // database does not send another invalidation.
+            Backend::Sqlite(sqlite) => drop(SqliteWorkspaceStore::open(&sqlite.path).unwrap()),
+            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+            Backend::Postgres(postgres) => postgres.reopen().await,
+        }
+    }
+
     async fn feed(&self, suffix: &str) -> Value {
         self.request(
             Some(&self.member),
@@ -199,10 +330,10 @@ impl Drop for Server {
         self.0.abort();
     }
 }
-async fn socket_server(f: &Fixture) -> (String, Server) {
+async fn socket_server(f: &SqliteFixture) -> (String, Server) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = build_router(f.api.clone());
+    let router = f.router.clone();
     (
         format!("ws://{address}/api/w/{W}/protocol/ws"),
         Server(tokio::spawn(async move {
@@ -247,24 +378,60 @@ async fn subscribe(url: &str, token: &str) -> Socket {
     ));
     s
 }
-async fn invalidated(s: &mut Socket) {
-    assert!(matches!(
-        next(s).await,
-        SubscriptionFramePayload::Event(SubscriptionEvent::Event {
-            payload: SubscriptionEventPayload::UserNotificationsChanged,
-            ..
-        })
-    ));
+async fn invalidated(s: &mut Option<Socket>) {
+    if let Some(s) = s {
+        assert!(matches!(
+            next(s).await,
+            SubscriptionFramePayload::Event(SubscriptionEvent::Event {
+                payload: SubscriptionEventPayload::UserNotificationsChanged,
+                ..
+            })
+        ));
+    }
+}
+
+async fn expect_quiet(s: &mut Option<Socket>, reason: &str) {
+    if let Some(s) = s {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), s.next())
+                .await
+                .is_err(),
+            "{reason}"
+        );
+    }
+}
+
+async fn maybe_subscribe(url: Option<&str>, token: &str) -> Option<Socket> {
+    match url {
+        Some(url) => Some(subscribe(url, token).await),
+        None => None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
-    let f = Fixture::new().await;
+    personal_post_feed_paging_and_current_visibility(Fixture::new(Backend::Sqlite(
+        SqliteFixture::new().await,
+    )))
+    .await;
+}
+
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_personal_post_feed_paging_and_current_visibility() {
+    personal_post_feed_paging_and_current_visibility(Fixture::new(Backend::Postgres(
+        postgres::Postgres::new().await,
+    )))
+    .await;
+}
+
+async fn personal_post_feed_paging_and_current_visibility(f: Fixture) {
     let ticket = f.ticket().await;
-    let (url, _server) = socket_server(&f).await;
-    let mut a = subscribe(&url, &f.member).await;
-    let mut b = subscribe(&url, &f.member).await;
-    let mut other = subscribe(&url, &f.owner).await;
+    let ws = f.socket_server().await;
+    let url = ws.as_ref().map(|(url, _)| url.as_str());
+    let mut a = maybe_subscribe(url, &f.member).await;
+    let mut b = maybe_subscribe(url, &f.member).await;
+    let mut other = maybe_subscribe(url, &f.owner).await;
     let empty = f.feed("?limit=2").await;
     assert_eq!(empty["items"], json!([]));
     let saved = f.post(&ticket, "one", StatusCode::OK).await;
@@ -293,22 +460,16 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
         )
         .await;
     assert_eq!(post["event_ref"], saved["event_ref"]);
-    println!(
-        "USER_NOTIFICATION_HTTP_CONTRACT={}",
-        json!({ "workspace_id": W, "feed": &first, "post": &post })
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), other.next())
-            .await
-            .is_err()
-    );
+    if ws.is_some() {
+        // The SQLite browser contract harness consumes this synthetic snapshot.
+        println!(
+            "USER_NOTIFICATION_HTTP_CONTRACT={}",
+            json!({ "workspace_id": W, "feed": &first, "post": &post })
+        );
+    }
+    expect_quiet(&mut other, "only the recipient is invalidated").await;
     assert_eq!(f.post(&ticket, "one", StatusCode::OK).await, saved);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), a.next())
-            .await
-            .is_err(),
-        "replay has no WS fanout"
-    );
+    expect_quiet(&mut a, "replay has no WS fanout").await;
     let id = first["items"][0]["id"].as_str().unwrap();
     let read_path = format!("/api/w/{W}/user-notifications/{id}/read");
     let (r1, r2) = tokio::join!(
@@ -332,11 +493,8 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
     invalidated(&mut a).await;
     invalidated(&mut b).await;
     assert_eq!(
-        f.conn()
-            .query_row("SELECT COUNT(*) FROM user_notification_changes", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap(),
+        f.count("SELECT COUNT(*) FROM user_notification_changes")
+            .await,
         2
     );
     let read = f
@@ -345,9 +503,10 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
             escape(first["sync_cursor"].as_str().unwrap())
         ))
         .await;
-    assert_eq!(read["items"][0], r1);
-    a.close(None).await.unwrap();
-    b.close(None).await.unwrap();
+    assert_eq!(read["items"], json!([r1]));
+    for socket in [&mut a, &mut b].into_iter().flatten() {
+        socket.close(None).await.unwrap();
+    }
     let mut expected = std::collections::HashSet::new();
     for i in 0..7 {
         let p = f
@@ -355,7 +514,7 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
             .await;
         expected.insert(p["event_ref"].as_str().unwrap().to_owned());
     }
-    let mut resumed = subscribe(&url, &f.member).await;
+    let mut resumed = maybe_subscribe(url, &f.member).await;
     let mut after = read["sync_cursor"].as_str().unwrap().to_owned();
     let mut seen = std::collections::HashSet::new();
     let mut pages = 0;
@@ -364,7 +523,7 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
         pages += 1;
         for item in page["items"].as_array().unwrap() {
             assert!(item["read_at"].is_null());
-            seen.insert(item["target"]["event_ref"].as_str().unwrap().to_owned());
+            assert!(seen.insert(item["target"]["event_ref"].as_str().unwrap().to_owned()));
         }
         if let Some(c) = page["next_cursor"].as_str() {
             after = c.into();
@@ -397,7 +556,8 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
         StatusCode::BAD_REQUEST,
     )
     .await;
-    f.conn().execute("UPDATE typed_ticket_events SET archived=1 WHERE workspace_id=?1 AND ticket_id=?2 AND event_ref=?3",params![W,ticket,saved["event_ref"].as_str().unwrap()]).unwrap();
+    f.archive_post(&ticket, saved["event_ref"].as_str().unwrap())
+        .await;
     f.request(
         Some(&f.member),
         "POST",
@@ -434,12 +594,7 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
         StatusCode::NOT_FOUND,
     )
     .await;
-    f.conn()
-        .execute(
-            "DELETE FROM workspace_members WHERE workspace_id=?1 AND account_id='member'",
-            [W],
-        )
-        .unwrap();
+    f.revoke_member().await;
     f.request(
         Some(&f.member),
         "GET",
@@ -448,20 +603,35 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    let closed = tokio::time::timeout(Duration::from_secs(5), resumed.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(closed, Message::Close(_)));
+    if let Some(resumed) = &mut resumed {
+        let closed = tokio::time::timeout(Duration::from_secs(5), resumed.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(closed, Message::Close(_)));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn personal_rollback_auth_and_reopen_without_new_ws_fanout() {
-    let f = Fixture::new().await;
+    personal_rollback_auth_and_reopen(Fixture::new(Backend::Sqlite(SqliteFixture::new().await)))
+        .await;
+}
+
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_personal_rollback_auth_and_reopen() {
+    personal_rollback_auth_and_reopen(Fixture::new(Backend::Postgres(
+        postgres::Postgres::new().await,
+    )))
+    .await;
+}
+
+async fn personal_rollback_auth_and_reopen(mut f: Fixture) {
     let ticket = f.ticket().await;
-    let (url, _server) = socket_server(&f).await;
-    let mut socket = subscribe(&url, &f.member).await;
+    let ws = f.socket_server().await;
+    let mut socket = maybe_subscribe(ws.as_ref().map(|(url, _)| url.as_str()), &f.member).await;
     let feed_path = format!("/api/w/{W}/user-notifications");
     f.request(
         None,
@@ -471,23 +641,34 @@ async fn personal_rollback_auth_and_reopen_without_new_ws_fanout() {
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    f.conn().execute_batch("CREATE TRIGGER fail_notification BEFORE INSERT ON user_notifications BEGIN SELECT RAISE(ABORT,'injected rollback'); END;").unwrap();
-    f.post(&ticket, "rollback", StatusCode::CONFLICT).await;
-    assert_eq!(f.feed("").await["items"], json!([]));
+    let empty = f.feed("").await;
+    let event_count = "SELECT COUNT(*) FROM typed_ticket_events";
+    let before_events = f.count(event_count).await;
+    let operation_receipts = "SELECT COUNT(*) FROM typed_ticket_event_attributes
+                              WHERE key='operation_key' AND value IN ('rollback', 'after-rollback')";
+    let expected_failure = f.inject_notification_failure().await;
+    f.post(&ticket, "rollback", expected_failure).await;
+    assert_eq!(f.feed("").await, empty);
+    assert_eq!(f.count(event_count).await, before_events);
+    assert_eq!(f.count(operation_receipts).await, 0);
     assert_eq!(
-        f.conn()
-            .query_row(
-                "SELECT COUNT(*) FROM notification_sources WHERE role='conversation_user'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+        f.count("SELECT COUNT(*) FROM notification_sources WHERE role='conversation_user'")
+            .await,
         0
     );
-    f.conn()
-        .execute_batch("DROP TRIGGER fail_notification;")
-        .unwrap();
-    let post = f.post(&ticket, "rollback", StatusCode::OK).await;
+    assert_eq!(f.count("SELECT COUNT(*) FROM user_notifications").await, 0);
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM user_notification_changes")
+            .await,
+        0
+    );
+    expect_quiet(&mut socket, "rollback never fans out").await;
+    f.remove_notification_failure().await;
+
+    // The failed request was observed and rollback verified by reads. Use a
+    // different key for the next mutation, not a retry to infer the outcome.
+    const SAVED_KEY: &str = "after-rollback";
+    let post = f.post(&ticket, SAVED_KEY, StatusCode::OK).await;
     invalidated(&mut socket).await;
     let initial = f.feed("").await;
     f.request(
@@ -519,27 +700,17 @@ async fn personal_rollback_auth_and_reopen_without_new_ws_fanout() {
         )
         .await;
     }
-    // The retained-155 fixture in src/user_notifications.rs exercises import.
-    // Keep the HTTP/WS fixture on its real schema during reopen and replay.
-    drop(SqliteWorkspaceStore::open(&f.path).unwrap());
+    f.reopen().await;
     let reopened = f.feed("").await;
+    assert_eq!(reopened, initial);
     assert_eq!(reopened["items"].as_array().unwrap().len(), 1);
     assert_eq!(
         reopened["items"][0]["target"]["event_ref"],
         post["event_ref"]
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), socket.next())
-            .await
-            .is_err(),
-        "reopen never fans out"
-    );
-    f.post(&ticket, "rollback", StatusCode::OK).await;
+    expect_quiet(&mut socket, "reopen never fans out").await;
+    // An exact replay of a known success checks the durable receipt contract.
+    assert_eq!(f.post(&ticket, SAVED_KEY, StatusCode::OK).await, post);
     assert_eq!(f.feed("").await, reopened);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), socket.next())
-            .await
-            .is_err(),
-        "post replay never fans out"
-    );
+    expect_quiet(&mut socket, "post replay never fans out").await;
 }
