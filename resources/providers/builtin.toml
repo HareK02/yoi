@@ -25,13 +25,15 @@ default_capability = { tool_calling = "parallel", structured_output = "json_sche
 default_context_window = 400000
 
 # Audited 2026-12-12: subscription routes, never substituted for another provider.
-# OpenCode Go additionally requires a stable conversation ID and Yoi user agent;
-# the worker selects that HTTP policy for this exact resolved endpoint.
+# OpenCode Go is served over the Responses API (the gateway translates for
+# Chat-native models). It additionally requires a stable conversation ID and
+# Yoi user agent; the worker selects that HTTP policy for this exact
+# resolved endpoint.
 [[provider]]
 id = "opencode-go"
 display_name = "OpenCode Go"
-scheme = "openai_chat"
-base_url = "https://opencode.ai/inference/go/openai"
+scheme = "openai_responses"
+base_url = "https://opencode.ai/inference/go/openai/v1"
 auth_hint = { kind = "secret_ref", ref = "providers/opencode-go/default" }
 default_capability = { tool_calling = "none", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
 default_context_window = 200000

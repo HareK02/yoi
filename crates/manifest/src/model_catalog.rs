@@ -622,16 +622,18 @@ mod tests {
 
         let providers = load_builtin_providers().unwrap();
         let models = load_builtin_models().unwrap();
-        for (provider, model_id, base_url, secret_ref) in [
+        for (provider, model_id, scheme, base_url, secret_ref) in [
             (
                 "opencode-go",
                 "deepseek-v4-pro",
-                "https://opencode.ai/inference/go/openai",
+                SchemeKind::OpenaiResponses,
+                "https://opencode.ai/inference/go/openai/v1",
                 "providers/opencode-go/default",
             ),
             (
                 "command-code",
                 "deepseek/deepseek-v4-flash",
+                SchemeKind::OpenaiChat,
                 "https://api.commandcode.ai/provider",
                 "providers/command-code/default",
             ),
@@ -639,7 +641,7 @@ mod tests {
             let manifest: ModelManifest =
                 toml::from_str(&format!("ref = \"{provider}/{model_id}\"")).unwrap();
             let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
-            assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+            assert_eq!(config.scheme, scheme, "{provider}");
             assert_eq!(config.model_id, model_id, "{provider}");
             assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
             assert_eq!(
@@ -676,16 +678,18 @@ mod tests {
     fn builtin_subscription_unknown_models_keep_minimal_defaults_without_provider_substitution() {
         let providers = load_builtin_providers().unwrap();
         let models = load_builtin_models().unwrap();
-        for (provider, other_model_id, base_url, secret_ref) in [
+        for (provider, other_model_id, scheme, base_url, secret_ref) in [
             (
                 "opencode-go",
                 "deepseek/deepseek-v4-flash",
-                "https://opencode.ai/inference/go/openai",
+                SchemeKind::OpenaiResponses,
+                "https://opencode.ai/inference/go/openai/v1",
                 "providers/opencode-go/default",
             ),
             (
                 "command-code",
                 "deepseek-v4-pro",
+                SchemeKind::OpenaiChat,
                 "https://api.commandcode.ai/provider",
                 "providers/command-code/default",
             ),
@@ -697,7 +701,7 @@ mod tests {
                 };
                 let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
                 assert_eq!(config.model_id, model_id, "{provider}");
-                assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+                assert_eq!(config.scheme, scheme, "{provider}");
                 assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
                 assert_eq!(
                     config.auth,

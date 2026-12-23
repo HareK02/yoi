@@ -133,6 +133,109 @@ async fn fragmented_reasoning_tools_text_usage_roundtrip_and_opencode_headers() 
 }
 
 #[tokio::test]
+async fn empty_content_reasoning_chunks_coalesce_into_one_thinking_block() {
+    // Compatible endpoints carry `content: ""` alongside each
+    // reasoning_content fragment. Those empty deltas must not close the
+    // thinking block per fragment.
+    let server = MockServer::start().await;
+    let sse = [
+        chunk(
+            json!({"reasoning_content":"Think ","content":""}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"reasoning_content":"first","content":""}),
+            Value::Null,
+        ),
+        chunk(json!({"content":"Checking now"}), Value::Null),
+        chunk(json!({}), json!("stop")),
+        "data: [DONE]\n\n".into(),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let client = transport(&server, TransportPolicy::opencode_go());
+    let mut stream = client.stream(request()).await.unwrap();
+    let collector = agen::timeline::ThinkingBlockCollector::new();
+    let mut timeline = agen::timeline::Timeline::new();
+    timeline.on_thinking_block(collector.clone());
+    let mut thinking = String::new();
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        let event = event.unwrap();
+        timeline.dispatch(&event);
+        if let Event::BlockDelta(d) = event {
+            match d.delta {
+                DeltaContent::Thinking(t) => thinking.push_str(&t),
+                DeltaContent::Text(t) => text.push_str(&t),
+                DeltaContent::InputJson(_) => {}
+            }
+        }
+    }
+    assert_eq!(thinking, "Think first");
+    assert_eq!(text, "Checking now");
+    let collected = collector.take_collected();
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].text.as_deref(), Some("Think first"));
+}
+
+#[tokio::test]
+async fn sequential_tool_calls_finalize_on_stop_finish() {
+    // Compatible providers may finish a tool-calling turn with `stop`
+    // instead of `tool_calls`; started calls must still finalize.
+    let server = MockServer::start().await;
+    let sse = [
+        chunk(
+            json!({"reasoning_content":"Think ","content":""}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            json!({"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"second","arguments":"{}"}}]}),
+            Value::Null,
+        ),
+        chunk(json!({}), json!("stop")),
+        "data: [DONE]\n\n".into(),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let client = transport(&server, TransportPolicy::opencode_go());
+    let mut stream = client.stream(request()).await.unwrap();
+    let thinking_collector = agen::timeline::ThinkingBlockCollector::new();
+    let tool_collector = agen::timeline::ToolCallCollector::new();
+    let mut timeline = agen::timeline::Timeline::new();
+    timeline.on_thinking_block(thinking_collector.clone());
+    timeline.on_tool_use_block(tool_collector.clone());
+    while let Some(event) = stream.next().await {
+        timeline.dispatch(&event.unwrap());
+    }
+
+    assert_eq!(thinking_collector.take_collected().len(), 1);
+    let calls = tool_collector.take_collected();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].id, "call_1");
+    assert_eq!(calls[0].name, "lookup");
+    assert_eq!(calls[0].input, json!({"q": "x"}));
+    assert_eq!(calls[1].id, "call_2");
+    assert_eq!(calls[1].name, "second");
+    assert_eq!(calls[1].input, json!({}));
+}
+
+#[tokio::test]
 async fn subscription_http_failures_preserve_status_without_retry_or_fallback() {
     for policy in [TransportPolicy::opencode_go(), TransportPolicy::standard()] {
         for status in [400, 401, 403, 429, 500, 503] {

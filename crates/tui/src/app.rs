@@ -1814,7 +1814,14 @@ impl App {
             Event::ConfigResult { request_id, result } => {
                 let (method, message) = self.model_config.response(&request_id, result);
                 if let Some(message) = message {
-                    self.push_command_diagnostic(message);
+                    match message {
+                        crate::model_config::ModelResponseMessage::Info(text) => {
+                            self.blocks.push(Block::SystemMessage { text });
+                        }
+                        crate::model_config::ModelResponseMessage::Diagnostic(text) => {
+                            self.push_command_diagnostic(text);
+                        }
+                    }
                 }
                 return method;
             }
@@ -7164,7 +7171,7 @@ mod model_config_ui_tests {
             },
         });
         assert!(matches!(app.submit_input(), Some(Method::Submit { .. })));
-        assert!(app.blocks.iter().any(|block| matches!(block, Block::Alert { message, .. } if message.contains("Model current: catalog/old; pending: catalog/new"))));
+        assert!(app.blocks.iter().any(|block| matches!(block, Block::SystemMessage { text } if text.contains("Model current: catalog/old; pending: catalog/new"))));
     }
 
     #[test]

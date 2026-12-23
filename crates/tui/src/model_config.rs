@@ -12,12 +12,27 @@ pub enum ModelCommand {
     Select(String),
 }
 
+/// How a model-settings response message should be presented. Informational
+/// summaries are neutral system messages; only failures are diagnostics.
+/// Background refreshes and unsolicited state broadcasts produce no message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelResponseMessage {
+    Info(String),
+    Diagnostic(String),
+}
+
 #[derive(Debug)]
 enum Request {
     List,
-    Get { selection: Option<String> },
+    Get {
+        selection: Option<String>,
+        silent: bool,
+    },
     Reconcile,
-    Set { method: Method, retryable: bool },
+    Set {
+        method: Method,
+        retryable: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -52,7 +67,11 @@ impl ModelConfig {
         self.requests.retain(|_, pending| {
             matches!(
                 pending.request,
-                Request::Set { .. } | Request::Get { selection: Some(_) }
+                Request::Set { .. }
+                    | Request::Get {
+                        selection: Some(_),
+                        ..
+                    }
             )
         });
         let request_id = self.track(Request::List);
@@ -90,7 +109,10 @@ impl ModelConfig {
         let request_id = self.track(if selection.is_none() && self.reconcile_from.is_some() {
             Request::Reconcile
         } else {
-            Request::Get { selection }
+            Request::Get {
+                selection,
+                silent: false,
+            }
         });
         Ok(Method::ConfigGet {
             request_id,
@@ -103,7 +125,11 @@ impl ModelConfig {
             || self.requests.values().any(|pending| {
                 matches!(
                     pending.request,
-                    Request::Set { .. } | Request::Get { selection: Some(_) }
+                    Request::Set { .. }
+                        | Request::Get {
+                            selection: Some(_),
+                            ..
+                        }
                 )
             })
     }
@@ -151,12 +177,16 @@ impl ModelConfig {
         &mut self,
         request_id: &str,
         result: ConfigResponse,
-    ) -> (Option<Method>, Option<String>) {
+    ) -> (Option<Method>, Option<ModelResponseMessage>) {
         if request_id.is_empty() {
-            if let ConfigResponse::Value { state } = result {
-                if state.key == MODEL_KEY && self.observe(state).is_ok() {
-                    return (None, Some(self.summary()));
-                }
+            // Unsolicited state broadcast (for example after a pending
+            // selection is applied). Observe it silently: the greeting,
+            // footer, and applied-configuration entry already surface the
+            // transition, and failures block the next run visibly there.
+            if let ConfigResponse::Value { state } = result
+                && state.key == MODEL_KEY
+            {
+                let _ = self.observe(state);
             }
             return (None, None);
         }
@@ -166,7 +196,9 @@ impl ModelConfig {
         if let ConfigResponse::Rejected { code, message } = result {
             return (
                 None,
-                Some(format!("Model settings rejected ({code:?}): {message}")),
+                Some(ModelResponseMessage::Diagnostic(format!(
+                    "Model settings rejected ({code:?}): {message}"
+                ))),
             );
         }
         match (pending.request, result) {
@@ -177,7 +209,12 @@ impl ModelConfig {
                 let request_id = self.track(if self.reconcile_from.is_some() {
                     Request::Reconcile
                 } else {
-                    Request::Get { selection: None }
+                    // Background discovery after connect/reconnect only
+                    // refreshes state; it must not post a transcript entry.
+                    Request::Get {
+                        selection: None,
+                        silent: true,
+                    }
                 });
                 (
                     Some(Method::ConfigGet {
@@ -187,12 +224,12 @@ impl ModelConfig {
                     None,
                 )
             }
-            (Request::Get { selection }, ConfigResponse::Value { state })
+            (Request::Get { selection, silent }, ConfigResponse::Value { state })
                 if state.key == MODEL_KEY =>
             {
                 let state_sequence = state.state_sequence;
                 if let Err(message) = self.observe(state) {
-                    return (None, Some(message));
+                    return (None, Some(ModelResponseMessage::Diagnostic(message)));
                 }
                 if let Some(reference) = selection {
                     if self
@@ -200,7 +237,12 @@ impl ModelConfig {
                         .as_ref()
                         .is_some_and(|descriptor| !descriptor.writable)
                     {
-                        return (None, Some("Model settings are read-only.".into()));
+                        return (
+                            None,
+                            Some(ModelResponseMessage::Diagnostic(
+                                "Model settings are read-only.".into(),
+                            )),
+                        );
                     }
                     let request_id = protocol::new_submission_request_id();
                     let method = Method::ConfigSet {
@@ -220,28 +262,31 @@ impl ModelConfig {
                         },
                     );
                     (Some(method), None)
+                } else if silent {
+                    (None, None)
                 } else {
-                    (None, Some(self.summary()))
+                    (None, Some(ModelResponseMessage::Info(self.summary())))
                 }
             }
             (Request::Reconcile, ConfigResponse::Value { state }) if state.key == MODEL_KEY => {
                 if let Err(message) = self.observe(state) {
-                    return (None, Some(message));
+                    return (None, Some(ModelResponseMessage::Diagnostic(message)));
                 }
                 self.reconcile_from = None;
-                (None, Some(self.summary()))
+                (None, Some(ModelResponseMessage::Info(self.summary())))
             }
             (Request::Set { .. }, ConfigResponse::Value { state }) if state.key == MODEL_KEY => {
                 self.reconcile_from = Some(state.state_sequence);
                 // A replayed receipt is only a lower bound. Only a subsequent
                 // Get can confirm the current pair, even if the ref is unchanged.
+                // Stay silent here; the reconcile read reports the outcome.
                 let request_id = self.track(Request::Reconcile);
                 (
                     Some(Method::ConfigGet {
                         request_id,
                         key: MODEL_KEY.into(),
                     }),
-                    Some(self.summary()),
+                    None,
                 )
             }
             (request, _) => {
@@ -257,7 +302,12 @@ impl ModelConfig {
                         },
                     );
                 }
-                (None, Some("Unexpected model settings response; outcome is unknown. Refresh or retry the same change.".into()))
+                (
+                    None,
+                    Some(ModelResponseMessage::Diagnostic(
+                        "Unexpected model settings response; outcome is unknown. Refresh or retry the same change.".into(),
+                    )),
+                )
             }
         }
     }
@@ -391,9 +441,19 @@ mod tests {
         );
         let mut current = state(2, Some("catalog/custom"));
         current.failure = Some("credential preparation failed".into());
-        let (_, message) =
-            model.response(id(&get.unwrap()), ConfigResponse::Value { state: current });
-        let message = message.unwrap();
+        let (_, message) = model.response(
+            id(&get.unwrap()),
+            ConfigResponse::Value {
+                state: current.clone(),
+            },
+        );
+        // Background discovery refreshes state without posting a message.
+        assert!(message.is_none());
+        let show = model.command(ModelCommand::Show).unwrap();
+        let (_, message) = model.response(id(&show), ConfigResponse::Value { state: current });
+        let Some(ModelResponseMessage::Info(message)) = message else {
+            panic!("explicit show reports an informational summary");
+        };
         assert!(message.contains("Model current: catalog/old"));
         assert!(message.contains("pending: catalog/custom"));
         assert!(message.contains("preparation failed: credential preparation failed"));
@@ -489,7 +549,10 @@ mod tests {
             current.pending = Some(invalid);
             let (set, error) = model.response(id(&get), ConfigResponse::Value { state: current });
             assert!(set.is_none());
-            assert!(error.unwrap().contains("Unsupported model state"));
+            assert!(matches!(
+                error,
+                Some(ModelResponseMessage::Diagnostic(message)) if message.contains("Unsupported model state")
+            ));
             assert!(model.state.is_none());
         }
     }
@@ -555,7 +618,13 @@ mod tests {
         let mut failed = state(9, Some("catalog/new"));
         failed.failure = Some("client preparation failed".into());
         let (_, message) = model.response("", ConfigResponse::Value { state: failed });
-        assert!(message.unwrap().contains("client preparation failed"));
+        // Unsolicited broadcasts update state silently; the failure is
+        // carried in state, not posted as a transcript message.
+        assert!(message.is_none());
+        assert_eq!(
+            model.state.as_ref().unwrap().failure.as_deref(),
+            Some("client preparation failed")
+        );
         model.response(
             id(&old_read),
             ConfigResponse::Value {
@@ -604,7 +673,10 @@ mod tests {
                 message: "state changed; reload".into(),
             },
         );
-        assert!(error.unwrap().contains("Conflict"));
+        assert!(matches!(
+            error,
+            Some(ModelResponseMessage::Diagnostic(message)) if message.contains("Conflict")
+        ));
         assert!(!model.blocks_run());
         assert_eq!(model.state.as_ref().unwrap().effective, "catalog/old");
         assert_eq!(model.state.as_ref().unwrap().pending, None);

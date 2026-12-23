@@ -230,6 +230,21 @@ fn chat_transport_policy(config: &ModelConfig) -> TransportPolicy {
     }
 }
 
+fn responses_transport_policy(config: &ModelConfig) -> TransportPolicy {
+    if matches!(config.auth, AuthRef::CodexOAuth) {
+        return TransportPolicy::openai_compatible_zstd();
+    }
+    if config
+        .base_url
+        .as_deref()
+        .map(|url| url.trim_end_matches('/'))
+        == Some("https://opencode.ai/inference/go/openai/v1")
+    {
+        return TransportPolicy::opencode_go();
+    }
+    TransportPolicy::standard()
+}
+
 fn chat_uses_reasoning_content(config: &ModelConfig) -> bool {
     matches!(
         config
@@ -263,12 +278,7 @@ fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, Provide
         ),
         SchemeKind::OpenaiResponses => {
             let scheme = responses_scheme(config);
-            let policy = if matches!(config.auth, AuthRef::CodexOAuth) {
-                TransportPolicy::openai_compatible_zstd()
-            } else {
-                TransportPolicy::standard()
-            };
-            build_transport(scheme, config, resolved, policy)
+            build_transport(scheme, config, resolved, responses_transport_policy(config))
         }
     }
 }
@@ -577,6 +587,28 @@ mod tests {
         config.base_url = Some("https://api.commandcode.ai/provider".into());
         assert_eq!(chat_transport_policy(&config), TransportPolicy::standard());
         assert!(chat_uses_reasoning_content(&config));
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1/",
+        ] {
+            config.base_url = Some(endpoint.into());
+            assert_eq!(
+                responses_transport_policy(&config),
+                TransportPolicy::opencode_go()
+            );
+            assert!(!chat_uses_reasoning_content(&config));
+        }
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai",
+            "https://opencode.ai/inference/go/openai/v1.evil",
+            "https://api.openai.com/v1",
+        ] {
+            config.base_url = Some(endpoint.into());
+            assert_eq!(
+                responses_transport_policy(&config),
+                TransportPolicy::standard()
+            );
+        }
         for endpoint in [
             None,
             Some("https://opencode.ai/inference/openai/v1"),
