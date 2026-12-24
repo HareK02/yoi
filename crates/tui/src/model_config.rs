@@ -432,6 +432,7 @@ mod tests {
                 value: json!("catalog/custom"),
                 metadata: Some(json!({"efforts": ["low", "high"], "budget_tokens": false})),
             }],
+            metadata: None,
         };
         let (get, _) = model.response(
             id(&list),

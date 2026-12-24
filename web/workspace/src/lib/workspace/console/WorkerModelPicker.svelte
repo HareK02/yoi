@@ -2,8 +2,9 @@
   import { tick } from "svelte";
   import Bevel from "../ui/Bevel.svelte";
   import {
-    asPair, modelChoices, selectedModel,
-    type ModelPair, type ModelSettingsSnapshot, type WorkerModelSettings,
+    asPair, modelChoices, modelListStatuses, selectedModel,
+    type ModelListProviderStatus, type ModelPair, type ModelSettingsSnapshot,
+    type WorkerModelSettings,
   } from "./worker-config";
 
   let { composerForm, summary, settings, snapshot, connected, viewingChild }: {
@@ -22,6 +23,10 @@
   let open = $state(false);
   let listing = $state(false);
   const choices = $derived(modelChoices(snapshot.descriptor));
+  const listStatuses = $derived(
+    modelListStatuses(snapshot.descriptor).filter(s => s.state !== "disabled"),
+  );
+  const listsRefreshing = $derived(listStatuses.some(s => s.state === "loading"));
   const selected = $derived(selectedModel(snapshot));
   const choice = $derived(choices.find(item => item.ref === selected?.ref));
   const effective = $derived(snapshot.current && asPair(snapshot.current.effective));
@@ -42,6 +47,17 @@
   function reasoningLabel(value: ModelPair["reasoning"]) {
     if (typeof value === "number") return value === -1 ? "Dynamic token budget" : `Token budget: ${value}`;
     return value ?? "Provider default";
+  }
+
+  function listStatusText(status: ModelListProviderStatus) {
+    switch (status.state) {
+      case "loading": return "updating…";
+      case "ok": return `${status.count ?? 0} fetched`;
+      case "empty": return "empty";
+      case "error": return `failed${status.message ? ` (${status.message})` : ""}`;
+      case "idle": return "not fetched";
+      default: return status.state;
+    }
   }
 
   function resetPreview() {
@@ -124,7 +140,7 @@
                   void showChoices(false);
                   void settings.select(item.ref);
                 }}>
-                {item.label}{item.label !== item.ref ? ` · ${item.ref}` : ""}
+                {item.label}{item.label !== item.ref ? ` · ${item.ref}` : ""}{item.dynamic ? " · fetched" : ""}
                 {#if item.ref === selected.ref}<span aria-hidden="true">✓</span>{/if}
               </button>
             {/each}
@@ -155,6 +171,19 @@
         {/if}
         {#if snapshot.requested || snapshot.current?.pending}
           <div class="detail">Effective: {effective.ref} · {reasoningLabel(effective.reasoning)}</div>
+        {/if}
+        {#if listStatuses.length}
+          <div class="detail">
+            {#each listStatuses as status}
+              <div>{status.provider}: {listStatusText(status)}</div>
+            {/each}
+          </div>
+        {/if}
+        {#if writable}
+          <button type="button" aria-disabled={locked || listsRefreshing}
+            onclick={() => !locked && !listsRefreshing && void settings.refreshModelLists()}>
+            {listsRefreshing ? "Updating model list…" : "Update model list"}
+          </button>
         {/if}
       {/if}
       <div class="detail" role="status">

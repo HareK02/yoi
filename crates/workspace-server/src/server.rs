@@ -36346,6 +36346,7 @@ pub(crate) fn authorize_browser_worker_method(
         other @ (protocol::Method::ConfigList { .. }
         | protocol::Method::ConfigGet { .. }
         | protocol::Method::ConfigSet { .. }
+        | protocol::Method::ModelListRefresh { .. }
         | protocol::Method::ListPendingSubmissions
         | protocol::Method::CancelPendingSubmission { .. }
         | protocol::Method::ClearPendingSubmissions { .. }

@@ -460,6 +460,7 @@ impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClie
             ]}),
             apply_at: protocol::ConfigApplyAt::RunBoundary,
             choices: Vec::new(),
+            metadata: None,
         }
     }
 

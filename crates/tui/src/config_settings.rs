@@ -381,6 +381,7 @@ mod tests {
             writable: true,
             apply_at: ConfigApplyAt::RunBoundary,
             choices: Vec::<ConfigChoice>::new(),
+            metadata: None,
         }
     }
 
