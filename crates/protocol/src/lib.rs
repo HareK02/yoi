@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 pub mod background_failure;
+pub mod client_commands;
+pub use client_commands::{CLIENT_COMMANDS, ClientCommandSpec, ClientSurface, client_commands_for};
 pub mod config;
 pub mod control_failure;
 pub use config::{

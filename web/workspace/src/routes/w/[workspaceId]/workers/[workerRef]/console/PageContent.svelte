@@ -26,7 +26,7 @@
     } from "#lib/workspace/console/composer-command.ts";
     import { FileCompletions } from "#lib/workspace/console/file-completions.ts";
     import {
-        WorkerConfigClient, WorkerModelSettings,
+        WorkerConfigClient, WorkerGenericConfig, WorkerModelSettings,
         type ModelSettingsSnapshot,
     } from "#lib/workspace/console/worker-config.ts";
     import WorkerRunStatus from "#lib/workspace/console/WorkerRunStatus.svelte";
@@ -218,6 +218,7 @@
         (message) => pushWorkspaceAlert("error", message, { id: controlAlertId + ":model", title: "Model settings" }),
     );
     let modelConfig = $state.raw<ModelSettingsSnapshot>(modelSettings.snapshot());
+    const genericConfig = new WorkerGenericConfig(configClient);
     $effect(() => {
         if (protocolState !== "open") return;
         const id = controlAlertId + ":model";
@@ -1460,6 +1461,17 @@
         if (command.action === "rewind") {
             if (delivery !== "submit") { reportComposerError("Rewind is a local Console action, not queued input or a notification."); return; }
             await startRewindSelection();
+            return;
+        }
+        if (command.config) {
+            if (delivery !== "submit") { reportComposerError("Config is a local Console action, not queued input or a notification."); return; }
+            try {
+                const message = await genericConfig.run(command.config);
+                pushWorkspaceAlert("info", message, { title: "Config" });
+            } catch (error) {
+                reportComposerError(error instanceof Error ? error.message : String(error));
+            }
+            composerInputElement?.clear();
             return;
         }
         if (!command.request) {

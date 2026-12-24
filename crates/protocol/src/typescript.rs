@@ -215,6 +215,13 @@ pub fn generated_protocol_types() -> String {
     push_decl::<Method>(&cfg, &mut output);
     push_decl::<Event>(&cfg, &mut output);
 
+    // Client command specifications are data, not DTOs: emit the table.
+    let commands = serde_json::to_string(&crate::client_commands::CLIENT_COMMANDS)
+        .expect("client command specs serialize");
+    output.push_str(&format!(
+        "\nexport type ClientSurface = \"tui\" | \"web\";\nexport type ClientCommandSpec = {{ name: string; aliases: readonly string[]; usage: string; description: string; surfaces: readonly ClientSurface[] }};\nexport const CLIENT_COMMANDS: readonly ClientCommandSpec[] = {commands};\n"
+    ));
+
     normalize_typescript(output)
 }
 

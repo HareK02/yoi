@@ -11,6 +11,16 @@ context_window = 1000000
 max_context_window = 1000000
 capability = { tool_calling = "sequential", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
 
+# Muse Ember 1.1 is served by the Responses API on the same provider.
+# Context, efforts, and modalities checked against the public Go models
+# endpoint on 2026-12-24.
+[[model]]
+id = "muse-ember-1.1"
+provider = "opencode-go"
+context_window = 1048576
+max_context_window = 1048576
+capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
+
 [[model]]
 id = "deepseek/deepseek-v4-flash"
 provider = "command-code"

@@ -147,6 +147,89 @@ export function configValueLabel(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value) ?? "Unknown";
 }
 
+export function formatConfigState(state: ConfigState): string {
+  let result = `${state.key}: ${configValueLabel(state.effective)}`;
+  if (state.pending !== null) {
+    result += `; pending: ${configValueLabel(state.pending)}`;
+  }
+  if (state.failure !== null) {
+    result += `; preparation failed: ${state.failure}`;
+  }
+  return result;
+}
+
+export function formatConfigListing(descriptors: ConfigDescriptor[]): string {
+  if (descriptors.length === 0) return "No config settings available.";
+  const lines = descriptors.map((descriptor) =>
+    `${descriptor.key} (${descriptor.owner}, ${
+      descriptor.writable ? "writable" : "read-only"
+    }, ${descriptor.apply_at})`
+  );
+  return `Config settings:\n${lines.join("\n")}`;
+}
+
+/** Shared correlated list/get/set flows used by both the model settings
+ *  and the generic keyed settings. `hint` names the settings in errors. */
+async function fetchListed(
+  client: WorkerConfigClient,
+  hint: string,
+): Promise<ConfigDescriptor[]> {
+  const result = await client.request({
+    method: "config_list",
+    params: { request_id: crypto.randomUUID() },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "listed") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.settings;
+}
+
+async function fetchValue(
+  client: WorkerConfigClient,
+  key: string,
+  hint: string,
+): Promise<ConfigState> {
+  const result = await client.request({
+    method: "config_get",
+    params: { request_id: crypto.randomUUID(), key },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "value") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.state;
+}
+
+async function writeValue(
+  client: WorkerConfigClient,
+  key: string,
+  value: unknown,
+  expectedStateSequence: number,
+  hint: string,
+): Promise<ConfigState> {
+  const result = await client.request({
+    method: "config_set",
+    params: {
+      request_id: crypto.randomUUID(),
+      key,
+      value,
+      expected_state_sequence: expectedStateSequence,
+    },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "value") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.state;
+}
+
 /** Runtime owns effective/pending/state_sequence. Local state only records in-flight intent. */
 export class WorkerModelSettings {
   #snapshot: ModelSettingsSnapshot = {
@@ -360,5 +443,66 @@ export class WorkerModelSettings {
     });
     this.#operation = running;
     return running;
+  }
+}
+
+export type GenericConfigCommand =
+  | { kind: "list" }
+  | { kind: "show"; key?: string }
+  | { kind: "set"; key: string; value: unknown };
+
+/** Key-generic settings operations behind the Console `:config` command.
+ *  Shares the model settings' correlated client and list/get/set flows;
+ *  `core.model` writes stay with the dedicated model picker flow. */
+export class WorkerGenericConfig {
+  constructor(readonly client: WorkerConfigClient) {}
+
+  async run(command: GenericConfigCommand): Promise<string> {
+    switch (command.kind) {
+      case "list": {
+        const settings = await fetchListed(this.client, "config settings");
+        return formatConfigListing(settings);
+      }
+      case "show": {
+        if (command.key) {
+          return formatConfigState(
+            await fetchValue(this.client, command.key, "config settings"),
+          );
+        }
+        const settings = await fetchListed(this.client, "config settings");
+        const lines: string[] = [];
+        for (const descriptor of settings) {
+          lines.push(
+            formatConfigState(
+              await fetchValue(this.client, descriptor.key, "config settings"),
+            ),
+          );
+        }
+        return lines.length > 0 ? lines.join("\n") : "No config settings available.";
+      }
+      case "set": {
+        if (command.key === MODEL_CONFIG_KEY) {
+          throw new Error("Use the model picker to change core.model.");
+        }
+        const current = await fetchValue(
+          this.client,
+          command.key,
+          "config settings",
+        );
+        await writeValue(
+          this.client,
+          command.key,
+          command.value,
+          current.state_sequence,
+          "config settings",
+        );
+        const fresh = await fetchValue(
+          this.client,
+          command.key,
+          "config settings",
+        );
+        return formatConfigState(fresh);
+      }
+    }
   }
 }

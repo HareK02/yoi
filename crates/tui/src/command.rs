@@ -128,70 +128,23 @@ impl CommandRegistry {
     }
 
     pub fn builtins() -> Self {
+        // Command metadata (names, aliases, usage, descriptions) is owned
+        // by the protocol crate's shared spec table; parsers and
+        // executors stay client-local.
         let mut registry = Self::new();
-        registry.register(CommandSpec {
-            name: "help",
-            aliases: &["?"],
-            usage: "help [command]",
-            description: "Show available TUI commands or details for one command.",
-            argument_parser: help_args,
-            can_execute: always_available,
-            executor: help_command,
-        });
-        registry.register(CommandSpec {
-            name: "noop",
-            aliases: &["nop"],
-            usage: "noop",
-            description: "Validate command dispatch without side effects.",
-            argument_parser: no_args,
-            can_execute: always_available,
-            executor: noop_command,
-        });
-        registry.register(CommandSpec {
-            name: "compact",
-            aliases: &[],
-            usage: "compact",
-            description: "Request immediate Worker context compaction.",
-            argument_parser: compact_args,
-            can_execute: compact_available,
-            executor: compact_command,
-        });
-        registry.register(CommandSpec {
-            name: "rewind",
-            aliases: &["rollback"],
-            usage: "rewind",
-            description: "Open the rewind target picker.",
-            argument_parser: rewind_args,
-            can_execute: rewind_available,
-            executor: rewind_command,
-        });
-        registry.register(CommandSpec {
-            name: "peer",
-            aliases: &[],
-            usage: "peer <worker-name>",
-            description: "Register another existing Worker as a reciprocal metadata peer.",
-            argument_parser: peer_args,
-            can_execute: peer_available,
-            executor: peer_command,
-        });
-        registry.register(CommandSpec {
-            name: "model",
-            aliases: &[],
-            usage: "model [ref]",
-            description: "Show current/pending model and Runtime choices, or select for the next run boundary.",
-            argument_parser: model_args,
-            can_execute: model_available,
-            executor: model_command,
-        });
-        registry.register(CommandSpec {
-            name: "config",
-            aliases: &[],
-            usage: "config [show [key] | set <key> <value>]",
-            description: "List, show, or set typed Worker settings by key.",
-            argument_parser: config_args,
-            can_execute: config_available,
-            executor: config_command,
-        });
+        for spec in protocol::client_commands_for(protocol::ClientSurface::Tui) {
+            let (argument_parser, can_execute, executor) =
+                behavior(spec.name).expect("TUI command spec without behavior");
+            registry.register(CommandSpec {
+                name: spec.name,
+                aliases: spec.aliases,
+                usage: spec.usage,
+                description: spec.description,
+                argument_parser,
+                can_execute,
+                executor,
+            });
+        }
         registry
     }
 
@@ -346,6 +299,19 @@ fn peer_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
         Err(CommandDiagnostic::new(
             "Invalid arguments. Usage: peer <worker-name>",
         ))
+    }
+}
+
+fn behavior(name: &str) -> Option<(ArgumentParser, AvailabilityCheck, CommandExecutor)> {
+    match name {
+        "help" => Some((help_args, always_available, help_command)),
+        "noop" => Some((no_args, always_available, noop_command)),
+        "compact" => Some((compact_args, compact_available, compact_command)),
+        "rewind" => Some((rewind_args, rewind_available, rewind_command)),
+        "peer" => Some((peer_args, peer_available, peer_command)),
+        "model" => Some((model_args, model_available, model_command)),
+        "config" => Some((config_args, config_available, config_command)),
+        _ => None,
     }
 }
 

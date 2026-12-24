@@ -6,6 +6,7 @@ import {
   type ConfigState,
   selectedModel,
   WorkerConfigClient,
+  WorkerGenericConfig,
   WorkerModelSettings,
 } from "./worker-config.ts";
 
@@ -391,4 +392,113 @@ Deno.test("switching carries only supported pending reasoning and never converts
     await f.model.select(second.value, "invented");
     equal(f.sent.filter((m) => m.method === "config_set").length, 1);
   }
+});
+
+function genericFixture() {
+  const sent: ConfigMethod[] = [];
+  const client = new WorkerConfigClient((method) => {
+    sent.push(method);
+  });
+  const reply = (method: ConfigMethod, result: ConfigResponse) =>
+    client.receive({
+      event: "config_result",
+      data: { request_id: method.params.request_id, result },
+    });
+  async function untilSent(count: number) {
+    for (let i = 0; i < 50 && sent.length < count; i++) {
+      await Promise.resolve();
+    }
+    equal(sent.length, count);
+  }
+  return { sent, reply, untilSent, generic: new WorkerGenericConfig(client) };
+}
+
+const compactionDescriptor: ConfigDescriptor = {
+  key: "core.compaction",
+  owner: "core",
+  value_schema: {},
+  writable: true,
+  apply_at: "run_boundary",
+  choices: [],
+};
+
+Deno.test("generic config lists settings and shows one value", async () => {
+  const f = genericFixture();
+  const listing = f.generic.run({ kind: "list" });
+  await f.untilSent(1);
+  equal(f.sent[0].method, "config_list");
+  f.reply(f.sent[0], {
+    kind: "listed",
+    settings: [compactionDescriptor, descriptor],
+  });
+  equal(
+    await listing,
+    "Config settings:\ncore.compaction (core, writable, run_boundary)\ncore.model (core, writable, run_boundary)",
+  );
+
+  const showing = f.generic.run({ kind: "show", key: "core.compaction" });
+  await f.untilSent(2);
+  f.reply(f.sent[1], {
+    kind: "value",
+    state: {
+      key: "core.compaction",
+      state_sequence: 3,
+      effective: { enabled: true, threshold: 100 },
+      pending: null,
+      failure: null,
+    },
+  });
+  equal(await showing, 'core.compaction: {"enabled":true,"threshold":100}');
+});
+
+Deno.test("generic config set reads sequence, writes, and reconciles", async () => {
+  const f = genericFixture();
+  const current: ConfigState = {
+    key: "core.compaction",
+    state_sequence: 3,
+    effective: { enabled: true, threshold: 100 },
+    pending: null,
+    failure: null,
+  };
+  const setting = f.generic.run({
+    kind: "set",
+    key: "core.compaction",
+    value: { threshold: 300 },
+  });
+  await f.untilSent(1);
+  equal(f.sent[0].method, "config_get");
+  f.reply(f.sent[0], { kind: "value", state: current });
+  await f.untilSent(2);
+  equal(f.sent[1].method, "config_set");
+  equal(f.sent[1].params, {
+    request_id: f.sent[1].params.request_id,
+    key: "core.compaction",
+    value: { threshold: 300 },
+    expected_state_sequence: 3,
+  });
+  const applied: ConfigState = {
+    ...current,
+    state_sequence: 4,
+    pending: { threshold: 300 },
+  };
+  f.reply(f.sent[1], { kind: "value", state: applied });
+  await f.untilSent(3);
+  equal(f.sent[2].method, "config_get");
+  f.reply(f.sent[2], { kind: "value", state: applied });
+  equal(
+    await setting,
+    'core.compaction: {"enabled":true,"threshold":100}; pending: {"threshold":300}',
+  );
+});
+
+Deno.test("generic config refuses core.model writes", async () => {
+  const f = genericFixture();
+  let message = "";
+  try {
+    await f.generic.run({ kind: "set", key: "core.model", value: "x" });
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  equal(message, "Use the model picker to change core.model.");
+  equal(f.sent.length, 0);
 });
