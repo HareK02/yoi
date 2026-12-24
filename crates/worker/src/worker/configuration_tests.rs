@@ -1216,9 +1216,10 @@ async fn legacy_checkpoint_reopens_with_engine_effort_and_migrates_pending_befor
 }
 
 // Reopen a real Session with provider-bound history. A same-endpoint edit
-// keeps that client; even a compatible target must not inherit opaque items.
+// keeps that client and its reasoning; a client transfer excludes the old
+// client's opaque items instead of rejecting the switch.
 #[tokio::test]
-async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() {
+async fn opaque_history_allows_effort_edit_reopen_and_client_transfer_with_exclusion() {
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -1283,16 +1284,41 @@ async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() 
         &worker,
         select_model("transfer", 2, json!("ollama-local/llama3.3")),
     );
-    assert!(worker.apply_pending_configuration().is_err());
-    let failed = model_state(&worker);
-    assert!(
-        failed
-            .failure
-            .unwrap()
-            .contains("opaque or signed reasoning")
+    // Client transfer succeeds: the old client's provider-bound reasoning
+    // is excluded from candidate validation and dropped from the
+    // in-memory history when the switch applies; the switch failure
+    // state is not recorded.
+    worker.apply_pending_configuration().unwrap();
+    let switched = model_state(&worker);
+    assert_eq!(switched.effective["ref"], "ollama-local/llama3.3");
+    assert!(switched.failure.is_none());
+    assert!(!worker.history().contains(&opaque));
+    drop(worker);
+    // The append-only log still holds the original item; restore
+    // re-derives the exclusion from the boundary recorded at switch
+    // time. Reasoning from the new client (appended after the switch
+    // boundary) is retained.
+    let new_opaque = Item::reasoning("").with_encrypted_content("new-opaque");
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::AnnotatedAssistantItem {
+                ts: 2,
+                entry: to_logged_history_entry(&HistoryEntry::new(
+                    new_opaque.clone(),
+                    SessionHistoryMetadata::legacy_unknown(),
+                )),
+            },
+        )
+        .unwrap();
+    let worker = reopen().await.unwrap();
+    assert_eq!(
+        model_state(&worker).effective["ref"],
+        "ollama-local/llama3.3"
     );
-    assert_eq!(failed.effective, edit);
-    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    assert!(!worker.history().contains(&opaque));
+    assert!(worker.history().contains(&new_opaque));
 }
 
 // Drive actual metadata activation twice without any intervening config_set.

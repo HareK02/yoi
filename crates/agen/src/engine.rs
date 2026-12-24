@@ -3746,30 +3746,32 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
     /// The host decides whether configuration actually changed, serializes this
     /// check with history/tool changes, and commits its durable switch record
     /// before calling [`replace_client`](Self::replace_client). No model request
-    /// is sent. Opaque/provider-identified reasoning cannot safely cross model
-    /// identities; unsigned text is accepted only when the candidate preserves it.
+    /// is sent. Provider-bound reasoning ([`Item::is_opaque_or_signed_reasoning`])
+    /// belongs to the current client and cannot cross model identities, so it is
+    /// excluded from the candidate request; the host drops the same items from
+    /// its in-memory history when the switch applies. Unsigned reasoning text
+    /// remains and is accepted only when the candidate preserves it.
     /// Deferred tools must be materialized before validation so their schemas
     /// participate in capability and context checks.
     pub fn validate_client_change(&self, client: &C, history: &History<A>) -> Result<(), String> {
-        if history.items().any(|item| {
-            matches!(item, Item::Reasoning {
-            id, encrypted_content, signature, ..
-        } if id.is_some() || encrypted_content.is_some() || signature.is_some())
-        }) {
-            return Err("model change cannot safely transfer opaque or signed reasoning".into());
-        }
         if self.tool_server.has_pending() {
             return Err("materialize deferred tools before model-change validation".into());
         }
         let definitions = self.tool_server.tool_definitions_sorted();
-        let request = self.build_request(&definitions, &history.items_cloned());
+        let items: Vec<Item> = history
+            .items()
+            .filter(|item| !item.is_opaque_or_signed_reasoning())
+            .cloned()
+            .collect();
+        let request = self.build_request(&definitions, &items);
         client.validate_request_for_client_change(&request)
     }
 
     /// Adopt a prepared client after the host's durable boundary has committed.
     ///
     /// The caller must first validate this client against unchanged history and
-    /// tool definitions. This operation is infallible and does not reset an
+    /// tool definitions (provider-bound reasoning excluded; the host drops
+    /// those items when the switch applies). This operation is infallible and does not reset an
     /// interrupted run's budget, tool ownership, callbacks, or history. Provider
     /// completion capabilities are read from the new client on every request.
     ///

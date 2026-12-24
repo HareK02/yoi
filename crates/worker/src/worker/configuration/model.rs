@@ -9,8 +9,8 @@ use manifest::{ModelManifest, ReasoningControl, SchemeKind, model_catalog};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
 
 const KEY: &str = "core.model";
 
@@ -353,6 +353,10 @@ pub(super) struct MainModelOwner {
     profile_reference: String,
     initial: Selection,
     catalog: ModelCatalogHandle,
+    /// Last client-switch exclusion boundary (`reasoning_exclusion` in
+    /// recovery). Kept here because pending application holds the
+    /// configuration journal lock while calling `prepare`.
+    reasoning_boundary: Mutex<Option<Option<String>>>,
 }
 
 impl MainModelOwner {
@@ -397,14 +401,23 @@ impl MainModelOwner {
             profile_reference: initial.reference.clone(),
             initial,
             catalog: ModelCatalogHandle::new(models),
+            reasoning_boundary: Mutex::new(None),
         }
     }
 
     // While another model is effective, its checkpoint cannot reconstruct
     // the original Profile overrides. Keep that one extra binding, not the
     // entire catalog. When returning, the effective pin suffices again.
-    fn recovery(&self, reference: &str, model: &ModelManifest) -> Value {
+    fn recovery(
+        &self,
+        reference: &str,
+        model: &ModelManifest,
+        reasoning_boundary: &Option<Option<String>>,
+    ) -> Value {
         let mut saved = json!({"reference":reference, "model":model});
+        if let Some(through_entry_id) = reasoning_boundary {
+            saved["reasoning_exclusion"] = json!({"through_entry_id": through_entry_id});
+        }
         if reference != self.profile_reference {
             let profile_model = self
                 .catalog
@@ -447,6 +460,61 @@ impl MainModelOwner {
         }
         current
     }
+}
+
+/// Switch-time provider-bound reasoning exclusion recorded in recovery.
+/// Outer `None`: no client switch was recorded (fresh or legacy
+/// checkpoint). Inner `None`: the switch happened with an empty history,
+/// so nothing is excluded.
+fn reasoning_exclusion(recovery: &Value) -> Option<Option<String>> {
+    recovery.get("reasoning_exclusion").map(|exclusion| {
+        exclusion
+            .get("through_entry_id")
+            .and_then(Value::as_str)
+            .map(|entry_id| entry_id.to_string())
+    })
+}
+
+/// History length up to which provider-bound reasoning is excluded after
+/// restore: one past the recorded boundary entry. A missing marker
+/// (compacted away) falls back to the whole restored history — dropping
+/// the current client's reasoning only loses continuity, while keeping
+/// the previous client's would send it cross-model.
+fn reasoning_exclusion_boundary<St: Store + Clone + Send + Sync + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+    through_entry_id: Option<&str>,
+) -> usize {
+    match through_entry_id {
+        None => 0,
+        Some(entry_id) => worker
+            .session
+            .history()
+            .entries()
+            .iter()
+            .position(|entry| entry.annotation.entry_id.0 == entry_id)
+            .map_or_else(|| worker.session.history().len(), |index| index + 1),
+    }
+}
+
+/// Drop provider-bound reasoning from the first `boundary` in-memory
+/// history entries. The durable append-only log is never rewritten;
+/// restore re-derives the same exclusion from the recorded boundary.
+fn drop_provider_bound_reasoning_through<St: Store + Clone + Send + Sync + 'static>(
+    worker: &mut Worker<Box<dyn LlmClient>, St>,
+    boundary: usize,
+) {
+    if boundary == 0 {
+        return;
+    }
+    let history = worker.session.history_mut();
+    let retained: Vec<_> = history
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(index, entry)| *index >= boundary || !entry.item.is_opaque_or_signed_reasoning())
+        .map(|(_, entry)| entry.clone())
+        .collect();
+    history.replace_entries(retained);
 }
 
 impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClient>, St>
@@ -530,9 +598,19 @@ impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClie
         recovery: &Value,
     ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
         // restore_model already installed the pinned pair before client construction.
+        // Re-derive the switch-time provider-bound reasoning exclusion in
+        // the in-memory history; the append-only log is untouched.
+        let exclusion = reasoning_exclusion(recovery);
+        *self.reasoning_boundary.lock().unwrap() = exclusion.clone();
         Ok(PreparedConfig {
             recovery: recovery.clone(),
-            apply: Box::new(|_| {}),
+            apply: Box::new(move |worker| {
+                if let Some(through_entry_id) = exclusion.as_ref() {
+                    let boundary =
+                        reasoning_exclusion_boundary(worker, through_entry_id.as_deref());
+                    drop_provider_bound_reasoning_through(worker, boundary);
+                }
+            }),
         })
     }
     fn prepare(
@@ -566,13 +644,46 @@ impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClie
                 .validate_client_change(&client, worker.session.history())?;
             Some(client)
         };
+        // The recovery checkpoint commits before apply runs, and pending
+        // application prepares and applies back-to-back, so the history
+        // seen here is the history apply filters. A client switch records
+        // the last pre-switch entry as the exclusion boundary; an
+        // effort-only edit keeps the client and carries the earlier
+        // boundary forward.
+        let reasoning_boundary = if replacement.is_some() {
+            let boundary = Some(
+                worker
+                    .session
+                    .history()
+                    .entries()
+                    .last()
+                    .map(|entry| entry.annotation.entry_id.0.clone()),
+            );
+            *self.reasoning_boundary.lock().unwrap() = boundary.clone();
+            boundary
+        } else {
+            // Effort-only edits keep the client (and its reasoning);
+            // carry the boundary recorded by the last client switch so
+            // restore still excludes that switch's predecessors.
+            self.reasoning_boundary.lock().unwrap().clone()
+        };
+        let switches_client = replacement.is_some();
         let mut config = worker.engine().request_config().clone();
         config.reasoning = pinned.reasoning.clone();
         Ok(PreparedConfig {
-            recovery: self.recovery(&value.reference, &pinned),
+            recovery: self.recovery(&value.reference, &pinned, &reasoning_boundary),
             apply: Box::new(move |worker| {
                 if let Some(client) = replacement {
                     worker.engine_mut().replace_client(client);
+                }
+                if switches_client {
+                    // The durable switch record has committed above this
+                    // boundary; drop the old client's provider-bound
+                    // reasoning from in-memory history only. The
+                    // append-only log keeps the original items and
+                    // restore re-derives the exclusion from the recorded
+                    // boundary.
+                    drop_provider_bound_reasoning_through(worker, usize::MAX);
                 }
                 if let Some(service) = worker.following_memory_model.as_ref() {
                     service
@@ -721,6 +832,7 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         let model = &self.manifest.model;
         let initial_model = snapshot.unwrap_or(model).clone();
         let mut journal = self.configuration.journal.lock().unwrap();
+        let reasoning_exclusion = journal.recovery.get(KEY).and_then(reasoning_exclusion);
         let profile_model = journal
             .recovery
             .get(KEY)
@@ -745,6 +857,7 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
                 .unwrap_or_default(),
         };
         let mut owner = MainModelOwner::new_with_catalog(reference, initial_model, models);
+        *owner.reasoning_boundary.lock().unwrap() = reasoning_exclusion.clone();
         // Seed per-provider list states for the published descriptor.
         // Construction itself performs no network activity: configured
         // providers start Idle until an explicit refresh fetches them.
@@ -790,7 +903,11 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         }
         journal.recovery.insert(
             KEY.into(),
-            owner.recovery(&owner.initial.reference, snapshot.unwrap_or(model)),
+            owner.recovery(
+                &owner.initial.reference,
+                snapshot.unwrap_or(model),
+                &reasoning_exclusion,
+            ),
         );
         drop(journal);
         self.register_config_owner(owner)
