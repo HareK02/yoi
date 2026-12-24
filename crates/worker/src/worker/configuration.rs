@@ -241,7 +241,10 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
     }
 }
 
+mod compaction;
 mod model;
+#[cfg(test)]
+use compaction::CompactionOwner;
 #[cfg(test)]
 use model::MainModelOwner;
 

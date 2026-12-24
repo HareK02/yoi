@@ -186,7 +186,9 @@ struct PendingCompactionCleanup {
 
 #[derive(Clone)]
 pub(crate) struct CompactionFeature {
-    config: Option<CompactionConfig>,
+    /// Live compaction configuration. The `core.compaction` configuration
+    /// owner replaces it at run boundaries; executions snapshot it once.
+    config: Arc<Mutex<Option<CompactionConfig>>>,
     state: Arc<CompactState>,
     pending_cleanup: Arc<Mutex<Option<PendingCompactionCleanup>>>,
     execution_lock: Arc<tokio::sync::Mutex<()>>,
@@ -209,7 +211,7 @@ impl CompactionFeature {
             );
         }
         Self {
-            config,
+            config: Arc::new(Mutex::new(config)),
             state: Arc::new(CompactState::new(proactive, request, retained)),
             pending_cleanup: Arc::new(Mutex::new(None)),
             execution_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -228,6 +230,20 @@ impl CompactionFeature {
         self.state.clone()
     }
 
+    /// Snapshot of the live configuration for one execution.
+    pub(crate) fn config_snapshot(&self) -> Option<CompactionConfig> {
+        self.config
+            .lock()
+            .expect("compaction config poisoned")
+            .clone()
+    }
+
+    /// Replace the live configuration at a configuration run boundary.
+    /// An in-flight compaction keeps the snapshot it started with.
+    pub(crate) fn set_config(&self, config: Option<CompactionConfig>) {
+        *self.config.lock().expect("compaction config poisoned") = config;
+    }
+
     /// Manual requests share the same retained-tail policy as automatic execution.
     /// A skip is a public explanation, not a failed candidate or a new attempt.
     pub(crate) fn manual_request(
@@ -235,7 +251,7 @@ impl CompactionFeature {
         history: &[Item],
         usage: &[UsageRecord],
     ) -> Result<u64, String> {
-        if self.config.is_none() {
+        if self.config_snapshot().is_none() {
             return Err(
                 "manual compact is unavailable because [compaction] is not configured".into(),
             );
@@ -507,7 +523,9 @@ impl CompactionFeature {
             .map(|entry| entry.item.clone())
             .collect::<Vec<_>>();
         // Compaction-related knobs. Fall through to manifest defaults when
-        // `[compaction]` is omitted entirely.
+        // `[compaction]` is omitted entirely. Snapshot once so a boundary
+        // replacement cannot mix halves of two configurations.
+        let config_snapshot = self.config_snapshot();
         let (
             auto_read_budget,
             worker_context_max_tokens,
@@ -520,8 +538,7 @@ impl CompactionFeature {
             summary_target_tokens,
             summary_max_tokens,
             result_context_max_tokens,
-        ) = self
-            .config
+        ) = config_snapshot
             .as_ref()
             .map(|c| {
                 (
@@ -627,8 +644,7 @@ impl CompactionFeature {
             Arc::new(ReadOnlyWorkdirSession::new(session)) as workdir::WorkdirSessionHandle
         });
         let summary_tracker = tools::Tracker::new();
-        let selected_client = match self
-            .config
+        let selected_client = match config_snapshot
             .as_ref()
             .and_then(|config| config.model.as_ref())
         {
