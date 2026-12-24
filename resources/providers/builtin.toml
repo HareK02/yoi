@@ -23,10 +23,14 @@ scheme = "openai_responses"
 auth_hint = { kind = "codex_oauth" }
 default_capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
 default_context_window = 400000
-# Account-specific model catalog (Sign in with ChatGPT): `GET /v1/models`
-# returns `models[]`; keep `visibility == "list"` in server order, show
-# `display_name`, infer with `slug`. Independent of the inference route.
-model_list = { format = "signin_with_chatgpt", url = "https://api.openai.com/v1/models" }
+# Account-specific model catalog (Sign in with ChatGPT): the ChatGPT
+# backend's `GET /backend-api/codex/models` returns `models[]`; keep
+# `visibility == "list"` in server order, show `display_name`, infer with
+# `slug`. The ChatGPT OAuth credential is scoped to this backend (the
+# Platform API at api.openai.com rejects it), and `client_version` is
+# required (400 without it) and version-gates the catalog: stale versions
+# return an empty list, so bump it when a refresh comes back empty.
+model_list = { format = "signin_with_chatgpt", url = "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0" }
 
 # Audited 2026-12-12: subscription routes, never substituted for another provider.
 # OpenCode Go is served over the Responses API (the gateway translates for
