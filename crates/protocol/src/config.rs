@@ -42,6 +42,13 @@ pub struct ConfigDescriptor {
     pub writable: bool,
     pub apply_at: ConfigApplyAt,
     pub choices: Vec<ConfigChoice>,
+    /// Owner-defined public metadata about this setting. For `core.model`
+    /// this carries per-provider model-list refresh states under
+    /// `model_lists`. It is not part of any setting value, and stays absent
+    /// for settings that publish no metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "unknown"))]
+    pub metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +108,7 @@ mod tests {
                 "config_set",
                 json!({"request_id":"write","key":"feature.fixture","value":{"enabled":true,"count":2,"items":[null,"value"]},"expected_state_sequence":7}),
             ),
+            ("model_list_refresh", json!({"request_id":"refresh"})),
         ] {
             let wire = json!({"method":method,"params":params});
             let decoded: Method = serde_json::from_value(wire.clone()).unwrap();
@@ -142,6 +150,23 @@ mod tests {
             let decoded: ConfigResponse = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
         }
+    }
+
+    #[test]
+    fn descriptor_metadata_is_optional_and_round_trips() {
+        // Older peers omit `metadata` entirely; it decodes as None and is
+        // not re-emitted, preserving the previous wire shape.
+        let wire = json!({"key":"feature.fixture","owner":"feature","value_schema":{"type":"object"},"writable":true,"apply_at":"immediate","choices":[]});
+        let decoded: ConfigDescriptor = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.metadata, None);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), wire);
+
+        let mut with_metadata = decoded;
+        with_metadata.metadata = Some(json!({"model_lists":{"fixture":{"state":"ok","count":2}}}));
+        let encoded = serde_json::to_value(&with_metadata).unwrap();
+        assert_eq!(encoded["metadata"]["model_lists"]["fixture"]["count"], 2);
+        let round_tripped: ConfigDescriptor = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_tripped.metadata, with_metadata.metadata);
     }
 
     #[test]

@@ -2409,6 +2409,7 @@ mod tests {
                             value: serde_json::json!("catalog/custom"),
                             metadata: None,
                         }],
+                        metadata: None,
                     }],
                 },
             })),

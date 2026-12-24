@@ -3470,7 +3470,10 @@ async fn controller_loop<C, St>(
 
             // ListCompletions is handled by the Host protocol adapter (direct
             // response). If it reaches the controller, ignore it.
-            Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. } => {}
+            Method::ConfigList { .. }
+            | Method::ConfigGet { .. }
+            | Method::ConfigSet { .. }
+            | Method::ModelListRefresh { .. } => {}
             Method::ListCompletions { .. } => {}
 
             Method::WorkerEvent(event) => {
@@ -3997,7 +4000,12 @@ where
                             pending: pending_submissions.snapshot(),
                         });
                     }
-                    Some(Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. }) => {}
+                    Some(
+                        Method::ConfigList { .. }
+                        | Method::ConfigGet { .. }
+                        | Method::ConfigSet { .. }
+                        | Method::ModelListRefresh { .. },
+                    ) => {}
                     Some(Method::ListCompletions { .. }) => {}
                     Some(Method::ListWorkers | Method::RestoreWorker { .. } | Method::RegisterPeer { .. }) => {
                         let _ = working_event_tx.send(Event::Error {

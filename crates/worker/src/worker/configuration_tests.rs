@@ -68,6 +68,7 @@ impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for F
             writable: self.writable,
             apply_at: self.boundary,
             choices: vec![],
+            metadata: None,
         }
     }
     fn initial_value(&self) -> Threshold {
@@ -310,15 +311,16 @@ async fn owner_immediate_readonly_unknown_cancel_and_preparation_failure() {
             ..
         }
     ));
-    second
-        .configuration
-        .definitions
-        .lock()
-        .unwrap()
-        .get_mut("feature.fixture.threshold")
-        .unwrap()
-        .descriptor
-        .writable = true;
+    {
+        let mut definitions = second.configuration.definitions.lock().unwrap();
+        let definition = definitions.get_mut("feature.fixture.threshold").unwrap();
+        let factory = definition.descriptor.clone();
+        definition.descriptor = Arc::new(move || {
+            let mut descriptor = factory();
+            descriptor.writable = true;
+            descriptor
+        });
+    }
     response(
         &second,
         set("prepare-fail", 0, json!({"count":9,"enabled":true})),
@@ -329,6 +331,66 @@ async fn owner_immediate_readonly_unknown_cancel_and_preparation_failure() {
     response(&second, set("cancel", 1, json!({"count":2,"enabled":true})));
     assert!(state(&second).pending.is_none());
     assert!(state(&second).failure.is_none());
+}
+
+#[tokio::test]
+async fn model_list_refresh_replies_listed_and_protects_current_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = make_worker(store.clone()).await;
+    worker
+        .register_config_owner(MainModelOwner::new(
+            "initial".into(),
+            worker.manifest.model.clone(),
+            BTreeMap::new(),
+        ))
+        .unwrap();
+
+    // Replace the refresh trigger with a recorder: the handler wiring is
+    // observed without any network activity or catalog-file access.
+    let protected_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen = protected_seen.clone();
+        let mut definitions = worker.configuration.definitions.lock().unwrap();
+        definitions.get_mut("core.model").unwrap().refresh =
+            Some(Arc::new(move |protected: Vec<String>| {
+                seen.lock().unwrap().extend(protected);
+            }));
+    }
+
+    let result = response(
+        &worker,
+        Method::ModelListRefresh {
+            request_id: "refresh-1".into(),
+        },
+    );
+    match &result {
+        ConfigResponse::Listed { settings } => {
+            let descriptor = settings.iter().find(|s| s.key == "core.model").unwrap();
+            assert!(
+                descriptor
+                    .choices
+                    .iter()
+                    .any(|choice| choice.value == json!("initial"))
+            );
+        }
+        other => panic!("expected Listed snapshot, got {other:?}"),
+    }
+    // The effective (initial) selection is protected from removal, and the
+    // refresh did not change the persisted selection state.
+    assert_eq!(*protected_seen.lock().unwrap(), vec!["initial".to_string()]);
+    let state = match response(
+        &worker,
+        Method::ConfigGet {
+            request_id: "read".into(),
+            key: "core.model".into(),
+        },
+    ) {
+        ConfigResponse::Value { state } => state,
+        other => panic!("expected core.model state, got {other:?}"),
+    };
+    assert_eq!(state.effective, json!({"ref":"initial","reasoning":null}));
+    assert!(state.pending.is_none());
 }
 
 #[derive(Clone)]
@@ -773,6 +835,7 @@ impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for N
             writable: true,
             apply_at: ConfigApplyAt::RunBoundary,
             choices: vec![],
+            metadata: None,
         }
     }
     fn initial_value(&self) -> u64 {

@@ -23,6 +23,10 @@ scheme = "openai_responses"
 auth_hint = { kind = "codex_oauth" }
 default_capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
 default_context_window = 400000
+# Account-specific model catalog (Sign in with ChatGPT): `GET /v1/models`
+# returns `models[]`; keep `visibility == "list"` in server order, show
+# `display_name`, infer with `slug`. Independent of the inference route.
+model_list = { format = "signin_with_chatgpt", url = "https://api.openai.com/v1/models" }
 
 # Audited 2026-12-12: subscription routes, never substituted for another provider.
 # OpenCode Go is served over the Responses API (the gateway translates for
@@ -37,6 +41,7 @@ base_url = "https://opencode.ai/inference/go/openai/v1"
 auth_hint = { kind = "secret_ref", ref = "providers/opencode-go/default" }
 default_capability = { tool_calling = "none", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
 default_context_window = 200000
+model_list = { format = "openai_models", url = "https://opencode.ai/inference/go/openai/v1/models" }
 
 # GOAT/Pro/Max/Team plan credits cover API calls. Command Code Go allowance
 # does not: Go API calls use extra usage only. This is not a Go-plan bypass.

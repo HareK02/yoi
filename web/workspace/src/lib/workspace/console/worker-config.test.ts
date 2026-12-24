@@ -4,6 +4,9 @@ import {
   type ConfigMethod,
   type ConfigResponse,
   type ConfigState,
+  modelChoices,
+  modelListStatuses,
+  modelListsRefreshing,
   selectedModel,
   WorkerConfigClient,
   WorkerModelSettings,
@@ -391,4 +394,90 @@ Deno.test("switching carries only supported pending reasoning and never converts
     await f.model.select(second.value, "invented");
     equal(f.sent.filter((m) => m.method === "config_set").length, 1);
   }
+});
+
+Deno.test("model list statuses parse descriptor metadata defensively", async () => {
+  equal(modelListStatuses(null), []);
+  equal(modelListStatuses(descriptor), []);
+  const statuses = modelListStatuses({
+    ...descriptor,
+    metadata: {
+      model_lists: {
+        fixture: { state: "ok", count: 3 },
+        gone: { state: "empty" },
+        broken: { state: "error", message: "timed out" },
+        weird: { state: "mystery" },
+        bad: "nope",
+      },
+    },
+  });
+  equal(statuses, [
+    { provider: "fixture", state: "ok", count: 3 },
+    { provider: "gone", state: "empty" },
+    { provider: "broken", state: "error", message: "timed out" },
+  ]);
+  equal(modelListsRefreshing(statuses), false);
+  equal(
+    modelListsRefreshing(modelListStatuses({
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    })),
+    true,
+  );
+  const [fetched] = modelChoices({
+    ...descriptor,
+    choices: [{
+      label: "Fetched",
+      value: "catalog/fetched",
+      metadata: { dynamic: true },
+    }],
+  });
+  equal(fetched.dynamic, true);
+  equal(fetched.label, "Fetched");
+});
+
+Deno.test("model list refresh polls until loading clears", async () => {
+  const f = fixture();
+  await f.read();
+  const refreshing = f.model.refreshModelLists();
+  await Promise.resolve();
+  const start = f.sent.at(-1)!;
+  equal(start.method, "model_list_refresh");
+  f.reply(start, {
+    kind: "listed",
+    settings: [{
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const get = f.sent.at(-1)!;
+  equal(get.method, "config_get");
+  f.reply(get, { kind: "value", state: initial });
+  await Promise.resolve();
+  // The poll re-reads after its interval; wait for those sends to appear.
+  const beforePoll = f.sent.length;
+  for (let i = 0; i < 100 && f.sent.length <= beforePoll; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  ok(f.sent.length > beforePoll, "expected a polling re-read");
+  const fetched = {
+    ...descriptor,
+    choices: [
+      ...descriptor.choices,
+      { label: "Fetched", value: "catalog/fetched", metadata: { dynamic: true } },
+    ],
+    metadata: { model_lists: { fixture: { state: "ok", count: 1 } } },
+  };
+  f.reply(f.sent.at(-1)!, { kind: "value", state: initial });
+  f.reply(f.sent.at(-2)!, { kind: "listed", settings: [fetched] });
+  await refreshing;
+  equal(f.model.snapshot().ready, true);
+  equal(modelListStatuses(f.model.snapshot().descriptor), [
+    { provider: "fixture", state: "ok", count: 1 },
+  ]);
+  ok(
+    f.model.snapshot().descriptor?.choices.some((c) => c.value === "catalog/fetched"),
+  );
 });

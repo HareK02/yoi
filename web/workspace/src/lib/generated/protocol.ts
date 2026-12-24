@@ -55,7 +55,14 @@ export type ConfigChoice = { label: string, value: unknown,
  */
 metadata?: unknown, };
 
-export type ConfigDescriptor = { key: string, owner: string, value_schema: unknown, writable: boolean, apply_at: ConfigApplyAt, choices: Array<ConfigChoice>, };
+export type ConfigDescriptor = { key: string, owner: string, value_schema: unknown, writable: boolean, apply_at: ConfigApplyAt, choices: Array<ConfigChoice>,
+/**
+ * Owner-defined public metadata about this setting. For `core.model`
+ * this carries per-provider model-list refresh states under
+ * `model_lists`. It is not part of any setting value, and stays absent
+ * for settings that publish no metadata.
+ */
+metadata?: unknown, };
 
 export type ConfigErrorCode = "unknown_key" | "read_only" | "invalid_value" | "conflict" | "request_conflict" | "persistence_failed" | "unavailable";
 
@@ -555,7 +562,7 @@ export type SubscriptionFramePayload = { "frame": "request", "message": Subscrip
 
 export type SubscriptionFrame = { protocol_version: number, } & ({ "frame": "request", "message": SubscriptionRequest } | { "frame": "response", "message": SubscriptionResponse } | { "frame": "event", "message": SubscriptionEvent } | { "frame": "worker_protocol", "message": SubscriptionWorkerProtocolMethod } | { "frame": "messaging_request", "message": MessagingRequest } | { "frame": "messaging_response", "message": MessagingResponse } | { "frame": "messaging_event", "message": MessagingEvent });
 
-export type Method = { "method": "config_list", "params": { request_id: string, } } | { "method": "config_get", "params": { request_id: string, key: string, } } | { "method": "config_set", "params": { request_id: string, key: string, value: unknown, expected_state_sequence: number, } } | { "method": "submit", "params": { submission_request_id: string, input: Array<Segment>, } } | { "method": "notify", "params": { notification_request_id: string, message: string, } } | { "method": "worker_event", "params": WorkerEvent } | { "method": "list_pending_submissions" } | { "method": "cancel_pending_submission", "params": { submission_id: string, } } | { "method": "clear_pending_submissions", "params": { expected_submission_ids: Array<string>, } } | { "method": "continue_pending", "params": { expected_head_id: string, } } | { "method": "resume", "params": { command: WorkerCommandEnvelope, } } | { "method": "cancel", "params": { command: WorkerCommandEnvelope, } } | { "method": "pause", "params": { command: WorkerCommandEnvelope, } } | { "method": "compact", "params": { command: WorkerCommandEnvelope, } } | { "method": "rewind_to", "params": { entry_id: string, } } | { "method": "shutdown", "params": { command: WorkerCommandEnvelope, } } | { "method": "list_completions", "params": { kind: CompletionKind, prefix: string,
+export type Method = { "method": "config_list", "params": { request_id: string, } } | { "method": "config_get", "params": { request_id: string, key: string, } } | { "method": "config_set", "params": { request_id: string, key: string, value: unknown, expected_state_sequence: number, } } | { "method": "model_list_refresh", "params": { request_id: string, } } | { "method": "submit", "params": { submission_request_id: string, input: Array<Segment>, } } | { "method": "notify", "params": { notification_request_id: string, message: string, } } | { "method": "worker_event", "params": WorkerEvent } | { "method": "list_pending_submissions" } | { "method": "cancel_pending_submission", "params": { submission_id: string, } } | { "method": "clear_pending_submissions", "params": { expected_submission_ids: Array<string>, } } | { "method": "continue_pending", "params": { expected_head_id: string, } } | { "method": "resume", "params": { command: WorkerCommandEnvelope, } } | { "method": "cancel", "params": { command: WorkerCommandEnvelope, } } | { "method": "pause", "params": { command: WorkerCommandEnvelope, } } | { "method": "compact", "params": { command: WorkerCommandEnvelope, } } | { "method": "rewind_to", "params": { entry_id: string, } } | { "method": "shutdown", "params": { command: WorkerCommandEnvelope, } } | { "method": "list_completions", "params": { kind: CompletionKind, prefix: string,
 /**
  * Client query identity. Echoed verbatim so identical-prefix ABA
  * responses cannot cross edits, target switches, or permission changes.
