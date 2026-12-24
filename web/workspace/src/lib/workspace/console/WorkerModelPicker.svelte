@@ -3,8 +3,7 @@
   import Bevel from "../ui/Bevel.svelte";
   import {
     asPair, modelChoices, modelListStatuses, selectedModel,
-    type ModelListProviderStatus, type ModelPair, type ModelSettingsSnapshot,
-    type WorkerModelSettings,
+    type ModelPair, type ModelSettingsSnapshot, type WorkerModelSettings,
   } from "./worker-config";
 
   let { composerForm, summary, settings, snapshot, connected, viewingChild }: {
@@ -49,17 +48,6 @@
     return value ?? "Provider default";
   }
 
-  function listStatusText(status: ModelListProviderStatus) {
-    switch (status.state) {
-      case "loading": return "updating…";
-      case "ok": return `${status.count ?? 0} fetched`;
-      case "empty": return "empty";
-      case "error": return `failed${status.message ? ` (${status.message})` : ""}`;
-      case "idle": return "not fetched";
-      default: return status.state;
-    }
-  }
-
   function resetPreview() {
     gesture = null;
     preview = null;
@@ -80,7 +68,8 @@
     if (!open) return;
     place();
     (chooser ?? panel).focus({ preventScroll: true });
-    if (connected && !snapshot.busy) void settings.refresh();
+    // モデル選択を開いたら背景で一覧取得する（失敗は通知、成功は無言）。
+    if (connected && !snapshot.busy) void settings.refreshModelLists();
   }
 
   async function showChoices(show: boolean) {
@@ -123,11 +112,18 @@
       {#if viewingChild}<div class="detail">Parent Worker settings</div>{/if}
       {#if selected && effective}
         {#if writable}
-          <button type="button" class="chooser" bind:this={chooser} aria-expanded={listing}
-            aria-label="Choose model: {selected.ref}" aria-disabled={locked}
-            onclick={() => !locked && showChoices(!listing)}>
-            {selected.ref}<span aria-hidden="true">{listing ? "⌄" : "›"}</span>
-          </button>
+          <div class="model-row">
+            <button type="button" class="chooser" bind:this={chooser} aria-expanded={listing}
+              aria-label="Choose model: {selected.ref}" aria-disabled={locked}
+              onclick={() => !locked && showChoices(!listing)}>
+              {selected.ref}<span aria-hidden="true">{listing ? "⌄" : "›"}</span>
+            </button>
+            <button type="button" class="icon-button" title="Update model list"
+              aria-label="Update model list" aria-disabled={locked || listsRefreshing}
+              onclick={() => !locked && !listsRefreshing && void settings.refreshModelLists()}>
+              <span class:spinning={listsRefreshing} aria-hidden="true">⟳</span>
+            </button>
+          </div>
         {:else}
           <strong>{selected.ref}</strong>
         {/if}
@@ -172,19 +168,6 @@
         {#if snapshot.requested || snapshot.current?.pending}
           <div class="detail">Effective: {effective.ref} · {reasoningLabel(effective.reasoning)}</div>
         {/if}
-        {#if listStatuses.length}
-          <div class="detail">
-            {#each listStatuses as status}
-              <div>{status.provider}: {listStatusText(status)}</div>
-            {/each}
-          </div>
-        {/if}
-        {#if writable}
-          <button type="button" aria-disabled={locked || listsRefreshing}
-            onclick={() => !locked && !listsRefreshing && void settings.refreshModelLists()}>
-            {listsRefreshing ? "Updating model list…" : "Update model list"}
-          </button>
-        {/if}
       {/if}
       <div class="detail" role="status">
         {#if !connected}Disconnected
@@ -225,6 +208,11 @@
   .settings { display: grid; gap: var(--space-2); padding: var(--space-3); }
   .chooser, .choices button { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); width: 100%; }
   .chooser { font-weight: 600; }
+  .model-row { display: flex; align-items: center; gap: var(--space-1); }
+  .model-row .chooser { flex: 1; width: auto; }
+  .icon-button { flex: none; }
+  .spinning { display: inline-block; animation: model-list-refresh-spin 1s linear infinite; }
+  @keyframes model-list-refresh-spin { to { transform: rotate(360deg); } }
   .choices { max-height: 36dvh; overflow-y: auto; }
   input { width: 100%; margin: 0; accent-color: var(--accent); }
   .detail { color: var(--text-muted); font-size: var(--font-size-compact); line-height: var(--line-height-compact); }

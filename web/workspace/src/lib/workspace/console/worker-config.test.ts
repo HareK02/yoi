@@ -584,10 +584,58 @@ Deno.test("model list refresh polls until loading clears", async () => {
   f.reply(f.sent.at(-2)!, { kind: "listed", settings: [fetched] });
   await refreshing;
   equal(f.model.snapshot().ready, true);
+  // A successful refresh stays silent: no notification is raised.
+  equal(f.alerts, []);
   equal(modelListStatuses(f.model.snapshot().descriptor), [
     { provider: "fixture", state: "ok", count: 1 },
   ]);
   ok(
     f.model.snapshot().descriptor?.choices.some((c) => c.value === "catalog/fetched"),
   );
+});
+
+Deno.test("model list refresh failures notify per provider without failing the read", async () => {
+  const f = fixture();
+  await f.read();
+  const refreshing = f.model.refreshModelLists();
+  await Promise.resolve();
+  const start = f.sent.at(-1)!;
+  equal(start.method, "model_list_refresh");
+  f.reply(start, {
+    kind: "listed",
+    settings: [{
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const get = f.sent.at(-1)!;
+  equal(get.method, "config_get");
+  f.reply(get, { kind: "value", state: initial });
+  await Promise.resolve();
+  const beforePoll = f.sent.length;
+  for (let i = 0; i < 100 && f.sent.length <= beforePoll; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  ok(f.sent.length > beforePoll, "expected a polling re-read");
+  const failed = {
+    ...descriptor,
+    metadata: {
+      model_lists: {
+        fixture: {
+          state: "error",
+          message: "model list endpoint returned HTTP 403",
+        },
+      },
+    },
+  };
+  f.reply(f.sent.at(-1)!, { kind: "value", state: initial });
+  f.reply(f.sent.at(-2)!, { kind: "listed", settings: [failed] });
+  await refreshing;
+  equal(f.model.snapshot().ready, true);
+  equal(f.model.snapshot().error, null);
+  equal(f.alerts, [
+    "Model list update failed for fixture: model list endpoint returned HTTP 403",
+  ]);
 });

@@ -933,6 +933,17 @@ model_list = { format = "openai_models", url = "https://custom.example.invalid/v
             codex.model_list.as_ref().map(|s| s.format),
             Some(ModelListFormat::SignInWithChatGpt)
         );
+        // The ChatGPT OAuth credential is scoped to the ChatGPT backend;
+        // the Platform API endpoint rejects it (verified: HTTP 403), and
+        // the backend requires a `client_version` query parameter.
+        assert_eq!(
+            codex.model_list.as_ref().map(|s| s.url.as_str()),
+            Some("https://chatgpt.com/backend-api/codex/models?client_version=0.179.0")
+        );
+        assert_eq!(
+            opencode.model_list.as_ref().map(|s| s.url.as_str()),
+            Some("https://opencode.ai/inference/go/openai/v1/models")
+        );
         // Providers without a list source stay offline-only (no fetch).
         assert!(
             providers
