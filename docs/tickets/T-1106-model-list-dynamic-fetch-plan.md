@@ -40,7 +40,7 @@ model_list = { format = "openai_models", url = "https://opencode.ai/inference/go
 [[provider]]
 id = "codex-oauth"
 # ...既存項目...
-model_list = { format = "signin_with_chatgpt", url = "https://api.openai.com/v1/models" }
+model_list = { format = "signin_with_chatgpt", url = "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0" }
 ```
 
 - `model_list: Option<ModelListSource>` を追加（未設定なら取得しない＝通信ゼロ）。
@@ -49,9 +49,12 @@ model_list = { format = "signin_with_chatgpt", url = "https://api.openai.com/v1/
   - `openai_models`: `{"data":[{"id":"vendor/model-a"}]}`。label＝`data[].id`、推論 id も同値。
   - `signin_with_chatgpt`: `{"models":[{"slug","display_name","visibility"}]}`。
     `visibility=="list"` のみ、サーバー順、表示 `display_name`、推論 `slug`。
-- Codex の list URL は公式ドキュメントで `GET https://api.openai.com/v1/models`
-  （Bearer 認証、`models[]` の `visibility=="list"`、`slug`/`display_name`）と確定し、
-  builtin に設定済み。推論先（`https://chatgpt.com/backend-api/codex`）とは独立。
+- Codex の list URL は ChatGPT バックエンドの
+  `GET https://chatgpt.com/backend-api/codex/models?client_version=<version>`
+  （ChatGPT OAuth 必須。`models[]` の `visibility=="list"`、`slug`/`display_name`）。
+  Platform API（`api.openai.com/v1/models`）は ChatGPT OAuth トークンを拒否（403）するため使わない。
+  `client_version` は必須（欠落で 400）かつバージョンでカタログがゲートされる
+  （古い版は空一覧を返す）ため、builtin は現行版を固定し、空応答時に引き上げる。
 
 ### 取得・認証・秘密
 
@@ -120,18 +123,20 @@ model_list = { format = "signin_with_chatgpt", url = "https://api.openai.com/v1/
 
 ## 実装結果（確定事項）
 
-- トリガー: Console の「Update model list」→ `Method::ModelListRefresh`。
-  Worker 構築・復元・内部 SubWorker 生成では一切取得しない。
+- トリガー: モデル選択パネルを開いたときの自動取得と、⟳ アイコンボタンによる明示リロード
+  → `Method::ModelListRefresh`。Worker 構築・復元・内部 SubWorker 生成では一切取得しない。
   `yoi setup-model` は実行時にのみ best-effort 取得する。
 - 完了通知: 専用イベントは追加せず、`core.model` descriptor の
   `metadata.model_lists`（`<provider>` → `idle|disabled|loading|ok|empty|error`、
   `ok` は `count`、`error` は検証済みメッセージ）を Console がポーリングして判定する。
   リフレッシュ応答時点ですでに `loading` が記録されるため取りこぼしなし。
+  Provider 別の状態（`fetched` / `failed` 等）は UI に表示しない。成功は無言で、
+  失敗は既存の通知経路（`WorkerModelSettings.notify`）で Provider ごとに通知する。
 - マージ: `(provider.id, model_id)` キーで静的優先。動的エントリは Provider 既定能力・
   context window に解決され、選択中（effective/pending）の ref は再取得でも落とさない。
   取得失敗時は既存の動的エントリを保持し、状態だけ `error` にする。
 - 更新方法（ユーザー向け）:
-  - Console: モデル設定を開き「Update model list」。
+  - Console: モデル設定（モデル選択）を開くと自動取得。⟳ ボタンで再取得。
   - CLI: `yoi setup-model` 実行時に一覧取得を試み、失敗しても静的カタログで継続。
   - カスタム Provider には `providers.toml` の `model_list = { format, url }` で宣言する。
     `format` は `openai_models` / `signin_with_chatgpt` のいずれか明示必須。
