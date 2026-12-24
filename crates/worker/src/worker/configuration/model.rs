@@ -14,17 +14,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const KEY: &str = "core.model";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
     #[serde(rename = "ref")]
-    reference: String,
+    pub(super) reference: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    reasoning: Option<ReasoningControl>,
+    pub(super) reasoning: Option<ReasoningControl>,
 }
 
 impl Selection {
-    fn decode(value: &Value) -> Result<Self, String> {
+    pub(super) fn decode(value: &Value) -> Result<Self, String> {
         if !value.is_object() {
             return Err("expected a model selection object".into());
         }
@@ -33,9 +33,9 @@ impl Selection {
 }
 
 #[derive(Serialize)]
-struct Constraints {
-    efforts: &'static [&'static str],
-    budget_tokens: bool,
+pub(super) struct Constraints {
+    pub(super) efforts: &'static [&'static str],
+    pub(super) budget_tokens: bool,
 }
 
 // Intersect the resolved capability with agen's actual wire projections.
@@ -43,7 +43,7 @@ struct Constraints {
 // https://developers.openai.com/api/docs/models/<model-id>. Use the common
 // Codex levels for Spark, and the conservative ReasoningSupport::Effort
 // contract for custom endpoints; never infer a level from a family prefix.
-fn constraints(model: &ModelManifest) -> Constraints {
+pub(super) fn constraints(model: &ModelManifest) -> Constraints {
     use ReasoningSupport::*;
     use SchemeKind::*;
     let support = model.capability.as_ref().and_then(|cap| cap.reasoning);
@@ -644,6 +644,48 @@ impl configuration::SharedConfiguration {
     }
 }
 
+/// Resolve every catalog entry to a pinned snapshot without credential
+/// lookup. List, validation and preparation resolve from this one view,
+/// including explicit inline overrides. The model owner wraps the same
+/// snapshots with catalog display names; dynamic entries fetched later
+/// join that catalog behind its write lock, with static entries keeping
+/// priority in every merge.
+fn static_catalog_models()
+-> Result<(BTreeMap<String, CatalogModel>, Vec<ProviderEntry>), WorkerError> {
+    let unavailable = |_| WorkerError::InvalidState("Runtime model catalog unavailable".into());
+    let providers = model_catalog::load_providers().map_err(unavailable)?;
+    let entries = model_catalog::load_models().map_err(unavailable)?;
+    let mut models: BTreeMap<String, CatalogModel> = BTreeMap::new();
+    for entry in &entries {
+        let reference = format!("{}/{}", entry.provider, entry.id);
+        let model = ModelManifest {
+            ref_: Some(reference.clone()),
+            ..Default::default()
+        };
+        if let Ok(config) = model_catalog::resolve_with_catalogs(&model, &providers, &entries) {
+            models.insert(
+                reference,
+                CatalogModel {
+                    manifest: crate::model_client::resolved_model_snapshot(&config),
+                    display_name: entry.display_name.clone(),
+                    dynamic: false,
+                },
+            );
+        }
+    }
+    Ok((models, providers))
+}
+
+/// Plain pinned snapshots for owners that only need resolvable manifests
+/// (for example compaction model validation).
+pub(super) fn catalog_model_snapshots() -> Result<BTreeMap<String, ModelManifest>, WorkerError> {
+    let (models, _) = static_catalog_models()?;
+    Ok(models
+        .into_iter()
+        .map(|(reference, model)| (reference, model.manifest))
+        .collect())
+}
+
 impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
     pub(crate) fn needs_model_checkpoint(&self, entries: &[LogEntry]) -> bool {
         if let Some(saved) = configuration::SharedConfiguration::checkpoint(entries)
@@ -671,31 +713,11 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         &mut self,
         snapshot: Option<&ModelManifest>,
     ) -> Result<(), WorkerError> {
-        let unavailable = |_| WorkerError::InvalidState("Runtime model catalog unavailable".into());
-        let providers = model_catalog::load_providers().map_err(unavailable)?;
-        let entries = model_catalog::load_models().map_err(unavailable)?;
         // Resolve without credential lookup. List, validation and preparation
         // use one shared catalog view, including explicit inline overrides.
         // Dynamic entries fetched later join this same catalog behind the
         // write lock; static entries keep priority in every merge.
-        let mut models: BTreeMap<String, CatalogModel> = BTreeMap::new();
-        for entry in &entries {
-            let reference = format!("{}/{}", entry.provider, entry.id);
-            let model = ModelManifest {
-                ref_: Some(reference.clone()),
-                ..Default::default()
-            };
-            if let Ok(config) = model_catalog::resolve_with_catalogs(&model, &providers, &entries) {
-                models.insert(
-                    reference,
-                    CatalogModel {
-                        manifest: crate::model_client::resolved_model_snapshot(&config),
-                        display_name: entry.display_name.clone(),
-                        dynamic: false,
-                    },
-                );
-            }
-        }
+        let (models, providers) = static_catalog_models()?;
         let model = &self.manifest.model;
         let initial_model = snapshot.unwrap_or(model).clone();
         let mut journal = self.configuration.journal.lock().unwrap();

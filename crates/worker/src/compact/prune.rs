@@ -20,7 +20,9 @@ use crate::compact::token_counter::{
     EstimateSource, savings_for_prune_impl, token_estimates_for_prune_impl,
 };
 
-fn prune_config_from_compaction(compaction: &manifest::CompactionConfig) -> Option<PruneConfig> {
+pub(crate) fn prune_config_from_compaction(
+    compaction: &manifest::CompactionConfig,
+) -> Option<PruneConfig> {
     compaction.prune_enabled.then_some(PruneConfig {
         protected_tokens: compaction.prune_protected_tokens,
         min_savings: compaction.prune_min_savings,

@@ -1628,3 +1628,196 @@ async fn pending_return_to_profile_preserves_overrides_across_restart() {
         assert_eq!(body["reasoning_effort"], "high");
     }
 }
+
+fn select_compaction(id: &str, sequence: u64, value: Value) -> Method {
+    Method::ConfigSet {
+        request_id: id.into(),
+        key: "core.compaction".into(),
+        expected_state_sequence: sequence,
+        value,
+    }
+}
+
+fn compaction_state<St: Store + Clone + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+) -> protocol::ConfigState {
+    let ConfigResponse::Value { state } = response(
+        worker,
+        Method::ConfigGet {
+            request_id: "read-compaction".into(),
+            key: "core.compaction".into(),
+        },
+    ) else {
+        panic!("missing core.compaction")
+    };
+    state
+}
+
+fn compaction_test_models() -> BTreeMap<String, manifest::ModelManifest> {
+    let mut initial = manifest().model;
+    initial.model_id = Some("initial-compaction".into());
+    let mut llama = initial.clone();
+    llama.model_id = Some("llama3.3".into());
+    BTreeMap::from([
+        ("ollama-local/llama3.3".to_string(), llama),
+        (
+            "catalog/disabled".to_string(),
+            manifest::ModelManifest {
+                auth: Some(manifest::AuthRef::ApiKey { file: None }),
+                model_id: Some("disabled".into()),
+                ..manifest().model
+            },
+        ),
+    ])
+}
+
+async fn compaction_worker(
+    store: session_store::FsStore,
+) -> Worker<Box<dyn LlmClient>, session_store::FsStore> {
+    let mut worker = make_worker(store).await;
+    let mut initial_model = manifest().model;
+    initial_model.model_id = Some("initial-compaction".into());
+    worker.manifest.compaction = Some(manifest::CompactionConfig {
+        threshold: Some(100),
+        request_threshold: Some(200),
+        retained_tokens: 50,
+        model: Some(initial_model),
+        ..Default::default()
+    });
+    worker.install_compaction_feature().unwrap();
+    worker
+        .register_config_owner(CompactionOwner::new(
+            worker.manifest.compaction.as_ref(),
+            compaction_test_models(),
+        ))
+        .unwrap();
+    worker.materialize_durable_session_head().await.unwrap();
+    worker
+}
+
+// Production compaction owner: string/object patches, boundary apply,
+// disable, and rejection all flow through the shared ConfigSet journal.
+#[tokio::test]
+async fn compaction_config_patch_applies_at_run_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = compaction_worker(store).await;
+
+    let initial = compaction_state(&worker);
+    assert_eq!(initial.effective["enabled"], json!(true));
+    assert_eq!(
+        initial.effective["model"]["ref"],
+        json!("initial-compaction")
+    );
+    assert_eq!(initial.effective["threshold"], json!(100));
+
+    for invalid in [
+        json!("catalog/missing"),
+        json!({"model": {"ref": "catalog/missing", "reasoning": null}}),
+        json!({"model": {"ref": "ollama-local/llama3.3", "reasoning": "high"}}),
+        json!({"unknown_field": 1}),
+    ] {
+        assert!(matches!(
+            response(&worker, select_compaction("invalid", 0, invalid)),
+            ConfigResponse::Rejected {
+                code: ConfigErrorCode::InvalidValue,
+                ..
+            }
+        ));
+    }
+    assert_eq!(initial, compaction_state(&worker));
+
+    // String shorthand: model only, thresholds retained.
+    let accepted = response(
+        &worker,
+        select_compaction("model", 0, json!("ollama-local/llama3.3")),
+    );
+    assert!(matches!(accepted, ConfigResponse::Value { .. }));
+    worker.apply_pending_configuration().unwrap();
+    let applied = compaction_state(&worker);
+    assert_eq!(
+        applied.effective["model"]["ref"],
+        json!("ollama-local/llama3.3")
+    );
+    assert_eq!(applied.effective["threshold"], json!(100));
+    let feature = worker.compaction_feature.clone().unwrap();
+    let snapshot = feature.config_snapshot().unwrap();
+    assert_eq!(
+        snapshot.model.as_ref().unwrap().model_id.as_deref(),
+        Some("llama3.3")
+    );
+    assert_eq!(snapshot.threshold, Some(100));
+    assert_eq!(feature.state().thresholds(), (Some(100), Some(200), 50));
+
+    // Object patch: thresholds and model cleared (main-client fallback).
+    let sequence = compaction_state(&worker).state_sequence;
+    response(
+        &worker,
+        select_compaction(
+            "patch",
+            sequence,
+            json!({"threshold": 300, "retained_tokens": 60, "model": null}),
+        ),
+    );
+    worker.apply_pending_configuration().unwrap();
+    let snapshot = feature.config_snapshot().unwrap();
+    assert_eq!(snapshot.threshold, Some(300));
+    assert_eq!(snapshot.retained_tokens, 60);
+    assert!(snapshot.model.is_none());
+    assert_eq!(feature.state().thresholds(), (Some(300), Some(200), 60));
+    assert!(matches!(
+        feature.state().evaluate_pre_run(250),
+        crate::compact::state::AutomaticCompactDecision::Continue
+    ));
+
+    // Null disables compaction entirely.
+    let sequence = compaction_state(&worker).state_sequence;
+    response(&worker, select_compaction("disable", sequence, Value::Null));
+    worker.apply_pending_configuration().unwrap();
+    assert!(feature.config_snapshot().is_none());
+    assert!(worker.manifest.compaction.is_none());
+    assert_eq!(compaction_state(&worker).effective["enabled"], json!(false));
+}
+
+// A checkpointed compaction configuration restores its pinned config
+// even when the fresh owner only knows the profile manifest.
+#[tokio::test]
+async fn compaction_config_restore_reapplies_pinned_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = compaction_worker(store.clone()).await;
+    let profile_config = worker.manifest.compaction.clone();
+    response(
+        &worker,
+        select_compaction("model", 0, json!("ollama-local/llama3.3")),
+    );
+    worker.apply_pending_configuration().unwrap();
+
+    let entries = store
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let config = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+    let (state, recovery) = {
+        let journal = config.journal.lock().unwrap();
+        (
+            journal.states["core.compaction"].clone(),
+            journal.recovery["core.compaction"].clone(),
+        )
+    };
+
+    // Fresh owner from the profile manifest alone, then restore.
+    let feature = worker.compaction_feature.clone().unwrap();
+    feature.set_config(Some(manifest::CompactionConfig {
+        retained_tokens: 50,
+        ..Default::default()
+    }));
+    let owner = CompactionOwner::new(profile_config.as_ref(), compaction_test_models());
+    let value = serde_json::from_value(state.effective.clone()).unwrap();
+    let prepared = owner.restore(&worker, value, &recovery).unwrap();
+    (prepared.apply)(&mut worker);
+    let restored = feature.config_snapshot().unwrap();
+    assert_eq!(
+        restored.model.as_ref().unwrap().model_id.as_deref(),
+        Some("llama3.3")
+    );
+}
