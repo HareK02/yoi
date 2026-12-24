@@ -298,6 +298,18 @@ export class WorkerModelSettings {
         if (!isCurrent()) return;
         descriptor = await this.#loadSettings(isCurrent);
       }
+      // Report per-provider failures through the ordinary notification
+      // path (as application failures above do); successful and empty
+      // lists stay silent, and the settings read itself still succeeds.
+      for (const status of modelListStatuses(descriptor)) {
+        if (status.state === "error") {
+          this.notify(
+            `Model list update failed for ${status.provider}: ${
+              status.message ?? "unknown error"
+            }`,
+          );
+        }
+      }
     });
   }
 
