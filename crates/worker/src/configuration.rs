@@ -10,7 +10,10 @@ use serde_json::Value;
 use session_store::{LogEntry, Store};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const DOMAIN: &str = "worker.configuration.v1";
@@ -58,6 +61,10 @@ struct Receipt {
 pub(crate) struct SharedConfiguration {
     pub journal: Arc<Mutex<Journal>>,
     pub definitions: Arc<Mutex<BTreeMap<String, Definition>>>,
+    /// Set when a change leaves a selection pending for the next
+    /// non-running boundary. The controller loop takes it at
+    /// idle/paused points; run-boundary application clears it too.
+    apply_requested: Arc<AtomicBool>,
 }
 impl SharedConfiguration {
     pub(crate) fn checkpoint(entries: &[LogEntry]) -> Option<&Value> {
@@ -81,6 +88,14 @@ impl SharedConfiguration {
             journal: Arc::new(Mutex::new(journal)),
             ..Self::default()
         })
+    }
+    /// Mark that a selection is pending for the next non-running boundary
+    /// (idle/paused application by the controller loop).
+    pub(crate) fn request_apply(&self) {
+        self.apply_requested.store(true, Ordering::Release);
+    }
+    pub(crate) fn take_apply_request(&self) -> bool {
+        self.apply_requested.swap(false, Ordering::AcqRel)
     }
     pub fn extension(&self) -> session_store::SessionExtension {
         session_store::SessionExtension::new(
@@ -362,6 +377,9 @@ impl<St: Store + Clone> ConfigHandle<St> {
             (prepared.apply)();
         }
         *journal = candidate;
+        if journal.states.values().any(|state| state.pending.is_some()) {
+            self.shared.request_apply();
+        }
         response
     }
 }

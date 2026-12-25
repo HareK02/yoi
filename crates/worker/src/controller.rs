@@ -2641,6 +2641,23 @@ async fn controller_loop<C, St>(
             // start it while repair/cleanup attention is required.
             pending = None;
         }
+        // Configuration changes accepted while idle or paused apply at
+        // this non-running boundary, without waiting for the next input
+        // or Continue. A staged run keeps its own boundary semantics:
+        // Submit/Resume apply in pre-run preparation, and notification
+        // continuations deliberately do not.
+        if pending.is_none()
+            && !worker.has_failed_segment_activation()
+            && !worker.has_pending_compaction_cleanup()
+            && worker.take_configuration_apply_request()
+        {
+            if let Err(error) = worker.apply_pending_configuration() {
+                tracing::warn!(
+                    error = %error,
+                    "idle configuration application failed; recorded in configuration state"
+                );
+            }
+        }
         // here so the status flip → drive_turn → finish sequence lives
         // in one place, regardless of which Method caused it.
         if let Some(run) = pending.take() {

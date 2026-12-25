@@ -25,6 +25,33 @@ impl LlmClient for EmptyClient {
         Ok(Box::pin(futures::stream::empty()))
     }
 }
+#[derive(Clone)]
+struct GateClient {
+    calls: Arc<AtomicU64>,
+    gate: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl LlmClient for GateClient {
+    fn clone_boxed(&self) -> Box<dyn LlmClient> {
+        Box::new(self.clone())
+    }
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError> {
+        use agen::llm_client::{Event, ResponseStatus, StatusEvent};
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+        self.gate.notified().await;
+        Ok(Box::pin(futures::stream::iter([
+            Ok(Event::text_block_start(0)),
+            Ok(Event::text_delta(0, "done")),
+            Ok(Event::text_block_stop(0, None)),
+            Ok(Event::Status(StatusEvent {
+                status: ResponseStatus::Completed,
+            })),
+        ])))
+    }
+}
 fn manifest() -> WorkerManifest {
     WorkerManifest::from_toml("[worker]\nname='config-fixture'\n[model]\nscheme='openai_chat'\nmodel_id='initial'\nauth={kind='none'}\ncontext_window=20000\n[engine]\ninstruction=''\n[scope]\n").unwrap()
 }
@@ -702,7 +729,104 @@ async fn before_and_after_commit_errors_fence_effects_until_reopen() {
 }
 
 #[tokio::test]
-async fn controller_config_ack_precedes_subsequent_submit_application() {
+async fn config_set_requests_apply_until_application() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = make_worker(session_store::FsStore::new(root.path()).unwrap()).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    assert!(!worker.take_configuration_apply_request());
+    response(&worker, set("flag-1", 0, json!({"count":2,"enabled":true})));
+    assert!(worker.take_configuration_apply_request());
+    assert!(!worker.take_configuration_apply_request());
+    worker.apply_pending_configuration().unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert!(!worker.take_configuration_apply_request());
+    let sequence = state(&worker).state_sequence;
+    response(
+        &worker,
+        set("flag-2", sequence, json!({"count":3,"enabled":true})),
+    );
+    assert!(worker.take_configuration_apply_request());
+    worker.run_text("explicit run").await.unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 3);
+    assert!(!worker.take_configuration_apply_request());
+}
+
+async fn wait_for_threshold(
+    handle: &crate::WorkerHandle,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    request_prefix: &str,
+    predicate: impl Fn(&protocol::ConfigState) -> bool,
+) -> protocol::ConfigState {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut attempt = 0_u64;
+    loop {
+        let request_id = format!("{request_prefix}-{attempt}");
+        attempt += 1;
+        handle
+            .send(Method::ConfigGet {
+                request_id: request_id.clone(),
+                key: "feature.fixture.threshold".into(),
+            })
+            .await
+            .unwrap();
+        let current = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::ConfigResult {
+                        request_id: id,
+                        result,
+                    }) if id == request_id => {
+                        return match result {
+                            ConfigResponse::Value { state } => state,
+                            other => panic!("unexpected config response: {other:?}"),
+                        };
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("event stream closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("config get response timed out");
+        if predicate(&current) {
+            return current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for threshold state {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_worker_state(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    expected: protocol::WorkerState,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(Event::WorkerState { snapshot }) if snapshot.state == expected => break,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("event stream closed: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn controller_idle_config_applies_without_submit() {
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -729,12 +853,35 @@ async fn controller_config_ack_precedes_subsequent_submit_application() {
         ))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5),async {
-        loop { if let Event::ConfigResult {request_id,result}=streams.events.recv().await.unwrap() {
-            if request_id=="through-protocol" {assert!(matches!(result,ConfigResponse::Value {state} if state.pending.is_some() && state.effective["count"]==1));break;}
-        }}
-    }).await.unwrap();
-    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    // The set acknowledgement still reports the pre-apply state, but the
+    // idle loop applies the pending selection on its own.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ConfigResult { request_id, result } = streams.events.recv().await.unwrap() {
+                if request_id == "through-protocol" {
+                    assert!(matches!(result, ConfigResponse::Value { state } if state.pending.is_some() && state.effective["count"] == 1));
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let applied = wait_for_threshold(&handle, &mut streams.events, "idle-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    // A later submit still runs normally and does not re-apply.
     handle
         .send(Method::Submit {
             submission_request_id: "after-setting".into(),
@@ -742,17 +889,279 @@ async fn controller_config_ack_precedes_subsequent_submit_application() {
         })
         .await
         .unwrap();
+    wait_for_worker_state(&mut streams.events, protocol::WorkerState::Idle).await;
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_running_config_applies_after_run_without_new_input() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let calls = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(GateClient {
+            calls: calls.clone(),
+            gate: gate.clone(),
+        }),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store,
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(Method::Submit {
+            submission_request_id: "run-1".into(),
+            input: vec![protocol::Segment::text("hold")],
+        })
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if actual.load(AtomicOrdering::SeqCst) == 2 {
-                break;
-            }
-            let _ = streams.events.recv().await.unwrap();
+        while calls.load(AtomicOrdering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(handle.committed_entries().iter().any(|entry|matches!(entry,LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)));
+    handle
+        .send(set("during-run", 0, json!({"count":2,"enabled":true})))
+        .await
+        .unwrap();
+    // While the run is in flight the change stays pending and the old
+    // effective value remains authoritative.
+    let pending = wait_for_threshold(&handle, &mut streams.events, "running-read", |state| {
+        state.pending.is_some()
+    })
+    .await;
+    assert_eq!(pending.effective["count"], 1);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    gate.notify_one();
+    // Once the run ends, the idle loop applies it without further input.
+    let applied = wait_for_threshold(&handle, &mut streams.events, "applied-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_paused_config_applies_without_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(crate::worker::build_summary_prompt_tests::PauseResumeClient::new()),
+    );
+    engine.register_tool(
+        crate::worker::build_summary_prompt_tests::counting_pending_tool(tool_calls.clone()),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store,
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    worker.add_pre_tool_call_hook(crate::worker::build_summary_prompt_tests::PauseOnceHook {
+        should_pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(Method::Submit {
+            submission_request_id: "pause-run".into(),
+            input: vec![protocol::Segment::text("pause fixture")],
+        })
+        .await
+        .unwrap();
+    wait_for_worker_state(
+        &mut streams.events,
+        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+            protocol::WorkerRunState::Paused,
+        )),
+    )
+    .await;
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 0);
+    handle
+        .send(set("while-paused", 0, json!({"count":2,"enabled":true})))
+        .await
+        .unwrap();
+    // Paused applies immediately: no Continue is sent before this point.
+    let applied = wait_for_threshold(&handle, &mut streams.events, "paused-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert!(
+        !handle
+            .committed_entries()
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::RunResumed { .. })),
+        "paused position must be retained until Continue"
+    );
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 0);
+    handle
+        .send(Method::Resume {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tool_calls.load(AtomicOrdering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_worker_state(&mut streams.events, protocol::WorkerState::Idle).await;
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(2),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_idle_config_failure_keeps_effective_and_reports_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let mut worker = make_worker(store).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(set("failing-change", 0, json!({"count":9,"enabled":true})))
+        .await
+        .unwrap();
+    // Preparation fails at the idle boundary: the old effective value is
+    // kept, the change is not shown as applied, and the failure is
+    // recorded for the client instead.
+    let failed = wait_for_threshold(&handle, &mut streams.events, "failure-read", |state| {
+        state.failure.is_some()
+    })
+    .await;
+    assert_eq!(failed.effective["count"], 1);
+    assert!(failed.pending.is_some());
+    assert!(
+        failed
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("fixture preparation rejected")
+    );
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    // The failed idle attempt does not spin: the state sequence settles.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let settled = wait_for_threshold(&handle, &mut streams.events, "settled-read", |state| {
+        state.failure.is_some()
+    })
+    .await;
+    assert_eq!(settled.state_sequence, failed.state_sequence);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
     handle
         .send(Method::Shutdown {
             command: protocol::WorkerCommandEnvelope::new(1),

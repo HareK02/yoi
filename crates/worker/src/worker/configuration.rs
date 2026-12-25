@@ -181,7 +181,14 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         }
     }
 
+    pub(crate) fn take_configuration_apply_request(&self) -> bool {
+        self.configuration.take_apply_request()
+    }
+
     pub(crate) fn apply_pending_configuration(&mut self) -> Result<(), WorkerError> {
+        // Any application path (run boundary or idle/paused) satisfies
+        // the controller loop's deferred-apply request.
+        self.configuration.take_apply_request();
         self.engine().tool_server_handle().flush_pending();
         self.segment_state.ensure_append_allowed()?;
         let writer = self.log_writer_handle();
