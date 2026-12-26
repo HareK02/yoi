@@ -377,18 +377,28 @@ async fn producer_body(
     source: &VerifiedRuntimeRequestSource,
 ) -> Result<(crate::store::WorkerSingletonLease, String)> {
     let worker_id = source.worker_id.as_deref().ok_or_else(denied)?;
-    lock_worker_authority(tx, workspace, worker_id).await?;
-    let body = current_worker_origin(
+    current_producer_body(
         tx,
         workspace,
         &source.runtime_id,
         worker_id,
         &source.authentication_binding_id,
-        true,
     )
-    .await?
-    .singleton
-    .ok_or_else(denied)?;
+    .await
+}
+
+async fn current_producer_body(
+    tx: &impl GenericClient,
+    workspace: &str,
+    runtime_id: &str,
+    worker_id: &str,
+    binding_id: &str,
+) -> Result<(crate::store::WorkerSingletonLease, String)> {
+    lock_worker_authority(tx, workspace, worker_id).await?;
+    let body = current_worker_origin(tx, workspace, runtime_id, worker_id, binding_id, true)
+        .await?
+        .singleton
+        .ok_or_else(denied)?;
     let subject = crate::server::subjektiv_worker_initialization::subject_body_connection(
         workspace, &body.key,
     )?
@@ -440,7 +450,14 @@ pub(super) async fn require_producer_request(
     origin: &crate::backend_job::MemoryJobOrigin,
     request: &crate::backend_job::BackendJobRequest,
 ) -> Result<String> {
-    let (body, subject) = producer_body(tx, workspace, &origin.source).await?;
+    let (body, subject) = current_producer_body(
+        tx,
+        workspace,
+        &origin.body.worker.runtime_id,
+        &origin.body.worker.worker_id,
+        &origin.binding_id,
+    )
+    .await?;
     if body != origin.body
         || request.source_worker.as_ref() != Some(&body.worker)
         || request
@@ -523,14 +540,17 @@ impl PostgresCatalog {
                 Ok((body, subject))
             })
             .await?;
-        let origin = MemoryJobOrigin { source, body };
+        let origin = MemoryJobOrigin {
+            binding_id: source.authentication_binding_id.clone(),
+            body,
+        };
         let catalog = self.clone();
         let runtime = tokio::runtime::Handle::current();
         self.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?.executor()?.run(move || {
             let placement = catalog.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?;
             placement.with_writer_fence(&workspace, |store| {
                 let lease = runtime.block_on(catalog.pool().retain_admission(async |tx| {
-                    let (body, current) = producer_body(tx, &workspace, &origin.source).await?;
+                    let (body, current) = producer_body(tx, &workspace, &source).await?;
                     if body != origin.body || current != subject { return Err(denied()); }
                     require_producer_operation(tx, &catalog, &workspace, &subject, "memory.consolidation.request").await
                 }))?;

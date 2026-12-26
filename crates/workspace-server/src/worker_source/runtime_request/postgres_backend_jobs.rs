@@ -284,6 +284,85 @@ pub(super) async fn list_reserved_backend_job_attempts(
     .collect()
 }
 
+pub(super) async fn read_memory_origin(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+) -> Result<Option<crate::backend_job::MemoryJobOrigin>> {
+    let row = tx
+        .query_opt(
+            "SELECT memory_origin_json FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
+            &[&workspace, &job_id],
+        )
+        .await
+        .map_err(unavailable)?;
+    let Some(json) = row
+        .map(|row| row.try_get::<_, Option<String>>(0))
+        .transpose()
+        .map_err(unavailable)?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|_| Error::Store("Invalid saved Memory Job origin".into()))
+}
+
+pub(super) fn reserved_deadline_elapsed(
+    attempt: &BackendJobAttemptRecord,
+    now: &str,
+) -> Result<bool> {
+    let timestamp = |value| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .map_err(|_| Error::Store("Invalid Memory Job deadline or clock".into()))
+    };
+    Ok(timestamp(&attempt.deadline_at)? <= timestamp(now)?)
+}
+
+/// Reserved is the only state that proves no caller ever acquired dispatch.
+/// Lock the Job just as claim does, and record the exact preclusion atomically.
+pub(super) async fn expire_unsent_memory_job(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+    now: &str,
+) -> Result<()> {
+    let Some(job) = read_job_inner(tx, workspace, id, true).await? else {
+        return Ok(());
+    };
+    let Some(grant) = job.request.grants.subjektiv_consolidation.as_ref() else {
+        return Ok(());
+    };
+    require_domain(&job.request, JobDomain::Memory(&grant.subject_id))?;
+    let Some((_, attempt)) = read_current_job_attempt(tx, workspace, id).await? else {
+        return Ok(());
+    };
+    if job.state != BackendJobState::Pending
+        || attempt.state != BackendJobAttemptState::Reserved
+        || !reserved_deadline_elapsed(&attempt, now)?
+    {
+        return Ok(());
+    }
+    let changed = tx.execute("UPDATE backend_job_attempts SET state='failed', allocation_precluded_at=$4,
+           failure_category='deadline_exceeded',failure_detail='Memory Job expired before dispatch',completed_at=$4,updated_at=$4
+         WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='reserved'
+           AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$5)",
+        &[&workspace,&id,&attempt.attempt_id,&now,&crate::backend_job::allocation_key(&attempt.attempt_id)]).await.map_err(unavailable)?;
+    if changed == 1 {
+        tx.execute(
+            "UPDATE backend_jobs SET state='failed', failure_category='deadline_exceeded',
+            failure_detail='Memory Job expired before dispatch', completed_at=$3,updated_at=$3
+            WHERE workspace_id=$1 AND job_id=$2",
+            &[&workspace, &id, &now],
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
 async fn lock_namespace(
     tx: &Transaction<'_>,
     namespace: &str,
@@ -371,7 +450,7 @@ pub(super) async fn reserve_backend_job(
     request: &BackendJobRequest,
     now: &str,
 ) -> Result<BackendJobReservation> {
-    reserve_for_domain(tx, workspace, request, now, JobDomain::Generic).await
+    reserve_for_domain(tx, workspace, request, now, JobDomain::Generic, None).await
 }
 
 #[derive(Clone, Copy)]
@@ -411,7 +490,7 @@ pub(super) async fn reserve_journal_child(
     request: &BackendJobRequest,
     now: &str,
 ) -> Result<BackendJobReservation> {
-    reserve_for_domain(tx, workspace, request, now, JobDomain::Journal).await
+    reserve_for_domain(tx, workspace, request, now, JobDomain::Journal, None).await
 }
 
 pub(super) async fn reserve_for_domain(
@@ -420,11 +499,16 @@ pub(super) async fn reserve_for_domain(
     request: &BackendJobRequest,
     now: &str,
     domain: JobDomain<'_>,
+    memory_origin: Option<&crate::backend_job::MemoryJobOrigin>,
 ) -> Result<BackendJobReservation> {
     let fingerprint = request.fingerprint()?; // includes common request validation
     require_domain(request, domain)?;
     let request_json = serde_json::to_string(request)
         .map_err(|e| Error::InvalidInput(format!("serialize Backend Job request: {e}")))?;
+    let memory_origin_json = memory_origin
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| Error::Store("Unable to retain Memory Job origin".into()))?;
     let deadline = deadline(now, request.limits.timeout_seconds)?;
     let job_id = request.job_id.as_str();
     lock_namespace(tx, "yoi-backend-job-id", workspace, job_id).await?;
@@ -471,9 +555,9 @@ pub(super) async fn reserve_for_domain(
     let input_digest = request.input_digest()?;
     tx.execute(
         "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,
-             state,current_attempt,created_at,updated_at,resource_key)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',1,$8,$8,$9)",
-        &[&workspace,&job_id,&request.purpose,&input_digest,&request.input_ref,&request_json,&fingerprint,&now,&resource_key],
+             state,current_attempt,created_at,updated_at,resource_key,memory_origin_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',1,$8,$8,$9,$10)",
+        &[&workspace,&job_id,&request.purpose,&input_digest,&request.input_ref,&request_json,&fingerprint,&now,&resource_key,&memory_origin_json],
     ).await.map_err(unavailable)?;
     let id = attempt_id(job_id, 1);
     tx.execute(
@@ -540,6 +624,17 @@ pub(super) async fn claim_for_domain(
     {
         return Err(Error::InvalidInput(
             "Backend Job attempt is stale for dispatch".into(),
+        ));
+    }
+    if matches!(domain, JobDomain::Memory(_)) && reserved_deadline_elapsed(&attempt, now)? {
+        return Ok((
+            BackendJobReservation {
+                job,
+                attempt,
+                replayed: true,
+                resource_reused: false,
+            },
+            false,
         ));
     }
     let active: i64 = tx.query_one(

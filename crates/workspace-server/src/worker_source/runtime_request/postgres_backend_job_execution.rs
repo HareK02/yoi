@@ -110,6 +110,7 @@ impl PostgresCatalog {
                     request,
                     now,
                     backend_jobs::JobDomain::Memory(&subject),
+                    Some(origin),
                 )
                 .await
             })
@@ -136,6 +137,15 @@ impl PostgresCatalog {
                     &reserved.job.request,
                 )
                 .await?;
+                if backend_jobs::read_memory_origin(tx, workspace, &reserved.attempt.job_id)
+                    .await?
+                    .as_ref()
+                    != Some(origin)
+                {
+                    return Err(Error::WorkspacePermissionDenied(
+                        "Saved Memory Job origin changed".into(),
+                    ));
+                }
                 backend_jobs::claim_for_domain(
                     tx,
                     workspace,
@@ -145,6 +155,71 @@ impl PostgresCatalog {
                     backend_jobs::JobDomain::Memory(&subject),
                 )
                 .await
+            })
+            .await
+    }
+
+    pub(crate) async fn next_unsent_memory_jobs(
+        &self,
+        workspace: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.pool()
+            .transact(async |tx| {
+                tx.query(
+                    "SELECT j.job_id FROM backend_jobs j JOIN backend_job_attempts a
+              ON (a.workspace_id,a.job_id,a.attempt)=(j.workspace_id,j.job_id,j.current_attempt)
+              WHERE j.workspace_id=$1 AND j.state='pending' AND a.state='reserved'
+                AND j.input_disposition='available' AND j.memory_origin_json IS NOT NULL
+                AND ($2::text IS NULL OR j.job_id COLLATE \"C\" > $2)
+              ORDER BY j.job_id COLLATE \"C\" LIMIT 100",
+                    &[&workspace, &after],
+                )
+                .await
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| row.try_get(0).map_err(unavailable))
+                .collect()
+            })
+            .await
+    }
+
+    pub(crate) async fn read_unsent_memory_job(
+        &self,
+        workspace: &str,
+        job_id: &str,
+        now: &str,
+    ) -> Result<Option<(BackendJobReservation, MemoryJobOrigin)>> {
+        self.pool()
+            .transact(async |tx| {
+                let Some((job, attempt)) =
+                    backend_jobs::read_current_job_attempt(tx, workspace, job_id).await?
+                else {
+                    return Ok(None);
+                };
+                if job.state != BackendJobState::Pending
+                    || attempt.state != BackendJobAttemptState::Reserved
+                {
+                    return Ok(None);
+                }
+                let Some(origin) = backend_jobs::read_memory_origin(tx, workspace, job_id).await?
+                else {
+                    return Ok(None);
+                };
+                if backend_jobs::reserved_deadline_elapsed(&attempt, now)? {
+                    backend_jobs::expire_unsent_memory_job(tx, workspace, job_id, now).await?;
+                    return Ok(None);
+                }
+                job.load_executable_request()?;
+                Ok(Some((
+                    BackendJobReservation {
+                        job,
+                        attempt,
+                        replayed: true,
+                        resource_reused: false,
+                    },
+                    origin,
+                )))
             })
             .await
     }

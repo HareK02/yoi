@@ -45,6 +45,34 @@ impl JobOwners {
     }
 }
 
+pub(super) enum JobDispatch<'a> {
+    NewMemory(&'a BackendJobRequest, &'a MemoryJobOrigin),
+    ReservedMemory(BackendJobReservation, &'a MemoryJobOrigin),
+    Journal(&'a Arc<PostgresCatalog>, BackendJobReservation),
+    #[cfg(test)]
+    Generic(&'a BackendJobRequest),
+}
+
+impl<'a> JobDispatch<'a> {
+    fn request(&self) -> &BackendJobRequest {
+        match self {
+            Self::NewMemory(request, _) => request,
+            Self::ReservedMemory(reservation, _) | Self::Journal(_, reservation) => {
+                &reservation.job.request
+            }
+            #[cfg(test)]
+            Self::Generic(request) => request,
+        }
+    }
+
+    fn memory_origin(&self) -> Option<&'a MemoryJobOrigin> {
+        match self {
+            Self::NewMemory(_, origin) | Self::ReservedMemory(_, origin) => Some(origin),
+            _ => None,
+        }
+    }
+}
+
 /// Native producer transport. Both the ordinary Workspace runner and this
 /// path derive the same Job launch intent and restrict Profiles identically.
 /// The caller owns authority for the input and host storage placement.
@@ -54,9 +82,7 @@ pub(super) async fn dispatch_native(
     owners: &JobOwners,
     host_storage: &std::path::Path,
     cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
-    request: &BackendJobRequest,
-    origin: Option<&MemoryJobOrigin>,
-    journal: Option<BackendJobReservation>,
+    intent: JobDispatch<'_>,
 ) -> Result<BackendJobReservation> {
     use crate::hosts::WorkspaceWorkerRuntime as _;
     let workspace = native.binding.workspace_id.as_str();
@@ -66,13 +92,14 @@ pub(super) async fn dispatch_native(
         builtin_workspace_config_schema_registry().compose()?,
     )?;
     let (profile, bundle) = super::backend_job_profile::resolve_job_profile(
-        request,
+        intent.request(),
         workspace,
         &created_at,
         &config,
         cache,
     )?;
-    dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, request, origin, journal.map(|child| (catalog, child)),
+    let origin = intent.memory_origin();
+    dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, intent,
         async |job, attempt, operation| {
             let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)?;
             spawn.resolved_workspace_api = Some(worker_runtime::catalog::WorkspaceApiRef {
@@ -133,9 +160,7 @@ pub(crate) async fn dispatch_generic(
         owners,
         host_storage,
         workspace,
-        request,
-        None,
-        None,
+        JobDispatch::Generic(request),
         allocate,
         submit,
         observe,
@@ -152,9 +177,7 @@ async fn dispatch(
     owners: Arc<backend_job_recovery::RecoveryOwners>,
     host_storage: &std::path::Path,
     workspace: &str,
-    request: &BackendJobRequest,
-    origin: Option<&MemoryJobOrigin>,
-    journal: Option<(&Arc<PostgresCatalog>, BackendJobReservation)>,
+    intent: JobDispatch<'_>,
     allocate: impl AsyncFnOnce(
         &BackendJobRecord,
         &BackendJobAttemptRecord,
@@ -164,36 +187,46 @@ async fn dispatch(
     observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
 ) -> Result<BackendJobReservation> {
     let now = || Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let journal_catalog = journal.as_ref().map(|(catalog, _)| *catalog);
-    let (mut reserved, claimed) = if let Some((pg, child)) = journal {
-        if child.job.request != *request {
-            return Err(Error::RepositoryConflict(
-                "Journal child dispatch intent changed".into(),
-            ));
+    let journal = match &intent {
+        JobDispatch::Journal(catalog, _) => Some(*catalog),
+        _ => None,
+    };
+    let origin = intent.memory_origin();
+    let (mut reserved, claimed) = match intent {
+        JobDispatch::Journal(_, child) => {
+            catalog.claim_journal_job(workspace, child, &now()).await?
         }
-        pg.claim_journal_job(workspace, child, &now()).await?
-    } else if let Some(origin) = origin {
-        let reserved = catalog
-            .reserve_memory_job(workspace, request, origin, &now())
-            .await?;
-        catalog
-            .claim_memory_job(workspace, reserved, origin, &now())
-            .await?
-    } else {
-        let reserved = catalog
-            .reserve_generic_job(workspace, request, &now())
-            .await?;
-        catalog
-            .claim_generic_job(workspace, reserved, &now())
-            .await?
+        JobDispatch::NewMemory(request, origin) => {
+            let reserved = catalog
+                .reserve_memory_job(workspace, request, origin, &now())
+                .await?;
+            catalog
+                .claim_memory_job(workspace, reserved, origin, &now())
+                .await?
+        }
+        JobDispatch::ReservedMemory(reserved, origin) => {
+            catalog
+                .claim_memory_job(workspace, reserved, origin, &now())
+                .await?
+        }
+        #[cfg(test)]
+        JobDispatch::Generic(request) => {
+            let reserved = catalog
+                .reserve_generic_job(workspace, request, &now())
+                .await?;
+            catalog
+                .claim_generic_job(workspace, reserved, &now())
+                .await?
+        }
     };
     if !claimed {
         // An earlier dispatch (including one that lost its response) owns it.
         // The caller can use the existing read-only receipt observations.
         return Ok(reserved);
     }
-    if let Some(pg) = journal_catalog {
-        pg.prepare_journal_child(workspace.into(), reserved.clone())
+    if let Some(catalog) = journal {
+        catalog
+            .prepare_journal_child(workspace.into(), reserved.clone())
             .await?;
     }
     let request = reserved.job.load_executable_request()?;
@@ -245,8 +278,9 @@ async fn dispatch(
         }
     };
     reserved.attempt = attempt;
-    if let Some(pg) = journal_catalog {
-        pg.attest_journal_child_delivery(workspace.into(), reserved.clone(), received)
+    if let Some(catalog) = journal {
+        catalog
+            .attest_journal_child_delivery(workspace.into(), reserved.clone(), received)
             .await?;
     }
     Ok(reserved)

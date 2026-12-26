@@ -10,6 +10,8 @@ CREATE TABLE yoi_catalog.backend_jobs (
     resource_key TEXT,
     request_json TEXT NOT NULL,
     intent_fingerprint TEXT NOT NULL,
+    memory_origin_json TEXT CHECK (octet_length(memory_origin_json) <= 16384
+        AND json_typeof(memory_origin_json::json) = 'object'),
     input_disposition TEXT NOT NULL DEFAULT 'available'
         CHECK (input_disposition IN ('available', 'reclaimed', 'erased')),
     state TEXT NOT NULL CHECK (state IN ('pending', 'finalizing', 'completed', 'failed')),
@@ -76,6 +78,9 @@ ALTER TABLE yoi_catalog.backend_jobs ADD CONSTRAINT backend_job_current_attempt
     REFERENCES yoi_catalog.backend_job_attempts(workspace_id, job_id, attempt)
     DEFERRABLE INITIALLY DEFERRED;
 
+-- The continuation reads only pending jobs with a retained Memory origin.
+CREATE INDEX backend_jobs_memory_scan ON yoi_catalog.backend_jobs (workspace_id, job_id COLLATE "C")
+    WHERE state = 'pending' AND input_disposition = 'available' AND memory_origin_json IS NOT NULL;
 CREATE INDEX backend_jobs_active ON yoi_catalog.backend_jobs(workspace_id, state, updated_at);
 CREATE INDEX backend_jobs_resource ON yoi_catalog.backend_jobs
     (workspace_id, resource_key, created_at COLLATE "C", job_id COLLATE "C") WHERE resource_key IS NOT NULL;
@@ -91,7 +96,7 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER backend_job_identity_immutable BEFORE UPDATE OF
-    workspace_id, job_id, purpose, input_digest, input_ref, resource_key, intent_fingerprint
+    workspace_id, job_id, purpose, input_digest, input_ref, resource_key, intent_fingerprint, memory_origin_json
     ON yoi_catalog.backend_jobs FOR EACH ROW EXECUTE FUNCTION yoi_catalog.backend_job_reject_identity_update();
 
 CREATE FUNCTION yoi_catalog.backend_job_require_input_retirement() RETURNS trigger LANGUAGE plpgsql AS $$

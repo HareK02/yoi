@@ -706,9 +706,10 @@ impl BackendJobGrants {
 /// Authority handed from the signed Memory producer to each catalog write.
 /// The reservation is not a permit to supply input after the body changes.
 #[cfg(unix)]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemoryJobOrigin {
-    pub(crate) source: crate::worker_source::VerifiedRuntimeRequestSource,
+    pub(crate) binding_id: String,
     pub(crate) body: crate::store::WorkerSingletonLease,
 }
 

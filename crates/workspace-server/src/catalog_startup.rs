@@ -478,6 +478,29 @@ impl CatalogLaunch {
                 let create = Arc::new(create);
                 if let Some(native) = &creation {
                     let workspace = native.binding.workspace_id.clone();
+                    let producer = Arc::downgrade(&create);
+                    let memory_workspace = workspace.clone();
+                    tokio::spawn(async move {
+                        // No external operation is eligible once a claim is stored.
+                        // Periodically recheck unsent reservations for newly freed slots.
+                        loop {
+                            let Some(create) = producer.upgrade() else {
+                                break;
+                            };
+                            if create
+                                .advance_unsent_memory_jobs(&memory_workspace)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    workspace = memory_workspace,
+                                    "Memory reservation scan unavailable"
+                                );
+                            }
+                            drop(create);
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    });
                     let recording = create.clone();
                     tokio::spawn(async move {
                         if recording.advance_journal_parents(&workspace).await.is_err() {

@@ -183,16 +183,13 @@ impl PostgresWorkerCreate {
                         .advance_recording_parent(workspace.into(), parent.clone())
                         .await?
                     {
-                        let request = child.job.request.clone();
                         super::catalog_backend_job::dispatch_native(
                             &self.store,
                             native,
                             &self.job_owners,
                             &path,
                             &self.prompt_cache,
-                            &request,
-                            None,
-                            Some(child),
+                            super::catalog_backend_job::JobDispatch::Journal(&self.store, child),
                         )
                         .await?;
                     }
@@ -211,6 +208,61 @@ impl PostgresWorkerCreate {
                 return Ok(());
             }
             after = parents.into_iter().last();
+        }
+    }
+
+    pub(super) async fn advance_unsent_memory_jobs(&self, workspace: &str) -> Result<()> {
+        use super::catalog_backend_job::{JobDispatch, dispatch_native};
+        let Some(native) = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+        else {
+            return Ok(());
+        };
+        if !self.store.job_host_storage_available() {
+            return Ok(());
+        }
+        let path = self.store.job_host_storage(workspace)?;
+        let mut after: Option<String> = None;
+        loop {
+            let ids = self
+                .store
+                .next_unsent_memory_jobs(workspace, after.as_deref())
+                .await?;
+            for id in &ids {
+                let advanced = async {
+                    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+                    if let Some((reserved, origin)) = self
+                        .store
+                        .read_unsent_memory_job(workspace, id, &now)
+                        .await?
+                    {
+                        dispatch_native(
+                            &self.store,
+                            native,
+                            &self.job_owners,
+                            &path,
+                            &self.prompt_cache,
+                            JobDispatch::ReservedMemory(reserved, &origin),
+                        )
+                        .await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if advanced.is_err() {
+                    tracing::debug!(
+                        workspace,
+                        job_id = id,
+                        "Memory reservation could not advance"
+                    );
+                }
+            }
+            if ids.len() < 100 {
+                return Ok(());
+            }
+            after = ids.into_iter().last();
         }
     }
 
@@ -259,9 +311,7 @@ impl PostgresWorkerCreate {
                         &job_owners,
                         &path,
                         &cache,
-                        &request,
-                        Some(&origin),
-                        None,
+                        super::catalog_backend_job::JobDispatch::NewMemory(&request, &origin),
                     )
                     .await
                 })
