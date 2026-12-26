@@ -293,8 +293,7 @@ impl CatalogLaunch {
                     .merge(workspace_routes.clone().router())
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(workspace_routes.postgres_external_workdir_inspection())
-                    .merge(external.router(workspace_routes.clone()))
-                    .merge(workspace_routes.postgres_ticket_routes());
+                    .merge(external.router(workspace_routes.clone()));
                 let listen = listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;
@@ -322,6 +321,7 @@ impl CatalogLaunch {
                         // A saved signer is not an outbound Runtime selection.
                         // Browser Drive does not require a connected Runtime.
                         let mut router = router
+                            .merge(workspace_routes.postgres_ticket_routes())
                             .merge(workspace_routes.postgres_local_runtime_trust_routes())
                             .merge(super::catalog_hosting_routes::postgres_ticket_classification_router(
                                 workspace_routes.clone(),
@@ -365,6 +365,7 @@ impl CatalogLaunch {
                 {
                     *ticket_source_runtime = creation.clone();
                 }
+                let router = router.merge(workspace_routes.postgres_ticket_routes());
                 let runtime_detached = creation.is_none();
                 let attachments = creation.as_ref().map(|native| {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
