@@ -23,18 +23,29 @@ scheme = "openai_responses"
 auth_hint = { kind = "codex_oauth" }
 default_capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
 default_context_window = 400000
+# Account-specific model catalog (Sign in with ChatGPT): the ChatGPT
+# backend's `GET /backend-api/codex/models` returns `models[]`; keep
+# `visibility == "list"` in server order, show `display_name`, infer with
+# `slug`. The ChatGPT OAuth credential is scoped to this backend (the
+# Platform API at api.openai.com rejects it), and `client_version` is
+# required (400 without it) and version-gates the catalog: stale versions
+# return an empty list, so bump it when a refresh comes back empty.
+model_list = { format = "signin_with_chatgpt", url = "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0" }
 
 # Audited 2026-12-12: subscription routes, never substituted for another provider.
-# OpenCode Go additionally requires a stable conversation ID and Yoi user agent;
-# the worker selects that HTTP policy for this exact resolved endpoint.
+# OpenCode Go is served over the Responses API (the gateway translates for
+# Chat-native models). It additionally requires a stable conversation ID and
+# Yoi user agent; the worker selects that HTTP policy for this exact
+# resolved endpoint.
 [[provider]]
 id = "opencode-go"
 display_name = "OpenCode Go"
-scheme = "openai_chat"
-base_url = "https://opencode.ai/inference/go/openai"
+scheme = "openai_responses"
+base_url = "https://opencode.ai/inference/go/openai/v1"
 auth_hint = { kind = "secret_ref", ref = "providers/opencode-go/default" }
 default_capability = { tool_calling = "none", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
 default_context_window = 200000
+model_list = { format = "openai_models", url = "https://opencode.ai/inference/go/openai/v1/models" }
 
 # GOAT/Pro/Max/Team plan credits cover API calls. Command Code Go allowance
 # does not: Go API calls use extra usage only. This is not a Go-plan bypass.

@@ -1,8 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use agen::providers::codex::CodexAuthProvider;
+use agen::providers::model_list::{self as model_list_fetch, ModelListAuth, ModelListEntry};
+use manifest::AuthRef;
 use manifest::model_catalog::{self as catalog, AuthHint, ModelEntry, ProviderEntry};
 use toml::Value;
 use toml::map::Map;
@@ -18,6 +22,8 @@ pub struct ModelChoice {
     pub provider_display_name: String,
     pub model_id: String,
     pub auth_hint: AuthHint,
+    /// Catalog or fetched display label, when the source provides one.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +34,7 @@ pub struct WrittenSetupConfig {
 }
 
 pub async fn launch() -> ExitCode {
-    match run_interactive_setup() {
+    match run_interactive_setup().await {
         Ok(written) => {
             println!(
                 "Saved default Profile `{}` for model `{}`",
@@ -45,27 +51,47 @@ pub async fn launch() -> ExitCode {
     }
 }
 
-fn run_interactive_setup() -> Result<WrittenSetupConfig, Box<dyn std::error::Error>> {
+async fn run_interactive_setup() -> Result<WrittenSetupConfig, Box<dyn std::error::Error>> {
     let config_dir = manifest::paths::config_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "could not determine yoi config directory",
         )
     })?;
-    let choices = load_model_choices()?;
+    let choices = load_model_choices().await?;
     let choice = prompt_model_choice(&choices)?;
     write_default_profile_config(&config_dir, &choice.model_ref)
 }
 
-pub fn load_model_choices() -> Result<Vec<ModelChoice>, catalog::CatalogError> {
-    let providers = catalog::load_providers()?
-        .into_iter()
-        .map(|provider| (provider.id.clone(), provider))
-        .collect::<BTreeMap<_, _>>();
-    let mut choices = catalog::load_models()?
-        .into_iter()
-        .filter_map(|model| choice_from_model(model, &providers))
+/// Load static catalog choices plus, best-effort, dynamically fetched models
+/// for every provider that declares a `model_list` source. Fetch failures
+/// (including unavailable credentials) never remove static choices. Static
+/// entries always win `(provider, model_id)` collisions.
+pub async fn load_model_choices() -> Result<Vec<ModelChoice>, catalog::CatalogError> {
+    let provider_entries = catalog::load_providers()?;
+    let providers: BTreeMap<String, ProviderEntry> = provider_entries
+        .iter()
+        .map(|provider| (provider.id.clone(), provider.clone()))
+        .collect();
+    let static_models = catalog::load_models()?;
+    let mut choices = static_models
+        .iter()
+        .filter_map(|model| choice_from_model(model.clone(), &providers))
         .collect::<Vec<_>>();
+    let static_keys: BTreeSet<(String, String)> = static_models
+        .iter()
+        .map(|model| (model.provider.clone(), model.id.clone()))
+        .collect();
+    let mut known_refs: BTreeSet<String> = choices
+        .iter()
+        .map(|choice| choice.model_ref.clone())
+        .collect();
+    for provider in provider_entries.iter().filter(|p| p.model_list.is_some()) {
+        let entries = fetch_dynamic_choices(provider).await;
+        for choice in dynamic_choices(provider, &entries, &static_keys, &mut known_refs) {
+            choices.push(choice);
+        }
+    }
     choices.sort_by(|a, b| {
         a.provider_display_name
             .cmp(&b.provider_display_name)
@@ -73,6 +99,83 @@ pub fn load_model_choices() -> Result<Vec<ModelChoice>, catalog::CatalogError> {
             .then_with(|| a.model_ref.cmp(&b.model_ref))
     });
     Ok(choices)
+}
+
+/// Turn one provider's fetched entries into choices, skipping static
+/// collisions and duplicates already present (including repeats within the
+/// fetched list itself).
+fn dynamic_choices(
+    provider: &ProviderEntry,
+    entries: &[ModelListEntry],
+    static_keys: &BTreeSet<(String, String)>,
+    known_refs: &mut BTreeSet<String>,
+) -> Vec<ModelChoice> {
+    let mut choices = Vec::new();
+    for entry in entries {
+        if static_keys.contains(&(provider.id.clone(), entry.id.clone())) {
+            continue;
+        }
+        let model_ref = format!("{}/{}", provider.id, entry.id);
+        if !known_refs.insert(model_ref.clone()) {
+            continue;
+        }
+        choices.push(ModelChoice {
+            model_ref,
+            provider_id: provider.id.clone(),
+            provider_display_name: provider.display_name.clone(),
+            model_id: entry.id.clone(),
+            auth_hint: provider.auth_hint.clone(),
+            display_name: entry.display_name.clone(),
+        });
+    }
+    choices
+}
+
+/// Fetch one provider's model list with its own declared authentication.
+/// Best effort: any failure yields no dynamic choices for that provider.
+async fn fetch_dynamic_choices(provider: &ProviderEntry) -> Vec<ModelListEntry> {
+    let Some(source) = provider.model_list.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(auth) = resolve_list_auth(provider) else {
+        return Vec::new();
+    };
+    model_list_fetch::fetch(&source.url, source.format, auth)
+        .await
+        .unwrap_or_default()
+}
+
+/// Resolve a provider's authentication for a model-list request, mirroring
+/// the Worker rules: secret-store and API-key-file credentials become
+/// Bearer tokens, Codex OAuth goes through its auth provider, and an
+/// unconfigured API key fails (the caller then skips dynamic choices).
+fn resolve_list_auth(
+    provider: &ProviderEntry,
+) -> Result<ModelListAuth, Box<dyn std::error::Error>> {
+    match provider.auth_ref() {
+        AuthRef::None => Ok(ModelListAuth::None),
+        AuthRef::ApiKey { file: Some(path) } => {
+            if !path.is_absolute() {
+                return Err(format!("auth.file must be absolute: {}", path.display()).into());
+            }
+            let contents = std::fs::read_to_string(&path)?;
+            Ok(ModelListAuth::Bearer(contents.trim().to_owned()))
+        }
+        AuthRef::ApiKey { file: None } => Err("api key is not configured for this provider".into()),
+        AuthRef::SecretRef { ref_ } => {
+            let data_dir = manifest::paths::secret_data_dir().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "could not determine yoi secret data directory",
+                )
+            })?;
+            let value = secrets::SecretStore::new(data_dir).get(&ref_)?;
+            Ok(ModelListAuth::Bearer(value.into_string()))
+        }
+        AuthRef::CodexOAuth => Ok(ModelListAuth::Provider(Arc::new(
+            CodexAuthProvider::from_default_home()?,
+        ))),
+    }
 }
 
 fn choice_from_model(
@@ -86,6 +189,7 @@ fn choice_from_model(
         provider_display_name: provider.display_name.clone(),
         model_id: model.id,
         auth_hint: provider.auth_hint.clone(),
+        display_name: model.display_name.clone(),
     })
 }
 
@@ -102,12 +206,19 @@ fn prompt_model_choice(
     println!("This command only writes Profile config; it does not start or attach a Worker.");
     println!();
     for (idx, choice) in choices.iter().enumerate() {
+        let display = choice
+            .display_name
+            .as_deref()
+            .filter(|name| *name != choice.model_id)
+            .map(|name| format!(" [{name}]"))
+            .unwrap_or_default();
         println!(
-            "{:>2}. {:<42} {} ({})",
+            "{:>2}. {:<42} {} ({}{})",
             idx + 1,
             choice.model_ref,
             choice.provider_display_name,
             auth_hint_label(&choice.auth_hint),
+            display,
         );
     }
     println!();
@@ -352,5 +463,71 @@ description = "keep me"
     #[test]
     fn escape_toml_string_escapes_quotes_and_slashes() {
         assert_eq!(escape_toml_string("a\\b\"c"), "a\\\\b\\\"c");
+    }
+
+    fn fixture_provider() -> ProviderEntry {
+        ProviderEntry {
+            id: "fixture".into(),
+            display_name: "Fixture".into(),
+            scheme: manifest::SchemeKind::OpenaiChat,
+            base_url: Some("https://fixture.example.invalid/v1".into()),
+            auth_hint: AuthHint::None,
+            default_capability: None,
+            default_context_window: None,
+            model_list: Some(catalog::ModelListSource {
+                url: "https://fixture.example.invalid/v1/models".into(),
+                format: catalog::ModelListFormat::OpenAiModels,
+            }),
+        }
+    }
+
+    #[test]
+    fn dynamic_choices_skip_static_collisions_and_duplicates() {
+        let provider = fixture_provider();
+        let static_keys: BTreeSet<(String, String)> =
+            BTreeSet::from([("fixture".to_string(), "known".to_string())]);
+        let mut known_refs: BTreeSet<String> = BTreeSet::from(["fixture/known".to_string()]);
+        let entries = vec![
+            ModelListEntry {
+                id: "known".into(),
+                display_name: None,
+            },
+            ModelListEntry {
+                id: "vendor/model-a".into(),
+                display_name: None,
+            },
+            ModelListEntry {
+                id: "new-model".into(),
+                display_name: Some("New Model".into()),
+            },
+            // Repeated fetched ids merge once.
+            ModelListEntry {
+                id: "new-model".into(),
+                display_name: None,
+            },
+        ];
+
+        let choices = dynamic_choices(&provider, &entries, &static_keys, &mut known_refs);
+
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].model_ref, "fixture/vendor/model-a");
+        assert_eq!(choices[0].model_id, "vendor/model-a");
+        assert_eq!(choices[0].auth_hint, AuthHint::None);
+        assert_eq!(choices[1].model_ref, "fixture/new-model");
+        assert_eq!(choices[1].display_name.as_deref(), Some("New Model"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_fetch_skips_unconfigured_and_unauthenticated_providers() {
+        // No model_list source: never contacted.
+        let mut provider = fixture_provider();
+        provider.model_list = None;
+        assert!(fetch_dynamic_choices(&provider).await.is_empty());
+
+        // Declared source but unresolvable credentials: best-effort empty,
+        // still without any network activity (auth resolves first).
+        let mut provider = fixture_provider();
+        provider.auth_hint = AuthHint::ApiKey;
+        assert!(fetch_dynamic_choices(&provider).await.is_empty());
     }
 }

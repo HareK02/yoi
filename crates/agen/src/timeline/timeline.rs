@@ -580,9 +580,29 @@ impl Timeline {
 
         let handlers = self.get_block_handlers_mut(block_type);
         for handler in handlers {
-            // Implicitly start a scope if none exists.
+            // Implicitly start a scope if none exists. Scope creation alone
+            // is not enough: closure handlers register their delta/stop
+            // callbacks from the Start event, so synthesize that dispatch
+            // as well. Tool-use starts carry provider id/name metadata and
+            // cannot be synthesized; providers emit them before deltas.
             if !handler.has_scope() {
                 handler.start_scope();
+                let synthetic_start = match block_type {
+                    BlockType::Text => Some(BlockStart {
+                        index: delta.index,
+                        block_type,
+                        metadata: BlockMetadata::Text,
+                    }),
+                    BlockType::Thinking => Some(BlockStart {
+                        index: delta.index,
+                        block_type,
+                        metadata: BlockMetadata::Thinking,
+                    }),
+                    BlockType::ToolUse | BlockType::ToolResult => None,
+                };
+                if let Some(start) = synthetic_start {
+                    handler.dispatch_start(&start);
+                }
             }
             handler.dispatch_delta(delta);
         }
@@ -691,6 +711,76 @@ mod tests {
 
         assert!(timeline.current_block().is_none());
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn text_delta_without_block_start_dispatches_synthetic_start_once() {
+        struct RecordingTextHandler {
+            starts: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Handler<TextBlockKind> for RecordingTextHandler {
+            type Scope = ();
+            fn on_event(&mut self, _scope: &mut (), event: &TextBlockEvent) {
+                if let TextBlockEvent::Start(start) = event {
+                    self.starts.lock().unwrap().push(start.index);
+                }
+            }
+        }
+
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut timeline = Timeline::new();
+        timeline.on_text_block(RecordingTextHandler {
+            starts: starts.clone(),
+        });
+
+        timeline.dispatch(&Event::text_delta(0, "Hello, "));
+        timeline.dispatch(&Event::text_delta(0, "World!"));
+        timeline.dispatch(&Event::text_block_stop(0, None));
+        // A later delta after the stop synthesizes a fresh start.
+        timeline.dispatch(&Event::text_delta(0, "again"));
+
+        assert_eq!(starts.lock().unwrap().as_slice(), [0, 0]);
+    }
+
+    #[test]
+    fn thinking_delta_without_block_start_dispatches_synthetic_start_once() {
+        struct RecordingThinkingHandler {
+            starts: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Handler<ThinkingBlockKind> for RecordingThinkingHandler {
+            type Scope = ();
+            fn on_event(&mut self, _scope: &mut (), event: &ThinkingBlockEvent) {
+                if let ThinkingBlockEvent::Start(start) = event {
+                    self.starts.lock().unwrap().push(start.index);
+                }
+            }
+        }
+
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut timeline = Timeline::new();
+        timeline.on_thinking_block(RecordingThinkingHandler {
+            starts: starts.clone(),
+        });
+
+        let thinking_delta = |index: usize, text: &str| {
+            Event::BlockDelta(BlockDelta {
+                index,
+                delta: DeltaContent::Thinking(text.to_owned()),
+            })
+        };
+        timeline.dispatch(&thinking_delta(0, "plan "));
+        timeline.dispatch(&thinking_delta(0, "first"));
+        timeline.dispatch(&Event::BlockStop(BlockStop {
+            index: 0,
+            block_type: BlockType::Thinking,
+            stop_reason: None,
+            reasoning: None,
+        }));
+        timeline.dispatch(&thinking_delta(0, "second"));
+
+        assert_eq!(starts.lock().unwrap().as_slice(), [0, 0]);
     }
 
     #[test]

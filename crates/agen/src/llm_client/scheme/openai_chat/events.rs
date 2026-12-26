@@ -114,8 +114,11 @@ impl OpenAIScheme {
                     }));
                 }
             }
-            // Text Content Delta
-            if let Some(content) = choice.delta.content {
+            // Text Content Delta. Empty content is not a delta: reasoning
+            // chunks on compatible endpoints carry `content: ""`, and
+            // emitting it would close and reopen the thinking block on
+            // every streamed fragment.
+            if let Some(content) = choice.delta.content.filter(|text| !text.is_empty()) {
                 // Emit only deltas because the OpenAI API sends no BlockStart.
                 // The Timeline layer handles implicit BlockStart.
                 events.push(Event::text_delta(choice.index, content));
@@ -131,6 +134,9 @@ impl OpenAIScheme {
                             .entry(choice.index)
                             .or_default()
                             .insert(tool_call.index);
+                        if let Some(completed) = state.completed_tools.get_mut(&choice.index) {
+                            completed.remove(&tool_call.index);
+                        }
                         let name = tool_call
                             .function
                             .as_ref()
@@ -139,11 +145,44 @@ impl OpenAIScheme {
                         events.push(Event::tool_use_start(tool_call.index, id, name));
                     }
 
-                    // Arguments delta
+                    // Arguments delta. Fragments for a call that already
+                    // completed are dropped: its value is closed, so
+                    // trailing fragments cannot extend it. Bracket scans
+                    // only track started calls.
                     if let Some(function) = tool_call.function {
                         if let Some(args) = function.arguments {
-                            if !args.is_empty() {
+                            let already_completed = state
+                                .completed_tools
+                                .get(&choice.index)
+                                .is_some_and(|done| done.contains(&tool_call.index));
+                            let is_open = state
+                                .tools
+                                .get(&choice.index)
+                                .is_some_and(|open| open.contains(&tool_call.index));
+                            if !already_completed && !args.is_empty() {
+                                let completes_call = is_open
+                                    && state
+                                        .tool_argument_scans
+                                        .entry((choice.index, tool_call.index))
+                                        .or_default()
+                                        .feed(&args);
                                 events.push(Event::tool_input_delta(tool_call.index, args));
+                                if completes_call {
+                                    state
+                                        .tools
+                                        .get_mut(&choice.index)
+                                        .expect("completing call is open")
+                                        .remove(&tool_call.index);
+                                    state
+                                        .tool_argument_scans
+                                        .remove(&(choice.index, tool_call.index));
+                                    state
+                                        .completed_tools
+                                        .entry(choice.index)
+                                        .or_default()
+                                        .insert(tool_call.index);
+                                    events.push(Event::tool_use_stop(tool_call.index));
+                                }
                             }
                         }
                     }
@@ -159,19 +198,27 @@ impl OpenAIScheme {
                     _ => Some(StopReason::EndTurn),
                 };
 
-                let is_tool_finish =
-                    finish_reason == "tool_calls" || finish_reason == "function_call";
+                // Some compatible providers end a tool-calling turn with
+                // `stop` (or another non-truncating reason) instead of
+                // `tool_calls`. The started calls, not the finish string,
+                // decide the close; only truncating finishes leave a call
+                // unproven and therefore unclosed.
+                let truncated = matches!(finish_reason.as_str(), "length" | "content_filter");
 
                 state.finished_choices.insert(choice.index);
                 let tools = state.tools.remove(&choice.index).unwrap_or_default();
-                if is_tool_finish {
-                    // Chat confirms all calls together at the choice's tool finish,
-                    // not when an argument happens to parse or the transport ends.
+                state.completed_tools.remove(&choice.index);
+                state
+                    .tool_argument_scans
+                    .retain(|(finished_choice, _), _| *finished_choice != choice.index);
+                if !truncated && !tools.is_empty() {
+                    // Chat confirms calls together at the choice's finish,
+                    // not when an argument happens to parse.
                     // Capability remains ResponseComplete: Engine still runs the
                     // whole-response policy gate before dispatching these calls.
                     events.extend(tools.into_iter().map(Event::tool_use_stop));
                 } else {
-                    // Text ended.
+                    // Text ended (or a truncated call was discarded).
                     events.push(Event::text_block_stop(choice.index, stop_reason));
                 }
             }
@@ -216,6 +263,180 @@ mod tests {
         assert!(
             matches!(&scheme.parse_sse("", "[DONE]", &mut state).unwrap()[0], Event::BlockStop(s) if s.block_type == BlockType::Thinking)
         );
+    }
+
+    #[test]
+    fn empty_content_delta_does_not_close_thinking_block() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+
+        let scheme = OpenAIScheme::new().with_reasoning_content(true);
+        let mut state = Default::default();
+        let mut events = Vec::new();
+        for data in [
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"reasoning_content":"plan ","content":""},"finish_reason":null}]}"#,
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"reasoning_content":"first","content":""},"finish_reason":null}]}"#,
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"content":"Checking"},"finish_reason":null}]}"#,
+        ] {
+            events.extend(scheme.parse_sse("", data, &mut state).unwrap());
+        }
+
+        let thinking_stops = events
+            .iter()
+            .filter(
+                |event| matches!(event, Event::BlockStop(s) if s.block_type == BlockType::Thinking),
+            )
+            .count();
+        assert_eq!(thinking_stops, 1);
+        assert!(matches!(
+            &events[2],
+            Event::BlockStop(s) if s.block_type == BlockType::Thinking
+        ));
+        assert!(matches!(
+            &events[3],
+            Event::BlockDelta(d) if matches!(&d.delta, DeltaContent::Text(t) if t == "Checking")
+        ));
+    }
+
+    #[test]
+    fn interleaved_tool_fragments_do_not_close_previous_call() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+
+        // Providers may interleave fragments by index: the start of index 1
+        // does not prove index 0 is complete, because index 0 fragments can
+        // still follow. Both calls close only at the choice finish.
+        let scheme = OpenAIScheme::new();
+        let mut state = Default::default();
+        let mut events = Vec::new();
+        for data in [
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"first","arguments":"{"}},{"index":1,"id":"c1","type":"function","function":{"name":"second","arguments":"{"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"b\":2}"}},{"index":0,"function":{"arguments":"\"a\":1}"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            events.extend(scheme.parse_sse("", data, &mut state).unwrap());
+        }
+
+        let tool_stops: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::BlockStop(stop) if stop.block_type == BlockType::ToolUse => Some(stop.index),
+                _ => None,
+            })
+            .collect();
+        // Each call stops when its own bracket closes: index 1's closing
+        // fragment arrives before index 0's in the second chunk.
+        assert_eq!(tool_stops, [1, 0]);
+        let stop0_pos = events.iter().position(|event| {
+            matches!(event, Event::BlockStop(s) if s.block_type == BlockType::ToolUse && s.index == 0)
+        });
+        let start1_pos = events
+            .iter()
+            .position(|event| matches!(event, Event::BlockStart(s) if s.index == 1));
+        assert!(start1_pos < stop0_pos);
+    }
+
+    #[test]
+    fn stop_finish_closes_started_tools_but_length_finish_discards_them() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+
+        // Arguments stay open (no closing bracket), so only the finish
+        // handling below can complete or discard the call.
+        let tool_chunk = r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"lookup","arguments":"{"}}]},"finish_reason":null}]}"#;
+        let finish = |reason: &str| {
+            format!(
+                r#"{{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{{"index":0,"delta":{{}},"finish_reason":"{reason}"}}]}}"#
+            )
+        };
+        let tool_stops = |events: &Vec<Event>| {
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event, Event::BlockStop(s) if s.block_type == BlockType::ToolUse)
+                })
+                .count()
+        };
+
+        let scheme = OpenAIScheme::new();
+        let mut state = Default::default();
+        let mut events = scheme.parse_sse("", tool_chunk, &mut state).unwrap();
+        events.extend(scheme.parse_sse("", &finish("stop"), &mut state).unwrap());
+        assert_eq!(tool_stops(&events), 1, "stop finish closes started calls");
+
+        let mut state = Default::default();
+        let mut events = scheme.parse_sse("", tool_chunk, &mut state).unwrap();
+        events.extend(scheme.parse_sse("", &finish("length"), &mut state).unwrap());
+        assert_eq!(
+            tool_stops(&events),
+            0,
+            "length finish leaves truncated calls unclosed"
+        );
+    }
+
+    #[test]
+    fn done_marker_without_finish_discards_open_tool_call() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+
+        // Arguments never close, so [DONE] alone cannot prove the call
+        // complete; the open call is discarded instead of finalized.
+        let scheme = OpenAIScheme::new();
+        let mut state = Default::default();
+        let tool_chunk = r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"lookup","arguments":"{"}}]},"finish_reason":null}]}"#;
+        scheme.parse_sse("", tool_chunk, &mut state).unwrap();
+        let events = scheme.parse_sse("", "[DONE]", &mut state).unwrap();
+        assert!(!events.iter().any(|event| {
+            matches!(event, Event::BlockStop(s) if s.block_type == BlockType::ToolUse)
+        }));
+    }
+
+    #[test]
+    fn closing_bracket_completes_tool_call_before_finish() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+
+        let scheme = OpenAIScheme::new();
+        let mut state = Default::default();
+        let chunk = |arguments: &str| {
+            serde_json::json!({
+                "id": "synthetic",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "c0",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": arguments},
+                    }]},
+                    "finish_reason": null,
+                }],
+            })
+            .to_string()
+        };
+        let tool_stops = |events: &Vec<Event>| {
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event, Event::BlockStop(s) if s.block_type == BlockType::ToolUse)
+                })
+                .count()
+        };
+
+        // The brace inside the string value does not close the object.
+        let mut events = scheme
+            .parse_sse("", &chunk("{\"q\":\"}"), &mut state)
+            .unwrap();
+        assert_eq!(tool_stops(&events), 0);
+        // Nested brackets and arrays close only at the final brace.
+        events.extend(
+            scheme
+                .parse_sse("", &chunk("\",\"a\":[1,{\"b\":2}]}"), &mut state)
+                .unwrap(),
+        );
+        assert_eq!(tool_stops(&events), 1);
+
+        let finish = r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#;
+        let finish_events = scheme.parse_sse("", finish, &mut state).unwrap();
+        assert_eq!(tool_stops(&finish_events), 0, "no duplicate stop at finish");
     }
 
     #[test]

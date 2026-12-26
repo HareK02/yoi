@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import Bevel from "../ui/Bevel.svelte";
   import {
-    asPair, modelChoices, selectedModel,
+    asPair, modelChoices, modelListStatuses, selectedModel,
     type ModelPair, type ModelSettingsSnapshot, type WorkerModelSettings,
   } from "./worker-config";
 
@@ -22,6 +22,10 @@
   let open = $state(false);
   let listing = $state(false);
   const choices = $derived(modelChoices(snapshot.descriptor));
+  const listStatuses = $derived(
+    modelListStatuses(snapshot.descriptor).filter(s => s.state !== "disabled"),
+  );
+  const listsRefreshing = $derived(listStatuses.some(s => s.state === "loading"));
   const selected = $derived(selectedModel(snapshot));
   const choice = $derived(choices.find(item => item.ref === selected?.ref));
   const effective = $derived(snapshot.current && asPair(snapshot.current.effective));
@@ -64,7 +68,8 @@
     if (!open) return;
     place();
     (chooser ?? panel).focus({ preventScroll: true });
-    if (connected && !snapshot.busy) void settings.refresh();
+    // モデル選択を開いたら背景で一覧取得する（失敗は通知、成功は無言）。
+    if (connected && !snapshot.busy) void settings.refreshModelLists();
   }
 
   async function showChoices(show: boolean) {
@@ -107,11 +112,18 @@
       {#if viewingChild}<div class="detail">Parent Worker settings</div>{/if}
       {#if selected && effective}
         {#if writable}
-          <button type="button" class="chooser" bind:this={chooser} aria-expanded={listing}
-            aria-label="Choose model: {selected.ref}" aria-disabled={locked}
-            onclick={() => !locked && showChoices(!listing)}>
-            {selected.ref}<span aria-hidden="true">{listing ? "⌄" : "›"}</span>
-          </button>
+          <div class="model-row">
+            <button type="button" class="chooser" bind:this={chooser} aria-expanded={listing}
+              aria-label="Choose model: {selected.ref}" aria-disabled={locked}
+              onclick={() => !locked && showChoices(!listing)}>
+              {selected.ref}<span aria-hidden="true">{listing ? "⌄" : "›"}</span>
+            </button>
+            <button type="button" class="icon-button" title="Update model list"
+              aria-label="Update model list" aria-disabled={locked || listsRefreshing}
+              onclick={() => !locked && !listsRefreshing && void settings.refreshModelLists()}>
+              <span class:spinning={listsRefreshing} aria-hidden="true">⟳</span>
+            </button>
+          </div>
         {:else}
           <strong>{selected.ref}</strong>
         {/if}
@@ -124,7 +136,7 @@
                   void showChoices(false);
                   void settings.select(item.ref);
                 }}>
-                {item.label}{item.label !== item.ref ? ` · ${item.ref}` : ""}
+                {item.label}{item.label !== item.ref ? ` · ${item.ref}` : ""}{item.dynamic ? " · fetched" : ""}
                 {#if item.ref === selected.ref}<span aria-hidden="true">✓</span>{/if}
               </button>
             {/each}
@@ -196,6 +208,11 @@
   .settings { display: grid; gap: var(--space-2); padding: var(--space-3); }
   .chooser, .choices button { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); width: 100%; }
   .chooser { font-weight: 600; }
+  .model-row { display: flex; align-items: center; gap: var(--space-1); }
+  .model-row .chooser { flex: 1; width: auto; }
+  .icon-button { flex: none; }
+  .spinning { display: inline-block; animation: model-list-refresh-spin 1s linear infinite; }
+  @keyframes model-list-refresh-spin { to { transform: rotate(360deg); } }
   .choices { max-height: 36dvh; overflow-y: auto; }
   input { width: 100%; margin: 0; accent-color: var(--accent); }
   .detail { color: var(--text-muted); font-size: var(--font-size-compact); line-height: var(--line-height-compact); }

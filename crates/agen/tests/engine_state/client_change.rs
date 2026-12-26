@@ -201,7 +201,7 @@ async fn client_change_does_not_reexecute_result_unknown_tools_on_continuation()
 }
 
 #[test]
-fn client_change_rejects_opaque_reasoning_without_touching_annotated_history() {
+fn client_change_excludes_opaque_reasoning_from_candidate_validation() {
     let mut identified = Item::reasoning("plain");
     if let Item::Reasoning { id, .. } = &mut identified {
         *id = Some("provider-item".into());
@@ -216,12 +216,13 @@ fn client_change_rejects_opaque_reasoning_without_touching_annotated_history() {
         let before = history.clone();
         let old: Box<dyn LlmClient> = Box::new(MockLlmClient::new(completed_text_events()));
         let engine = Engine::new_annotated(old);
-        assert!(
-            engine
-                .validate_client_change(&chat_candidate(20_000), &history)
-                .unwrap_err()
-                .contains("reasoning")
-        );
+        // Provider-bound reasoning is excluded from the candidate
+        // request instead of rejecting the switch; validation itself
+        // never mutates the caller's annotated history. The host drops
+        // the same items from its in-memory history at apply time.
+        engine
+            .validate_client_change(&chat_candidate(20_000), &history)
+            .unwrap();
         assert_eq!(history, before);
         assert_eq!(engine.turn_count(), 0);
     }

@@ -388,6 +388,7 @@ pub struct App {
     rewind_refresh_fence: bool,
     greeting: Option<protocol::Greeting>,
     model_config: crate::model_config::ModelConfig,
+    config_settings: crate::config_settings::ConfigSettings,
     config_applied_entries: std::collections::HashSet<String>,
     /// In-TUI mirror of the Worker's session task store, reconstructed
     /// directly from observed `TaskCreate` / `TaskUpdate` tool calls and
@@ -473,6 +474,7 @@ impl App {
             rewind_refresh_fence: false,
             greeting: None,
             model_config: crate::model_config::ModelConfig::default(),
+            config_settings: crate::config_settings::ConfigSettings::default(),
             config_applied_entries: std::collections::HashSet::new(),
             task_store: TaskStore::new(),
             text_selection: TextSelectionState::default(),
@@ -1812,9 +1814,37 @@ impl App {
                 }
             }
             Event::ConfigResult { request_id, result } => {
+                if self.config_settings.has_pending(&request_id) {
+                    let (method, message) = self.config_settings.response(&request_id, result);
+                    if let Some(message) = message {
+                        match message {
+                            crate::model_config::ModelResponseMessage::Info(text) => {
+                                self.blocks.push(Block::SystemMessage { text });
+                            }
+                            crate::model_config::ModelResponseMessage::Diagnostic(text) => {
+                                self.push_command_diagnostic(text);
+                            }
+                        }
+                    }
+                    return method;
+                }
+                if request_id.is_empty()
+                    && let protocol::ConfigResponse::Value { state } = &result
+                    && state.key != crate::model_config::MODEL_KEY
+                {
+                    self.config_settings.observe(state.clone());
+                    return None;
+                }
                 let (method, message) = self.model_config.response(&request_id, result);
                 if let Some(message) = message {
-                    self.push_command_diagnostic(message);
+                    match message {
+                        crate::model_config::ModelResponseMessage::Info(text) => {
+                            self.blocks.push(Block::SystemMessage { text });
+                        }
+                        crate::model_config::ModelResponseMessage::Diagnostic(text) => {
+                            self.push_command_diagnostic(text);
+                        }
+                    }
                 }
                 return method;
             }
@@ -2927,6 +2957,36 @@ impl App {
                 }
             };
         }
+        if let Some(command) = result.config_command {
+            use crate::config_settings::ConfigCommand;
+            // core.model keeps its dedicated flow (run blocking and
+            // reconciliation); :config only delegates reads to it.
+            return match command {
+                ConfigCommand::Set { key, .. } if key == crate::model_config::MODEL_KEY => {
+                    self.push_command_diagnostic("Use :model to change core.model.");
+                    None
+                }
+                ConfigCommand::Show(Some(key)) if key == crate::model_config::MODEL_KEY => {
+                    match self
+                        .model_config
+                        .command(crate::model_config::ModelCommand::Show)
+                    {
+                        Ok(method) => Some(method),
+                        Err(message) => {
+                            self.push_command_diagnostic(message);
+                            None
+                        }
+                    }
+                }
+                other => match self.config_settings.command(other) {
+                    Ok(method) => Some(method),
+                    Err(message) => {
+                        self.push_command_diagnostic(message);
+                        None
+                    }
+                },
+            };
+        }
         let mut method = result.method;
         if let Some(Method::Compact { .. }) = method {
             method = Some(Method::Compact {
@@ -2956,6 +3016,22 @@ impl App {
     pub fn model_config_delivery_failed(&mut self) {
         if self.model_config.delivery_failed() {
             self.push_error("Model change confirmation is unknown. Retry :model with the same reference to reconcile before starting another run.");
+        }
+    }
+
+    pub fn config_settings_needs_tick(&self) -> bool {
+        self.config_settings.has_deadline()
+    }
+
+    pub fn expire_config_settings(&mut self) {
+        if self.config_settings.expire(Instant::now()) {
+            self.push_error("Config settings response timed out; outcome is unknown. Retry :config with the same value for an unconfirmed change.");
+        }
+    }
+
+    pub fn config_settings_delivery_failed(&mut self) {
+        if self.config_settings.delivery_failed() {
+            self.push_error("Config change confirmation is unknown. Retry :config set with the same value to reconcile.");
         }
     }
 
@@ -7098,6 +7174,32 @@ mod model_config_ui_tests {
     }
 
     #[test]
+    fn config_command_refuses_core_model_write_and_delegates_its_read() {
+        let mut app = App::new("test".into());
+        app.connected = true;
+
+        assert!(command(&mut app, "config set core.model ollama-local/llama3.3").is_none());
+        assert!(app.blocks.iter().any(|block| matches!(
+            block,
+            Block::Alert { message, .. } if message.contains("Use :model to change core.model.")
+        )));
+
+        let Method::ConfigGet { key, .. } = command(&mut app, "config show core.model").unwrap()
+        else {
+            panic!("core.model read delegates to the model flow");
+        };
+        assert_eq!(key, "core.model");
+
+        // Generic keys go through the generic client (read first for CAS).
+        let Method::ConfigGet { key, .. } =
+            command(&mut app, "config set core.compaction {\"threshold\": 300}").unwrap()
+        else {
+            panic!("generic set starts with a read");
+        };
+        assert_eq!(key, "core.compaction");
+    }
+
+    #[test]
     fn model_command_while_running_uses_shared_cas_route_and_waits_before_input() {
         let mut app = App::new("test".into());
         app.connected = true;
@@ -7164,7 +7266,7 @@ mod model_config_ui_tests {
             },
         });
         assert!(matches!(app.submit_input(), Some(Method::Submit { .. })));
-        assert!(app.blocks.iter().any(|block| matches!(block, Block::Alert { message, .. } if message.contains("Model current: catalog/old; pending: catalog/new"))));
+        assert!(app.blocks.iter().any(|block| matches!(block, Block::SystemMessage { text } if text.contains("Model current: catalog/old; pending: catalog/new"))));
     }
 
     #[test]
