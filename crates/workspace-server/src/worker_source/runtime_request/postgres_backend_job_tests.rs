@@ -273,7 +273,20 @@ async fn remove_settlement_schema(db: &PgSession) {
         DROP INDEX notification_job_identity;
         ALTER TABLE notification_sources DROP CONSTRAINT notification_source_job_ticket;
         ALTER TABLE notification_sources ALTER COLUMN ticket_id SET NOT NULL;
-        DROP TABLE backend_job_execution_fences, backend_job_result_handling;",
+        DROP TABLE backend_job_execution_fences, backend_job_result_handling;
+        DROP TABLE backend_job_recording_chunks;
+        ALTER TABLE backend_job_recording_inputs DROP CONSTRAINT backend_job_recording_current_child;
+        DROP TABLE backend_job_recording_children, backend_job_recording_inputs;
+        DROP FUNCTION reject_backend_job_recording_update();
+        ALTER TABLE backend_job_attempts DROP COLUMN recording_host;
+        ALTER TABLE backend_jobs
+            DROP CONSTRAINT backend_job_current_attempt,
+            DROP CONSTRAINT backend_jobs_current_attempt_check,
+            DROP COLUMN worker_attempt,
+            DROP COLUMN recording_host,
+            ADD CHECK (current_attempt BETWEEN 1 AND 3),
+            ADD CONSTRAINT backend_job_current_attempt FOREIGN KEY (workspace_id,job_id,current_attempt)
+                REFERENCES backend_job_attempts(workspace_id,job_id,attempt) DEFERRABLE INITIALLY DEFERRED;",
         )
         .await
         .unwrap();
@@ -505,7 +518,7 @@ async fn v17_upgrade_preserves_job_preimage_and_rolls_back_ledger_ddl_on_conflic
     let config = fixture.config();
     let open = || PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing);
     assert!(open().await.is_err());
-    let row = db.client.query_one("SELECT schema_version,to_regclass('backend_job_result_handling') IS NULL,
+    let row = db.client.query_one("SELECT schema_version,to_regclass('backend_job_result_handling') IS NULL AND to_regclass('backend_job_recording_inputs') IS NULL,
         (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
         FROM catalog_identity",&[]).await.unwrap();
     assert_eq!(row.get::<_, i32>(0), 17);

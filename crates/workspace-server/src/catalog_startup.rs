@@ -443,6 +443,15 @@ impl CatalogLaunch {
                     .map(|source| create.start_worker_observations(source))
                     .transpose()?;
                 let create = Arc::new(create);
+                if let Some(native) = &creation {
+                    let workspace = native.binding.workspace_id.clone();
+                    let recording = create.clone();
+                    tokio::spawn(async move {
+                        if recording.advance_journal_parents(&workspace).await.is_err() {
+                            tracing::warn!(workspace, "Journal startup continuation remains held");
+                        }
+                    });
+                }
                 let mut create_router = create.clone().router(workspace_routes.clone());
                 if !runtime_detached {
                     create_router =

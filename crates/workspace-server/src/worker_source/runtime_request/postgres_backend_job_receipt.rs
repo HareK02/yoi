@@ -43,7 +43,12 @@ async fn authorized_attempt(
     let (job, attempt) = backend_jobs::read_receipt_candidate(tx, workspace, &worker)
         .await?
         .ok_or_else(denied)?;
-    if !job.request.grants.is_empty() {
+    if job.request.grants.subjektiv_journal.is_some() {
+        super::journal_child::require_journal_receipt_authority(
+            tx, catalog, workspace, source, &job, &attempt,
+        )
+        .await?;
+    } else if !job.request.grants.is_empty() {
         subject_memory_job::require_memory_receipt_authority(
             tx, catalog, workspace, source, &job, &attempt,
         )

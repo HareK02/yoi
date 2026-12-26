@@ -459,3 +459,14 @@ impl RuntimeProofStorage for PostgresProofStore {
         Ok(changed == 1)
     }
 }
+
+#[path = "postgres_journal_child.rs"]
+mod journal_child;
+#[path = "postgres_journal_producer.rs"]
+mod journal_producer;
+#[path = "postgres_recording_input.rs"]
+mod recording_input;
+
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[path = "postgres_journal_product_tests.rs"]
+mod journal_product_tests;

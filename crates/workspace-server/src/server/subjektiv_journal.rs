@@ -17,7 +17,7 @@ pub(super) use removal::{
 };
 pub(super) use retained::RetainedSourceProgress;
 
-pub(super) fn domain(error: JournalError) -> Error {
+pub(crate) fn domain(error: JournalError) -> Error {
     match error {
         JournalError::PermissionDenied(s) => Error::WorkspacePermissionDenied(s),
         JournalError::Conflict(s) => Error::RepositoryConflict(s),
@@ -2025,7 +2025,7 @@ pub(super) fn recover(api: &WorkspaceApi) -> Result<()> {
     resume_removals(api)
 }
 
-pub(super) fn recording_request(
+pub(crate) fn recording_request(
     store: &crate::subjektiv::SubjektivStore,
     attribution: crate::subjektiv::SubjectSessionAttribution,
     journal_id: &str,
@@ -2075,7 +2075,7 @@ pub(super) fn capture_input(
     budget: usize,
 ) -> Result<session_store::capture::SessionCapture> {
     authorize_source(api, attr, "journal.recording.request")?;
-    match api
+    let observed = api
         .runtime
         .session_recording_capture(
             &attr.runtime_id,
@@ -2091,10 +2091,20 @@ pub(super) fn capture_input(
                 max_serialized_bytes: budget,
             },
         )
-        .map_err(RuntimeRegistryError::into_error)?
-    {
+        .map_err(RuntimeRegistryError::into_error)?;
+    validate_recording_capture(observed, &attr.session_id, order, offset, budget)
+}
+
+pub(crate) fn validate_recording_capture(
+    observed: runtime_api::SessionRecordingCaptureAvailability,
+    expected_session: &str,
+    order: u64,
+    offset: u64,
+    budget: usize,
+) -> Result<session_store::capture::SessionCapture> {
+    match observed {
         runtime_api::SessionRecordingCaptureAvailability::Captured { slice } => {
-            if slice.capture.session_id() != attr.session_id
+            if slice.capture.session_id() != expected_session
                 || serde_json::to_vec(&slice)
                     .map_err(|e| Error::Store(e.to_string()))?
                     .len()
@@ -2107,7 +2117,7 @@ pub(super) fn capture_input(
             Ok(slice.capture)
         }
         runtime_api::SessionRecordingCaptureAvailability::NotMaterialized { session_id }
-            if session_id == attr.session_id && order == 0 && offset == 0 =>
+            if session_id == expected_session && order == 0 && offset == 0 =>
         {
             session_store::capture::SessionCapture::from_entries(
                 session_id,

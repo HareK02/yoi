@@ -49,9 +49,8 @@ pub(super) async fn execution_finished(
 }
 
 /// The Job row lock serializes settlement with current-attempt transitions.
-/// No lock or transaction crosses a Runtime call. For Memory, the previously
-/// applied domain outcome is immutable evidence, not authority to re-run a
-/// candidate decision or regenerate a surface after restart.
+/// No lock or transaction crosses a Runtime call. A previously applied
+/// domain outcome is immutable evidence, not authority to rerun the domain.
 pub(super) async fn settle_fenced_backend_job(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -61,16 +60,16 @@ pub(super) async fn settle_fenced_backend_job(
     let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await? else {
         return Ok(false);
     };
-    if job.state != BackendJobState::Finalizing || job.request.grants.subjektiv_journal.is_some() {
+    if job.state != BackendJobState::Finalizing {
         return Ok(false);
     }
-    let memory = job.request.grants.subjektiv_consolidation.is_some();
+    let domain_applied = !job.request.grants.is_empty();
     let history = backend_jobs::list_backend_job_attempts(tx, workspace, job_id).await?;
     let current = history
         .iter()
         .find(|attempt| attempt.attempt == job.current_attempt)
         .ok_or_else(|| Error::Store("Finalizing Job has no current attempt".into()))?;
-    if memory {
+    if domain_applied {
         validate_current_allocation_intent(workspace, &job, current)?;
         // Failure and timeout do not have this success-only application receipt.
         if history.iter().any(|attempt| {
@@ -85,11 +84,11 @@ pub(super) async fn settle_fenced_backend_job(
             let result = attempt
                 .result
                 .as_ref()
-                .ok_or_else(|| Error::Store("Applied Memory Job has no retained result".into()))?;
+                .ok_or_else(|| Error::Store("Applied domain Job has no retained result".into()))?;
             let (digest, _) = result_digest(result, job.request.limits.max_result_bytes)?;
             if attempt.result_digest.as_deref() != Some(digest.as_str()) {
                 return Err(Error::Store(
-                    "Applied Memory Job result digest disagrees".into(),
+                    "Applied domain Job result digest disagrees".into(),
                 ));
             }
         }
@@ -125,9 +124,13 @@ pub(super) async fn settle_fenced_backend_job(
             "Backend Job settlement compare-and-set failed".into(),
         ));
     }
-    // Memory's terminal receiver has no additional effect for an applied
-    // result. Its handling row is complete only once execution is also fenced.
-    let handling = if memory { "completed" } else { "pending" };
+    // The domain receiver has no additional effect for an applied result.
+    // Its handling row is complete only once execution is also fenced.
+    let handling = if domain_applied {
+        "completed"
+    } else {
+        "pending"
+    };
     for attempt in history {
         let id = delivery_id(job_id, &attempt.attempt_id);
         let facts = job_notification_facts(

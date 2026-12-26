@@ -360,6 +360,7 @@ async fn route_postgres(
             result: request.result,
         };
         let memory = bound.job.request.grants.subjektiv_consolidation.is_some();
+        let journal = bound.job.request.grants.subjektiv_journal.is_some();
         // Own the accepted lease until the DB writer returns; cancellation of
         // an HTTP waiter must not create apparent absence of a Host callback.
         tokio::spawn(async move {
@@ -382,6 +383,10 @@ async fn route_postgres(
                         ));
                     }
                 }
+            } else if journal {
+                catalog
+                    .accept_journal_child_result(owner.clone(), source, submission)
+                    .await?
             } else {
                 catalog
                     .accept_generic_job_result(&workspace_id, &source, &owner, &submission)

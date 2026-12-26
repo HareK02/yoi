@@ -34,12 +34,12 @@ use crate::{
     workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore,
 };
 
-const OWNER: &str = "subject-session-owner";
-const RUNTIME: &str = "fixture-runtime";
+pub(super) const OWNER: &str = "subject-session-owner";
+pub(super) const RUNTIME: &str = "fixture-runtime";
 const BINDING: &str = "fixture-binding";
 const LIMIT: Duration = Duration::from_secs(5);
 
-fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
+pub(super) fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
     let [Host::Unix(socket_dir)] = config.get_hosts() else {
         panic!("fixture requires a private local socket");
     };
@@ -60,7 +60,7 @@ async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
     .await
 }
 
-async fn catalog_with_signers(
+pub(super) async fn catalog_with_signers(
     config: &Config,
     signers: Arc<dyn crate::workspace_signing_identity::WorkspaceSigningMaterialStore>,
 ) -> (PostgresCatalog, String, PgSession) {
@@ -108,7 +108,7 @@ async fn catalog_with_signers(
     (catalog, workspace, db)
 }
 
-async fn seed_body(
+pub(super) async fn seed_body(
     db: &Client,
     workspace: &str,
     subject: &str,
@@ -1187,6 +1187,112 @@ async fn restart_recovers_terminal_memory_effects_without_resending_or_assuming_
     memory_producer_fixture(false).await;
 }
 
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use worker_runtime::{
+    auth::{RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeRequestSourceSigner, unix_now_seconds},
+    execution::{
+        WorkerExecutionBackend, WorkerExecutionOperation, WorkerExecutionResult,
+        WorkerExecutionSpawnRequest, WorkerExecutionSpawnResult, WorkspaceConfigFetchRequest,
+        WorkspaceConfigFetchResult,
+    },
+    identity::WorkerRef,
+    interaction::WorkerInput,
+};
+pub(super) struct ExecutionDouble {
+    pub(super) config_signer: RuntimeRequestSourceSigner,
+    pub(super) allocations: Mutex<Vec<WorkerRef>>,
+    pub(super) submits: Mutex<Vec<(WorkerRef, String)>>,
+    pub(super) stops: AtomicUsize,
+    pub(super) journal: bool,
+}
+impl WorkerExecutionBackend for ExecutionDouble {
+    fn backend_id(&self) -> &str {
+        "pg-domain-producer-fixture"
+    }
+    fn fetch_workspace_config(
+        &self,
+        request: WorkspaceConfigFetchRequest,
+    ) -> Result<WorkspaceConfigFetchResult, String> {
+        let profile = match &request.profile {
+            worker_runtime::catalog::ProfileSelector::Builtin(profile)
+            | worker_runtime::catalog::ProfileSelector::Named(profile) => profile,
+        };
+        let url = reqwest::Url::parse_with_params(
+            &format!(
+                "{}/api/w/{}/runtime-config",
+                request.workspace_api.base_url, request.workspace_api.workspace_id
+            ),
+            [("profile", profile)],
+        )
+        .map_err(|e| e.to_string())?;
+        let target = format!("{}?{}", url.path(), url.query().unwrap());
+        let proof = self
+            .config_signer
+            .issue(
+                &request.workspace_api.base_url,
+                &request.workspace_api.workspace_id,
+                None,
+                worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
+                "GET",
+                &target,
+                &[],
+                i64::try_from(unix_now_seconds()).unwrap(),
+                30,
+            )
+            .map_err(|e| e.to_string())?;
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(LIMIT)
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(url)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+            .send()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "signed Runtime config fixture fetch"
+        );
+        let bundle = response.json().map_err(|e| e.to_string())?;
+        Ok(WorkspaceConfigFetchResult::Modified(bundle))
+    }
+    fn spawn_worker(&self, job: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
+        let Some(binding) = job.request.backend_job.as_ref() else {
+            assert!(self.journal, "only the Journal fixture opens a source body");
+            return WorkerExecutionSpawnResult::connected(
+                protocol::WorkerStatus::Idle.into(),
+                vec![],
+            );
+        };
+        assert_eq!(binding.subjektiv_journal, self.journal);
+        assert_eq!(binding.subjektiv_consolidation, !self.journal);
+        self.allocations.lock().unwrap().push(job.worker_ref);
+        WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), vec![])
+    }
+    fn stop_worker(&self, _: &WorkerRef) -> WorkerExecutionResult {
+        self.stops.fetch_add(1, Ordering::Relaxed);
+        panic!("domain receipt fixture must not request Stop");
+    }
+    fn dispatch_input(&self, worker: &WorkerRef, input: WorkerInput) -> WorkerExecutionResult {
+        let run = input.submission_request_id.unwrap();
+        self.submits
+            .lock()
+            .unwrap()
+            .push((worker.clone(), run.clone()));
+        WorkerExecutionResult::accepted_submission(
+            WorkerExecutionOperation::Input,
+            run,
+            Uuid::now_v7().to_string(),
+            protocol::SubmissionDisposition::Started,
+        )
+        .with_worker_state(protocol::WorkerStatus::Idle.into())
+    }
+}
+
 async fn memory_producer_fixture(submit_result: bool) {
     use crate::{
         backend_job::{BackendJobState, JobResultApplicationDisposition, result_digest},
@@ -1199,114 +1305,19 @@ async fn memory_producer_fixture(submit_result: bool) {
         http::Request,
     };
     use serde_json::{Value, json};
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
     use tower::ServiceExt;
-    use worker_runtime::execution::{WorkspaceConfigFetchRequest, WorkspaceConfigFetchResult};
     use worker_runtime::{
         Runtime, RuntimeOptions,
         auth::{
             RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial,
             RuntimeRequestSourceSigner, WORKSPACE_REQUEST_PERMISSION, unix_now_seconds,
         },
-        execution::{
-            WorkerExecutionBackend, WorkerExecutionOperation, WorkerExecutionResult,
-            WorkerExecutionSpawnRequest, WorkerExecutionSpawnResult,
-        },
         http_server::{WorkspaceRuntimeHttpAuth, runtime_http_router_with_workspace_auth},
-        identity::WorkerRef,
-        interaction::WorkerInput,
         workspace_issuer::{
             InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
             WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
         },
     };
-
-    struct ExecutionDouble {
-        config_signer: RuntimeRequestSourceSigner,
-        allocations: Mutex<Vec<WorkerRef>>,
-        submits: Mutex<Vec<(WorkerRef, String)>>,
-        stops: AtomicUsize,
-    }
-    impl WorkerExecutionBackend for ExecutionDouble {
-        fn backend_id(&self) -> &str {
-            "pg-memory-producer-fixture"
-        }
-        fn fetch_workspace_config(
-            &self,
-            request: WorkspaceConfigFetchRequest,
-        ) -> Result<WorkspaceConfigFetchResult, String> {
-            let profile = match &request.profile {
-                worker_runtime::catalog::ProfileSelector::Builtin(profile)
-                | worker_runtime::catalog::ProfileSelector::Named(profile) => profile,
-            };
-            let url = reqwest::Url::parse_with_params(
-                &format!(
-                    "{}/api/w/{}/runtime-config",
-                    request.workspace_api.base_url, request.workspace_api.workspace_id
-                ),
-                [("profile", profile)],
-            )
-            .map_err(|e| e.to_string())?;
-            let target = format!("{}?{}", url.path(), url.query().unwrap());
-            let proof = self
-                .config_signer
-                .issue(
-                    &request.workspace_api.base_url,
-                    &request.workspace_api.workspace_id,
-                    None,
-                    worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
-                    "GET",
-                    &target,
-                    &[],
-                    i64::try_from(unix_now_seconds()).unwrap(),
-                    30,
-                )
-                .map_err(|e| e.to_string())?;
-            let response = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .timeout(LIMIT)
-                .build()
-                .map_err(|e| e.to_string())?
-                .get(url)
-                .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
-                .send()
-                .map_err(|e| e.to_string())?;
-            assert_eq!(
-                response.status(),
-                StatusCode::OK,
-                "signed Runtime config fixture fetch"
-            );
-            let bundle = response.json().map_err(|e| e.to_string())?;
-            Ok(WorkspaceConfigFetchResult::Modified(bundle))
-        }
-        fn spawn_worker(&self, job: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
-            let binding = job.request.backend_job.as_ref().unwrap();
-            assert!(binding.subjektiv_consolidation && !binding.subjektiv_journal);
-            self.allocations.lock().unwrap().push(job.worker_ref);
-            WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), vec![])
-        }
-        fn stop_worker(&self, _: &WorkerRef) -> WorkerExecutionResult {
-            self.stops.fetch_add(1, Ordering::Relaxed);
-            panic!("unsent-result recovery must not request Stop");
-        }
-        fn dispatch_input(&self, worker: &WorkerRef, input: WorkerInput) -> WorkerExecutionResult {
-            let run = input.submission_request_id.unwrap();
-            self.submits
-                .lock()
-                .unwrap()
-                .push((worker.clone(), run.clone()));
-            WorkerExecutionResult::accepted_submission(
-                WorkerExecutionOperation::Input,
-                run,
-                Uuid::now_v7().to_string(),
-                protocol::SubmissionDisposition::Started,
-            )
-            .with_worker_state(protocol::WorkerStatus::Idle.into())
-        }
-    }
 
     let mut pg = PgFixture::start().await;
     let config = pg.config();
@@ -1413,6 +1424,7 @@ async fn memory_producer_fixture(submit_result: bool) {
         allocations: Default::default(),
         submits: Default::default(),
         stops: Default::default(),
+        journal: false,
     });
     let runtime =
         Runtime::with_execution_backend(RuntimeOptions::default(), execution.clone()).unwrap();

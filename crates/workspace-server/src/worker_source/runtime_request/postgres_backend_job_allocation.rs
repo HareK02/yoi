@@ -187,22 +187,30 @@ impl PostgresCatalog {
         };
         self.pool().transact(async |tx| {
             require_current_job_launch_workspace(tx, selected).await?;
-            let memory_intent = if let Some(origin) = origin {
+            let domain_intent = if let Some(origin) = origin {
                 let saved = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, false).await?
                     .ok_or_else(|| Error::RepositoryConflict("Memory Job create owner missing".into()))?;
                 super::subject_memory_job::require_producer_request(tx, self, workspace, origin, &saved.request).await?;
                 Some(saved.intent_fingerprint)
-            } else { None };
+            } else {
+                let saved = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, false).await?
+                    .ok_or_else(|| Error::RepositoryConflict("Job create owner missing".into()))?;
+                if saved.request.grants.subjektiv_journal.is_some() {
+                    super::journal_producer::require_linked_child(tx, self, workspace, &saved.request).await?;
+                    Some(saved.intent_fingerprint)
+                } else { None }
+            };
             let Some(job) = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, true).await? else {
                 return Err(Error::RepositoryConflict("Job create owner missing".into()));
             };
             let current = backend_jobs::read_attempt(tx, workspace, &expected.job_id, &expected.attempt_id).await?;
             validate_current_allocation_intent(workspace, &job, expected)?;
             let frozen_job = matches!(&spawn.intent, crate::hosts::WorkerSpawnIntent::BackendJob {
-                job_id, attempt_id, purpose, input_digest, subjektiv_consolidation, subjektiv_journal: false,
+                job_id, attempt_id, purpose, input_digest, subjektiv_consolidation, subjektiv_journal,
             } if job_id == &expected.job_id && attempt_id == &expected.attempt_id && purpose == &job.request.purpose
-                && input_digest == &expected.input_digest && *subjektiv_consolidation == origin.is_some());
-            let domain_ok = match memory_intent {
+                && input_digest == &expected.input_digest && *subjektiv_consolidation == job.request.grants.subjektiv_consolidation.is_some()
+                && *subjektiv_journal == job.request.grants.subjektiv_journal.is_some());
+            let domain_ok = match domain_intent {
                 Some(intent) => intent == job.intent_fingerprint,
                 None => job.request.grants.is_empty(),
             };
@@ -444,19 +452,21 @@ async fn require_current_job_launch_workspace(
     .map_err(unavailable)
 }
 
-/// A Runtime-config fetch is Runtime-scoped (no Worker yet). A hidden Memory
+/// A Runtime-config fetch is Runtime-scoped (no Worker yet). A hidden Job
 /// Profile is supplied only from matching in-flight create evidence for this
 /// Runtime. Do not expose it as a generally selectable Workspace Profile or
 /// recompute a saved launch from possibly changed configuration.
-pub(super) async fn read_memory_launch_bundle(
+pub(super) async fn read_domain_launch_bundle(
     tx: &Transaction<'_>,
     workspace: &str,
     runtime: &str,
     profile: &str,
 ) -> Result<Option<worker_runtime::config_bundle::ConfigBundle>> {
-    if profile != crate::server::subjektiv_job::CONSOLIDATION_PROFILE {
-        return Ok(None);
-    }
+    let grant = match profile {
+        crate::server::subjektiv_job::CONSOLIDATION_PROFILE => "subjektiv_consolidation",
+        "builtin:subjektiv-journal-recording" => "subjektiv_journal",
+        _ => return Ok(None),
+    };
     let prefix = allocation_key("");
     let rows = tx.query(
         "SELECT DISTINCT b.config_bundle_json FROM worker_create_reservations r
@@ -466,9 +476,8 @@ pub(super) async fn read_memory_launch_bundle(
           WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND b.profile=$3 AND r.state='reserved'
             AND r.singleton_key IS NULL AND j.state='pending' AND a.state='dispatching' AND a.worker_id IS NULL
             AND r.request_fingerprint=j.intent_fingerprint AND b.caller_fingerprint=j.intent_fingerprint
-            AND j.request_json::jsonb #> '{grants,subjektiv_consolidation}' IS NOT NULL
-            AND j.request_json::jsonb #> '{grants,subjektiv_journal}' IS NULL
-          LIMIT 2", &[&workspace,&runtime,&profile,&prefix],
+            AND j.request_json::jsonb #> ARRAY['grants', $5::text] IS NOT NULL
+          LIMIT 2", &[&workspace,&runtime,&profile,&prefix,&grant],
     ).await.map_err(unavailable)?;
     match rows.as_slice() {
         [] => Ok(None),

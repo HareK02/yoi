@@ -104,7 +104,14 @@ impl PostgresCatalog {
                     tx, self, workspace, origin, request,
                 )
                 .await?;
-                backend_jobs::reserve_for_domain(tx, workspace, request, now, Some(&subject)).await
+                backend_jobs::reserve_for_domain(
+                    tx,
+                    workspace,
+                    request,
+                    now,
+                    backend_jobs::JobDomain::Memory(&subject),
+                )
+                .await
             })
             .await
     }
@@ -135,7 +142,43 @@ impl PostgresCatalog {
                     &reserved.attempt.job_id,
                     &reserved.attempt.attempt_id,
                     now,
-                    Some(&subject),
+                    backend_jobs::JobDomain::Memory(&subject),
+                )
+                .await
+            })
+            .await
+    }
+
+    pub(crate) async fn claim_journal_job(
+        &self,
+        workspace: &str,
+        reserved: BackendJobReservation,
+        now: &str,
+    ) -> Result<(BackendJobReservation, bool)> {
+        self.pool()
+            .transact(async |tx| {
+                super::journal_producer::require_linked_child(
+                    tx,
+                    self,
+                    workspace,
+                    &reserved.job.request,
+                )
+                .await?;
+                if chrono::DateTime::parse_from_rfc3339(&reserved.attempt.deadline_at)
+                    .map_err(|_| Error::Store("Invalid Journal Job deadline".into()))?
+                    <= chrono::Utc::now()
+                {
+                    return Err(Error::RepositoryConflict(
+                        "Reserved Journal child deadline elapsed".into(),
+                    ));
+                }
+                backend_jobs::claim_for_domain(
+                    tx,
+                    workspace,
+                    &reserved.attempt.job_id,
+                    &reserved.attempt.attempt_id,
+                    now,
+                    backend_jobs::JobDomain::Journal,
                 )
                 .await
             })
@@ -160,7 +203,7 @@ impl PostgresCatalog {
         } = owner;
         self.pool()
             .transact(async |tx| {
-                let memory_intent = if let Some(origin) = origin {
+                let domain_intent = if let Some(origin) = origin {
                     let saved = backend_jobs::read_job_inner(tx, workspace_id, job_id, false)
                         .await?
                         .ok_or_else(|| Error::Store("Allocated Memory Job is missing".into()))?;
@@ -174,7 +217,21 @@ impl PostgresCatalog {
                     .await?;
                     Some(saved.intent_fingerprint)
                 } else {
-                    None
+                    let saved = backend_jobs::read_job_inner(tx, workspace_id, job_id, false)
+                        .await?
+                        .ok_or_else(|| Error::Store("Allocated Job is missing".into()))?;
+                    if saved.request.grants.subjektiv_journal.is_some() {
+                        super::journal_producer::require_linked_child(
+                            tx,
+                            self,
+                            workspace_id,
+                            &saved.request,
+                        )
+                        .await?;
+                        Some(saved.intent_fingerprint)
+                    } else {
+                        None
+                    }
                 };
                 let job = backend_jobs::read_job_inner(tx, workspace_id, job_id, true)
                     .await?
@@ -184,7 +241,7 @@ impl PostgresCatalog {
                     .ok_or_else(|| {
                         Error::Store("Allocated Backend Job attempt is missing".into())
                     })?;
-                let domain_ok = match memory_intent {
+                let domain_ok = match domain_intent {
                     Some(intent) => intent == job.intent_fingerprint,
                     None => job.request.grants.is_empty(),
                 };

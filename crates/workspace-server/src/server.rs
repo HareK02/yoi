@@ -20,7 +20,7 @@ mod backend_job_application;
 mod backend_job_profile;
 mod backend_job_receipt;
 mod backend_job_recovery;
-mod backend_recording_job;
+pub(crate) mod backend_recording_job;
 #[cfg(unix)]
 #[path = "catalog_subject_body.rs"]
 mod catalog_subject_body;

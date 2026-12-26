@@ -56,6 +56,18 @@ pub(in crate::server) fn postgres_worker_read_router(
             "/api/w/{workspace_id}/subjektiv/journal/startup",
             axum::routing::get(read_subject_journal_startup),
         )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/recording",
+            axum::routing::post(record_journal),
+        )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/job",
+            axum::routing::post(run_journal_child),
+        )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/finish",
+            axum::routing::post(finish_journal_child),
+        )
         .with_state(WorkerReadRoutes {
             store,
             audience: format!("http://{listen}"),
@@ -457,6 +469,78 @@ async fn read_subject_journal_startup(
         .read_subject_journal_startup(workspace_id, source)
         .await
     {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn journal_body<T: serde::de::DeserializeOwned>(
+    route: &WorkerReadRoutes,
+    workspace: &str,
+    mut request: Request,
+) -> std::result::Result<(VerifiedRuntimeRequestSource, T), Response> {
+    let source = verified_worker_read(
+        route,
+        workspace,
+        &mut request,
+        "Journal requires a verified Worker",
+    )
+    .await?;
+    let path = request.uri().path().to_owned();
+    let Json(body) = Json::<T>::from_request(request, route).await.map_err(|_| {
+        repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body")
+    })?;
+    Ok((source, body))
+}
+
+async fn record_journal(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    use subjektiv::journal::transport::JournalRecordingRequest;
+    let source = match journal_body::<JournalRecordingRequest>(&route, &workspace_id, request).await
+    {
+        Ok((source, _)) => source,
+        Err(response) => return response,
+    };
+    match route.create.record_journal(workspace_id, source).await {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn run_journal_child(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    let (source, body) = match journal_body(&route, &workspace_id, request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match route
+        .store
+        .execute_journal_child(workspace_id, source, body)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn finish_journal_child(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    let source =
+        match journal_body::<super::subjektiv_journal::Empty>(&route, &workspace_id, request).await
+        {
+            Ok((source, _)) => source,
+            Err(response) => return response,
+        };
+    match route.store.finish_journal_child(workspace_id, source).await {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
         Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
     }

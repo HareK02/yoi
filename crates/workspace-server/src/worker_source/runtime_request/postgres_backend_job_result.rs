@@ -21,18 +21,18 @@ pub(super) async fn accept(
     source_worker: &RuntimeWorkerRef,
     submission: &BackendJobResultSubmission,
     now: &str,
-    memory_intent: Option<&str>,
+    applied_intent: Option<&str>,
 ) -> Result<BackendJobResultAcceptance> {
     let job_id = submission.job_id.as_str();
     let attempt_id = submission.attempt_id.as_str();
     let job = backend_jobs::read_job_inner(tx, workspace, job_id, true)
         .await?
         .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job `{job_id}`")))?;
-    let memory_applied = match memory_intent {
+    let domain_applied = match applied_intent {
         Some(intent)
             if intent == job.intent_fingerprint
-                && job.request.grants.subjektiv_consolidation.is_some()
-                && job.request.grants.subjektiv_journal.is_none() =>
+                && (job.request.grants.subjektiv_consolidation.is_some()
+                    ^ job.request.grants.subjektiv_journal.is_some()) =>
         {
             true
         }
@@ -65,8 +65,8 @@ pub(super) async fn accept(
 
     let current_attempt = i64::from(job.current_attempt);
     let cas_failed = || Error::Store("Backend Job result acceptance compare-and-set failed".into());
-    let application = memory_applied.then_some("applied");
-    let application_at = memory_applied.then_some(now);
+    let application = domain_applied.then_some("applied");
+    let application_at = domain_applied.then_some(now);
     let attempt_changed = tx
         .execute(
             "UPDATE backend_job_attempts SET state='completed',result_json=$4,result_digest=$5,

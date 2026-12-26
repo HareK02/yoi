@@ -80,6 +80,99 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    pub(super) async fn record_journal(
+        self: &Arc<Self>,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+    ) -> Result<subjektiv::journal::transport::JournalRecordingResponse> {
+        use subjektiv::journal::transport::JournalRecordingResponse;
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| {
+                native.binding.workspace_id == workspace
+                    && native.binding.runtime_id == source.runtime_id
+                    && native.binding.binding_id == source.authentication_binding_id
+            })
+            .ok_or_else(|| {
+                Error::WorkspacePermissionDenied("Current Journal source Runtime required".into())
+            })?;
+        let parents = self
+            .store
+            .capture_journal_parents(workspace.clone(), source, native.runtime.clone())
+            .await?;
+        let accepted = !parents.is_empty();
+        // Durable acceptance precedes any submission. Advancing no-source replays
+        // may claim only a Reserved child, never a Dispatching/Dispatched one.
+        let create = self.clone();
+        tokio::spawn(async move {
+            if create.advance_journal_parents(&workspace).await.is_err() {
+                tracing::warn!(workspace, "Journal parent continuation remains held");
+            }
+        });
+        Ok(if accepted {
+            JournalRecordingResponse::Accepted
+        } else {
+            JournalRecordingResponse::NoNewSources
+        })
+    }
+
+    pub(super) async fn advance_journal_parents(&self, workspace: &str) -> Result<()> {
+        let Some(native) = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+        else {
+            return Ok(());
+        };
+        if !self.store.job_host_storage_available() {
+            return Ok(());
+        }
+        let path = self.store.job_host_storage(workspace)?;
+        let mut after: Option<String> = None;
+        loop {
+            let parents = self
+                .store
+                .pending_journal_parents(workspace, after.as_deref())
+                .await?;
+            for parent in &parents {
+                let run = async {
+                    if let Some(child) = self
+                        .store
+                        .advance_recording_parent(workspace.into(), parent.clone())
+                        .await?
+                    {
+                        let request = child.job.request.clone();
+                        super::catalog_backend_job::dispatch_native(
+                            &self.store,
+                            native,
+                            &self.job_owners,
+                            &path,
+                            &self.prompt_cache,
+                            &request,
+                            None,
+                            Some(child),
+                        )
+                        .await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if run.is_err() {
+                    tracing::warn!(
+                        workspace,
+                        parent,
+                        "Journal continuation held without replay"
+                    );
+                }
+            }
+            if parents.len() < 100 {
+                return Ok(());
+            }
+            after = parents.into_iter().last();
+        }
+    }
+
     pub(super) async fn consolidate_memory(
         &self,
         workspace: String,
@@ -127,6 +220,7 @@ impl PostgresWorkerCreate {
                         &cache,
                         &request,
                         Some(&origin),
+                        None,
                     )
                     .await
                 })

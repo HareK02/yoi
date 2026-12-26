@@ -542,7 +542,7 @@ impl PostgresCatalog {
                     }
                 }
                 let created_at = row.try_get(0).map_err(unavailable)?;
-                let frozen = super::backend_job_allocation::read_memory_launch_bundle(tx, workspace, &source.runtime_id, profile).await?;
+                let frozen = super::backend_job_allocation::read_domain_launch_bundle(tx, workspace, &source.runtime_id, profile).await?;
                 Ok((created_at, read_config(tx, workspace).await?, frozen))
             })
             .await

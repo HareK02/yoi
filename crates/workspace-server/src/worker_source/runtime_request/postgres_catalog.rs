@@ -66,7 +66,12 @@ const LOCAL_SHARED_STORES: &str = concat!(
     include_str!("postgres_repository_access.sql")
 );
 pub(super) const BACKEND_JOB_SCHEMA: &str = include_str!("postgres_backend_jobs.sql");
-const JOB_SETTLEMENT_SCHEMA: &str = include_str!("postgres_backend_job_settlement.sql");
+const JOB_SETTLEMENT_SCHEMA: &str = concat!(
+    include_str!("postgres_backend_job_settlement.sql"),
+    "
+",
+    include_str!("postgres_recording_input.sql")
+);
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;

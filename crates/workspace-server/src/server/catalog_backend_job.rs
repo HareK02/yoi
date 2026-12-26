@@ -49,13 +49,14 @@ impl JobOwners {
 /// path derive the same Job launch intent and restrict Profiles identically.
 /// The caller owns authority for the input and host storage placement.
 pub(super) async fn dispatch_native(
-    catalog: &PostgresCatalog,
+    catalog: &Arc<PostgresCatalog>,
     native: &super::catalog_worker_create::VerifiedWorkerRuntime,
     owners: &JobOwners,
     host_storage: &std::path::Path,
     cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
     request: &BackendJobRequest,
     origin: Option<&MemoryJobOrigin>,
+    journal: Option<BackendJobReservation>,
 ) -> Result<BackendJobReservation> {
     use crate::hosts::WorkspaceWorkerRuntime as _;
     let workspace = native.binding.workspace_id.as_str();
@@ -71,7 +72,7 @@ pub(super) async fn dispatch_native(
         &config,
         cache,
     )?;
-    dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, request, origin,
+    dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, request, origin, journal.map(|child| (catalog, child)),
         async |job, attempt, operation| {
             let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)?;
             spawn.resolved_workspace_api = Some(worker_runtime::catalog::WorkspaceApiRef {
@@ -134,6 +135,7 @@ pub(crate) async fn dispatch_generic(
         workspace,
         request,
         None,
+        None,
         allocate,
         submit,
         observe,
@@ -152,6 +154,7 @@ async fn dispatch(
     workspace: &str,
     request: &BackendJobRequest,
     origin: Option<&MemoryJobOrigin>,
+    journal: Option<(&Arc<PostgresCatalog>, BackendJobReservation)>,
     allocate: impl AsyncFnOnce(
         &BackendJobRecord,
         &BackendJobAttemptRecord,
@@ -161,7 +164,15 @@ async fn dispatch(
     observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
 ) -> Result<BackendJobReservation> {
     let now = || Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let (mut reserved, claimed) = if let Some(origin) = origin {
+    let journal_catalog = journal.as_ref().map(|(catalog, _)| *catalog);
+    let (mut reserved, claimed) = if let Some((pg, child)) = journal {
+        if child.job.request != *request {
+            return Err(Error::RepositoryConflict(
+                "Journal child dispatch intent changed".into(),
+            ));
+        }
+        pg.claim_journal_job(workspace, child, &now()).await?
+    } else if let Some(origin) = origin {
         let reserved = catalog
             .reserve_memory_job(workspace, request, origin, &now())
             .await?;
@@ -180,6 +191,10 @@ async fn dispatch(
         // An earlier dispatch (including one that lost its response) owns it.
         // The caller can use the existing read-only receipt observations.
         return Ok(reserved);
+    }
+    if let Some(pg) = journal_catalog {
+        pg.prepare_journal_child(workspace.into(), reserved.clone())
+            .await?;
     }
     let request = reserved.job.load_executable_request()?;
     let content = request.worker_input(&reserved.attempt.attempt_id)?;
@@ -216,22 +231,24 @@ async fn dispatch(
         ));
     }
     let command = input_request(&attempt, content);
-    let sent = submit(&owner.worker, command.clone()).await;
-    if !sent.as_ref().is_ok_and(|r| receipt_matches(&attempt, r)) {
-        // This is observation of the original receipt, never a second Submit.
-        // Unavailable/definitively rejected receipts currently stay owned until
-        // the catalog's canonical failure/cleanup owner can reconcile them.
-        let observed = observe(&owner.worker, command).await;
-        if !observed
-            .as_ref()
-            .is_ok_and(|r| receipt_matches(&attempt, r))
-        {
-            return Err(Error::RepositoryConflict(
-                "Backend Job submission receipt unconfirmed".into(),
-            ));
+    let received = match submit(&owner.worker, command.clone()).await {
+        Ok(received) if receipt_matches(&attempt, &received) => received,
+        _ => {
+            // Read the original receipt; never send a second Submit.
+            let observed = observe(&owner.worker, command).await;
+            observed
+                .ok()
+                .filter(|r| receipt_matches(&attempt, r))
+                .ok_or_else(|| {
+                    Error::RepositoryConflict("Backend Job submission receipt unconfirmed".into())
+                })?
         }
-    }
+    };
     reserved.attempt = attempt;
+    if let Some(pg) = journal_catalog {
+        pg.attest_journal_child_delivery(workspace.into(), reserved.clone(), received)
+            .await?;
+    }
     Ok(reserved)
 }
 

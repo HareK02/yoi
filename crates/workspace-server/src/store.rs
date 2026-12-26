@@ -126,7 +126,7 @@ mod implementation_result;
 
 const OLDEST_SCHEMA_VERSION: i64 = 146;
 #[path = "backend_job_recording_input.rs"]
-mod backend_job_recording_input;
+pub(crate) mod backend_job_recording_input;
 pub use backend_job_recording_input::{
     BackendJobRecordingInput, BackendJobRecordingOutcome, BackendJobRecordingScope,
     MAX_RECORDING_CHUNK_BYTES, MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
