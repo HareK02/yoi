@@ -1,4 +1,4 @@
-//! Isolated PostgreSQL/Subject storage tests; no Server or Runtime is started.
+//! Isolated PostgreSQL/Subject storage and signed Memory producer tests.
 #![cfg(feature = "postgres-catalog-validation")]
 
 use std::{sync::Arc, time::Duration};
@@ -1178,13 +1178,66 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
-    memory_producer_fixture(true).await;
+    memory_producer_fixture(MemoryProducerCase::Terminal {
+        submit_result: true,
+    })
+    .await;
 }
 
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn restart_recovers_terminal_memory_effects_without_resending_or_assuming_stop() {
-    memory_producer_fixture(false).await;
+    memory_producer_fixture(MemoryProducerCase::Terminal {
+        submit_result: false,
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_reserved_attempt_dispatches_when_capacity_returns() {
+    memory_producer_fixture(MemoryProducerCase::Reserved { restart: false }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_reserved_attempt_dispatches_after_restart() {
+    memory_producer_fixture(MemoryProducerCase::Reserved { restart: true }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_lost_create_binds_original_worker_without_submit() {
+    memory_producer_fixture(MemoryProducerCase::LostCreate(OriginalCreation::Matches)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_lost_create_holds_on_revoked_authority() {
+    memory_producer_fixture(MemoryProducerCase::LostCreate(OriginalCreation::Revoked)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_lost_create_holds_on_mismatched_receipt() {
+    memory_producer_fixture(MemoryProducerCase::LostCreate(
+        OriginalCreation::WrongWorkspace,
+    ))
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginalCreation {
+    Matches,
+    Revoked,
+    WrongWorkspace,
+}
+
+#[derive(Clone, Copy)]
+enum MemoryProducerCase {
+    Terminal { submit_result: bool },
+    Reserved { restart: bool },
+    LostCreate(OriginalCreation),
 }
 
 use std::sync::{
@@ -1293,9 +1346,94 @@ impl WorkerExecutionBackend for ExecutionDouble {
     }
 }
 
-async fn memory_producer_fixture(submit_result: bool) {
+#[derive(Default)]
+struct MemoryRuntimeRequests {
+    create: AtomicUsize,
+    submit: AtomicUsize,
+    stop: AtomicUsize,
+    withheld_create: AtomicUsize,
+    creation_receipts: Mutex<Vec<String>>,
+}
+
+impl MemoryRuntimeRequests {
+    async fn intercept(
+        &self,
+        case: MemoryProducerCase,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let post = request.method() == axum::http::Method::POST;
+        let path = request.uri().path();
+        if post && path == "/v1/workers" {
+            self.create.fetch_add(1, Ordering::Relaxed);
+            let accepted = next.run(request).await;
+            if matches!(case, MemoryProducerCase::LostCreate(_)) && accepted.status().is_success() {
+                // Lose only the successful response, not the real Runtime allocation or receipt.
+                self.withheld_create.fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "fixture withheld accepted create reply",
+                )
+                    .into_response();
+            }
+            return accepted;
+        }
+        if let Some(operation) = path.strip_prefix("/v1/workers/").filter(|_| post) {
+            if operation.ends_with("/input") {
+                self.submit.fetch_add(1, Ordering::Relaxed);
+            } else if operation.ends_with("/stop") || operation.ends_with("/stop/admit") {
+                self.stop.fetch_add(1, Ordering::Relaxed);
+            } else if operation.ends_with("/creation/lookup")
+                && let MemoryProducerCase::LostCreate(creation) = case
+            {
+                let response = next.run(request).await;
+                assert_eq!(response.status(), StatusCode::OK, "real creation lookup");
+                let (parts, body) = response.into_parts();
+                let bytes = axum::body::to_bytes(body, 256 * 1024).await.unwrap();
+                let mut receipt: runtime_api::BackendJobWorkerCreationLookupResponse =
+                    serde_json::from_slice(&bytes).unwrap();
+                let worker = receipt.worker.as_mut().expect("receipt of accepted create");
+                self.creation_receipts
+                    .lock()
+                    .unwrap()
+                    .push(worker.worker_id.to_string());
+                if creation == OriginalCreation::WrongWorkspace {
+                    worker.workspace_id = Some("foreign-fixture-workspace".into());
+                    return axum::Json(receipt).into_response();
+                }
+                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+        }
+        next.run(request).await
+    }
+
+    fn assert_effects(&self, create: usize, submit: usize) {
+        // HTTP resends can be deduplicated before reaching the execution double.
+        assert_eq!(self.create.load(Ordering::Relaxed), create, "create POSTs");
+        assert_eq!(self.submit.load(Ordering::Relaxed), submit, "Submit POSTs");
+        assert_eq!(self.stop.load(Ordering::Relaxed), 0, "Stop POSTs");
+    }
+}
+
+async fn assert_single_memory_attempt(db: &Client, workspace: &str) {
+    let counts = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM backend_jobs WHERE workspace_id=$1),
+                    (SELECT count(*) FROM backend_job_attempts WHERE workspace_id=$1)",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (1, 1));
+}
+
+async fn memory_producer_fixture(case: MemoryProducerCase) {
     use crate::{
-        backend_job::{BackendJobState, JobResultApplicationDisposition, result_digest},
+        backend_job::{
+            BackendJobAttemptState, BackendJobRequest, BackendJobState,
+            DEFAULT_MAX_CONCURRENT_JOBS, JobResultApplicationDisposition, allocation_key,
+            result_digest, runtime_run_id,
+        },
         server::{CatalogLaunch, postgres_test_router_at},
         workspace_signing_identity::{FsWorkspaceSigningMaterialStore, public_key_fingerprint},
     };
@@ -1400,7 +1538,8 @@ async fn memory_producer_fixture(submit_result: bool) {
         &[&workspace,&RUNTIME,&format!("http://{address}"),&runtime_identity.public_key,&public_key_fingerprint(&runtime_identity.public_key).unwrap()],
     ).await.unwrap();
     let now = chrono::Utc::now().timestamp();
-    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    backend_listener.set_nonblocking(true).unwrap();
     let backend_address = backend_listener.local_addr().unwrap();
     let backend = format!("http://{backend_address}");
     let verifier = WorkspaceCapabilityVerifier::new(
@@ -1436,21 +1575,88 @@ async fn memory_producer_fixture(submit_result: bool) {
             runtime_id: RUNTIME.into(),
         },
     );
+    let traffic = Arc::new(MemoryRuntimeRequests::default());
+    let router = router.layer(axum::middleware::from_fn({
+        let traffic = traffic.clone();
+        move |request, next| {
+            let traffic = traffic.clone();
+            async move { traffic.intercept(case, request, next).await }
+        }
+    }));
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
     let catalog_observer = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
         .await
         .unwrap();
-    // Policy reads require the same bound native storage placement.
-    let app = postgres_test_router_at(
-        CatalogLaunch::postgres(catalog, signing_root.clone(), Some(address)),
-        backend_address,
-    )
-    .await;
-    let backend_router = app.clone();
-    tasks.spawn(async move { axum::serve(backend_listener, backend_router).await.unwrap() });
+    let mut blockers = Vec::new();
+    if matches!(case, MemoryProducerCase::Reserved { .. }) {
+        // Seed only unrelated quota usage, not Memory intent or a Runtime Worker.
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        for slot in 0..DEFAULT_MAX_CONCURRENT_JOBS {
+            let request = BackendJobRequest {
+                job_id: format!("synthetic-quota-slot-{slot}"),
+                purpose: "fixture_quota_blocker".into(),
+                input_ref: "synthetic-input".into(),
+                input: json!({"slot": slot}),
+                instruction: "Quota fixture; never sent to Runtime".into(),
+                profile: "builtin:backend-job".into(),
+                grants: Default::default(),
+                serialization_key: None,
+                source_worker: None,
+                notification_target: None,
+                limits: Default::default(),
+            };
+            catalog_observer
+                .pool()
+                .transact(async |tx| {
+                    let reserved =
+                        super::backend_jobs::reserve_backend_job(tx, &workspace, &request, &now)
+                            .await?;
+                    let (_, claimed) = super::backend_jobs::claim_backend_job_attempt_dispatch(
+                        tx,
+                        &workspace,
+                        &request.job_id,
+                        &reserved.attempt.attempt_id,
+                        &now,
+                    )
+                    .await?;
+                    assert!(claimed, "seed synthetic quota blocker");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            blockers.push(request.job_id);
+        }
+    }
+    let launch = CatalogLaunch::postgres(catalog, signing_root.clone(), Some(address));
+    let (ready, app) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let initial_listener = backend_listener.try_clone().unwrap();
+    let initial_server = tokio::task::spawn_blocking(move || {
+        // An independent executor makes the restart cut deterministic: the old
+        // Server's scan cannot run after shutdown, but the actual Runtime survives.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(initial_listener).unwrap();
+                let app = postgres_test_router_at(launch, backend_address).await;
+                if ready.send(app.clone()).is_ok() {
+                    tokio::select! {
+                        _ = stopped => {},
+                        result = axum::serve(listener, app) => result.unwrap(),
+                    }
+                }
+            });
+    });
+    let app = timeout(LIMIT, app).await.unwrap().unwrap();
+    let mut stop_initial = Some(async move || {
+        stop.send(()).unwrap();
+        timeout(LIMIT, initial_server).await.unwrap().unwrap();
+    });
     let signer = RuntimeRequestSourceSigner::from_identity(&runtime_identity);
-    let post = async |path: &str, worker: &str, payload: Value| {
+    let post = async |app: &axum::Router, path: &str, worker: &str, payload: Value| {
         let bytes = serde_json::to_vec(&payload).unwrap();
         let proof = signer
             .issue(
@@ -1485,7 +1691,12 @@ async fn memory_producer_fixture(submit_result: bool) {
         )
     };
     let path = format!("/api/w/{workspace}/subjektiv/consolidation");
-    let (denied, denial) = post(&path, &body_worker, json!({"force":true})).await;
+    let consolidate = async |app: &axum::Router| {
+        timeout(LIMIT, post(app, &path, &body_worker, json!({"force":true})))
+            .await
+            .unwrap()
+    };
+    let (denied, denial) = consolidate(&app).await;
     assert_eq!(denied, StatusCode::FORBIDDEN, "{denial}");
     assert!(execution.allocations.lock().unwrap().is_empty());
     let registry = worker::feature::permissions::builtin_permission_registry(
@@ -1515,69 +1726,65 @@ async fn memory_producer_fixture(submit_result: bool) {
             delegation: Default::default(),
         },
     };
-    catalog_observer
+    let (saved_policy, _) = catalog_observer
         .pool()
         .transact(async |tx| {
             mutate(tx, &workspace, OWNER, &subject, &policy, registry.host()).await
         })
         .await
         .unwrap();
-    let (status, response) = post(&path, &body_worker, json!({"force":true})).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(response["status"], "started");
-    let (status, response) = post(&path, &body_worker, json!({"force":true})).await;
-    assert_eq!(
-        (status, response["status"].as_str()),
-        (StatusCode::OK, Some("skipped_existing_job")),
-        "{response}"
-    );
-    let reopen = async || {
-        let mut reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+    let (status, response) = consolidate(&app).await;
+    if matches!(case, MemoryProducerCase::LostCreate(_)) {
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    } else {
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["status"], "started");
+        if !matches!(case, MemoryProducerCase::Reserved { restart: true }) {
+            let (status, response) = consolidate(&app).await;
+            assert_eq!(
+                (status, response["status"].as_str()),
+                (StatusCode::OK, Some("skipped_existing_job")),
+                "{response}"
+            );
+        }
+    }
+    let reopen = async |runtime_endpoint| {
+        timeout(LIMIT, async {
+            let mut reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+                .await
+                .unwrap();
+            reopened
+                .bind_drive_storage(Some(native_root.clone()), false)
+                .await
+                .unwrap();
+            postgres_test_router_at(
+                CatalogLaunch::postgres(reopened, signing_root.clone(), runtime_endpoint),
+                backend_address,
+            )
             .await
-            .unwrap();
-        reopened
-            .bind_drive_storage(Some(native_root.clone()), false)
-            .await
-            .unwrap();
-        let app = postgres_test_router_at(
-            CatalogLaunch::postgres(reopened, signing_root.clone(), None),
-            backend_address,
-        )
-        .await;
-        drop(app);
+        })
+        .await
+        .expect("reopen Server with saved PG/native state")
     };
     let job_id: String = db
         .query_one(
-            "SELECT job_id FROM backend_jobs WHERE workspace_id=$1",
+            "SELECT job_id FROM backend_jobs WHERE workspace_id=$1 AND memory_origin_json IS NOT NULL",
             &[&workspace],
         )
         .await
         .unwrap()
         .get(0);
-    let (job, attempt) = catalog_observer
-        .pool()
-        .transact(async |tx| {
-            super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let worker = attempt.worker.as_ref().unwrap();
-    if !submit_result {
-        // At this cut there is no domain outcome to recover. Startup must
-        // neither advance this attempt nor try to execute it.
-        reopen().await;
-        let (still, active) = catalog_observer
+    let read_job = async || {
+        catalog_observer
             .pool()
             .transact(async |tx| {
                 super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
             })
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(still, job);
-        assert_eq!(active, attempt);
-    }
+            .unwrap()
+    };
+    let (job, attempt) = read_job().await;
     assert_eq!(
         job.request.source_worker,
         Some(RuntimeWorkerRef::new(RUNTIME, &body_worker))
@@ -1592,6 +1799,208 @@ async fn memory_producer_fixture(submit_result: bool) {
         subject
     );
     assert_eq!(job.request.input["candidate_ids"], json!([candidate]));
+    let assert_unstarted = |state| {
+        assert_eq!(job.state, BackendJobState::Pending);
+        assert_eq!(attempt.state, state);
+        assert!(attempt.worker.is_none());
+        assert!(attempt.runtime_run_id.is_none());
+        assert!(attempt.dispatched_at.is_none());
+    };
+    let submit_result = match case {
+        MemoryProducerCase::Reserved { restart } => {
+            assert_unstarted(BackendJobAttemptState::Reserved);
+            traffic.assert_effects(0, 0);
+            assert!(execution.allocations.lock().unwrap().is_empty());
+            assert!(execution.submits.lock().unwrap().is_empty());
+            let app = if restart {
+                // Cut immediately after the signed request returned with the
+                // reservation committed. Do not give the old Server free quota.
+                drop(app);
+                stop_initial.take().unwrap()().await;
+                None
+            } else {
+                // Give the running Server a scan interval while quota is still
+                // full; a startup-only sweep must not satisfy this case.
+                sleep(Duration::from_millis(5250)).await;
+                assert_eq!(read_job().await, (job.clone(), attempt.clone()));
+                traffic.assert_effects(0, 0);
+                Some(app)
+            };
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM backend_jobs WHERE workspace_id=$1 AND job_id=ANY($2)",
+                    &[&workspace, &blockers]
+                )
+                .await
+                .unwrap(),
+                blockers.len() as u64,
+            );
+            let app = match app {
+                Some(app) => app,
+                None => {
+                    let app = reopen(Some(address)).await;
+                    let listener = tokio::net::TcpListener::from_std(backend_listener).unwrap();
+                    let router = app.clone();
+                    tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
+                    app
+                }
+            };
+            // Do not send another consolidation request to advance the row.
+            // The live scan sleeps for up to five seconds between passes.
+            let active = timeout(Duration::from_secs(15), async {
+                loop {
+                    let (saved, active) = read_job().await;
+                    assert_eq!(saved.request, job.request);
+                    assert_eq!(saved.current_attempt, job.current_attempt);
+                    assert_eq!(active.attempt_id, attempt.attempt_id);
+                    assert_eq!(active.input_digest, attempt.input_digest);
+                    assert_eq!(active.deadline_at, attempt.deadline_at);
+                    if active.state == BackendJobAttemptState::Dispatched
+                        && !execution.submits.lock().unwrap().is_empty()
+                    {
+                        break active;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("original reservation should dispatch after quota is available");
+            let worker = active.worker.unwrap();
+            let run = runtime_run_id(&attempt.attempt_id);
+            assert_eq!(active.runtime_run_id.as_deref(), Some(run.as_str()));
+            let workers = execution.allocations.lock().unwrap().clone();
+            assert_eq!(workers.len(), 1);
+            assert_eq!(
+                worker,
+                RuntimeWorkerRef::new(RUNTIME, workers[0].worker_id.to_string())
+            );
+            assert_eq!(
+                execution.submits.lock().unwrap().as_slice(),
+                &[(workers[0].clone(), run)]
+            );
+            let (status, duplicate) = consolidate(&app).await;
+            assert_eq!(
+                (status, duplicate["status"].as_str()),
+                (StatusCode::OK, Some("skipped_existing_job"))
+            );
+            assert_single_memory_attempt(db, &workspace).await;
+            drop(app);
+            if !restart {
+                stop_initial.take().unwrap()().await;
+            }
+            traffic.assert_effects(1, 1);
+            assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
+            tasks.shutdown().await;
+            pg.stop();
+            return;
+        }
+        MemoryProducerCase::LostCreate(creation) => {
+            assert_unstarted(BackendJobAttemptState::Dispatching);
+            traffic.assert_effects(1, 0);
+            assert_eq!(traffic.withheld_create.load(Ordering::Relaxed), 1);
+            assert!(traffic.creation_receipts.lock().unwrap().is_empty());
+            let allocated = execution.allocations.lock().unwrap().clone();
+            assert_eq!(allocated.len(), 1);
+            let key = allocation_key(&attempt.attempt_id);
+            let worker_id = allocated[0].worker_id.to_string();
+            let allocation = async || {
+                let row = db.query_one(
+                    "SELECT runtime_id,worker_id,state FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$2",
+                    &[&workspace, &key],
+                ).await.unwrap();
+                assert_eq!(row.get::<_, &str>(0), RUNTIME);
+                assert_eq!(row.get::<_, &str>(1), worker_id);
+                row.get::<_, String>(2)
+            };
+            assert_eq!(allocation().await, "reserved");
+            drop(app);
+            stop_initial.take().unwrap()().await;
+            if creation == OriginalCreation::Revoked {
+                let revocation = SubjectPermissionPolicyMutation {
+                    operation_id: "revoke-memory-producer-after-create".into(),
+                    expected_change_id: saved_policy.change_id,
+                    action: SubjectPermissionPolicyAction::Remove,
+                };
+                catalog_observer
+                    .pool()
+                    .transact(async |tx| {
+                        mutate(
+                            tx,
+                            &workspace,
+                            OWNER,
+                            &subject,
+                            &revocation,
+                            registry.host(),
+                        )
+                        .await
+                    })
+                    .await
+                    .unwrap();
+            }
+            let app = reopen(Some(address)).await;
+            assert_eq!(
+                traffic.creation_receipts.lock().unwrap().as_slice(),
+                &[worker_id.clone()]
+            );
+            let (saved, recovered) = read_job().await;
+            assert_eq!(saved, job);
+            let mut expected = attempt;
+            if creation == OriginalCreation::Matches {
+                assert_eq!(allocation().await, "created");
+                expected.worker = Some(RuntimeWorkerRef::new(RUNTIME, &worker_id));
+                expected.updated_at.clone_from(&recovered.updated_at);
+                // A second connected startup has no unbound create to recover.
+                drop(reopen(Some(address)).await);
+                assert_eq!(traffic.creation_receipts.lock().unwrap().len(), 1);
+                assert_eq!(read_job().await.1, recovered);
+            } else {
+                assert_eq!(allocation().await, "reserved");
+            }
+            // Bind may add only the Worker identity, never a run, dispatch
+            // timestamp, or terminal state. Mismatches cannot even bind a Worker.
+            assert_eq!(recovered, expected);
+            let memory_path = server_api::server_api_operations::SubjektivMemoryBackend::METADATA
+                .path
+                .replace("{workspace_id}", &workspace);
+            let list = server_api::SubjektivMemoryBackendOperation::ListCandidates(
+                server_api::SubjektivMemoryCandidateListRequest { limit: None },
+            );
+            let (status, denial) = post(
+                &app,
+                &memory_path,
+                &worker_id,
+                serde_json::to_value(server_api::SubjektivMemoryBackendRequest { operation: list })
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "create receipt is not Host admission: {denial}"
+            );
+            assert_single_memory_attempt(db, &workspace).await;
+            assert_eq!(
+                execution.allocations.lock().unwrap().as_slice(),
+                allocated.as_slice()
+            );
+            assert!(execution.submits.lock().unwrap().is_empty());
+            assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
+            traffic.assert_effects(1, 0);
+            drop(app);
+            tasks.shutdown().await;
+            pg.stop();
+            return;
+        }
+        MemoryProducerCase::Terminal { submit_result } => submit_result,
+    };
+    let worker = attempt.worker.as_ref().unwrap();
+    if !submit_result {
+        // No domain outcome is saved yet. Restart must not advance execution.
+        drop(reopen(None).await);
+        let (still, active) = read_job().await;
+        assert_eq!(still, job);
+        assert_eq!(active, attempt);
+    }
     {
         let allocations = execution.allocations.lock().unwrap();
         let submits = execution.submits.lock().unwrap();
@@ -1617,6 +2026,7 @@ async fn memory_producer_fixture(submit_result: bool) {
         .replace("{workspace_id}", &workspace);
     let call_memory = async |operation| {
         let (status, result) = post(
+            &app,
             &memory_path,
             &worker.worker_id,
             serde_json::to_value(SubjektivMemoryBackendRequest { operation }).unwrap(),
@@ -1674,6 +2084,7 @@ async fn memory_producer_fixture(submit_result: bool) {
                 .0,
         };
         let (status, receipt) = post(
+            &app,
             &format!("/api/w/{workspace}/workers/self/backend-job-result"),
             &worker.worker_id,
             serde_json::to_value(job::receipt::SubmitResult {
@@ -1702,8 +2113,8 @@ async fn memory_producer_fixture(submit_result: bool) {
         );
         // No result POST has ever been sent; startup only reads the saved
         // domain evidence. A repeated restart cannot create another outcome.
-        reopen().await;
-        reopen().await;
+        drop(reopen(None).await);
+        drop(reopen(None).await);
     }
     let (job, attempt) = catalog_observer
         .pool()
@@ -1749,7 +2160,9 @@ async fn memory_producer_fixture(submit_result: bool) {
         0
     );
     assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    drop(app);
+    stop_initial.take().unwrap()().await;
+    traffic.assert_effects(1, 1);
+    tasks.shutdown().await;
     pg.stop();
 }
