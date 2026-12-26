@@ -183,6 +183,24 @@ async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    let shape = observer
+        .query_one(
+            "SELECT schema_version,
+                (SELECT count(*) = 0 FROM yoi_catalog.backend_jobs),
+                (SELECT count(*) = 0 FROM yoi_catalog.backend_job_recording_inputs)
+         FROM yoi_catalog.catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            shape.get::<_, i32>(0),
+            shape.get::<_, bool>(1),
+            shape.get::<_, bool>(2)
+        ),
+        (18, true, true)
+    );
     let saved = observer.query_one("SELECT r.operation_key,s.actor,d.disposition
         FROM yoi_catalog.ticket_implementation_results r
         JOIN yoi_catalog.notification_sources s ON (s.workspace_id,s.ticket_id,s.input_event_id)=(r.workspace_id,r.ticket_id,'implementation-result:'||r.result_id)

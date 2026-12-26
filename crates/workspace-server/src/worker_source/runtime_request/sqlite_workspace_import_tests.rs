@@ -630,6 +630,12 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
             "unsupported allocated SQLite AUTOINCREMENT state",
         ),
         (
+            "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,
+             request_json,intent_fingerprint,state,current_attempt,created_at,updated_at)
+             VALUES ('workspace','retained-job','fixture','digest','input','{}','intent','pending',1,'t0','t0')",
+            "unsupported nonempty SQLite table: backend_jobs",
+        ),
+        (
             "UPDATE workspace_runtime_bindings SET authentication_mode='workspace_identity'",
             "unsupported SQLite Runtime binding identity or mode",
         ),
