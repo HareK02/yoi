@@ -179,6 +179,19 @@ fn require_input_delivery(
     Ok(())
 }
 
+/// Check the immutable delivery binding without projecting any Journal state.
+pub fn verify_snapshot_delivery(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: &str,
+) -> JournalResult<()> {
+    store.journal_connection(|tx| {
+        super::lifecycle::reject_erased(tx, &context.host)?;
+        super::store::job(store, tx, context, true)?;
+        require_input_delivery(tx, context, input_digest)
+    })
+}
+
 /// Production sequential execution over Journal state and the Host-attested immutable input.
 /// The digest is taken from the bound saved Job by the Host, not from model arguments. Every
 /// request requires the matching delivery binding and an active generation/writer. Source text
@@ -535,8 +548,28 @@ pub fn finish(
     store: &SubjektivStore,
     context: &JournalJobContext,
 ) -> JournalResult<JournalJobCompletion> {
+    finish_inner(store, context, None)
+}
+
+/// Complete the live immutable-input path only after the tracked delivery was saved.
+pub fn finish_snapshot(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: &str,
+) -> JournalResult<JournalJobCompletion> {
+    finish_inner(store, context, Some(input_digest))
+}
+
+fn finish_inner(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: Option<&str>,
+) -> JournalResult<JournalJobCompletion> {
     store.journal_transaction(|tx| {
         let generation = super::store::job(store, tx, context, false)?;
+        if let Some(input_digest) = input_digest {
+            require_input_delivery(tx, context, input_digest)?;
+        }
         let saved: Option<String> = tx
             .query_row(
                 "SELECT completion_json FROM journal_generations WHERE id=?1",

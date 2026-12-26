@@ -20,8 +20,8 @@ use worker_runtime::identity::RuntimeWorkerRef;
 
 use super::{
     backend_job_result, backend_jobs, catalog::PostgresCatalog,
-    subject_lifecycle::lock_subject_publication, subject_session::require_body_operation,
-    unavailable, worker_lifecycle::lock_worker_authority, worker_ticket::current_worker_origin,
+    subject_session::require_body_operation, unavailable, worker_lifecycle::lock_worker_authority,
+    worker_ticket::current_worker_origin,
 };
 use crate::{
     Error, Result,
@@ -37,8 +37,27 @@ use crate::{
     worker_source::VerifiedRuntimeRequestSource,
 };
 
-const INPUT_OPERATIONS: &[&str] = &["journal.job.input.read", "journal.job.input.supply"];
+const INPUT_OPERATIONS: &[&str] = &[
+    "journal.job.input.read",
+    PostgresCatalog::JOURNAL_JOB_INPUT_SUPPLY,
+];
 const FINISH: &str = "journal.finish";
+
+/// Dispatch needs the native executor for attestation. Never hold a Subject
+/// publication lock here: native Session and Memory operations can already be
+/// in that executor while waiting for publication. This gate is only a handoff
+/// for the exact attempt; the existing authorities still fence native effects.
+async fn lock_journal_dispatch(
+    tx: &impl GenericClient,
+    workspace: &str,
+    attempt: &str,
+) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array('yoi-journal-dispatch'::text, $1::text, $2::text)::text, 0))",
+        &[&workspace, &attempt],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}
 
 fn denied() -> Error {
     Error::WorkspacePermissionDenied("Current Journal Job attempt authority required".into())
@@ -51,6 +70,16 @@ fn domain(error: JournalError) -> Error {
         JournalError::Storage(error) => Error::SubjektivStorage(error),
         JournalError::Subject(error) => subjektiv_store_error(error),
         other => Error::Store(other.to_string()),
+    }
+}
+
+fn input_supply_denial(error: JournalError) -> Error {
+    match error {
+        JournalError::PermissionDenied(_)
+        | JournalError::Conflict(_)
+        | JournalError::InvalidInput(_)
+        | JournalError::NotFound(_) => denied(),
+        other => domain(other),
     }
 }
 
@@ -442,22 +471,38 @@ impl PostgresCatalog {
             .await
     }
 
-    /// Serialize early callbacks with the tracked submission and its native
-    /// attestation. Only the Subject publication key is held across this handoff;
-    /// the dispatch owner does not retain a Job row lock while calling Runtime.
+    /// Wait across the tracked Submit and its native delivery attestation.
+    /// No Job row or native writer is held while calling Runtime.
     pub(crate) async fn with_journal_child_dispatch_gate<T>(
         &self,
         workspace: &str,
-        subject: &str,
+        attempt_id: &str,
         dispatch: impl AsyncFnOnce() -> Result<T>,
     ) -> Result<T> {
-        let key =
-            subjektiv::subject_worker_singleton_key(subject).map_err(subjektiv_store_error)?;
         let _gate = self
             .pool()
-            .retain_admission(async |tx| lock_subject_publication(tx, workspace, &key).await)
+            .retain_admission(async |tx| lock_journal_dispatch(tx, workspace, attempt_id).await)
             .await?;
         dispatch().await
+    }
+
+    async fn signed_journal_scope_after_dispatch(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<Scope> {
+        let expected = self
+            .pool()
+            .transact(async |tx| signed_scope(tx, workspace, source, false).await)
+            .await?;
+        // Wait outside the native executor so an early callback cannot occupy
+        // the writer lane that finishes attestation. The domain then rechecks.
+        self.pool()
+            .transact(async |tx| {
+                lock_journal_dispatch(tx, workspace, &expected.attempt.attempt_id).await
+            })
+            .await?;
+        Ok(expected)
     }
 
     async fn signed_journal_effect<T: Send + 'static>(
@@ -470,18 +515,82 @@ impl PostgresCatalog {
         + 'static,
     ) -> Result<T> {
         let expected = self
-            .pool()
-            .transact(async |tx| signed_scope(tx, &workspace, &source, false).await)
-            .await?;
-        let key = subjektiv::subject_worker_singleton_key(&expected.grant().subject_id)
-            .map_err(subjektiv_store_error)?;
-        // Dispatch may hold the gate from before binding through exact input
-        // attestation. Wait outside the native executor so an early callback
-        // cannot occupy the writer lane needed to finish that attestation.
-        self.pool()
-            .transact(async |tx| lock_subject_publication(tx, &workspace, &key).await)
+            .signed_journal_scope_after_dispatch(&workspace, &source)
             .await?;
         self.run_journal_effect(expected, Principal::Signed { source, permission }, run)
+            .await
+    }
+
+    pub(crate) const JOURNAL_JOB_INPUT_SUPPLY: &'static str = "journal.job.input.supply";
+
+    /// Resolve the existing signed bound-check without supplying any Journal
+    /// data, preparing a generation, or recording a new delivery.
+    pub(super) async fn authorize_journal_child_input_supply(
+        self: &Arc<Self>,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+    ) -> Result<PermissionResource> {
+        let expected = self
+            .signed_journal_scope_after_dispatch(&workspace, &source)
+            .await?;
+        let runtime = tokio::runtime::Handle::current();
+        let catalog = self.clone();
+        self.native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
+            .executor()?
+            .run(move || {
+                let placement = catalog
+                    .native_subjects
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?;
+                placement.with_writer_fence(&workspace, |reader| {
+                    runtime.block_on(catalog.pool().transact(async |tx| {
+                        // Use the producer's native -> finite parent -> Worker
+                        // -> child order and keep both stores fenced until the
+                        // Subject scope has been projected.
+                        let origin = super::journal_producer::require_linked_child(
+                            tx,
+                            &catalog,
+                            &workspace,
+                            &expected.job.request,
+                        )
+                        .await?;
+                        let database = reader.database_identity().map_err(subjektiv_store_error)?;
+                        if database != subjektiv::DatabaseIdentity::from(&origin.scope.database) {
+                            return Err(denied());
+                        }
+                        let scope = signed_scope(tx, &workspace, &source, false).await?;
+                        if scope.job != expected.job || scope.attempt != expected.attempt {
+                            return Err(denied());
+                        }
+                        scope.require_policy(tx, &catalog, INPUT_OPERATIONS).await?;
+                        let input = scope.input()?;
+                        let host = scope.host(reader)?;
+                        let generation = scope
+                            .retained_generation(reader, &host, &input)?
+                            .ok_or_else(denied)?;
+                        let ctx = JournalJobContext::validated(
+                            reader,
+                            &host,
+                            &generation.id,
+                            scope.binding(),
+                        )
+                        .map_err(input_supply_denial)?;
+                        service::verify_snapshot_delivery(
+                            reader,
+                            &ctx,
+                            &scope.attempt.input_digest,
+                        )
+                        .map_err(input_supply_denial)?;
+                        scope.require_time()?;
+                        Ok(PermissionResource::Subject {
+                            workspace_id: workspace.clone(),
+                            subject_id: scope.grant().subject_id.clone(),
+                        })
+                    }))
+                })
+            })
             .await
     }
 
@@ -516,7 +625,7 @@ impl PostgresCatalog {
             let g = scope.generation(store, host, input)?;
             let ctx =
                 JournalJobContext::validated_recovery(store, host, &g.id, g.job).map_err(domain)?;
-            service::finish(store, &ctx).map_err(domain)
+            service::finish_snapshot(store, &ctx, &scope.attempt.input_digest).map_err(domain)
         })
         .await
     }

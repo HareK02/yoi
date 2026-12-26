@@ -327,17 +327,7 @@ async fn route_postgres(
             return Err(unavailable());
         }
         let owner = crate::backend_job_host_effects::JobHostOwner::try_from(&bound.attempt)?;
-        let effects = runtime
-            .job_owners
-            .existing(&workspace_id)?
-            .ok_or_else(unavailable)?
-            .effects(&owner)
-            .map_err(|_| unavailable())?;
-        let gate_effects = effects.clone();
-        let gate_owner = owner.clone();
-        let lease = tokio::task::spawn_blocking(move || gate_effects.admit(&gate_owner))
-            .await
-            .map_err(|_| Error::DbExecutorUnavailable)??;
+        let (effects, lease) = runtime.job_owners.admit(&owner).await?;
         if crate::backend_job::result_digest(
             &request.result,
             bound.job.request.limits.max_result_bytes,

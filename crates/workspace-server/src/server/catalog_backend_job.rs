@@ -31,6 +31,27 @@ impl JobOwners {
             .cloned())
     }
 
+    pub(super) async fn admit(
+        &self,
+        owner: &JobHostOwner,
+    ) -> Result<(
+        Arc<JobHostEffects>,
+        crate::backend_job_host_effects::JobHostRequestLease,
+    )> {
+        let denied = || Error::WorkspacePermissionDenied("Backend Job Host is not admitted".into());
+        let effects = self
+            .existing(&owner.workspace_id)?
+            .ok_or_else(denied)?
+            .effects(owner)
+            .map_err(|_| denied())?;
+        let owner = owner.clone();
+        let gate = effects.clone();
+        let lease = tokio::task::spawn_blocking(move || gate.admit(&owner))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)??;
+        Ok((effects, lease))
+    }
+
     pub(super) fn for_producer(
         &self,
         workspace: &str,
@@ -249,41 +270,53 @@ async fn dispatch(
     tokio::task::spawn_blocking(move || registered.initially_admit(job_owner, &path))
         .await
         .map_err(|_| Error::DbExecutorUnavailable)??;
-    let attempt = match catalog.bind_job_owner(&owner, origin, &now()).await {
-        Ok(attempt) => attempt,
-        Err(error) => {
-            // A lost binding response is not permission to supply input. The
-            // owner remains represented by its durable admission resource.
-            owners.close_host_admission(&owner)?;
-            return Err(error);
+    let attempt_id = reserved.attempt.attempt_id.clone();
+    let deliver = async || {
+        let attempt = match catalog.bind_job_owner(&owner, origin, &now()).await {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                // A lost binding response is not permission to supply input. The
+                // owner remains represented by its durable admission resource.
+                owners.close_host_admission(&owner)?;
+                return Err(error);
+            }
+        };
+        if !owners.claim_initial_submission(&owner)? {
+            return Err(Error::RepositoryConflict(
+                "Backend Job submission already owned".into(),
+            ));
         }
-    };
-    if !owners.claim_initial_submission(&owner)? {
-        return Err(Error::RepositoryConflict(
-            "Backend Job submission already owned".into(),
-        ));
-    }
-    let command = input_request(&attempt, content);
-    let received = match submit(&owner.worker, command.clone()).await {
-        Ok(received) if receipt_matches(&attempt, &received) => received,
-        _ => {
-            // Read the original receipt; never send a second Submit.
-            let observed = observe(&owner.worker, command).await;
-            observed
-                .ok()
-                .filter(|r| receipt_matches(&attempt, r))
-                .ok_or_else(|| {
-                    Error::RepositoryConflict("Backend Job submission receipt unconfirmed".into())
-                })?
+        let command = input_request(&attempt, content);
+        let received = match submit(&owner.worker, command.clone()).await {
+            Ok(received) if receipt_matches(&attempt, &received) => received,
+            _ => {
+                // Read the original receipt; never send a second Submit.
+                let observed = observe(&owner.worker, command).await;
+                observed
+                    .ok()
+                    .filter(|r| receipt_matches(&attempt, r))
+                    .ok_or_else(|| {
+                        Error::RepositoryConflict(
+                            "Backend Job submission receipt unconfirmed".into(),
+                        )
+                    })?
+            }
+        };
+        reserved.attempt = attempt;
+        if let Some(catalog) = journal {
+            catalog
+                .attest_journal_child_delivery(workspace.into(), reserved.clone(), received)
+                .await?;
         }
+        Ok(reserved)
     };
-    reserved.attempt = attempt;
-    if let Some(catalog) = journal {
-        catalog
-            .attest_journal_child_delivery(workspace.into(), reserved.clone(), received)
-            .await?;
+    if let Some(journal) = journal {
+        journal
+            .with_journal_child_dispatch_gate(workspace, &attempt_id, deliver)
+            .await
+    } else {
+        deliver().await
     }
-    Ok(reserved)
 }
 
 /// Process a controller termination observation for the already-owned attempt.

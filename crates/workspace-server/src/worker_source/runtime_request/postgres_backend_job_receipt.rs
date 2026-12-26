@@ -58,6 +58,51 @@ async fn authorized_attempt(
 }
 
 impl PostgresCatalog {
+    /// Select the original live Host owner from the verified Worker identity.
+    /// This is only an admission lookup; each domain must still authorize the
+    /// operation and recheck its current attempt at the native boundary.
+    pub(crate) async fn live_job_host_owner(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<Option<JobHostOwner>> {
+        let worker_id = source.worker_id.as_deref().ok_or_else(denied)?;
+        let worker = RuntimeWorkerRef::new(&source.runtime_id, worker_id);
+        self.pool()
+            .transact(async |tx| {
+                let Some(binding) =
+                    backend_jobs::read_worker_job_binding(tx, workspace, &worker).await?
+                else {
+                    return Ok(None);
+                };
+                worker_lifecycle::lock_worker_authority(tx, workspace, worker_id).await?;
+                worker_ticket::load_worker_origin(
+                    tx,
+                    workspace,
+                    &source.runtime_id,
+                    worker_id,
+                    &source.authentication_binding_id,
+                    true,
+                )
+                .await?
+                .ok_or_else(denied)?;
+                let (job, attempt) = backend_jobs::read_receipt_candidate(tx, workspace, &worker)
+                    .await?
+                    .ok_or_else(denied)?;
+                if job.state != BackendJobState::Pending
+                    || attempt.state != BackendJobAttemptState::Dispatched
+                    || binding.job_id != attempt.job_id
+                    || binding.attempt_id != attempt.attempt_id
+                    || chrono::DateTime::parse_from_rfc3339(&attempt.deadline_at)
+                        .map_or(true, |deadline| chrono::Utc::now() >= deadline)
+                {
+                    return Err(denied());
+                }
+                Ok(Some(JobHostOwner::try_from(&attempt)?))
+            })
+            .await
+    }
+
     pub(crate) async fn with_backend_job_receipt<T: Send>(
         &self,
         workspace: &str,
