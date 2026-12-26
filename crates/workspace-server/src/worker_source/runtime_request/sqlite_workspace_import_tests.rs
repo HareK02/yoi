@@ -559,7 +559,7 @@ fn unsupported_workdir_credential_or_column_is_not_silently_discarded() {
     for (sql, reason) in [
         (
             "INSERT INTO workdir_create_credential_candidates VALUES ('workspace','create',0,'primary','ssh','fingerprint');",
-            "unsupported nonempty SQLite table: workdir_create_credential_candidates",
+            "SQLite Workdir credential candidates lack consistent completed SSH evidence",
         ),
         (
             "UPDATE workdir_create_operations SET source_uri='unrepresentable' || char(0);",
@@ -1120,3 +1120,6 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
 
 #[path = "sqlite_subject_import_tests.rs"]
 mod subject_tests;
+
+#[path = "sqlite_remaining_import_tests.rs"]
+mod remaining_tests;
