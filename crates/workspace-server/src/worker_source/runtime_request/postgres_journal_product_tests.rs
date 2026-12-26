@@ -93,6 +93,8 @@ use crate::{
 
 const PROFILE: &str = "builtin:companion";
 const SOURCE_TEXT: &str = "Synthetic request: record the pending handoff.";
+const SECOND_SOURCE_TEXT: &str =
+    "Synthetic follow-up: retain these bytes behind the first interval.";
 const WAIT: Duration = Duration::from_secs(10);
 // The production scanner sleeps five seconds between passes. Leave time for
 // both a full-quota pass and the work on the next pass, without changing its clock.
@@ -488,6 +490,9 @@ enum ResultPath {
     RevokeInputSupply,
     QueueCapacity,
     QueueExpiry,
+    QueueRevokedInput,
+    QueueDeniedAfterClaim,
+    QueueExpiredPrefix,
 }
 
 #[tokio::test]
@@ -544,50 +549,118 @@ async fn journal_queue_expires_exact_unsent_child_and_finishes_parent_without_ad
     run_finite_journal_recording(ResultPath::QueueExpiry).await;
 }
 
-async fn fill_workspace_quota(catalog: &PostgresCatalog, workspace: &str) -> String {
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_queue_input_revocation_does_not_leak_capacity_across_restart() {
+    run_finite_journal_recording(ResultPath::QueueRevokedInput).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_local_denial_after_owned_claim_releases_slot_before_any_allocation() {
+    run_finite_journal_recording(ResultPath::QueueDeniedAfterClaim).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_queue_expired_prefix_fails_accepted_suffix_without_advancing_cursor() {
+    run_finite_journal_recording(ResultPath::QueueExpiredPrefix).await;
+}
+
+async fn claim_quota_fixture(catalog: &PostgresCatalog, workspace: &str, id: &str, slot: u32) {
     let now = chrono::Utc::now().to_rfc3339();
+    let request = BackendJobRequest {
+        job_id: id.into(),
+        purpose: "fixture_quota_blocker".into(),
+        input_ref: "synthetic-input".into(),
+        input: json!({"slot": slot}),
+        instruction: "Quota fixture; never sent to Runtime".into(),
+        profile: "builtin:backend-job".into(),
+        grants: Default::default(),
+        serialization_key: None,
+        source_worker: None,
+        notification_target: None,
+        limits: Default::default(),
+    };
+    catalog
+        .pool()
+        .transact(async |tx| {
+            let reserved = reserve_backend_job(tx, workspace, &request, &now).await?;
+            let (_, claimed) = claim_backend_job_attempt_dispatch(
+                tx,
+                workspace,
+                &request.job_id,
+                &reserved.attempt.attempt_id,
+                &now,
+            )
+            .await?;
+            assert!(claimed, "claim unrelated synthetic quota slot");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn fill_workspace_quota(catalog: &PostgresCatalog, workspace: &str) -> String {
     let mut last_blocker = None;
     for slot in 0..DEFAULT_MAX_CONCURRENT_JOBS {
-        let request = BackendJobRequest {
-            job_id: format!("synthetic-journal-quota-slot-{slot}"),
-            purpose: "fixture_quota_blocker".into(),
-            input_ref: "synthetic-input".into(),
-            input: json!({"slot": slot}),
-            instruction: "Quota fixture; never sent to Runtime".into(),
-            profile: "builtin:backend-job".into(),
-            grants: Default::default(),
-            serialization_key: None,
-            source_worker: None,
-            notification_target: None,
-            limits: Default::default(),
-        };
-        catalog
-            .pool()
-            .transact(async |tx| {
-                let reserved = reserve_backend_job(tx, workspace, &request, &now).await?;
-                let (_, claimed) = claim_backend_job_attempt_dispatch(
-                    tx,
-                    workspace,
-                    &request.job_id,
-                    &reserved.attempt.attempt_id,
-                    &now,
-                )
-                .await?;
-                assert!(claimed, "claim unrelated synthetic quota slot");
-                Ok(())
-            })
-            .await
-            .unwrap();
-        last_blocker = Some(request.job_id);
+        let job = format!("synthetic-journal-quota-slot-{slot}");
+        claim_quota_fixture(catalog, workspace, &job, slot.into()).await;
+        last_blocker = Some(job);
     }
     last_blocker.expect("nonzero Workspace quota")
+}
+
+fn append_second_retained_run(runtime_root: &Path, worker: &str, session: &str, segment: &str) {
+    let store = WorkerSessionStore::new_with_retention(
+        runtime_root.join("workers").join(worker).join("session"),
+        runtime_session_retention(runtime_root),
+    )
+    .unwrap();
+    let session = session.parse().unwrap();
+    let segment = segment.parse().unwrap();
+    for entry in [
+        LogEntry::Invoke {
+            ts: 5,
+            trigger: protocol::InvokeKind::UserSend,
+        },
+        LogEntry::AnnotatedUserInput {
+            ts: 6,
+            segments: vec![],
+            extensions: vec![],
+            history: vec![LoggedHistoryEntry {
+                item: LoggedItem::Message {
+                    role: LoggedRole::User,
+                    content: vec![LoggedContentPart::Text {
+                        text: SECOND_SOURCE_TEXT.into(),
+                    }],
+                },
+                metadata: LoggedSessionHistoryMetadata {
+                    input_metadata: None,
+                    entry_id: LoggedSessionHistoryEntryId("fixture-follow-up-input".into()),
+                    origin: LoggedSessionHistoryOrigin::LocalHumanInput,
+                    derivation: None,
+                },
+            }],
+        },
+        LogEntry::RunCancelled {
+            ts: 7,
+            entry_id: None,
+        },
+    ] {
+        store.append(session, segment, &entry).unwrap();
+    }
 }
 
 async fn run_finite_journal_recording(result_path: ResultPath) {
     let lose_create = result_path == ResultPath::RestartAfterLostCreate;
     let queue = matches!(
         result_path,
-        ResultPath::QueueCapacity | ResultPath::QueueExpiry
+        ResultPath::QueueCapacity
+            | ResultPath::QueueExpiry
+            | ResultPath::QueueRevokedInput
+            | ResultPath::QueueDeniedAfterClaim
+            | ResultPath::QueueExpiredPrefix
     );
     let traffic = Arc::new(RuntimeTraffic::default());
     let delay_submit = matches!(
@@ -733,6 +806,69 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
     } else {
         None
     };
+    let revoke_input_supply = async || {
+        let remaining: Vec<_> = JOURNAL_PERMISSIONS
+            .iter()
+            .copied()
+            .filter(|key| *key != INPUT_SUPPLY)
+            .collect();
+        let revoke = SubjectPermissionPolicyMutation {
+            operation_id: "revoke-journal-input-supply-fixture".into(),
+            expected_change_id: saved_policy.change_id.clone(),
+            action: SubjectPermissionPolicyAction::Replace {
+                execution: PermissionAssignment {
+                    grants: vec![
+                        permission_grant("session", &["session.record"]),
+                        permission_grant("journal", &remaining),
+                    ],
+                    ..Default::default()
+                },
+                delegation: Default::default(),
+            },
+        };
+        catalog_observer
+            .pool()
+            .transact(async |tx| {
+                mutate(tx, &workspace, OWNER, &subject, &revoke, registry.host()).await
+            })
+            .await
+            .unwrap();
+    };
+    let open_catalog = async || {
+        let mut restarted = super::catalog::PostgresCatalog::open(
+            endpoint(&config),
+            super::catalog::OpenCatalog::Existing,
+        )
+        .await
+        .unwrap();
+        restarted
+            .bind_drive_storage(Some(native_root.clone()), false)
+            .await
+            .unwrap();
+        restarted
+    };
+    // Run ordinary startup, without a live Runtime or a process-local Job owner.
+    let reopen = async || {
+        drop(
+            postgres_test_router_at(
+                CatalogLaunch::postgres(open_catalog().await, signing_root.clone(), None),
+                backend_address,
+            )
+            .await,
+        );
+        Arc::new(open_catalog().await)
+    };
+    let reopen_attached = async || {
+        postgres_test_router_at(
+            CatalogLaunch::postgres(
+                open_catalog().await,
+                signing_root.clone(),
+                Some(runtime_address),
+            ),
+            backend_address,
+        )
+        .await
+    };
     let runtime_router = runtime_http_router_with_workspace_auth(
         runtime,
         None,
@@ -821,11 +957,11 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         JournalRecordingResponse::Accepted
     );
 
-    let finite_input = async || {
+    let finite_input = async |id: Option<&str>| {
         let row = db.query_one(
             "SELECT i.job_id,i.scope_json,i.scope_digest,i.chunk_count,i.total_bytes,j.current_attempt
              FROM backend_job_recording_inputs i JOIN backend_jobs j USING (workspace_id,job_id)
-             WHERE i.workspace_id=$1", &[&workspace],
+             WHERE i.workspace_id=$1 AND ($2::text IS NULL OR i.job_id=$2)", &[&workspace, &id],
         ).await.unwrap();
         let host_job: String = row.get(0);
         let scope: BackendJobRecordingScope = serde_json::from_str(row.get(1)).unwrap();
@@ -855,7 +991,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
             chunk.get::<_, String>(2),
         )
     };
-    let before_replay = finite_input().await;
+    let before_replay = finite_input(None).await;
     let (host_job, scope, _, capture_json, _) = &before_replay;
     assert_eq!(
         (&scope.subject_id, &scope.session_id, &scope.worker),
@@ -937,8 +1073,156 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         assert_eq!(quota().await, full);
         assert_unallocated().await;
 
-        if result_path == ResultPath::QueueExpiry {
+        if result_path == ResultPath::QueueDeniedAfterClaim {
+            // Drive this seam directly so revocation happens after the exact
+            // claim is acknowledged, but before native prepare or Create.
+            listeners.shutdown().await;
+            let dispatch_catalog = Arc::new(open_catalog().await);
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
+                    &[&workspace, &blocker]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            let now = || chrono::Utc::now().to_rfc3339();
+            let (dispatching, claim) = dispatch_catalog
+                .claim_journal_job(
+                    &workspace,
+                    crate::backend_job::BackendJobReservation {
+                        job: job.clone(),
+                        attempt: reserved.clone(),
+                        replayed: true,
+                        resource_reused: false,
+                    },
+                    &now(),
+                )
+                .await
+                .unwrap();
+            let claim = claim.expect("exact in-process ownership of the test claim");
+            assert_eq!(
+                dispatching.attempt.state,
+                BackendJobAttemptState::Dispatching
+            );
+            assert_eq!(quota().await, full);
+            revoke_input_supply().await;
+            let refusal = dispatch_catalog
+                .prepare_journal_child(workspace.clone(), dispatching)
+                .await;
+            assert!(
+                matches!(refusal, Err(crate::Error::WorkspacePermissionDenied(_))),
+                "{refusal:?}"
+            );
+            assert_unallocated().await;
+            dispatch_catalog
+                .reject_unallocated_journal_job(claim, &now())
+                .await
+                .unwrap();
+            assert_eq!(quota().await, full - 1);
+            claim_quota_fixture(
+                &catalog_observer,
+                &workspace,
+                "unrelated-job-after-preallocation-denial",
+                1000,
+            )
+            .await;
+            assert_eq!(quota().await, full);
+            let (failed_child, failed_attempt) = current_child().await.unwrap();
+            assert_eq!(failed_child.state, BackendJobState::Failed);
+            assert_eq!(failed_attempt.state, BackendJobAttemptState::Failed);
+            assert_eq!(failed_attempt.attempt_id, reserved.attempt_id);
+            assert_eq!(
+                failed_attempt.failure_category.as_deref(),
+                Some("execution_rejected")
+            );
+            assert!(failed_attempt.completed_at.is_some());
+            assert_eq!(
+                failed_attempt.allocation_precluded_at,
+                failed_attempt.completed_at
+            );
+            let parent = catalog_observer
+                .pool()
+                .transact(async |tx| read_job(tx, &workspace, host_job).await)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parent.state, BackendJobState::Failed);
+            assert_eq!(parent.completed_at, failed_attempt.completed_at);
+            let _restarted = reopen_attached().await;
+            assert_eq!(current_child().await, Some((failed_child, failed_attempt)));
+            assert_eq!(finite_input(Some(host_job)).await, before_replay);
+            assert_unallocated().await;
+            drop(_restarted);
+            runtime_servers.shutdown().await;
+            pg.stop();
+            return;
+        }
+
+        if result_path == ResultPath::QueueRevokedInput {
+            revoke_input_supply().await;
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
+                    &[&workspace, &blocker]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            // The running scheduler sees an available slot while supply alone
+            // is denied. Another origin can still claim that exact capacity.
+            sleep(FULL_QUOTA_WINDOW).await;
+            assert_eq!(current_child().await, Some((job.clone(), reserved.clone())));
+            assert_eq!(quota().await, full - 1);
+            claim_quota_fixture(
+                &catalog_observer,
+                &workspace,
+                "unrelated-job-after-supply-revocation",
+                999,
+            )
+            .await;
+            assert_eq!(quota().await, full);
+            assert_unallocated().await;
+            listeners.shutdown().await;
+        }
+
+        if matches!(
+            result_path,
+            ResultPath::QueueExpiry
+                | ResultPath::QueueRevokedInput
+                | ResultPath::QueueExpiredPrefix
+        ) {
             let grant = job.request.grants.subjektiv_journal.as_ref().unwrap();
+            let suffix = if result_path == ResultPath::QueueExpiredPrefix {
+                append_second_retained_run(&runtime_root, &body_worker, &session, &segment);
+                assert_eq!(
+                    http.ok::<JournalRecordingResponse>(
+                        "/subjektiv/journal/recording",
+                        &body_worker,
+                        &recording,
+                    )
+                    .await,
+                    JournalRecordingResponse::Accepted
+                );
+                let dependent = db.query_one(
+                    "SELECT i.job_id,j.state,i.current_child_job_id FROM backend_job_recording_inputs i
+                      JOIN backend_jobs j USING (workspace_id,job_id) WHERE i.workspace_id=$1 AND i.job_id<>$2",
+                    &[&workspace, host_job],
+                ).await.unwrap();
+                assert_eq!(dependent.get::<_, String>(1), "pending");
+                assert!(dependent.get::<_, Option<String>>(2).is_none());
+                let id: String = dependent.get(0);
+                let saved = finite_input(Some(&id)).await;
+                assert_eq!(saved.1.start, scope.end);
+                assert_ne!(saved.1.start, saved.1.end);
+                assert!(saved.3.contains(SECOND_SOURCE_TEXT));
+                assert_eq!(finite_input(Some(host_job)).await, before_replay);
+                Some(saved)
+            } else {
+                None
+            };
             let before_native = native
                 .journal_resume_state(&host, &grant.journal_id)
                 .unwrap();
@@ -960,6 +1244,11 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                    AND a.allocation_precluded_at IS NULL",
                 &[&workspace, host_job, child, &reserved.attempt_id, &reserved.deadline_at, &past],
             ).await.unwrap(), 1);
+            let reopened = if result_path == ResultPath::QueueRevokedInput {
+                Some(reopen_attached().await)
+            } else {
+                None
+            };
             let (failed, expired) = timeout(QUEUE_WAIT, async {
                 loop {
                     let child = current_child().await.expect("retained finite child link");
@@ -1000,6 +1289,47 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                 Some("deadline_exceeded")
             );
             assert_eq!(parent.completed_at, expired.completed_at);
+            if let Some(suffix) = &suffix {
+                timeout(QUEUE_WAIT, async {
+                    loop {
+                        let suffix_job = catalog_observer
+                            .pool()
+                            .transact(async |tx| read_job(tx, &workspace, &suffix.0).await)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        if suffix_job.state == BackendJobState::Failed {
+                            assert_eq!(
+                                suffix_job.failure_category.as_deref(),
+                                Some("recording_prefix_failed")
+                            );
+                            break;
+                        }
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .expect("the still-running Server did not settle the dependent parent");
+                listeners.shutdown().await;
+                let _restarted = reopen_attached().await;
+                let suffix_job = catalog_observer
+                    .pool()
+                    .transact(async |tx| read_job(tx, &workspace, &suffix.0).await)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    suffix_job.failure_category.as_deref(),
+                    Some("recording_prefix_failed")
+                );
+                assert_eq!(suffix_job.current_attempt, 0);
+                assert_eq!(finite_input(Some(&suffix.0)).await, *suffix);
+                let suffix_child: Option<String> = db.query_one(
+                    "SELECT current_child_job_id FROM backend_job_recording_inputs WHERE workspace_id=$1 AND job_id=$2",
+                    &[&workspace, &suffix.0],
+                ).await.unwrap().get(0);
+                assert!(suffix_child.is_none());
+            }
             assert!(
                 catalog_observer
                     .pending_journal_parents(&workspace, None)
@@ -1014,7 +1344,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                     .unwrap()
                     .is_empty()
             );
-            assert_eq!(finite_input().await, before_replay);
+            assert_eq!(finite_input(Some(host_job)).await, before_replay);
             assert_eq!(
                 native
                     .journal_resume_state(&host, &grant.journal_id)
@@ -1029,6 +1359,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
             );
             assert_eq!(quota().await, full);
             assert_unallocated().await;
+            drop(reopened);
             listeners.shutdown().await;
             runtime_servers.shutdown().await;
             pg.stop();
@@ -1132,41 +1463,6 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
     assert_eq!(grant.selected_ranges, capture_ranges(&capture).unwrap());
     assert!(!grant.selected_ranges.is_empty());
     assert_eq!(input.selected_ranges, grant.selected_ranges);
-    let open_catalog = async || {
-        let mut restarted = super::catalog::PostgresCatalog::open(
-            endpoint(&config),
-            super::catalog::OpenCatalog::Existing,
-        )
-        .await
-        .unwrap();
-        restarted
-            .bind_drive_storage(Some(native_root.clone()), false)
-            .await
-            .unwrap();
-        restarted
-    };
-    // Run ordinary startup, without a live Runtime or a process-local Job owner.
-    let reopen = async || {
-        drop(
-            postgres_test_router_at(
-                CatalogLaunch::postgres(open_catalog().await, signing_root.clone(), None),
-                backend_address,
-            )
-            .await,
-        );
-        Arc::new(open_catalog().await)
-    };
-    let reopen_attached = async || {
-        postgres_test_router_at(
-            CatalogLaunch::postgres(
-                open_catalog().await,
-                signing_root.clone(),
-                Some(runtime_address),
-            ),
-            backend_address,
-        )
-        .await
-    };
     let current = async || {
         catalog_observer
             .pool()
@@ -1305,7 +1601,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                 .unwrap(),
             Some(generation)
         );
-        assert_eq!(finite_input().await, before_replay);
+        assert_eq!(finite_input(Some(host_job)).await, before_replay);
         assert_finite_child().await;
         assert_eq!(current().await, (job.clone(), expected));
         assert_eq!(
@@ -1348,7 +1644,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         assert_eq!(attempt.attempt_id, reserved.attempt_id);
         assert_eq!(attempt.input_digest, reserved.input_digest);
         assert_eq!(attempt.deadline_at, reserved.deadline_at);
-        assert_eq!(finite_input().await, before_replay);
+        assert_eq!(finite_input(Some(host_job)).await, before_replay);
         assert_one_child().await;
         traffic.assert_posts(1, 1);
         listeners.shutdown().await;
@@ -1425,7 +1721,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         .await,
         JournalRecordingResponse::NoNewSources
     );
-    assert_eq!(finite_input().await, before_replay);
+    assert_eq!(finite_input(Some(host_job)).await, before_replay);
     assert_one_child().await;
 
     let assert_no_settlement = async || {
@@ -1478,39 +1774,14 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
     assert!(state.current_open.is_none());
     if result_path == ResultPath::RevokeInputSupply {
         let before = current().await;
-        let remaining: Vec<_> = JOURNAL_PERMISSIONS
-            .iter()
-            .copied()
-            .filter(|key| *key != INPUT_SUPPLY)
-            .collect();
-        let revoke = SubjectPermissionPolicyMutation {
-            operation_id: "revoke-journal-input-supply-fixture".into(),
-            expected_change_id: saved_policy.change_id.clone(),
-            action: SubjectPermissionPolicyAction::Replace {
-                execution: PermissionAssignment {
-                    grants: vec![
-                        permission_grant("session", &["session.record"]),
-                        permission_grant("journal", &remaining),
-                    ],
-                    ..Default::default()
-                },
-                delegation: Default::default(),
-            },
-        };
-        catalog_observer
-            .pool()
-            .transact(async |tx| {
-                mutate(tx, &workspace, OWNER, &subject, &revoke, registry.host()).await
-            })
-            .await
-            .unwrap();
+        revoke_input_supply().await;
         assert_supply_denied(&http, worker_id, "current policy revoked only input supply").await;
         assert_eq!(current().await, before);
         assert_eq!(
             journal_delivery(&native_database, &state.generation_id).as_ref(),
             Some(&attempt.input_digest)
         );
-        assert_eq!(finite_input().await, before_replay);
+        assert_eq!(finite_input(Some(host_job)).await, before_replay);
         assert_no_settlement().await;
         listeners.shutdown().await;
         runtime_servers.shutdown().await;
@@ -1881,7 +2152,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
     assert!(applied.result_application_recorded_at.is_some());
     assert!(applied.worker_cleanup_completed_at.is_none());
     assert_no_settlement().await;
-    assert_eq!(finite_input().await, before_replay);
+    assert_eq!(finite_input(Some(host_job)).await, before_replay);
     if result_path == ResultPath::RestartBeforePost {
         reopen().await;
         assert_eq!(current().await, (finalizing, applied.clone()));
