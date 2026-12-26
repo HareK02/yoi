@@ -105,8 +105,9 @@ pub(super) async fn try_request_review(
     tx: &Transaction<'_>,
     mut i: RequestMergeRequestReview,
 ) -> Result<Result<RequestedMergeRequestReview>> {
-    let ws = i.auth.workspace_id.as_str();
-    let id = i.merge_request_id.as_str();
+    let workspace_id = i.auth.workspace_id.clone();
+    let merge_request_id = i.merge_request_id.clone();
+    let (ws, id) = (workspace_id.as_str(), merge_request_id.as_str());
     mr_write::lock_open_ticket(tx, ws, &i.ticket_id)
         .await
         .map_err(|error| match error {
