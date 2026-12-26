@@ -1080,9 +1080,12 @@ async fn v14_upgrade_installs_external_workdir_authority_on_shared_tables() {
         .await
         .unwrap();
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    db.batch_execute("UPDATE catalog_identity SET schema_version=15 WHERE singleton")
-        .await
-        .unwrap();
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
+        &[&VERSION],
+    )
+    .await
+    .unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
     db.batch_execute("UPDATE catalog_identity SET schema_version=14 WHERE singleton")
         .await

@@ -30,9 +30,12 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-// Local T-1090 version only: T-1093 reserves v15 for MR storage. Renumber
-// this migration and reconcile the upgrade path before publishing it.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 15;
+// Formal order: v15 is T-1093 MR storage (merged in develop), v16 is the
+// #15 lane (MR history tables, not yet integrated into this branch), and
+// v17 is this external Workdir lane. When the v16 lane merges, insert its
+// schema step before the external step in migrate_catalog; do not publish
+// this local candidate before that integration.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 17;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -477,11 +480,12 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        13 | 14 | VERSION => (),
+        13 | 14 | 15 | 16 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
     // Do not repair or reinterpret a marker whose baseline is absent, or
-    // accept another catalog that happens to carry the provisional v15 number.
+    // accept another catalog that happens to carry the v17 number without
+    // the external Workdir tables installed.
     let baseline_present: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
@@ -492,7 +496,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                     SELECT 1 FROM pg_attribute
                     WHERE attrelid = to_regclass('yoi_catalog.worker_removal_operations')
                       AND attname = 'dispatch_phase' AND attnum > 0 AND NOT attisdropped
-                )) AND ($1 < 15 OR (
+                )) AND ($1 < 17 OR (
                     to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
                     AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
@@ -516,6 +520,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
+    // Insertion point: the v15 (MR storage) and v16 (#15 history) schema
+    // steps belong before this external step once those lanes are merged
+    // into this branch. They are absent from this local candidate.
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
         .await
         .map_err(unavailable)?;
