@@ -492,6 +492,7 @@ enum ResultPath {
     QueueExpiry,
     QueueRevokedInput,
     QueueDeniedAfterClaim,
+    QueueProfileChangedAfterClaim,
     QueueExpiredPrefix,
 }
 
@@ -563,8 +564,60 @@ async fn journal_local_denial_after_owned_claim_releases_slot_before_any_allocat
 
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_policy_projection_change_after_claim_releases_slot_without_create() {
+    run_finite_journal_recording(ResultPath::QueueProfileChangedAfterClaim).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn journal_queue_expired_prefix_fails_accepted_suffix_without_advancing_cursor() {
     run_finite_journal_recording(ResultPath::QueueExpiredPrefix).await;
+}
+
+async fn adopt_changed_job_projection(catalog: &PostgresCatalog, workspace: &str) {
+    use crate::{
+        config_adoption::{self as adoption, ConfigurationAdoptionRequest},
+        config_source::{ConfigCommitRequest, MAIN_CONFIG_ENTRYPOINT},
+        configuration_failure::ConfigurationFailureOperation,
+    };
+    let (current, host) = catalog
+        .configuration_current(workspace, OWNER, ConfigurationFailureOperation::Source)
+        .await
+        .unwrap();
+    let path = config_source::VirtualPath::parse(MAIN_CONFIG_ENTRYPOINT).unwrap();
+    let expected_digest = current
+        .state
+        .snapshot
+        .get(&path)
+        .unwrap()
+        .content_digest
+        .clone();
+    let (saved, fresh) = catalog
+        .adopt_configuration(
+            workspace,
+            OWNER,
+            &ConfigurationAdoptionRequest {
+                operation_id: "change-config-while-journal-claim-is-owned".into(),
+                expected_head: current.history_head,
+                expected_catalog_digest: adoption::catalog_digest(&host).unwrap(),
+                source: ConfigCommitRequest {
+                    base_digest: current.state.snapshot.digest,
+                    entrypoints: vec![path.clone()],
+                    changes: vec![config_source::ConfigTreeChange::Update {
+                        path,
+                        expected_digest,
+                        content: "{ permissions = { worker_default = { sets = []; }; }; }".into(),
+                    }],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fresh);
+    assert_ne!(
+        saved.receipt.state.projection_digest,
+        current.state.projection_digest
+    );
 }
 
 async fn claim_quota_fixture(catalog: &PostgresCatalog, workspace: &str, id: &str, slot: u32) {
@@ -660,6 +713,7 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
             | ResultPath::QueueExpiry
             | ResultPath::QueueRevokedInput
             | ResultPath::QueueDeniedAfterClaim
+            | ResultPath::QueueProfileChangedAfterClaim
             | ResultPath::QueueExpiredPrefix
     );
     let traffic = Arc::new(RuntimeTraffic::default());
@@ -900,6 +954,11 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
     runtime_servers
         .spawn(async move { axum::serve(runtime_listener, runtime_router).await.unwrap() });
     let mut listeners = tokio::task::JoinSet::new();
+    let mut pause = matches!(
+        result_path,
+        ResultPath::QueueDeniedAfterClaim | ResultPath::QueueProfileChangedAfterClaim
+    )
+    .then(|| catalog.pause_next_job_preflight());
     let app = postgres_test_router_at(
         CatalogLaunch::postgres(catalog, signing_root.clone(), Some(runtime_address)),
         backend_address,
@@ -1073,53 +1132,43 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         assert_eq!(quota().await, full);
         assert_unallocated().await;
 
-        if result_path == ResultPath::QueueDeniedAfterClaim {
-            // Drive this seam directly so revocation happens after the exact
-            // claim is acknowledged, but before native prepare or Create.
-            listeners.shutdown().await;
-            let dispatch_catalog = Arc::new(open_catalog().await);
+        if let Some((reached, release)) = pause.take() {
             assert_eq!(
                 db.execute(
                     "DELETE FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
-                    &[&workspace, &blocker]
+                    &[&workspace, &blocker],
                 )
                 .await
                 .unwrap(),
                 1
             );
-            let now = || chrono::Utc::now().to_rfc3339();
-            let (dispatching, claim) = dispatch_catalog
-                .claim_journal_job(
-                    &workspace,
-                    crate::backend_job::BackendJobReservation {
-                        job: job.clone(),
-                        attempt: reserved.clone(),
-                        replayed: true,
-                        resource_reused: false,
-                    },
-                    &now(),
-                )
+            let claimed = timeout(WAIT, reached)
                 .await
+                .expect("normal scanner did not claim the child")
                 .unwrap();
-            let claim = claim.expect("exact in-process ownership of the test claim");
-            assert_eq!(
-                dispatching.attempt.state,
-                BackendJobAttemptState::Dispatching
-            );
+            assert_eq!(claimed.attempt_id, reserved.attempt_id);
+            assert_eq!(claimed.state, BackendJobAttemptState::Dispatching);
+            assert_eq!(current_child().await, Some((job.clone(), claimed)));
             assert_eq!(quota().await, full);
-            revoke_input_supply().await;
-            let refusal = dispatch_catalog
-                .prepare_journal_child(workspace.clone(), dispatching)
-                .await;
-            assert!(
-                matches!(refusal, Err(crate::Error::WorkspacePermissionDenied(_))),
-                "{refusal:?}"
-            );
             assert_unallocated().await;
-            dispatch_catalog
-                .reject_unallocated_journal_job(claim, &now())
-                .await
-                .unwrap();
+            if result_path == ResultPath::QueueProfileChangedAfterClaim {
+                adopt_changed_job_projection(&catalog_observer, &workspace).await;
+            } else {
+                revoke_input_supply().await;
+            }
+            release.send(()).expect("resume original dispatch");
+            let (failed_child, failed_attempt) = timeout(WAIT, async {
+                loop {
+                    if let Some((child, attempt)) = current_child().await
+                        && child.state == BackendJobState::Failed
+                    {
+                        break (child, attempt);
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("original dispatch did not settle its definite refusal");
             assert_eq!(quota().await, full - 1);
             claim_quota_fixture(
                 &catalog_observer,
@@ -1129,8 +1178,6 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
             )
             .await;
             assert_eq!(quota().await, full);
-            let (failed_child, failed_attempt) = current_child().await.unwrap();
-            assert_eq!(failed_child.state, BackendJobState::Failed);
             assert_eq!(failed_attempt.state, BackendJobAttemptState::Failed);
             assert_eq!(failed_attempt.attempt_id, reserved.attempt_id);
             assert_eq!(
@@ -1150,6 +1197,8 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                 .unwrap();
             assert_eq!(parent.state, BackendJobState::Failed);
             assert_eq!(parent.completed_at, failed_attempt.completed_at);
+            assert_unallocated().await;
+            listeners.shutdown().await;
             let _restarted = reopen_attached().await;
             assert_eq!(current_child().await, Some((failed_child, failed_attempt)));
             assert_eq!(finite_input(Some(host_job)).await, before_replay);

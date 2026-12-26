@@ -18,6 +18,19 @@ use tokio_postgres::Transaction;
 use worker_runtime::catalog::BackendJobExecutionBinding;
 use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
 
+/// A changed projection is a definite refusal before the create INSERT. Other
+/// conflicts (in particular an existing reservation) are not this evidence.
+pub(crate) enum JobWorkerReservation {
+    Reserved(crate::hosts::WorkerCreateBinding),
+    ProjectionChanged,
+}
+
+impl JobWorkerReservation {
+    pub(crate) fn projection_changed_error() -> Error {
+        Error::RepositoryConflict("Workspace Job Profile changed before allocation".into())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OriginalJobAllocation {
     pub(super) worker: RuntimeWorkerRef,
@@ -155,6 +168,12 @@ impl PostgresCatalog {
             now,
         )
         .await
+        .and_then(|outcome| match outcome {
+            JobWorkerReservation::Reserved(binding) => Ok(binding),
+            JobWorkerReservation::ProjectionChanged => {
+                Err(JobWorkerReservation::projection_changed_error())
+            }
+        })
     }
 
     pub(crate) async fn reserve_job_worker(
@@ -166,7 +185,7 @@ impl PostgresCatalog {
         origin: Option<&MemoryJobOrigin>,
         config_projection: &str,
         now: &str,
-    ) -> Result<crate::hosts::WorkerCreateBinding> {
+    ) -> Result<JobWorkerReservation> {
         let workspace = selected.workspace_id.as_str();
         let worker_id = WorkerId::now_v7();
         let worker = RuntimeWorkerRef::new(&selected.runtime_id, worker_id.to_string());
@@ -229,7 +248,7 @@ impl PostgresCatalog {
             job.load_executable_request()?;
             let projection = tx.query_opt("SELECT 1 FROM workspace_config_trees WHERE workspace_id=$1 AND projection_digest=$2 FOR SHARE", &[&workspace, &config_projection]).await.map_err(unavailable)?;
             if projection.is_none() {
-                return Err(Error::RepositoryConflict("Workspace Job Profile changed before allocation".into()));
+                return Ok(JobWorkerReservation::ProjectionChanged);
             }
             super::worker_lifecycle::lock_worker_authority(tx, workspace, &worker.worker_id).await?;
             // Dedicated Jobs never inherit singleton or core grants. For Memory,
@@ -261,7 +280,7 @@ impl PostgresCatalog {
                 &[&workspace,&operation.operation_id,&operation.input_fingerprint,&profile,&bundle_json]).await.map_err(unavailable)?;
             tx.execute("INSERT INTO worker_plugin_launches(workspace_id,runtime_id,worker_id,plan_id) VALUES ($1,$2,$3,NULL)",
                 &[&workspace,&worker.runtime_id,&worker.worker_id]).await.map_err(unavailable)?;
-            Ok(crate::hosts::WorkerCreateBinding { worker_id, create_fingerprint: create, plugin_execution: None })
+            Ok(JobWorkerReservation::Reserved(crate::hosts::WorkerCreateBinding { worker_id, create_fingerprint: create, plugin_execution: None }))
         }).await
     }
 

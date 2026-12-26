@@ -103,6 +103,43 @@ pub struct PostgresCatalog {
     authority: PostgresProofStore,
     pub(super) drive: Option<super::drive::DrivePlacement>,
     pub(super) native_subjects: Option<super::subject_policy::NativeSubjectPlacement>,
+    #[cfg(test)]
+    job_preflight_pause: std::sync::Mutex<Option<JobPreflightPause>>,
+}
+
+#[cfg(test)]
+struct JobPreflightPause {
+    reached: tokio::sync::oneshot::Sender<crate::backend_job::BackendJobAttemptRecord>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl PostgresCatalog {
+    /// Order a test mutation after claim commit but before any create reservation.
+    pub(crate) fn pause_next_job_preflight(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<crate::backend_job::BackendJobAttemptRecord>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, observed) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let mut pause = self.job_preflight_pause.lock().unwrap();
+        assert!(pause.is_none());
+        *pause = Some(JobPreflightPause { reached, resume });
+        (observed, release)
+    }
+
+    pub(crate) async fn reach_job_preflight(
+        &self,
+        attempt: &crate::backend_job::BackendJobAttemptRecord,
+    ) {
+        let pause = self.job_preflight_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(attempt.clone());
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 /// The existing Host FeatureStorage placement, not a feature's payload path.
@@ -302,6 +339,8 @@ impl PostgresCatalog {
             authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
             drive: None,
             native_subjects: None,
+            #[cfg(test)]
+            job_preflight_pause: Default::default(),
         };
         catalog
             .pool()

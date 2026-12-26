@@ -7,7 +7,7 @@
 #[path = "postgres_activation.rs"]
 mod activation;
 #[path = "postgres_backend_job_allocation.rs"]
-mod backend_job_allocation;
+pub(super) mod backend_job_allocation;
 #[path = "postgres_backend_job_execution.rs"]
 mod backend_job_execution;
 #[path = "postgres_backend_job_receipt.rs"]

@@ -657,8 +657,6 @@ mod postgres;
 #[cfg(unix)]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
-pub(crate) use postgres::classification_authorization_pair;
-#[cfg(unix)]
 pub(crate) use postgres::runtime_enrollment::EnrollmentReader;
 #[cfg(unix)]
 pub(crate) use postgres::{
@@ -666,6 +664,10 @@ pub(crate) use postgres::{
     CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
     ConfirmedCheckoutRejection, ExternalProviderOwnership, PublishedSourceCheck, SourceCheckout,
     SourceWorkdirs, SubjectBodyStartAdmission, external_workdir::ExternalGrantInspection,
+};
+#[cfg(unix)]
+pub(crate) use postgres::{
+    backend_job_allocation::JobWorkerReservation, classification_authorization_pair,
 };
 
 #[cfg(all(test, unix))]

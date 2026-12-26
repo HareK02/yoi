@@ -414,7 +414,7 @@ pub(super) async fn expire_unsent_job(
 }
 
 /// The caller holds the Job lock. This path is only for checked Reserved
-/// expiry or the original Journal claim withdrawn inside this transaction.
+/// expiry or the original native claim withdrawn inside this transaction.
 async fn fail_before_allocation(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -462,15 +462,21 @@ async fn fail_before_allocation(
 /// The original dispatch owner has affirmatively rejected this claim before
 /// starting allocation. Absence of a create reservation is a CAS guard, not
 /// evidence a recovery caller could use to withdraw a claim.
-pub(super) async fn reject_unallocated_journal_claim(
+pub(super) async fn reject_unallocated_claim(
     tx: &Transaction<'_>,
     job: &BackendJobRecord,
     attempt: &BackendJobAttemptRecord,
     now: &str,
+    domain: JobDomain<'_>,
 ) -> Result<()> {
     let workspace = &attempt.workspace_id;
-    let conflict = || Error::RepositoryConflict("Journal pre-allocation claim changed".into());
-    require_domain(&job.request, JobDomain::Journal)?;
+    let conflict = || Error::RepositoryConflict("Backend Job pre-allocation claim changed".into());
+    let detail = match domain {
+        JobDomain::Journal => "Journal child rejected before Worker allocation",
+        JobDomain::Memory(_) => "Memory Job rejected before Worker allocation",
+        JobDomain::Generic => return Err(conflict()),
+    };
+    require_domain(&job.request, domain)?;
     let Some(current) = read_job_inner(tx, workspace, &attempt.job_id, true).await? else {
         return Err(conflict());
     };
@@ -504,7 +510,7 @@ pub(super) async fn reject_unallocated_journal_claim(
             attempt,
             now,
             "execution_rejected",
-            "Journal child rejected before Worker allocation",
+            detail,
         )
         .await?
     {

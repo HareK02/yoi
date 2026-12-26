@@ -6,7 +6,7 @@ use crate::backend_job::{
     BackendJobRecord, MemoryJobOrigin, allocation_key, input_request, receipt_matches,
 };
 use crate::backend_job_host_effects::{JobHostEffects, JobHostOwner};
-use crate::worker_source::PostgresCatalog;
+use crate::worker_source::{JobWorkerReservation, PostgresCatalog};
 
 #[cfg(test)]
 pub(crate) use super::backend_job_profile::spawn_request as prepare_job_spawn_fixture;
@@ -148,9 +148,12 @@ pub(super) async fn dispatch_native(
                 workspace_id: workspace.into(), base_url: native.base_url.clone(),
             });
             let reserved_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            let binding = catalog.reserve_job_worker(&native.binding, attempt, &operation, &spawn, origin, &config.projection_digest, &reserved_at)
+            let reservation = catalog.reserve_job_worker(&native.binding, attempt, &operation, &spawn, origin, &config.projection_digest, &reserved_at)
                 .await.map_err(JobCreatePreflightError::from_local)?;
-            Ok(NativeJobCreate { binding, spawn, reserved_at })
+            match reservation {
+                JobWorkerReservation::Reserved(binding) => Ok(NativeJobCreate { binding, spawn, reserved_at }),
+                JobWorkerReservation::ProjectionChanged => Err(JobCreatePreflightError::Refused(JobWorkerReservation::projection_changed_error())),
+            }
         },
         async |_, _, NativeJobCreate { binding, spawn, reserved_at }| {
             let expected = RuntimeWorkerRef::new(&native.binding.runtime_id, binding.worker_id.to_string());
@@ -245,41 +248,48 @@ async fn dispatch<Create>(
         _ => None,
     };
     let origin = intent.memory_origin();
-    let mut journal_claim = None;
-    let (mut reserved, claimed) = match intent {
+    let (mut reserved, claim, claimed) = match intent {
         JobDispatch::Journal(_, child) => {
             let (reservation, claim) = catalog.claim_journal_job(workspace, child, &now()).await?;
             let claimed = claim.is_some();
-            journal_claim = claim;
-            (reservation, claimed)
+            (reservation, claim, claimed)
         }
         JobDispatch::NewMemory(request, origin) => {
             let reserved = catalog
                 .reserve_memory_job(workspace, request, origin, &now())
                 .await?;
-            catalog
+            let (reservation, claim) = catalog
                 .claim_memory_job(workspace, reserved, origin, &now())
-                .await?
+                .await?;
+            let claimed = claim.is_some();
+            (reservation, claim, claimed)
         }
         JobDispatch::ReservedMemory(reserved, origin) => {
-            catalog
+            let (reservation, claim) = catalog
                 .claim_memory_job(workspace, reserved, origin, &now())
-                .await?
+                .await?;
+            let claimed = claim.is_some();
+            (reservation, claim, claimed)
         }
         #[cfg(test)]
         JobDispatch::Generic(request) => {
             let reserved = catalog
                 .reserve_generic_job(workspace, request, &now())
                 .await?;
-            catalog
+            let (reservation, claimed) = catalog
                 .claim_generic_job(workspace, reserved, &now())
-                .await?
+                .await?;
+            (reservation, None, claimed)
         }
     };
     if !claimed {
         // An earlier dispatch (including one that lost its response) owns it.
         // The caller can use the existing read-only receipt observations.
         return Ok(reserved);
+    }
+    #[cfg(test)]
+    if claim.is_some() {
+        catalog.reach_job_preflight(&reserved.attempt).await;
     }
     let prepared = async {
         let request = reserved.job.load_executable_request()?;
@@ -301,11 +311,9 @@ async fn dispatch<Create>(
             if matches!(
                 error,
                 Error::WorkspacePermissionDenied(_) | Error::InvalidInput(_)
-            ) && let Some(claim) = journal_claim
+            ) && let Some(claim) = claim
             {
-                catalog
-                    .reject_unallocated_journal_job(claim, &now())
-                    .await?;
+                catalog.reject_unallocated_native_job(claim, &now()).await?;
             }
             return Err(error);
         }
@@ -317,10 +325,8 @@ async fn dispatch<Create>(
     let create = match preflight(&reserved.job, &reserved.attempt, operation).await {
         Ok(create) => create,
         Err(JobCreatePreflightError::Refused(error)) => {
-            if let Some(claim) = journal_claim {
-                catalog
-                    .reject_unallocated_journal_job(claim, &now())
-                    .await?;
+            if let Some(claim) = claim {
+                catalog.reject_unallocated_native_job(claim, &now()).await?;
             }
             return Err(error);
         }
@@ -328,7 +334,7 @@ async fn dispatch<Create>(
     };
     // Native preflight confirmed the original reservation. This proof cannot
     // be used after that point, even if Runtime Create is later refused or lost.
-    drop(journal_claim);
+    drop(claim);
     let worker = allocate(&reserved.job, &reserved.attempt, create).await?;
     let owner = JobHostOwner {
         workspace_id: workspace.into(),
