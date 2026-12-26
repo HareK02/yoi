@@ -196,7 +196,10 @@ impl PostgresCatalog {
                 let saved = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, false).await?
                     .ok_or_else(|| Error::RepositoryConflict("Job create owner missing".into()))?;
                 if saved.request.grants.subjektiv_journal.is_some() {
-                    super::journal_producer::require_linked_child(tx, self, workspace, &saved.request).await?;
+                    let parent = super::journal_producer::require_linked_child(tx, self, workspace, &saved.request).await?;
+                    super::backend_job_execution::require_journal_job_input_policy(
+                        tx, self, workspace, &parent.scope.subject_id,
+                    ).await?;
                     Some(saved.intent_fingerprint)
                 } else { None }
             };

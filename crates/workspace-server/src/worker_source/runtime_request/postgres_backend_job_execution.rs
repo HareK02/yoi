@@ -8,8 +8,47 @@ use crate::backend_job::{
 };
 use crate::backend_job_host_effects::{JobHostDrain, JobHostOwner};
 use crate::{Error, Result};
+use server_api::authorization::{PermissionResource, ScopedPermission};
 use tokio_postgres::Transaction;
 use worker_runtime::identity::RuntimeWorkerRef;
+
+/// In-process ownership returned only by an acknowledged new Journal claim.
+/// It cannot be reconstructed from Dispatching or a missing create receipt.
+pub(crate) struct JournalDispatchClaim {
+    parent_job_id: String,
+    job: BackendJobRecord,
+    attempt: BackendJobAttemptRecord,
+}
+
+/// Check both input operations for the linked Subject in the caller's admission
+/// transaction. The current policy lock is held through commit.
+pub(super) async fn require_journal_job_input_policy(
+    tx: &Transaction<'_>,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    subject: &str,
+) -> Result<()> {
+    for operation in [
+        "journal.job.input.read",
+        PostgresCatalog::JOURNAL_JOB_INPUT_SUPPLY,
+    ] {
+        super::subject_session::require_body_operation(
+            tx,
+            catalog,
+            workspace,
+            subject,
+            &ScopedPermission {
+                operation: operation.into(),
+                resource: PermissionResource::Subject {
+                    workspace_id: workspace.into(),
+                    subject_id: subject.into(),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
 
 /// Both initial dispatch and receipt reconciliation bind only a Worker whose
 /// registration has already committed. Neither operation publishes input here.
@@ -229,20 +268,22 @@ impl PostgresCatalog {
         workspace: &str,
         reserved: BackendJobReservation,
         now: &str,
-    ) -> Result<(BackendJobReservation, bool)> {
+    ) -> Result<(BackendJobReservation, Option<JournalDispatchClaim>)> {
         if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
-            return Ok((reserved, false));
+            return Ok((reserved, None));
         }
         self.pool()
             .transact(async |tx| {
-                super::journal_producer::require_linked_child(
+                let parent = super::journal_producer::require_linked_child(
                     tx,
                     self,
                     workspace,
                     &reserved.job.request,
                 )
                 .await?;
-                backend_jobs::claim_for_domain(
+                require_journal_job_input_policy(tx, self, workspace, &parent.scope.subject_id)
+                    .await?;
+                let (saved, claimed) = backend_jobs::claim_for_domain(
                     tx,
                     workspace,
                     &reserved.attempt.job_id,
@@ -250,9 +291,53 @@ impl PostgresCatalog {
                     now,
                     backend_jobs::JobDomain::Journal,
                 )
-                .await
+                .await?;
+                if claimed && saved.job != reserved.job {
+                    return Err(Error::RepositoryConflict(
+                        "Journal claim intent changed".into(),
+                    ));
+                }
+                let claim = claimed.then(|| JournalDispatchClaim {
+                    parent_job_id: parent.job_id,
+                    job: saved.job.clone(),
+                    attempt: saved.attempt.clone(),
+                });
+                Ok((saved, claim))
             })
             .await
+    }
+
+    /// Consume the original claim on affirmative local rejection only. Do not
+    /// reauthorize the refused work: this records an outcome, not new admission.
+    pub(crate) async fn reject_unallocated_journal_job(
+        &self,
+        claim: JournalDispatchClaim,
+        now: &str,
+    ) -> Result<()> {
+        let workspace = &claim.attempt.workspace_id;
+        let child = &claim.attempt.job_id;
+        let parent = &claim.parent_job_id;
+        self.pool().transact(async |tx| {
+            let conflict = || Error::RepositoryConflict("Journal parent no longer owns the rejected child".into());
+            // Match the producer and allocation lock order: finite parent first,
+            // then child. The child and parent terminal writes commit together.
+            tx.query_opt("SELECT 1 FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2
+                           AND state='pending' AND current_attempt=0 FOR UPDATE", &[workspace, parent])
+                .await.map_err(unavailable)?.ok_or_else(conflict)?;
+            backend_jobs::reject_unallocated_journal_claim(tx, &claim.job, &claim.attempt, now).await?;
+            let changed = tx.execute(
+                "UPDATE backend_jobs SET state='failed',failure_category='execution_rejected',
+                    failure_detail='Journal recording child rejected before Worker allocation',completed_at=$4,updated_at=$4
+                  WHERE workspace_id=$1 AND job_id=$2 AND state='pending' AND current_attempt=0
+                    AND EXISTS (SELECT 1 FROM backend_job_recording_inputs i
+                            WHERE i.workspace_id=$1 AND i.job_id=$2 AND i.current_child_job_id=$3)",
+                &[workspace, parent, child, &now],
+            ).await.map_err(unavailable)?;
+            if changed != 1 {
+                return Err(conflict());
+            }
+            Ok(())
+        }).await
     }
 
     /// Only the original allocation owner calls this, with the exact registered

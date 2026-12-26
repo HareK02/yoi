@@ -401,19 +401,43 @@ pub(super) async fn expire_unsent_job(
         JobDomain::Journal => "Journal child expired before dispatch",
         JobDomain::Generic => return Ok(false),
     };
+    fail_before_allocation(
+        tx,
+        workspace,
+        job,
+        attempt,
+        now,
+        "deadline_exceeded",
+        detail,
+    )
+    .await
+}
+
+/// The caller holds the Job lock. This path is only for checked Reserved
+/// expiry or the original Journal claim withdrawn inside this transaction.
+async fn fail_before_allocation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+    now: &str,
+    category: &str,
+    detail: &str,
+) -> Result<bool> {
+    let id = job.request.job_id.as_str();
     let changed = tx.execute("UPDATE backend_job_attempts SET state='failed', allocation_precluded_at=$4,
-           failure_category='deadline_exceeded',failure_detail=$6,completed_at=$4,updated_at=$4
+           failure_category=$6,failure_detail=$7,completed_at=$4,updated_at=$4
          WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='reserved'
            AND runtime_id IS NULL AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL
            AND allocation_precluded_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$5)",
-        &[&workspace,&id,&attempt.attempt_id,&now,&crate::backend_job::allocation_key(&attempt.attempt_id),&detail]).await.map_err(unavailable)?;
+        &[&workspace,&id,&attempt.attempt_id,&now,&crate::backend_job::allocation_key(&attempt.attempt_id),&category,&detail]).await.map_err(unavailable)?;
     if changed != 1 {
         return Ok(false);
     }
     let changed = tx
         .execute(
-            "UPDATE backend_jobs SET state='failed', failure_category='deadline_exceeded',
+            "UPDATE backend_jobs SET state='failed', failure_category=$6,
             failure_detail=$4, completed_at=$3,updated_at=$3
           WHERE workspace_id=$1 AND job_id=$2 AND state='pending' AND current_attempt=$5",
             &[
@@ -422,16 +446,71 @@ pub(super) async fn expire_unsent_job(
                 &now,
                 &detail,
                 &i64::from(job.current_attempt),
+                &category,
             ],
         )
         .await
         .map_err(unavailable)?;
     if changed != 1 {
         return Err(Error::Store(
-            "Backend Job expiry compare-and-set failed".into(),
+            "Backend Job pre-allocation failure compare-and-set failed".into(),
         ));
     }
     Ok(true)
+}
+
+/// The original dispatch owner has affirmatively rejected this claim before
+/// starting allocation. Absence of a create reservation is a CAS guard, not
+/// evidence a recovery caller could use to withdraw a claim.
+pub(super) async fn reject_unallocated_journal_claim(
+    tx: &Transaction<'_>,
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+    now: &str,
+) -> Result<()> {
+    let workspace = &attempt.workspace_id;
+    let conflict = || Error::RepositoryConflict("Journal pre-allocation claim changed".into());
+    require_domain(&job.request, JobDomain::Journal)?;
+    let Some(current) = read_job_inner(tx, workspace, &attempt.job_id, true).await? else {
+        return Err(conflict());
+    };
+    if current != *job
+        || job.state != BackendJobState::Pending
+        || attempt.state != BackendJobAttemptState::Dispatching
+        || read_attempt(tx, workspace, &attempt.job_id, &attempt.attempt_id)
+            .await?
+            .as_ref()
+            != Some(attempt)
+    {
+        return Err(conflict());
+    }
+    // The existing evidence guard allows preclusion only from Reserved. Both
+    // updates are in one transaction under the Job lock; never publish a new
+    // Reserved state or allow a scanner to claim it again.
+    let changed = tx.execute(
+        "UPDATE backend_job_attempts SET state='reserved'
+         WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='dispatching'
+           AND attempt=$4 AND input_digest=$5 AND updated_at=$6 AND deadline_at=$7
+           AND runtime_id IS NULL AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL
+           AND allocation_precluded_at IS NULL AND completed_at IS NULL",
+        &[&workspace,&attempt.job_id,&attempt.attempt_id,&i64::from(job.current_attempt),
+          &job.input_digest,&attempt.updated_at,&attempt.deadline_at],
+    ).await.map_err(unavailable)?;
+    if changed != 1
+        || !fail_before_allocation(
+            tx,
+            workspace,
+            job,
+            attempt,
+            now,
+            "execution_rejected",
+            "Journal child rejected before Worker allocation",
+        )
+        .await?
+    {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 async fn lock_namespace(

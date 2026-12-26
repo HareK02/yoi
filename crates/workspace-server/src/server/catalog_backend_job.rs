@@ -94,6 +94,26 @@ impl<'a> JobDispatch<'a> {
     }
 }
 
+enum JobCreatePreflightError {
+    Refused(Error),
+    PreserveClaim(Error),
+}
+
+impl JobCreatePreflightError {
+    fn from_local(error: Error) -> Self {
+        match error {
+            Error::WorkspacePermissionDenied(_) | Error::InvalidInput(_) => Self::Refused(error),
+            _ => Self::PreserveClaim(error),
+        }
+    }
+}
+
+struct NativeJobCreate {
+    binding: crate::hosts::WorkerCreateBinding,
+    spawn: crate::hosts::WorkerSpawnRequest,
+    reserved_at: String,
+}
+
 /// Native producer transport. Both the ordinary Workspace runner and this
 /// path derive the same Job launch intent and restrict Profiles identically.
 /// The caller owns authority for the input and host storage placement.
@@ -122,15 +142,20 @@ pub(super) async fn dispatch_native(
     let origin = intent.memory_origin();
     dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, intent,
         async |job, attempt, operation| {
-            let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)?;
+            let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)
+                .map_err(JobCreatePreflightError::from_local)?;
             spawn.resolved_workspace_api = Some(worker_runtime::catalog::WorkspaceApiRef {
                 workspace_id: workspace.into(), base_url: native.base_url.clone(),
             });
-            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            let create = catalog.reserve_job_worker(&native.binding, attempt, &operation, &spawn, origin, &config.projection_digest, &now).await?;
-            let expected = RuntimeWorkerRef::new(&native.binding.runtime_id, create.worker_id.to_string());
-            let fingerprint = create.create_fingerprint.clone();
-            let result = native.runtime.spawn_remote_worker(create, spawn).await;
+            let reserved_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+            let binding = catalog.reserve_job_worker(&native.binding, attempt, &operation, &spawn, origin, &config.projection_digest, &reserved_at)
+                .await.map_err(JobCreatePreflightError::from_local)?;
+            Ok(NativeJobCreate { binding, spawn, reserved_at })
+        },
+        async |_, _, NativeJobCreate { binding, spawn, reserved_at }| {
+            let expected = RuntimeWorkerRef::new(&native.binding.runtime_id, binding.worker_id.to_string());
+            let fingerprint = binding.create_fingerprint.clone();
+            let result = native.runtime.spawn_remote_worker(binding, spawn).await;
             let observed = result.worker.filter(|worker| {
                 result.state == InternalWorkerOperationState::Accepted && worker.worker == expected
                     && worker.workspace.workspace_id.as_deref() == Some(workspace)
@@ -142,7 +167,7 @@ pub(super) async fn dispatch_native(
                 workspace_id: workspace.into(), worker: observed.worker,
                 display_name: observed.display_name, profile: observed.profile,
                 retention_state: "normal".into(), transcript_ref: None, session_ref: None, summary_ref: None, diagnostics_ref: None,
-                created_at: now.clone(), updated_at: now,
+                created_at: reserved_at.clone(), updated_at: reserved_at,
             }, &fingerprint).await?;
             catalog.complete_worker_create(workspace, &expected, &fingerprint).await?;
             Ok(expected)
@@ -182,6 +207,7 @@ pub(crate) async fn dispatch_generic(
         host_storage,
         workspace,
         JobDispatch::Generic(request),
+        async |_, _, operation| Ok(operation),
         allocate,
         submit,
         observe,
@@ -190,19 +216,25 @@ pub(crate) async fn dispatch_generic(
 }
 
 /// The producer must authorize and prepare the frozen Profile before admission.
-/// `allocate` must return the accepted, catalog-registered Worker for the exact
-/// existing create operation; a status or an unbound lookup is not acceptance.
-/// The one-shot closures are external effects, never invoked inside a DB transaction.
-async fn dispatch(
+/// Only preflight can report a local refusal. Native preflight must confirm the
+/// create reservation before calling Runtime. `allocate` must return the
+/// accepted, catalog-registered Worker for the exact create; a status or an
+/// unbound lookup is not acceptance. Runtime calls never run inside a DB transaction.
+async fn dispatch<Create>(
     catalog: &PostgresCatalog,
     owners: Arc<backend_job_recovery::RecoveryOwners>,
     host_storage: &std::path::Path,
     workspace: &str,
     intent: JobDispatch<'_>,
-    allocate: impl AsyncFnOnce(
+    preflight: impl AsyncFnOnce(
         &BackendJobRecord,
         &BackendJobAttemptRecord,
         WorkerControlOperation,
+    ) -> std::result::Result<Create, JobCreatePreflightError>,
+    allocate: impl AsyncFnOnce(
+        &BackendJobRecord,
+        &BackendJobAttemptRecord,
+        Create,
     ) -> Result<RuntimeWorkerRef>,
     submit: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
     observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
@@ -213,9 +245,13 @@ async fn dispatch(
         _ => None,
     };
     let origin = intent.memory_origin();
+    let mut journal_claim = None;
     let (mut reserved, claimed) = match intent {
         JobDispatch::Journal(_, child) => {
-            catalog.claim_journal_job(workspace, child, &now()).await?
+            let (reservation, claim) = catalog.claim_journal_job(workspace, child, &now()).await?;
+            let claimed = claim.is_some();
+            journal_claim = claim;
+            (reservation, claimed)
         }
         JobDispatch::NewMemory(request, origin) => {
             let reserved = catalog
@@ -245,18 +281,55 @@ async fn dispatch(
         // The caller can use the existing read-only receipt observations.
         return Ok(reserved);
     }
-    if let Some(catalog) = journal {
-        catalog
-            .prepare_journal_child(workspace.into(), reserved.clone())
-            .await?;
+    let prepared = async {
+        let request = reserved.job.load_executable_request()?;
+        let content = request.worker_input(&reserved.attempt.attempt_id)?;
+        if let Some(catalog) = journal {
+            catalog
+                .prepare_journal_child(workspace.into(), reserved.clone())
+                .await?;
+        }
+        Ok(content)
     }
-    let request = reserved.job.load_executable_request()?;
-    let content = request.worker_input(&reserved.attempt.attempt_id)?;
+    .await;
+    let content = match prepared {
+        Ok(content) => content,
+        Err(error) => {
+            // Only an explicit local refusal can end a freshly owned claim.
+            // Storage/transport errors (including unknown commits) keep it
+            // protected for observation without replay.
+            if matches!(
+                error,
+                Error::WorkspacePermissionDenied(_) | Error::InvalidInput(_)
+            ) && let Some(claim) = journal_claim
+            {
+                catalog
+                    .reject_unallocated_journal_job(claim, &now())
+                    .await?;
+            }
+            return Err(error);
+        }
+    };
     let operation = WorkerControlOperation {
         operation_id: allocation_key(&reserved.attempt.attempt_id),
         input_fingerprint: reserved.job.intent_fingerprint.clone(),
     };
-    let worker = allocate(&reserved.job, &reserved.attempt, operation).await?;
+    let create = match preflight(&reserved.job, &reserved.attempt, operation).await {
+        Ok(create) => create,
+        Err(JobCreatePreflightError::Refused(error)) => {
+            if let Some(claim) = journal_claim {
+                catalog
+                    .reject_unallocated_journal_job(claim, &now())
+                    .await?;
+            }
+            return Err(error);
+        }
+        Err(JobCreatePreflightError::PreserveClaim(error)) => return Err(error),
+    };
+    // Native preflight confirmed the original reservation. This proof cannot
+    // be used after that point, even if Runtime Create is later refused or lost.
+    drop(journal_claim);
+    let worker = allocate(&reserved.job, &reserved.attempt, create).await?;
     let owner = JobHostOwner {
         workspace_id: workspace.into(),
         job_id: reserved.attempt.job_id.clone(),
