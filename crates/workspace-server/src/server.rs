@@ -53883,6 +53883,7 @@ mod tests {
     // The receiver belongs to one mock execution, not to a Runtime WorkerRecord.
     // Bound protocol senders become terminal when Stop drops this execution.
     struct DeterministicWorkerExecution {
+        job_session: Option<PathBuf>,
         execution_id: uuid::Uuid,
         background: Mutex<Vec<std::thread::JoinHandle<()>>>,
         subject_release: std::sync::Mutex<
@@ -53912,6 +53913,7 @@ mod tests {
             let (method_tx, method_rx) = tokio::sync::mpsc::channel(32);
             let (events, _) = tokio::sync::broadcast::channel(32);
             Self {
+                job_session: None,
                 execution_id: uuid::Uuid::now_v7(),
                 background: Mutex::new(Vec::new()),
                 subject_release: std::sync::Mutex::new(None),
@@ -54039,6 +54041,7 @@ mod tests {
     }
 
     struct DeterministicExecutionBackend {
+        job_session_root: Option<PathBuf>,
         route_result: Mutex<Option<runtime_api::WorkerWorkdirRouteReservationOutcome>>,
         fail_settlement: std::sync::atomic::AtomicBool,
         admissions:
@@ -54118,6 +54121,7 @@ mod tests {
                     .as_nanos()
             );
             Self {
+                job_session_root: None,
                 route_result: Default::default(),
                 fail_settlement: Default::default(),
                 admissions: Arc::default(),
@@ -54158,12 +54162,20 @@ mod tests {
     }
 
     impl DeterministicExecutionBackend {
+        fn with_job_session_root(root: &Path) -> Self {
+            Self {
+                job_session_root: Some(root.to_owned()),
+                ..Self::default()
+            }
+        }
+
         // Server-only reopen retains this substituted execution owner's genuine
         // shutdown records. It does not attest a Runtime/provider process restart.
         fn with_retained_stopped_executions(&self) -> Self {
             Self {
                 admissions: self.admissions.clone(),
                 terminations: self.terminations.clone(),
+                job_session_root: self.job_session_root.clone(),
                 ..Self::default()
             }
         }
@@ -54504,6 +54516,19 @@ mod tests {
                     ),
                 );
             }
+            let job_session = match (
+                &self.job_session_root,
+                &request.workspace_scope,
+                &request.request.backend_job,
+            ) {
+                (Some(root), Some(scope), Some(_)) => {
+                    let worker_id = request.worker_ref.worker_id.to_string();
+                    let directory = root.join("workers").join(&worker_id);
+                    seed_worker_session_at_root(&directory, &scope.workspace_id, &worker_id);
+                    Some(directory)
+                }
+                _ => None,
+            };
             let workdir_attachments = request
                 .workdir_attachments
                 .iter()
@@ -54512,13 +54537,13 @@ mod tests {
                     working_directory: binding.status(),
                 })
                 .collect();
-            self.contexts.lock().unwrap().insert(
-                request.worker_ref.clone(),
-                Arc::new(DeterministicWorkerExecution::new(
-                    request.context,
-                    self.protocol_methods.clone(),
-                )),
-            );
+            let mut execution =
+                DeterministicWorkerExecution::new(request.context, self.protocol_methods.clone());
+            execution.job_session = job_session;
+            self.contexts
+                .lock()
+                .unwrap()
+                .insert(request.worker_ref.clone(), Arc::new(execution));
             worker_runtime::execution::WorkerExecutionSpawnResult::Connected {
                 worker_state: protocol::WorkerStateSnapshot {
                     ..protocol::WorkerStatus::Idle.into()
@@ -55121,9 +55146,39 @@ mod tests {
                     .unwrap();
                 receipt.worker_state = Some(execution.state.lock().unwrap().clone());
             }
+
             receipt.execution_id = Some(execution.execution_id);
             if let Some(id) = &input.submission_request_id {
-                self.receipts.lock().unwrap().insert(
+                let mut saved = self.receipts.lock().unwrap();
+                if let (Some(worker_root), Some(ack)) =
+                    (&execution.job_session, &receipt.submission)
+                {
+                    let payload = serde_json::to_value(&input).unwrap();
+                    let checkpoint = |input: &serde_json::Value, ack: &worker_runtime::execution::WorkerSubmissionAck| {
+                        serde_json::json!({
+                            "submission_request_id": ack.submission_request_id,
+                            "submission_id": ack.submission_id,
+                            "disposition": ack.disposition,
+                            "outcome": ack.outcome,
+                            "source_namespace": "job-fixture",
+                            "payload_digest": worker_runtime::auth::request_body_digest(&serde_json::to_vec(input).unwrap()),
+                        })
+                    };
+                    let mut entries: Vec<_> = saved
+                        .iter()
+                        .filter(|((worker, key), _)| worker == worker_ref && key != id)
+                        .filter_map(|(_, (input, result))| {
+                            result.submission.as_ref().map(|ack| checkpoint(input, ack))
+                        })
+                        .collect();
+                    entries.push(checkpoint(&payload, ack));
+                    save_fixture_job_submit_checkpoint(
+                        worker_root,
+                        &worker_ref.worker_id.to_string(),
+                        entries,
+                    );
+                }
+                saved.insert(
                     (worker_ref.clone(), id.clone()),
                     (serde_json::to_value(&input).unwrap(), receipt.clone()),
                 );
@@ -55351,11 +55406,23 @@ mod tests {
         let worker_root = root
             .join(".test-embedded-runtime-store/workers")
             .join(&worker.worker_id);
-        seed_worker_session_at_root(&worker_root);
+        seed_worker_session_at_root(&worker_root, TEST_WORKSPACE_ID, &worker.worker_id);
     }
 
-    fn seed_worker_session_at_root(worker_root: &Path) {
-        use session_store::Store;
+    fn seed_worker_session_at_root(worker_root: &Path, workspace: &str, worker_id: &str) {
+        use session_store::{Store, WorkerMetadataStore};
+        let name = format!("worker-runtime-{worker_id}");
+        let aggregate = session_store::WorkerAggregateStore::new(worker_root, &name).unwrap();
+        if let Some(metadata) = aggregate.read_read_only().unwrap() {
+            assert_eq!(metadata.workspace_id.as_deref(), Some(workspace));
+            assert!(
+                metadata
+                    .active
+                    .and_then(|active| active.segment_id)
+                    .is_some()
+            );
+            return;
+        }
         let store = session_store::WorkerSessionStore::new(worker_root.join("session")).unwrap();
         let session = session_store::new_session_id();
         let segment = session_store::new_segment_id();
@@ -55374,6 +55441,45 @@ mod tests {
                 }],
             )
             .unwrap();
+        aggregate
+            .write(
+                &session_store::WorkerMetadata::new(
+                    name,
+                    Some(session_store::WorkerActiveSegmentRef::active_segment(
+                        session, segment,
+                    )),
+                )
+                .with_workspace_id(workspace),
+            )
+            .unwrap();
+    }
+
+    fn save_fixture_job_submit_checkpoint(
+        worker_root: &Path,
+        worker_id: &str,
+        receipts: Vec<serde_json::Value>,
+    ) {
+        use session_store::Store;
+        let active = session_store::WorkerAggregateStore::open_read_only(
+            worker_root,
+            format!("worker-runtime-{worker_id}"),
+        )
+        .unwrap()
+        .read_read_only()
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+        // This double has no pending-activation queue. Persist only its own
+        // actual acknowledged pairs, never turn a rejected Submit into a receipt.
+        session_store::WorkerSessionStore::new(worker_root.join("session")).unwrap().append(
+            active.session_id, active.segment_id.unwrap(), &session_store::LogEntry::Extension {
+                ts: 2, domain: "worker.pending_activations.v1".into(), payload: serde_json::json!({
+                    "next_activation_sequence": 0, "activating": null, "activating_notification": [],
+                    "pending": [], "pending_notifications": [], "receipts": receipts, "notification_receipts": [],
+                }),
+            },
+        ).unwrap();
     }
 
     fn job_notification_evidence(
@@ -62092,7 +62198,9 @@ mod tests {
         workspace_root: impl Into<PathBuf>,
     ) -> (WorkspaceApi, Arc<DeterministicExecutionBackend>) {
         let config = test_server_config(workspace_root);
-        let execution = Arc::new(DeterministicExecutionBackend::default());
+        let execution = Arc::new(DeterministicExecutionBackend::with_job_session_root(
+            &config.embedded_runtime_store_root,
+        ));
         let api = WorkspaceApi::new_api_fixture(config, execution.clone())
             .await
             .unwrap();
