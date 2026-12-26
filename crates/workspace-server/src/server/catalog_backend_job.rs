@@ -7,6 +7,9 @@ use crate::backend_job::{BackendJobRecord, allocation_key, input_request, receip
 use crate::backend_job_host_effects::{JobHostEffects, JobHostOwner};
 use crate::worker_source::PostgresCatalog;
 
+#[cfg(test)]
+pub(crate) use super::backend_job_profile::spawn_request as prepare_job_spawn_fixture;
+
 /// RecoveryOwners was originally Workspace-local. Keep that boundary in the
 /// catalog (attempt IDs are only unique within one Workspace).
 #[derive(Default)]
@@ -40,6 +43,73 @@ impl JobOwners {
             .or_default()
             .clone())
     }
+}
+
+/// Native producer transport. Both the ordinary Workspace runner and this
+/// path derive the same Job launch intent and restrict Profiles identically.
+/// The caller owns authority for the input and host storage placement.
+#[allow(dead_code)] // Connected by the authorized PG producer, not a browser launch.
+pub(super) async fn dispatch_native_generic(
+    catalog: &PostgresCatalog,
+    native: &super::catalog_worker_create::VerifiedWorkerRuntime,
+    owners: &JobOwners,
+    host_storage: &std::path::Path,
+    cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
+    request: &BackendJobRequest,
+) -> Result<BackendJobReservation> {
+    use crate::hosts::WorkspaceWorkerRuntime as _;
+    let workspace = native.binding.workspace_id.as_str();
+    let (created_at, config) = catalog.read_job_launch_config(&native.binding).await?;
+    crate::config_source::validate_current_evaluation(
+        &config,
+        builtin_workspace_config_schema_registry().compose()?,
+    )?;
+    let (profile, bundle) = super::backend_job_profile::resolve_job_profile(
+        request,
+        workspace,
+        &created_at,
+        &config,
+        cache,
+    )?;
+    dispatch_generic(catalog, owners.for_producer(workspace)?, host_storage, workspace, request,
+        async |job, attempt, operation| {
+            let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)?;
+            spawn.resolved_workspace_api = Some(worker_runtime::catalog::WorkspaceApiRef {
+                workspace_id: workspace.into(), base_url: native.base_url.clone(),
+            });
+            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+            let create = catalog.reserve_generic_job_worker(&native.binding, attempt, &operation, &spawn, &config.projection_digest, &now).await?;
+            let expected = RuntimeWorkerRef::new(&native.binding.runtime_id, create.worker_id.to_string());
+            let fingerprint = create.create_fingerprint.clone();
+            let result = native.runtime.spawn_remote_worker(create, spawn).await;
+            let observed = result.worker.filter(|worker| {
+                result.state == InternalWorkerOperationState::Accepted && worker.worker == expected
+                    && worker.workspace.workspace_id.as_deref() == Some(workspace)
+            }).ok_or_else(|| Error::RuntimeOperationFailed {
+                runtime_id: native.binding.runtime_id.clone(), code: "job_worker_allocation_unconfirmed".into(),
+                message: "Original Job allocation outcome is unconfirmed; read its receipt without replacing it".into(),
+            })?;
+            catalog.register_worker(&crate::store::WorkerRegistryRecord {
+                workspace_id: workspace.into(), worker: observed.worker,
+                display_name: observed.display_name, profile: observed.profile,
+                retention_state: "normal".into(), transcript_ref: None, session_ref: None, summary_ref: None, diagnostics_ref: None,
+                created_at: now.clone(), updated_at: now,
+            }, &fingerprint).await?;
+            catalog.complete_worker_create(workspace, &expected, &fingerprint).await?;
+            Ok(expected)
+        },
+        async |worker, command| {
+            let client = native.runtime.clone();
+            let worker_id = worker.worker_id.clone();
+            tokio::task::spawn_blocking(move || client.send_input(&worker_id, command)).await.map_err(|_| Error::DbExecutorUnavailable)
+        },
+        async |worker, command| {
+            let client = native.runtime.clone();
+            let worker_id = worker.worker_id.clone();
+            tokio::task::spawn_blocking(move || client.reconcile_worker_input(&worker_id, command)).await
+                .map_err(|_| Error::DbExecutorUnavailable)?.map_err(RuntimeRegistryError::into_error)
+        },
+    ).await
 }
 
 /// The producer must authorize and prepare the frozen Profile before admission.

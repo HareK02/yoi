@@ -6,7 +6,8 @@ use super::{
     feature_worker_launch, unavailable,
 };
 use crate::backend_job::{
-    BackendJobAttemptState, BackendJobState, allocation_key, validate_current_allocation_intent,
+    BackendJobAttemptRecord, BackendJobAttemptState, BackendJobState, allocation_key,
+    validate_current_allocation_intent,
 };
 use crate::backend_job_host_effects::JobHostOwner;
 use crate::hosts::{RemoteWorkerRuntime, WorkspaceWorkerRuntime};
@@ -22,6 +23,8 @@ pub(super) struct OriginalJobAllocation {
     pub(super) worker: RuntimeWorkerRef,
     pub(super) create_fingerprint: String,
     binding: BackendJobExecutionBinding,
+    created_at: String,
+    frozen_profile: Option<String>,
 }
 
 pub(super) async fn read_original_job_allocation(
@@ -46,7 +49,7 @@ pub(super) async fn read_original_job_allocation(
     let Some(row) = tx
         .query_opt(
             "SELECT r.runtime_id,r.worker_id,r.create_fingerprint,r.state,r.singleton_key,r.singleton_generation,
-                    w.retention_state
+                    w.retention_state,r.created_at,r.request_fingerprint
                FROM worker_create_reservations r LEFT JOIN worker_registry w
                USING (workspace_id,runtime_id,worker_id)
               WHERE r.workspace_id=$1 AND r.allocation_key=$2 FOR SHARE OF r",
@@ -83,8 +86,22 @@ pub(super) async fn read_original_job_allocation(
     if id.to_string() != worker_id || create.is_empty() {
         return Err(Error::Store("Invalid original Job create evidence".into()));
     }
+    let worker = RuntimeWorkerRef::new(row.try_get::<_, &str>(0).map_err(unavailable)?, worker_id);
+    // Only native reservations carrying the exact Job intent and frozen bundle
+    // can be registered by a read-only Runtime receipt after a lost create reply.
+    let request: Option<&str> = row.try_get(8).map_err(unavailable)?;
+    let frozen_profile = if request == Some(job.intent_fingerprint.as_str()) {
+        feature_worker_launch::bound_feature_worker_profile(tx, workspace, &worker)
+            .await?
+            .filter(|saved| saved.allocation_key == key)
+            .map(|saved| saved.profile)
+    } else {
+        None
+    };
     Ok(Some(OriginalJobAllocation {
-        worker: RuntimeWorkerRef::new(row.try_get::<_, &str>(0).map_err(unavailable)?, worker_id),
+        worker,
+        frozen_profile,
+        created_at: row.try_get(7).map_err(unavailable)?,
         create_fingerprint: create,
         binding: BackendJobExecutionBinding {
             job_id: attempt.job_id,
@@ -97,6 +114,102 @@ pub(super) async fn read_original_job_allocation(
 }
 
 impl PostgresCatalog {
+    /// Read only the selected Workspace's shared configuration for a trusted
+    /// Job producer. The create reservation rechecks this preimage at admission.
+    pub(crate) async fn read_job_launch_config(
+        &self,
+        selected: &WorkspaceRuntimeBinding,
+    ) -> Result<(String, crate::config_source::WorkspaceConfigState)> {
+        self.pool()
+            .transact(async |tx| {
+                let workspace = selected.workspace_id.as_str();
+                let created_at = require_current_job_launch_workspace(tx, selected).await?;
+                Ok((
+                    created_at,
+                    super::workspace_bootstrap::read_config(tx, workspace).await?,
+                ))
+            })
+            .await
+    }
+
+    /// Reserve exactly once for the already claimed attempt. A failed or unknown
+    /// commit grants no create authority to the caller. A subsequent observation
+    /// can only reconcile the existing Runtime receipt, not reissue this Worker.
+    pub(crate) async fn reserve_generic_job_worker(
+        &self,
+        selected: &WorkspaceRuntimeBinding,
+        expected: &BackendJobAttemptRecord,
+        operation: &crate::hosts::WorkerControlOperation,
+        spawn: &crate::hosts::WorkerSpawnRequest,
+        config_projection: &str,
+        now: &str,
+    ) -> Result<crate::hosts::WorkerCreateBinding> {
+        let workspace = selected.workspace_id.as_str();
+        let worker_id = WorkerId::now_v7();
+        let worker = RuntimeWorkerRef::new(&selected.runtime_id, worker_id.to_string());
+        let create =
+            crate::hosts::worker_spawn_create_fingerprint(spawn).map_err(Error::InvalidInput)?;
+        let bundle = spawn
+            .resolved_config_bundle
+            .as_ref()
+            .filter(|bundle| bundle.metadata.workspace_id == workspace)
+            .ok_or_else(|| {
+                Error::InvalidInput("Job create requires its frozen Workspace Profile".into())
+            })?;
+        let bundle_json = serde_json::to_string(bundle)
+            .map_err(|_| Error::Store("Cannot encode Job Profile bundle".into()))?;
+        let profile = match &spawn.profile {
+            worker_runtime::catalog::ProfileSelector::Builtin(profile)
+            | worker_runtime::catalog::ProfileSelector::Named(profile) => profile.as_str(),
+        };
+        self.pool().transact(async |tx| {
+            require_current_job_launch_workspace(tx, selected).await?;
+            let Some(job) = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, true).await? else {
+                return Err(Error::RepositoryConflict("Job create owner missing".into()));
+            };
+            let current = backend_jobs::read_attempt(tx, workspace, &expected.job_id, &expected.attempt_id).await?;
+            validate_current_allocation_intent(workspace, &job, expected)?;
+            let frozen_job = matches!(&spawn.intent, crate::hosts::WorkerSpawnIntent::BackendJob {
+                job_id, attempt_id, purpose, input_digest, subjektiv_consolidation: false, subjektiv_journal: false,
+            } if job_id == &expected.job_id && attempt_id == &expected.attempt_id && purpose == &job.request.purpose && input_digest == &expected.input_digest);
+            if job.state != BackendJobState::Pending || !job.request.grants.is_empty()
+                || !frozen_job || current.as_ref() != Some(expected)
+                || expected.state != BackendJobAttemptState::Dispatching || expected.worker.is_some() || expected.runtime_run_id.is_some()
+                || operation.operation_id != allocation_key(&expected.attempt_id)
+                || operation.input_fingerprint != job.intent_fingerprint
+                || spawn.resolved_control_operation.as_ref() != Some(operation)
+            {
+                return Err(Error::RepositoryConflict("Job create no longer owns the exact dispatch claim".into()));
+            }
+            job.load_executable_request()?;
+            let projection = tx.query_opt("SELECT 1 FROM workspace_config_trees WHERE workspace_id=$1 AND projection_digest=$2 FOR SHARE", &[&workspace, &config_projection]).await.map_err(unavailable)?;
+            if projection.is_none() {
+                return Err(Error::RepositoryConflict("Workspace Job Profile changed before allocation".into()));
+            }
+            super::worker_lifecycle::lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+            // No Feature connection, singleton, or inherited core grant for a
+            // generic Job. Save this explicit empty initialization preimage.
+            let (_, canonical) = crate::store::feature_initialization::decode_saved(Some("[]"))?;
+            let evidence = crate::store::feature_initialization::CreateEvidence {
+                workspace, worker: &worker, request: &operation.input_fingerprint,
+                create: &create, initialization: &canonical, memory_language: None, plugin_plan: None,
+            }.fingerprint();
+            let inserted = tx.execute("INSERT INTO worker_create_reservations
+                (workspace_id,allocation_key,runtime_id,worker_id,create_fingerprint,state,created_at,updated_at,request_fingerprint,initialization_binding,feature_initialization_json)
+                VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,'[]') ON CONFLICT DO NOTHING",
+                &[&workspace,&operation.operation_id,&worker.runtime_id,&worker.worker_id,&create,&now,&operation.input_fingerprint,&evidence]).await.map_err(unavailable)?;
+            if inserted != 1 {
+                return Err(Error::RepositoryConflict("Existing Job Worker allocation requires receipt reconciliation".into()));
+            }
+            tx.execute("INSERT INTO worker_create_operation_bindings(workspace_id,operation_id,caller_fingerprint,allocation_key,profile,config_bundle_json)
+                VALUES ($1,$2,$3,$2,$4,$5)",
+                &[&workspace,&operation.operation_id,&operation.input_fingerprint,&profile,&bundle_json]).await.map_err(unavailable)?;
+            tx.execute("INSERT INTO worker_plugin_launches(workspace_id,runtime_id,worker_id,plan_id) VALUES ($1,$2,$3,NULL)",
+                &[&workspace,&worker.runtime_id,&worker.worker_id]).await.map_err(unavailable)?;
+            Ok(crate::hosts::WorkerCreateBinding { worker_id, create_fingerprint: create, plugin_execution: None })
+        }).await
+    }
+
     /// Look up original allocation receipts before binding a recovered Worker.
     /// Runtime operations are read-only and always outside the PG transaction.
     /// The original submit remains unknown: never reopen Host admission or send it.
@@ -144,13 +257,24 @@ impl PostgresCatalog {
                             )
                         })
                         .await;
-                        if !matches!(receipt, Ok(Ok(Some(ref worker))) if worker.worker == allocation.worker)
-                        {
+                        let Ok(Ok(Some(observed))) = receipt else {
                             tracing::warn!(workspace, job_id=%id, "Exact original Job Worker receipt unconfirmed; preserving attempt");
+                            continue;
+                        };
+                        if observed.worker != allocation.worker
+                            || observed.workspace.workspace_id.as_deref() != Some(workspace)
+                        {
+                            tracing::warn!(workspace, job_id=%id, "Original Job Worker receipt scope disagrees; preserving attempt");
                             continue;
                         }
                         match self
-                            .bind_recovered_generic_job(workspace, selected, id, &allocation)
+                            .bind_recovered_generic_job(
+                                workspace,
+                                selected,
+                                id,
+                                &allocation,
+                                &observed,
+                            )
                             .await
                         {
                             Ok(true) => {
@@ -192,9 +316,12 @@ impl PostgresCatalog {
         selected: &WorkspaceRuntimeBinding,
         job_id: &str,
         allocation: &OriginalJobAllocation,
+        observed: &crate::hosts::InternalWorkerSummary,
     ) -> Result<bool> {
         self.pool()
             .transact(async |tx| {
+                require_current_job_launch_workspace(tx, selected).await?;
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, &allocation.worker.worker_id).await?;
                 let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await?
                 else {
                     return Ok(false);
@@ -213,13 +340,22 @@ impl PostgresCatalog {
                 {
                     return Ok(false);
                 }
-                super::worker_lifecycle::require_launch_binding(
-                    tx,
-                    workspace,
-                    &selected.runtime_id,
-                    &selected.binding_id,
-                )
-                .await?;
+                let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+                if let Some(profile) = &allocation.frozen_profile {
+                    let registered = tx.query_opt("SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 FOR SHARE", &[
+                        &workspace, &allocation.worker.runtime_id, &allocation.worker.worker_id,
+                    ]).await.map_err(unavailable)?;
+                    if registered.is_none() {
+                        super::worker_lifecycle::upsert_registry(tx, &crate::store::WorkerRegistryRecord {
+                            workspace_id: workspace.into(), worker: allocation.worker.clone(),
+                            display_name: observed.display_name.clone(), profile: Some(profile.clone()),
+                            retention_state: "normal".into(), transcript_ref: None, session_ref: None,
+                            summary_ref: None, diagnostics_ref: None, created_at: allocation.created_at.clone(),
+                            updated_at: now.clone(),
+                        }).await?;
+                    }
+                    super::worker_lifecycle::mark_create_completed(tx, workspace, &allocation.worker).await?;
+                }
                 let attempt_id = &allocation.binding.attempt_id;
                 let owner = JobHostOwner {
                     workspace_id: workspace.into(),
@@ -232,11 +368,34 @@ impl PostgresCatalog {
                 bind_registered_worker(
                     tx,
                     &owner,
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+                    &now,
                 )
                 .await?;
                 Ok(true)
             })
             .await
     }
+}
+
+async fn require_current_job_launch_workspace(
+    tx: &Transaction<'_>,
+    selected: &WorkspaceRuntimeBinding,
+) -> Result<String> {
+    let workspace = &selected.workspace_id;
+    super::worker_lifecycle::require_launch_binding(
+        tx,
+        workspace,
+        &selected.runtime_id,
+        &selected.binding_id,
+    )
+    .await?;
+    tx.query_opt(
+        "SELECT created_at FROM workspaces WHERE workspace_id=$1 AND state='active' FOR SHARE",
+        &[&workspace],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| Error::WorkspacePermissionDenied("Active Job Workspace required".into()))?
+    .try_get(0)
+    .map_err(unavailable)
 }

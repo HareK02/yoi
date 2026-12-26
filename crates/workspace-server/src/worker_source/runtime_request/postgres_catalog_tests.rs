@@ -2123,12 +2123,10 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         )
         .await
         .unwrap();
-    // The Runtime already accepted this synthetic Worker and PG saved its
-    // original registration, but the attempt binding was lost. The normal
-    // startup path must use the signed original receipt, not ordinary GET.
+    // The Runtime accepted this synthetic Worker, but its creation reply was
+    // lost before registration. Startup must use the signed original receipt.
     let original = seed_unbound_job_creation(
         &catalog,
-        &config,
         &workspace,
         &identity.backend_url,
         &runtime_identity.identity_id,
@@ -2628,14 +2626,14 @@ async fn shared_store_repository_ssh_setup_and_adoption_http() {
 /// startup then exercises the actual Remote Runtime and PG binding path.
 async fn seed_unbound_job_creation(
     catalog: &PostgresCatalog,
-    config: &Config,
     workspace: &str,
     backend_url: &str,
     runtime_id: &str,
     runtime: &worker_runtime::Runtime,
 ) -> (worker_runtime::identity::RuntimeWorkerRef, String) {
     use crate::backend_job::{BackendJobRequest, allocation_key};
-    use crate::store::feature_initialization::{CreateEvidence, decode_saved};
+    use crate::hosts::WorkerControlOperation;
+    use crate::server::catalog_backend_job::prepare_job_spawn_fixture;
     use worker_runtime::catalog::{
         BackendJobExecutionBinding, CreateWorkerRequest, ProfileSourceArchiveSource,
         WorkspaceApiRef,
@@ -2643,7 +2641,7 @@ async fn seed_unbound_job_creation(
     use worker_runtime::config_bundle::{
         ConfigBundle, ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
     };
-    use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
+    use worker_runtime::identity::RuntimeWorkerRef;
     use worker_runtime::profile_archive::{ProfileSourceArchive, ProfileSourceArchiveInput};
     let now = chrono::Utc::now().to_rfc3339();
     let job = BackendJobRequest {
@@ -2672,29 +2670,6 @@ async fn seed_unbound_job_creation(
         .unwrap();
     assert!(first);
     let attempt = claimed.attempt;
-    let worker_id = WorkerId::now_v7();
-    let worker = RuntimeWorkerRef::new(runtime_id, worker_id.to_string());
-    let key = allocation_key(&attempt.attempt_id);
-    let request = "frozen-synthetic-create";
-    let create = "original-synthetic-create";
-    let (_, canonical) = decode_saved(Some("[]")).unwrap();
-    let evidence = CreateEvidence {
-        workspace,
-        worker: &worker,
-        request,
-        create,
-        initialization: &canonical,
-        memory_language: None,
-        plugin_plan: None,
-    }
-    .fingerprint();
-    let db = PgSession::connect(config).await.unwrap();
-    db.client.execute(
-        "INSERT INTO yoi_catalog.worker_create_reservations (workspace_id,allocation_key,worker_id,runtime_id,
-        create_fingerprint,state,created_at,updated_at,request_fingerprint,initialization_binding,feature_initialization_json)
-        VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,'[]')",
-        &[&workspace,&key,&worker.worker_id,&worker.runtime_id,&create,&now,&request,&evidence],
-    ).await.unwrap();
     let profile = worker_runtime::catalog::ProfileSelector::Builtin(job.profile.clone());
     let bundle = ConfigBundle {
         metadata: ConfigBundleMetadata {
@@ -2717,6 +2692,52 @@ async fn seed_unbound_job_creation(
         profile_source_archive_handle: None,
     }
     .with_computed_digest();
+    let selected = catalog
+        .list_startup_bindings(workspace)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.runtime_id == runtime_id)
+        .unwrap();
+    let (_, config) = catalog.read_job_launch_config(&selected).await.unwrap();
+    let spawn = prepare_job_spawn_fixture(
+        workspace,
+        &claimed.job,
+        &attempt,
+        profile.clone(),
+        bundle.clone(),
+    )
+    .unwrap();
+    let operation = WorkerControlOperation {
+        operation_id: allocation_key(&attempt.attempt_id),
+        input_fingerprint: claimed.job.intent_fingerprint,
+    };
+    let create = catalog
+        .reserve_generic_job_worker(
+            &selected,
+            &attempt,
+            &operation,
+            &spawn,
+            &config.projection_digest,
+            &now,
+        )
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .reserve_generic_job_worker(
+                &selected,
+                &attempt,
+                &operation,
+                &spawn,
+                &config.projection_digest,
+                &now
+            )
+            .await
+            .is_err()
+    );
+    let worker_id = create.worker_id;
+    let worker = RuntimeWorkerRef::new(runtime_id, worker_id.to_string());
     let config_bundle = worker_runtime::catalog::ConfigBundleRef {
         id: bundle.metadata.id.clone(),
         digest: bundle.metadata.digest.clone(),
@@ -2737,7 +2758,7 @@ async fn seed_unbound_job_creation(
             &worker_runtime::RuntimeWorkspaceScope::new(workspace, backend_url),
             CreateWorkerRequest {
                 worker_id,
-                create_fingerprint: create.into(),
+                create_fingerprint: create.create_fingerprint,
                 profile,
                 display_name: None,
                 profile_source: ProfileSourceArchiveSource::Embedded { archive: source },
@@ -2763,29 +2784,6 @@ async fn seed_unbound_job_creation(
                 }),
             },
         )
-        .unwrap();
-    catalog
-        .register_worker(
-            &crate::store::WorkerRegistryRecord {
-                workspace_id: workspace.into(),
-                worker: worker.clone(),
-                display_name: "Synthetic original Worker".into(),
-                profile: Some("builtin:coder".into()),
-                retention_state: "normal".into(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: now.clone(),
-                updated_at: now,
-            },
-            create,
-        )
-        .await
-        .unwrap();
-    catalog
-        .complete_worker_create(workspace, &worker, create)
-        .await
         .unwrap();
     (worker, attempt.attempt_id)
 }

@@ -246,7 +246,7 @@ use crate::backend_job::{
     ABSOLUTE_MAX_CONCURRENT_JOBS, BackendJobAttemptRecord, BackendJobAttemptState,
     BackendJobRequest, BackendJobReservation, BackendJobResultAcceptance,
     BackendJobResultSubmission, BackendJobState, BackendJobWorkerCleanupState,
-    MAX_JOB_DELIVERY_BYTES, allocation_key,
+    MAX_JOB_DELIVERY_BYTES,
 };
 use crate::companion::{
     CompanionCancelRequest, CompanionConsole, CompanionMessageRequest, CompanionMessageResponse,
