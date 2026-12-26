@@ -2039,18 +2039,55 @@ async fn memory_producer_fixture(case: MemoryProducerCase) {
         SubjektivMemoryCandidateCloseAction, SubjektivMemoryCandidateDecision,
         SubjektivMemoryCandidateDecisionRequest,
     };
-    call_memory(Op::DecideCandidate(
-        SubjektivMemoryCandidateDecisionRequest {
-            request_id: "fixture-decision".into(),
-            candidate_id: candidate.into(),
-            reason: "Synthetic record need not become Memory".into(),
-            decision: SubjektivMemoryCandidateDecision::Close {
-                action: SubjektivMemoryCandidateCloseAction::Discarded,
-                affected_memory: vec![],
-            },
+    let decision = Op::DecideCandidate(SubjektivMemoryCandidateDecisionRequest {
+        request_id: "fixture-decision".into(),
+        candidate_id: candidate.into(),
+        reason: "Synthetic record need not become Memory".into(),
+        decision: SubjektivMemoryCandidateDecision::Close {
+            action: SubjektivMemoryCandidateCloseAction::Discarded,
+            affected_memory: vec![],
         },
-    ))
-    .await;
+    });
+    if !submit_result {
+        // Serve the same signed, unexpired attempt from a fresh Backend with
+        // no process-local owner. Keep the original owner for the positive
+        // control: this exact write must succeed there, not on the fresh app.
+        let without_owner = reopen(Some(address)).await;
+        assert_eq!(read_job().await, (job.clone(), attempt.clone()));
+        let (status, denial) = timeout(
+            LIMIT,
+            post(
+                &without_owner,
+                &memory_path,
+                &worker.worker_id,
+                serde_json::to_value(SubjektivMemoryBackendRequest {
+                    operation: decision.clone(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "Memory write without live Host owner: {denial}"
+        );
+        let deadline = chrono::DateTime::parse_from_rfc3339(&attempt.deadline_at).unwrap();
+        assert!(
+            deadline > chrono::Utc::now(),
+            "denial must not rely on expiry"
+        );
+        assert_eq!(read_job().await, (job.clone(), attempt.clone()));
+        assert!(
+            memory
+                .staging_resolution(&subject, candidate)
+                .unwrap()
+                .is_none()
+        );
+        drop(without_owner);
+    }
+    call_memory(decision).await;
     let disposition = memory
         .staging_resolution(&subject, candidate)
         .unwrap()
