@@ -489,8 +489,6 @@ impl PostgresCatalog {
         .await
     }
 
-    /// Authority routing is not admission. Pin native Subject state before
-    /// touching the catalog again, and check live policy in the effect transaction.
     pub(super) async fn with_worker_policy_effect<T: Send + 'static>(
         self: &Arc<Self>,
         workspace: String,
@@ -504,20 +502,48 @@ impl PostgresCatalog {
         + Send
         + 'static,
     ) -> Result<T> {
+        self.with_worker_policy_effect_for(
+            workspace,
+            source,
+            allow_saved_scoped,
+            allow_reserved_account,
+            denied_worker_drive,
+            effect,
+        )
+        .await
+    }
+
+    /// Authority routing is not admission. Pin native Subject state before
+    /// touching the catalog again, and check live policy in the effect transaction.
+    pub(super) async fn with_worker_policy_effect_for<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        allow_saved_scoped: bool,
+        allow_reserved_account: bool,
+        denied: fn() -> Error,
+        effect: impl for<'a> FnOnce(
+            &'a Transaction<'_>,
+            WorkerPolicyEffect<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let needs_native = self
             .pool()
             .transact(async |tx| {
-                match drive_origin(
+                match worker_policy_origin(
                     tx,
                     &workspace,
                     &source,
                     allow_saved_scoped,
                     allow_reserved_account,
+                    denied,
                 )
                 .await?
                 {
-                    DriveOrigin::Account(_) if !allow_saved_scoped => Err(denied_worker_drive()),
-                    DriveOrigin::Account(_) => Ok(false),
+                    WorkerPolicyOrigin::Account(_) if !allow_saved_scoped => Err(denied()),
+                    WorkerPolicyOrigin::Account(_) => Ok(false),
                     _ => Ok(true),
                 }
             })
@@ -588,73 +614,97 @@ impl PostgresCatalog {
                 return Err(denied_worker_drive());
             }
         }
-        match (
-            drive_origin(
-                tx,
-                workspace,
-                source,
-                allow_saved_scoped,
-                allow_reserved_account,
-            )
-            .await?,
+        let origin = worker_policy_origin(
+            tx,
+            workspace,
+            source,
+            allow_saved_scoped,
+            allow_reserved_account,
+            denied_worker_drive,
+        )
+        .await?;
+        self.check_worker_policy_requests(
+            tx,
+            workspace,
+            source,
+            &origin,
+            requests,
             native,
-        ) {
-            (DriveOrigin::Account(grant), None) => {
-                check_account_drive(tx, workspace, &grant, requests).await?;
+            allow_saved_scoped,
+            denied_worker_drive,
+        )
+        .await
+    }
+
+    /// Evaluate exact requests against an origin resolved in this transaction.
+    /// The caller must validate request scope and hold the native fence, when
+    /// required, through its effect. The two authority lanes are disjoint.
+    #[allow(clippy::too_many_arguments)]
+    async fn check_worker_policy_requests(
+        &self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        source: &ServerRuntimeSource,
+        origin: &WorkerPolicyOrigin,
+        requests: &[OperationAuthorizationRequest],
+        native: Option<&SubjektivStore>,
+        allow_saved_scoped: bool,
+        denied: fn() -> Error,
+    ) -> Result<Option<String>> {
+        match (origin, native) {
+            (WorkerPolicyOrigin::Account(grant), None) => {
+                check_account_operations(tx, workspace, grant, requests, denied).await?;
                 Ok(None)
             }
-            (DriveOrigin::WithoutCore(body), Some(native)) => {
+            (WorkerPolicyOrigin::WithoutCore(body), Some(native)) => {
                 if allow_saved_scoped {
                     let worker = RuntimeWorkerRef::new(
                         &source.runtime_id,
-                        source
-                            .worker_id
-                            .as_deref()
-                            .ok_or_else(denied_worker_drive)?,
+                        source.worker_id.as_deref().ok_or_else(denied)?,
                     );
                     if native
                         .worker_subject_deleted(&worker.runtime_id, &worker.worker_id)
                         .map_err(crate::server::subjektiv_store_error)?
                     {
-                        return Err(denied_worker_drive());
+                        return Err(denied());
                     }
-                    if let Some(grant) = saved_scoped_grant(native, &worker)? {
-                        return check_saved_scoped_drive(
-                            tx, self, workspace, native, grant, requests,
+                    if let Some(grant) = saved_scoped_grant(native, &worker, denied)? {
+                        return check_saved_scoped_operations(
+                            tx, self, workspace, native, grant, requests, denied,
                         )
                         .await
                         .map(Some);
                     }
                 }
-                let subject = body.ok_or_else(denied_worker_drive)?;
-                HostOperationContext::validated_body(native, &subject, None)?;
+                let subject = body.as_deref().ok_or_else(denied)?;
+                HostOperationContext::validated_body(native, subject, None)?;
                 for request in requests {
                     let needed = ScopedPermission {
                         operation: request.operation.clone(),
                         resource: request.resource.clone(),
                     };
-                    require_body_operation(tx, self, workspace, &subject, &needed).await?;
+                    require_body_operation(tx, self, workspace, subject, &needed).await?;
                 }
-                Ok(Some(subject))
+                Ok(Some(subject.to_owned()))
             }
-            (DriveOrigin::Delegation { subject, grant }, Some(native)) => {
+            (WorkerPolicyOrigin::Delegation { subject, grant }, Some(native)) => {
                 for request in requests {
                     if !delegated_key_allowed(
                         tx,
                         self,
                         workspace,
                         native,
-                        &grant,
+                        grant,
                         &request.operation,
                     )
                     .await?
                     {
-                        return Err(denied_worker_drive());
+                        return Err(denied());
                     }
                 }
-                Ok(Some(subject))
+                Ok(Some(subject.clone()))
             }
-            _ => Err(denied_worker_drive()),
+            _ => Err(denied()),
         }
     }
 
@@ -727,7 +777,7 @@ pub(super) struct WorkerPolicyEffect<'a> {
     allow_reserved_account: bool,
 }
 
-impl WorkerPolicyEffect<'_> {
+impl<'a> WorkerPolicyEffect<'a> {
     pub(super) async fn require(
         &self,
         tx: &Transaction<'_>,
@@ -745,9 +795,102 @@ impl WorkerPolicyEffect<'_> {
             )
             .await
     }
+
+    /// Resolve and lock the Worker before callers acquire their resource locks.
+    /// The returned origin is valid only in this effect transaction.
+    pub(super) async fn bind<'client>(
+        self,
+        tx: &'a Transaction<'client>,
+        denied: fn() -> Error,
+    ) -> Result<BoundWorkerPolicyEffect<'a, 'client>> {
+        let origin = worker_policy_origin(
+            tx,
+            self.workspace,
+            self.source,
+            self.allow_saved_scoped,
+            self.allow_reserved_account,
+            denied,
+        )
+        .await?;
+        if origin.requires_native() != self.native.is_some() {
+            return Err(denied());
+        }
+        let worker = RuntimeWorkerRef::new(
+            &self.source.runtime_id,
+            self.source.worker_id.as_deref().ok_or_else(denied)?,
+        );
+        Ok(BoundWorkerPolicyEffect {
+            effect: self,
+            tx,
+            origin,
+            worker,
+            denied,
+        })
+    }
 }
 
-enum DriveOrigin {
+pub(super) struct BoundWorkerPolicyEffect<'a, 'client> {
+    effect: WorkerPolicyEffect<'a>,
+    tx: &'a Transaction<'client>,
+    origin: WorkerPolicyOrigin,
+    worker: RuntimeWorkerRef,
+    denied: fn() -> Error,
+}
+
+impl BoundWorkerPolicyEffect<'_, '_> {
+    pub(super) fn worker(&self) -> &RuntimeWorkerRef {
+        &self.worker
+    }
+
+    pub(super) fn workspace(&self) -> &str {
+        self.effect.workspace
+    }
+
+    /// Caller validates the operation/resource pairs before checking their policy.
+    pub(super) async fn require_validated(
+        &self,
+        requests: &[OperationAuthorizationRequest],
+    ) -> Result<Option<String>> {
+        let effect = &self.effect;
+        effect
+            .catalog
+            .check_worker_policy_requests(
+                self.tx,
+                effect.workspace,
+                effect.source,
+                &self.origin,
+                requests,
+                effect.native,
+                effect.allow_saved_scoped,
+                self.denied,
+            )
+            .await
+    }
+
+    /// Check liveness for an owner-only route with no operation key. Ownership
+    /// is separate and the caller must verify it under the resource lock.
+    pub(super) async fn require_current_origin(&self) -> Result<()> {
+        if let WorkerPolicyOrigin::Delegation { grant, .. } = &self.origin {
+            let effect = &self.effect;
+            let native = effect.native.ok_or_else(self.denied)?;
+            // This validates the current lineage and issuing ceilings. The leaf
+            // does not need worker.create on a route with no operation key.
+            delegated_key_allowed(
+                self.tx,
+                effect.catalog,
+                effect.workspace,
+                native,
+                grant,
+                "worker.create",
+            )
+            .await?;
+        }
+        self.require_validated(&[]).await?;
+        Ok(())
+    }
+}
+
+enum WorkerPolicyOrigin {
     Account(CoreWorkerExecutionGrant),
     WithoutCore(Option<String>),
     Delegation {
@@ -756,21 +899,25 @@ enum DriveOrigin {
     },
 }
 
+impl WorkerPolicyOrigin {
+    fn requires_native(&self) -> bool {
+        !matches!(self, Self::Account(_))
+    }
+}
+
 fn denied_worker_drive() -> Error {
     Error::WorkspacePermissionDenied("current Worker Drive authority required".into())
 }
 
-async fn drive_origin(
+async fn worker_policy_origin(
     tx: &Transaction<'_>,
     workspace: &str,
     source: &ServerRuntimeSource,
     allow_saved_scoped: bool,
     allow_reserved_account: bool,
-) -> Result<DriveOrigin> {
-    let worker = source
-        .worker_id
-        .as_deref()
-        .ok_or_else(denied_worker_drive)?;
+    denied: fn() -> Error,
+) -> Result<WorkerPolicyOrigin> {
+    let worker = source.worker_id.as_deref().ok_or_else(denied)?;
     lock_worker_authority(tx, workspace, worker).await?;
     if allow_saved_scoped
         && current_catalog_worker_allocation(
@@ -801,9 +948,9 @@ async fn drive_origin(
             .try_get(0)
             .map_err(unavailable)?;
         if blocked {
-            return Err(denied_worker_drive());
+            return Err(denied());
         }
-        return Ok(DriveOrigin::WithoutCore(None));
+        return Ok(WorkerPolicyOrigin::WithoutCore(None));
     }
     let origin = current_worker_origin(
         tx,
@@ -841,12 +988,12 @@ async fn drive_origin(
     }
     if let Some(grant) = grant {
         return match grant.source {
-            CoreWorkerGrantSource::Account { .. } => Ok(DriveOrigin::Account(grant)),
+            CoreWorkerGrantSource::Account { .. } => Ok(WorkerPolicyOrigin::Account(grant)),
             CoreWorkerGrantSource::Delegation { .. } => {
                 let subject = delegated_origin_subject(tx, workspace, &grant).await?;
-                Ok(DriveOrigin::Delegation { subject, grant })
+                Ok(WorkerPolicyOrigin::Delegation { subject, grant })
             }
-            CoreWorkerGrantSource::LaunchPolicy { .. } => Err(denied_worker_drive()),
+            CoreWorkerGrantSource::LaunchPolicy { .. } => Err(denied()),
         };
     }
     let body = match origin.singleton {
@@ -861,36 +1008,39 @@ async fn drive_origin(
             )?
             .subject_id
         }
-        Some(_) => return Err(denied_worker_drive()),
+        Some(_) => return Err(denied()),
         None if allow_saved_scoped => None,
-        None => return Err(denied_worker_drive()),
+        None => return Err(denied()),
     };
-    Ok(DriveOrigin::WithoutCore(body))
+    Ok(WorkerPolicyOrigin::WithoutCore(body))
 }
 
 fn saved_scoped_grant(
     native: &SubjektivStore,
     worker: &RuntimeWorkerRef,
+    denied: fn() -> Error,
 ) -> Result<Option<WorkerExecutionGrant>> {
-    // This reads the native Subject Feature store, not the Drive audit catalog.
+    // Only the native Subject Feature store is authoritative.
     let grant = native
         .worker_execution_grant(&worker.runtime_id, &worker.worker_id)
         .map_err(crate::server::subjektiv_store_error)?;
     if grant.as_ref().is_some_and(|grant| {
         grant.runtime_id != worker.runtime_id || grant.worker_id != worker.worker_id
     }) {
-        return Err(denied_worker_drive());
+        return Err(denied());
     }
     Ok(grant)
 }
 
-async fn check_saved_scoped_drive(
+#[allow(clippy::too_many_arguments)]
+async fn check_saved_scoped_operations(
     tx: &Transaction<'_>,
     catalog: &PostgresCatalog,
     workspace: &str,
     native: &SubjektivStore,
     grant: WorkerExecutionGrant,
     requests: &[OperationAuthorizationRequest],
+    denied: fn() -> Error,
 ) -> Result<String> {
     let subject = &grant.subject_id;
     if native.scope_id() != workspace {
@@ -899,19 +1049,19 @@ async fn check_saved_scoped_drive(
     let record = native
         .subject(subject)
         .map_err(crate::server::subjektiv_store_error)?
-        .ok_or_else(denied_worker_drive)?;
+        .ok_or_else(denied)?;
     if record.id != *subject || record.state != SubjectState::Active {
-        return Err(denied_worker_drive());
+        return Err(denied());
     }
     subject_policy::policy_lock(tx, workspace, subject, true).await?;
     let policy = subject_policy::current(tx, workspace, subject)
         .await?
-        .ok_or_else(denied_worker_drive)?;
+        .ok_or_else(denied)?;
     let mut scopes = Vec::new();
     let origin = crate::server::WorkspaceApi::saved_subject_delegation_origin(
         &grant,
         &policy.change_id,
-        |worker| saved_scoped_grant(native, worker),
+        |worker| saved_scoped_grant(native, worker, denied),
         |scope| {
             scopes.push(scope.clone());
             Ok(())
@@ -934,7 +1084,7 @@ async fn check_saved_scoped_drive(
     .await
     .map_err(unavailable)?
     .is_none() || subject_release_pending(tx, workspace, &origin).await? {
-        return Err(denied_worker_drive());
+        return Err(denied());
     }
 
     let placement = catalog
@@ -969,7 +1119,7 @@ async fn check_saved_scoped_drive(
                     || same_ticket(workspace, &aliases, granted, requested))
             },
         )? {
-            return Err(denied_worker_drive());
+            return Err(denied());
         }
     }
     // Only the leaf's execution lane counts. Ticket aliases compare identity
@@ -990,16 +1140,17 @@ async fn check_saved_scoped_drive(
                     || same_ticket(workspace, &aliases, &scope.resource, &request.resource))
         })
     }) {
-        return Err(denied_worker_drive());
+        return Err(denied());
     }
     Ok(grant.subject_id)
 }
 
-async fn check_account_drive(
+async fn check_account_operations(
     tx: &Transaction<'_>,
     workspace: &str,
     grant: &CoreWorkerExecutionGrant,
     requests: &[OperationAuthorizationRequest],
+    denied: fn() -> Error,
 ) -> Result<()> {
     let state = super::workspace_bootstrap::read_config(tx, workspace).await?;
     let operations: Vec<_> = requests
@@ -1009,7 +1160,7 @@ async fn check_account_drive(
     if crate::server::account_grant_allows_operations(workspace, state, grant, &operations)? {
         Ok(())
     } else {
-        Err(denied_worker_drive())
+        Err(denied())
     }
 }
 

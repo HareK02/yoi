@@ -1696,6 +1696,57 @@ async fn unsupported_provider_visibly_defers_default_dispatch() {
     let _ = run.await.unwrap();
 }
 
+#[tokio::test]
+async fn deferred_dispatch_warning_fires_once_until_client_is_replaced() {
+    let response = || {
+        vec![
+            Event::text_block_start(0),
+            Event::text_delta(0, "done"),
+            Event::text_block_stop(0, None),
+            Event::Status(StatusEvent {
+                status: ResponseStatus::Completed,
+            }),
+        ]
+    };
+    let client = MockLlmClient::with_responses(vec![response(), response(), response()]);
+    let mut engine = Engine::new(client.clone());
+    let mut history = History::new();
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let warning_probe = warnings.clone();
+    engine.on_warning(move |warning| warning_probe.lock().unwrap().push(warning.to_string()));
+
+    for _ in 0..2 {
+        let output = engine.run(&mut history, "run").await;
+        assert!(matches!(output.result, EngineRunExit::Finished));
+        engine = output.engine.unlock();
+    }
+    assert_eq!(
+        warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning.contains("per-call completion boundary"))
+            .count(),
+        1,
+        "deferral warning fires once for the loaded configuration, not per request"
+    );
+
+    engine.replace_client(client);
+    let output = engine.run(&mut history, "run").await;
+    assert!(matches!(output.result, EngineRunExit::Finished));
+    let _ = output.engine;
+    assert_eq!(
+        warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning.contains("per-call completion boundary"))
+            .count(),
+        2,
+        "loading a new client re-arms the deferral warning"
+    );
+}
+
 /// Verify that multiple tools are executed in parallel
 ///
 /// If each tool takes 100ms, sequential execution would take 300ms+,

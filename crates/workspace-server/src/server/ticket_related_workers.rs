@@ -4,6 +4,7 @@
 //! not a signature token, current body observation or mutable Ticket handling.
 
 use super::*;
+use crate::ticket_related_worker_source::RelatedWorkerAddSource;
 
 pub(super) fn query(
     api: &WorkspaceApi,
@@ -60,28 +61,25 @@ pub(super) fn add(
         )
         .into());
     }
-    let (source, actor) = if let Some(worker) =
-        authenticated_ticket_worker_source(&headers, context)?
-    {
-        (
-            serde_json::json!({"kind":"worker","runtime_id":worker.runtime_id,"worker_id":worker.worker_id}),
-            format!("worker:{}/{}", worker.runtime_id, worker.worker_id),
-        )
+    let source = if let Some(worker) = authenticated_ticket_worker_source(&headers, context)? {
+        RelatedWorkerAddSource::Worker {
+            runtime_id: &worker.runtime_id,
+            worker_id: &worker.worker_id,
+        }
+        .saved()
     } else if let Some(actor) = context.actor.as_ref() {
-        (
-            serde_json::json!({"kind":"user","account_id":actor.account_id,"user_id":actor.user_id}),
-            format!(
-                "workspace-user:{}",
-                serde_json::to_string(&(&actor.account_id, &actor.user_id))
-                    .map_err(|error| Error::Store(error.to_string()))?
-            ),
-        )
+        RelatedWorkerAddSource::User {
+            account_id: &actor.account_id,
+            user_id: &actor.user_id,
+        }
+        .saved()
     } else {
         return Err(Error::WorkspacePermissionDenied(
             "Authenticated related Worker author required".into(),
         )
         .into());
     };
+    let (source, actor) = source.map_err(|error| Error::Store(error.to_string()))?;
     let record = browser_ticket_backend(api)?
         .add_related_worker(TicketIdOrSlug::Id(ticket_id), request, &source, &actor)
         .map_err(Error::from)?;

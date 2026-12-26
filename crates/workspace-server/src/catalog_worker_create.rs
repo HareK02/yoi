@@ -28,6 +28,7 @@ pub(super) struct VerifiedWorkerRuntime {
 pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
     native: Option<VerifiedWorkerRuntime>,
+    external: Option<Arc<external_sharing::PostgresExternalSharing>>,
     workdir_removal_locks: WorkdirRemovalLocks,
     observation_ready: Option<super::catalog_startup::WorkerObservationStatus>,
     pub(super) job_owners: Arc<super::catalog_backend_job::JobOwners>,
@@ -41,6 +42,46 @@ enum CreationSource<'a> {
 }
 
 impl PostgresWorkerCreate {
+    pub(super) fn with_external_sharing(
+        mut self,
+        external: Arc<external_sharing::PostgresExternalSharing>,
+    ) -> Self {
+        self.external = Some(external);
+        self
+    }
+
+    pub(super) fn restore_router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
+        if self.native.is_none() {
+            return Router::new();
+        }
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
+        server_api::server_api_axum::runtime_worker_restore(service.clone())
+            .merge(server_api::server_api_axum::runtime_worker_restore_alias(
+                service,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                routes,
+                catalog_worker_restore::account_context,
+            ))
+    }
+
+    pub(super) async fn restore(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: Option<&str>,
+        runtime: &str,
+        worker: &str,
+        request: server_api::WorkerRestoreRequest,
+    ) -> ApiResult<server_api::WorkerRestoreResponse> {
+        let native = self
+            .native
+            .clone()
+            .ok_or_else(|| Error::UnknownRuntime(runtime.to_owned()))?;
+        catalog_worker_restore::PostgresWorkerRestore::new(self.store.clone(), native)
+            .restore(context, workspace, runtime, worker, request)
+            .await
+    }
+
     pub(super) fn router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
         let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
         server_api::server_api_axum::workspace_worker_create(service.clone())
@@ -242,6 +283,19 @@ impl PostgresWorkerCreate {
         })
     }
 
+    /// Read-only Workspace Workdir inventory for the detached (no Runtime
+    /// selected) catalog. Account authentication and Workspace permission
+    /// checks are the same `account_context` layer as the full router, but no
+    /// Runtime operation, Worker creation or mutation route is enabled.
+    pub(super) fn workspace_workdir_list_router(
+        self: Arc<Self>,
+        routes: WorkspaceCatalogRoutes,
+    ) -> Router {
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
+        server_api::server_api_axum::workspace_workdir_list(service)
+            .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
     pub(super) async fn list_workspace_workers(
         &self,
         context: server_api::ServerRequestContext,
@@ -328,17 +382,16 @@ impl PostgresWorkerCreate {
         // Like SQLite's Workspace inventory, return the saved projection when
         // there is no Runtime to observe. Do not select an archived binding or
         // use this path for a Runtime-scoped read, a session or a mutation.
-        let items = self
+        let entries = self
             .store
-            .list_repository_workdirs(workspace, &actor.account_id, 200)
-            .await?
-            .iter()
-            .map(|entry| workdir_creation_backend::project_entry(entry).into())
-            .collect();
+            .list_workspace_workdirs(workspace, &actor.account_id, 200)
+            .await?;
+        let (items, diagnostics) =
+            workdir_creation_backend::workspace_inventory_projection(&entries);
         Ok(BrowserWorkingDirectoryListResponse {
             workspace_id: workspace.to_owned(),
             items,
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 
@@ -376,6 +429,7 @@ impl PostgresWorkerCreate {
         Self {
             store,
             native,
+            external: None,
             workdir_removal_locks: Default::default(),
             observation_ready: None,
             job_owners: Default::default(),
@@ -599,6 +653,7 @@ impl PostgresWorkerCreate {
                 &native.binding,
                 &native.runtime,
                 &account,
+                self.external.as_deref(),
                 &spawn,
             )
             .await?;
@@ -957,7 +1012,52 @@ impl PostgresWorkerCreate {
         } else {
             AccountWorkerFinalization::Reconcile(&launch)
         };
-        let workdirs = finalize_worker_workdirs(&record, &requested_workdirs, &worker);
+        let workdirs = async {
+            let observations = finalize_worker_workdirs(
+                &record,
+                &requested_workdirs,
+                &worker,
+                &launch.external_startup_links,
+            )?;
+            if !launch.external_startup_links.is_empty() {
+                let logical = requested_workdirs
+                    .iter()
+                    .map(|claim| {
+                        let capabilities = launch
+                            .external_startup_links
+                            .iter()
+                            .find(|link| link.alias == claim.alias.as_str())
+                            .map_or(workdir::WorkdirSessionCapabilities::ALL, |link| {
+                                link.capabilities
+                            });
+                        worker_runtime::catalog::LogicalWorkdirAttachment {
+                            alias: claim.alias.clone(),
+                            working_directory_id: claim.working_directory_id.clone(),
+                            capabilities,
+                        }
+                    })
+                    .collect();
+                let runtime = native.runtime.clone();
+                let id = expected.worker_id.clone();
+                let observed = RemoteWorkerRuntime::run_workdir_on_host(
+                    &HostExecutors::shared().host()?,
+                    move || {
+                        Ok::<_, Error>(runtime.observe_worker_workdir_attachments(&id, logical))
+                    },
+                )
+                .await?;
+                if observed.cause.is_some()
+                    || observed.current_generation.is_none()
+                    || observed.result != Some(runtime_api::WorkerWorkdirAttachmentsMatch::Matching)
+                {
+                    return Err(Error::WorkdirAttachmentConflict(
+                        "Runtime has not confirmed the admitted logical startup attachments".into(),
+                    ));
+                }
+            }
+            Ok(observations)
+        }
+        .await;
         let completed = match source {
             CreationSource::Account(account) => {
                 self.store

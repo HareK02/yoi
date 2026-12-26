@@ -54,6 +54,7 @@ pub struct CommandExecution {
     pub method: Option<Method>,
     pub open_rewind_picker: bool,
     pub model_command: Option<crate::model_config::ModelCommand>,
+    pub config_command: Option<crate::config_settings::ConfigCommand>,
     pub diagnostics: Vec<CommandDiagnostic>,
     pub exit_command_mode: bool,
     pub clear_input: bool,
@@ -64,6 +65,7 @@ impl CommandExecution {
         Self {
             open_rewind_picker: false,
             model_command: None,
+            config_command: None,
             method: None,
             diagnostics: vec![CommandDiagnostic::new(message)],
             exit_command_mode: false,
@@ -75,6 +77,7 @@ impl CommandExecution {
         Self {
             open_rewind_picker: false,
             model_command: None,
+            config_command: None,
             method: None,
             diagnostics: vec![CommandDiagnostic::new(message)],
             exit_command_mode: true,
@@ -125,61 +128,23 @@ impl CommandRegistry {
     }
 
     pub fn builtins() -> Self {
+        // Command metadata (names, aliases, usage, descriptions) is owned
+        // by the protocol crate's shared spec table; parsers and
+        // executors stay client-local.
         let mut registry = Self::new();
-        registry.register(CommandSpec {
-            name: "help",
-            aliases: &["?"],
-            usage: "help [command]",
-            description: "Show available TUI commands or details for one command.",
-            argument_parser: help_args,
-            can_execute: always_available,
-            executor: help_command,
-        });
-        registry.register(CommandSpec {
-            name: "noop",
-            aliases: &["nop"],
-            usage: "noop",
-            description: "Validate command dispatch without side effects.",
-            argument_parser: no_args,
-            can_execute: always_available,
-            executor: noop_command,
-        });
-        registry.register(CommandSpec {
-            name: "compact",
-            aliases: &[],
-            usage: "compact",
-            description: "Request immediate Worker context compaction.",
-            argument_parser: compact_args,
-            can_execute: compact_available,
-            executor: compact_command,
-        });
-        registry.register(CommandSpec {
-            name: "rewind",
-            aliases: &["rollback"],
-            usage: "rewind",
-            description: "Open the rewind target picker.",
-            argument_parser: rewind_args,
-            can_execute: rewind_available,
-            executor: rewind_command,
-        });
-        registry.register(CommandSpec {
-            name: "peer",
-            aliases: &[],
-            usage: "peer <worker-name>",
-            description: "Register another existing Worker as a reciprocal metadata peer.",
-            argument_parser: peer_args,
-            can_execute: peer_available,
-            executor: peer_command,
-        });
-        registry.register(CommandSpec {
-            name: "model",
-            aliases: &[],
-            usage: "model [ref]",
-            description: "Show current/pending model and Runtime choices, or select for the next run boundary.",
-            argument_parser: model_args,
-            can_execute: model_available,
-            executor: model_command,
-        });
+        for spec in protocol::client_commands_for(protocol::ClientSurface::Tui) {
+            let (argument_parser, can_execute, executor) =
+                behavior(spec.name).expect("TUI command spec without behavior");
+            registry.register(CommandSpec {
+                name: spec.name,
+                aliases: spec.aliases,
+                usage: spec.usage,
+                description: spec.description,
+                argument_parser,
+                can_execute,
+                executor,
+            });
+        }
         registry
     }
 
@@ -337,6 +302,19 @@ fn peer_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
     }
 }
 
+fn behavior(name: &str) -> Option<(ArgumentParser, AvailabilityCheck, CommandExecutor)> {
+    match name {
+        "help" => Some((help_args, always_available, help_command)),
+        "noop" => Some((no_args, always_available, noop_command)),
+        "compact" => Some((compact_args, compact_available, compact_command)),
+        "rewind" => Some((rewind_args, rewind_available, rewind_command)),
+        "peer" => Some((peer_args, peer_available, peer_command)),
+        "model" => Some((model_args, model_available, model_command)),
+        "config" => Some((config_args, config_available, config_command)),
+        _ => None,
+    }
+}
+
 fn model_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
     let args = CommandArgs::parse_whitespace(raw);
     if args.argv().len() <= 1 {
@@ -370,6 +348,71 @@ fn model_command(invocation: CommandInvocation<'_>) -> CommandExecution {
         method: None,
         open_rewind_picker: false,
         model_command: Some(model_command),
+        config_command: None,
+        diagnostics: Vec::new(),
+        exit_command_mode: true,
+        clear_input: true,
+    }
+}
+
+fn config_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
+    let usage = || {
+        CommandDiagnostic::new("Invalid arguments. Usage: config [show [key] | set <key> <value>]")
+    };
+    let args = CommandArgs::parse_whitespace(raw);
+    match args.argv().first().map(String::as_str) {
+        None | Some("list") if args.argv().len() <= 1 => Ok(args),
+        Some("show") if args.argv().len() <= 2 => Ok(args),
+        Some("set") => {
+            // The value may be JSON containing whitespace; require a key
+            // and a non-empty remainder in the raw argument text.
+            let mut parts = raw.splitn(3, char::is_whitespace);
+            let _ = parts.next();
+            let key = parts.next().unwrap_or("");
+            let value = parts.next().unwrap_or("").trim();
+            if key.is_empty() || value.is_empty() {
+                Err(usage())
+            } else {
+                Ok(args)
+            }
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn config_available(environment: &CommandEnvironment) -> Result<(), CommandDiagnostic> {
+    if environment.connected {
+        Ok(())
+    } else {
+        Err(CommandDiagnostic::new(
+            "Cannot read or change settings: not connected to a Worker.",
+        ))
+    }
+}
+
+fn config_command(invocation: CommandInvocation<'_>) -> CommandExecution {
+    let raw = invocation.args.raw().trim();
+    let command = match raw.split_whitespace().next() {
+        None | Some("list") => crate::config_settings::ConfigCommand::List,
+        Some("show") => {
+            crate::config_settings::ConfigCommand::Show(invocation.args.argv().get(1).cloned())
+        }
+        Some("set") => {
+            let mut parts = raw.splitn(3, char::is_whitespace);
+            let _ = parts.next();
+            let key = parts.next().unwrap_or("").to_string();
+            let value_raw = parts.next().unwrap_or("").trim();
+            let value = serde_json::from_str(value_raw)
+                .unwrap_or_else(|_| serde_json::Value::String(value_raw.to_string()));
+            crate::config_settings::ConfigCommand::Set { key, value }
+        }
+        Some(_) => unreachable!("config_args validates the subcommand"),
+    };
+    CommandExecution {
+        method: None,
+        open_rewind_picker: false,
+        model_command: None,
+        config_command: Some(command),
         diagnostics: Vec::new(),
         exit_command_mode: true,
         clear_input: true,
@@ -467,6 +510,7 @@ fn compact_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     CommandExecution {
         open_rewind_picker: false,
         model_command: None,
+        config_command: None,
         method: Some(Method::Compact {
             command: protocol::WorkerCommandEnvelope::new(0),
         }),
@@ -483,6 +527,7 @@ fn rewind_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     CommandExecution {
         open_rewind_picker: true,
         model_command: None,
+        config_command: None,
         method: None,
         diagnostics: vec![CommandDiagnostic::new("rewind picker requested")],
         exit_command_mode: true,
@@ -497,6 +542,7 @@ fn peer_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     CommandExecution {
         open_rewind_picker: false,
         model_command: None,
+        config_command: None,
         method: Some(Method::RegisterPeer { name: name.clone() }),
         diagnostics: vec![CommandDiagnostic::new(format!(
             "peer metadata registration requested with `{name}`"
@@ -642,6 +688,85 @@ mod tests {
             assert!(!result.exit_command_mode);
             assert!(result.diagnostics[0].message.contains("Invalid arguments"));
         }
+    }
+
+    #[test]
+    fn config_command_parses_list_show_and_set_with_json_value() {
+        use crate::config_settings::ConfigCommand;
+
+        let registry = CommandRegistry::builtins();
+        for command in ["config", "config list"] {
+            let result = registry.dispatch(command, &env());
+            assert_eq!(
+                result.config_command,
+                Some(ConfigCommand::List),
+                "{command}"
+            );
+            assert!(result.exit_command_mode);
+        }
+        let result = registry.dispatch("config show core.compaction", &env());
+        assert_eq!(
+            result.config_command,
+            Some(ConfigCommand::Show(Some("core.compaction".into())))
+        );
+        let result = registry.dispatch("config show", &env());
+        assert_eq!(result.config_command, Some(ConfigCommand::Show(None)));
+
+        // JSON values keep their internal whitespace; bare tokens become
+        // strings; null parses as JSON null.
+        let result = registry.dispatch("config set core.compaction {\"threshold\": 300}", &env());
+        assert_eq!(
+            result.config_command,
+            Some(ConfigCommand::Set {
+                key: "core.compaction".into(),
+                value: serde_json::json!({"threshold": 300}),
+            })
+        );
+        let result = registry.dispatch("config set core.compaction null", &env());
+        assert_eq!(
+            result.config_command,
+            Some(ConfigCommand::Set {
+                key: "core.compaction".into(),
+                value: serde_json::Value::Null,
+            })
+        );
+        let result = registry.dispatch("config set feature.x some-token", &env());
+        assert_eq!(
+            result.config_command,
+            Some(ConfigCommand::Set {
+                key: "feature.x".into(),
+                value: serde_json::json!("some-token"),
+            })
+        );
+    }
+
+    #[test]
+    fn config_invalid_arguments_and_disconnect_are_local_diagnostics() {
+        let registry = CommandRegistry::builtins();
+        for command in [
+            "config set",
+            "config set core.compaction",
+            "config show a b",
+            "config wat",
+        ] {
+            let result = registry.dispatch(command, &env());
+            assert!(result.config_command.is_none(), "{command}");
+            assert!(!result.exit_command_mode, "{command}");
+            assert!(
+                result.diagnostics[0].message.contains("Invalid arguments"),
+                "{command}: {}",
+                result.diagnostics[0].message
+            );
+        }
+        let mut disconnected = env();
+        disconnected.connected = false;
+        let result = registry.dispatch("config", &disconnected);
+        assert!(result.config_command.is_none());
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("not connected to a Worker")
+        );
     }
 
     #[test]

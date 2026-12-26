@@ -22,6 +22,12 @@ mod backend_job_receipt;
 mod backend_job_recovery;
 pub(crate) mod backend_recording_job;
 #[cfg(unix)]
+#[path = "catalog_mr_provider.rs"]
+mod catalog_mr_provider;
+#[cfg(unix)]
+#[path = "catalog_mr_routes.rs"]
+mod catalog_mr_routes;
+#[cfg(unix)]
 #[path = "catalog_subject_body.rs"]
 mod catalog_subject_body;
 #[cfg(unix)]
@@ -30,6 +36,9 @@ pub(crate) mod catalog_workdir_worker;
 #[cfg(unix)]
 #[path = "catalog_worker_create.rs"]
 mod catalog_worker_create;
+#[cfg(unix)]
+#[path = "catalog_worker_restore.rs"]
+mod catalog_worker_restore;
 #[path = "workdir_creation_backend.rs"]
 mod workdir_creation_backend;
 #[path = "workdir_removal_backend.rs"]
@@ -40,6 +49,8 @@ mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
 mod external_operation_audit;
+mod external_sharing;
+use external_sharing::ExternalSharingHost;
 #[cfg(test)]
 mod external_receive_test;
 mod feature_initialization;
@@ -1244,8 +1255,15 @@ impl ExternalProviderRegistry {
 }
 
 #[derive(Clone)]
+enum ExternalProviderAuditStore {
+    Sqlite(Arc<dyn ControlPlaneStore>),
+    #[cfg(unix)]
+    Postgres(Arc<crate::worker_source::PostgresCatalog>),
+}
+
+#[derive(Clone)]
 struct ExternalProviderAuditContext {
-    store: Arc<dyn ControlPlaneStore>,
+    store: ExternalProviderAuditStore,
     workspace_id: String,
     actor_key: String,
     attachment_alias: String,
@@ -1342,29 +1360,48 @@ impl ExternalProviderWorkdirSession {
         let operation_kind = operation_kind.to_owned();
         let outcome = outcome.to_owned();
         let connection = self.connection.clone();
-        let result = audit
-            .store
-            .db_executor()
-            .run(move || {
-                audit.store.record_external_workdir_audit(
-                    &audit.workspace_id,
-                    "worker",
-                    &audit.actor_key,
-                    "external_workdir_operation",
-                    &connection.grant_id,
-                    Some(operation_id.as_str()),
-                    &outcome,
-                    &format!(
-                        "workdir_id={} attachment_alias={} operation_kind={} generation={}",
-                        connection.workdir_id,
-                        audit.attachment_alias,
-                        operation_kind,
-                        connection.generation
-                    ),
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                )
-            })
-            .await;
+        let summary = format!(
+            "workdir_id={} attachment_alias={} operation_kind={} generation={}",
+            connection.workdir_id, audit.attachment_alias, operation_kind, connection.generation,
+        );
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let result = match audit.store {
+            ExternalProviderAuditStore::Sqlite(store) => {
+                store
+                    .clone()
+                    .db_executor()
+                    .run(move || {
+                        store.record_external_workdir_audit(
+                            &audit.workspace_id,
+                            "worker",
+                            &audit.actor_key,
+                            "external_workdir_operation",
+                            &connection.grant_id,
+                            Some(operation_id.as_str()),
+                            &outcome,
+                            &summary,
+                            &now,
+                        )
+                    })
+                    .await
+            }
+            #[cfg(unix)]
+            ExternalProviderAuditStore::Postgres(store) => {
+                store
+                    .record_external_workdir_audit(
+                        &audit.workspace_id,
+                        "worker",
+                        &audit.actor_key,
+                        "external_workdir_operation",
+                        &connection.grant_id,
+                        Some(operation_id.as_str()),
+                        &outcome,
+                        &summary,
+                        &now,
+                    )
+                    .await
+            }
+        };
         result.map_err(|_| {
             let failure = workdir::http::WorkdirAuditFailure {
                 operation_id: operation_id_for_notification,
@@ -13538,6 +13575,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(context, None, &runtime_id, &worker_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         restore_runtime_worker_with_context(api, runtime_id, worker_id, operation_context, request)
@@ -13555,6 +13599,19 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(
+                    context,
+                    Some(&workspace_id),
+                    &runtime_id,
+                    &worker_id,
+                    request,
+                )
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         validate_workspace_scope(&api, &workspace_id)
@@ -19896,7 +19953,9 @@ fn public_review_decision(decision: merge_request::ReviewDecision) -> server_api
     }
 }
 
-fn internal_review_decision(decision: server_api::ReviewDecision) -> merge_request::ReviewDecision {
+pub(crate) fn internal_review_decision(
+    decision: server_api::ReviewDecision,
+) -> merge_request::ReviewDecision {
     match decision {
         server_api::ReviewDecision::Approve => merge_request::ReviewDecision::Approve,
         server_api::ReviewDecision::RequestChanges => merge_request::ReviewDecision::RequestChanges,
@@ -19913,7 +19972,9 @@ fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::R
     }
 }
 
-fn internal_review_finding(finding: server_api::ReviewFinding) -> merge_request::ReviewFinding {
+pub(crate) fn internal_review_finding(
+    finding: server_api::ReviewFinding,
+) -> merge_request::ReviewFinding {
     merge_request::ReviewFinding {
         severity: finding.severity,
         code: finding.code,
@@ -20170,7 +20231,14 @@ fn public_merge_request(
         .get_repository(workspace_id, &mr.repository_id)?
         .map(|repository| repository.repository_key)
         .ok_or_else(|| ApiError::from(Error::UnknownRepository(mr.repository_id.clone())))?;
-    Ok(server_api::PublicMergeRequest {
+    Ok(public_merge_request_from_record(mr, repository_key))
+}
+
+fn public_merge_request_from_record(
+    mr: merge_request::MergeRequest,
+    repository_key: String,
+) -> server_api::PublicMergeRequest {
+    server_api::PublicMergeRequest {
         workspace_id: mr.workspace_id,
         merge_request_id: mr.merge_request_id,
         repository_key,
@@ -20185,7 +20253,7 @@ fn public_merge_request(
             .into_iter()
             .map(public_merge_request_thread_event)
             .collect(),
-    })
+    }
 }
 
 async fn scoped_list_merge_requests(
@@ -22020,7 +22088,7 @@ async fn open_current_worker_workdir_session_locked(
             ExternalProviderWorkdirSession::new(
                 connection,
                 Some(ExternalProviderAuditContext {
-                    store: api.store.clone(),
+                    store: ExternalProviderAuditStore::Sqlite(api.store.clone()),
                     workspace_id: api.config.workspace_id.clone(),
                     actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
                     attachment_alias: link.alias.clone(),
@@ -28866,24 +28934,60 @@ async fn scoped_create_external_workdir_grant(
     Json(request): Json<ExternalWorkdirGrantCreateRequest>,
     session_credential_digest: String,
 ) -> ApiResult<(StatusCode, Json<ExternalWorkdirGrantResponse>)> {
-    api.store.db_executor().run(move || {
+    api.store
+        .db_executor()
+        .run(move || {
+            validate_workspace_scope(&api, &path.workspace_id)?;
+            let (grant, workdir) = prepare_external_workdir_grant(
+                &path.workspace_id,
+                &actor.account_id,
+                request,
+                session_credential_digest,
+            )?;
+            api.store.create_external_workdir_grant(&grant, &workdir)?;
+            schedule_external_workdir_expiry(&api, &grant)?;
+            Ok((
+                StatusCode::CREATED,
+                Json(external_workdir_grant_response(&api, &grant)?),
+            ))
+        })
+        .await
+}
 
-    validate_workspace_scope(&api, &path.workspace_id)?;
+fn prepare_external_workdir_grant(
+    workspace: &str,
+    creator: &str,
+    request: ExternalWorkdirGrantCreateRequest,
+    session_credential_digest: String,
+) -> ApiResult<(ExternalWorkdirGrantRecord, WorkdirRegistryRecord)> {
     let display_name = request.display_name.trim();
     if display_name.is_empty()
         || display_name.len() > 100
         || display_name.chars().any(char::is_control)
     {
-        return Err(ApiError::workdir_management_source(Error::InvalidInput("Invalid External Workdir display name".into()), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantDisplayNameInvalid));
+        return Err(ApiError::workdir_management_source(
+            Error::InvalidInput("Invalid External Workdir display name".into()),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantDisplayNameInvalid,
+        ));
     }
     if request
         .ttl_seconds
         .is_some_and(|ttl_seconds| !(60..=86_400).contains(&ttl_seconds))
     {
-        return Err(ApiError::workdir_management_source(Error::InvalidInput("Invalid External Workdir expiry duration".into()), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantTtlInvalid));
+        return Err(ApiError::workdir_management_source(
+            Error::InvalidInput("Invalid External Workdir expiry duration".into()),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantTtlInvalid,
+        ));
     }
-    ExternalProviderInstanceId::new(request.provider_instance_id.clone())
-        .map_err(|message| ApiError::workdir_management_source(Error::InvalidInput(message), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantProviderIdentityInvalid))?;
+    ExternalProviderInstanceId::new(request.provider_instance_id.clone()).map_err(|message| {
+        ApiError::workdir_management_source(
+            Error::InvalidInput(message),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantProviderIdentityInvalid,
+        )
+    })?;
     let now = Utc::now();
     let created_at = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
     let expires_at = request
@@ -28895,15 +28999,19 @@ async fn scoped_create_external_workdir_grant(
     let workdir_id = format!("external-{}", Uuid::now_v7());
     let grant = ExternalWorkdirGrantRecord {
         grant_id: grant_id.clone(),
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.to_owned(),
         workdir_id: workdir_id.clone(),
         provider_instance_id: request.provider_instance_id,
         session_credential_digest: Some(session_credential_digest),
-        reconnect_deadline_at: Some((now + Duration::seconds(workdir::external::EXTERNAL_WORKDIR_RECONNECT_GRACE_SECS as i64))
-            .to_rfc3339_opts(SecondsFormat::Nanos, true)),
+        reconnect_deadline_at: Some(
+            (now + Duration::seconds(
+                workdir::external::EXTERNAL_WORKDIR_RECONNECT_GRACE_SECS as i64,
+            ))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true),
+        ),
         display_name: display_name.to_string(),
         permissions: permissions.to_string(),
-        created_by: actor.account_id,
+        created_by: creator.to_owned(),
         created_at: created_at.clone(),
         expires_at: expires_at.clone(),
         generation: 1,
@@ -28911,7 +29019,7 @@ async fn scoped_create_external_workdir_grant(
         updated_at: created_at.clone(),
     };
     let workdir = WorkdirRegistryRecord {
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.to_owned(),
         workdir_id: workdir_id.clone(),
         display_name: Some(display_name.to_string()),
         source: WorkdirRegistrySource::ExternalGrant {
@@ -28929,14 +29037,7 @@ async fn scoped_create_external_workdir_grant(
         created_at,
         updated_at: grant.updated_at.clone(),
     };
-    api.store.create_external_workdir_grant(&grant, &workdir)?;
-    schedule_external_workdir_expiry(&api, &grant)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(external_workdir_grant_response(&api, &grant)?),
-    ))
-
-    }).await
+    Ok((grant, workdir))
 }
 
 fn external_workdir_grant_response(
@@ -28959,6 +29060,20 @@ fn external_workdir_grant_response(
     };
     let grant = &fresh;
     let (cleanup_state, cleanup_failures) = external_grant_failure::observation(api, grant);
+    project_external_workdir_grant(
+        grant,
+        cleanup_state,
+        cleanup_failures,
+        external_grant_failure::connection_observations(api, grant),
+    )
+}
+
+fn project_external_workdir_grant(
+    grant: &ExternalWorkdirGrantRecord,
+    cleanup_state: String,
+    cleanup_failures: Vec<protocol::startup_failure::StartupFailureAttachment>,
+    connection_observations: Vec<server_api::ExternalWorkdirConnectionObservation>,
+) -> Result<ExternalWorkdirGrantResponse> {
     Ok(ExternalWorkdirGrantResponse {
         grant_id: grant.grant_id.clone(),
         workspace_id: grant.workspace_id.clone(),
@@ -28971,7 +29086,7 @@ fn external_workdir_grant_response(
         status: grant.status.clone(),
         cleanup_state,
         cleanup_failures,
-        connection_observations: external_grant_failure::connection_observations(api, grant),
+        connection_observations,
     })
 }
 
@@ -29056,7 +29171,9 @@ async fn external_workdir_provider_upgrade(
     Ok(ws
         .max_message_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
         .max_frame_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_external_workdir_provider(api, grant, socket)))
+        .on_upgrade(move |socket| {
+            serve_external_workdir_provider(ExternalSharingHost::Sqlite(api), grant, socket)
+        }))
 }
 
 async fn external_provider_membership(
@@ -29080,12 +29197,12 @@ async fn external_provider_membership(
 }
 
 async fn send_external_workdir_server_frame(
-    api: &WorkspaceApi,
+    api: &ExternalSharingHost,
     grant: &ExternalWorkdirGrantRecord,
     socket: &mut WebSocket,
     frame: &ExternalWorkdirServerFrame,
 ) -> Result<()> {
-    external_provider_membership(api, grant).await?;
+    api.authorize_frame(grant, frame).await?;
     let text = serde_json::to_string(frame).map_err(Error::ExternalWorkdirFrameEncoding)?;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -29127,7 +29244,7 @@ fn external_workdir_registration_parse_error(text: &str) -> String {
 }
 
 async fn serve_external_workdir_provider(
-    api: WorkspaceApi,
+    api: ExternalSharingHost,
     initial_grant: ExternalWorkdirGrantRecord,
     mut socket: WebSocket,
 ) {
@@ -29144,8 +29261,7 @@ async fn serve_external_workdir_provider(
                         reason: Reason::GrantConnectionProtocolFailed,
                     },
                 };
-                external_grant_failure::observe_connection(
-                    &api,
+                api.observe_connection(
                     &initial_grant,
                     initial_grant.generation,
                     Closed::InvalidFrame,
@@ -29164,18 +29280,14 @@ async fn serve_external_workdir_provider(
                 return;
             }
         };
-    if external_provider_membership(&api, &initial_grant)
-        .await
-        .is_err()
-    {
+    if api.membership(&initial_grant).await.is_err() {
         return;
     }
     let registration_frame =
         match serde_json::from_str::<ExternalWorkdirProviderFrame>(&registration_text) {
             Ok(frame) => frame,
             Err(error) => {
-                external_grant_failure::observe_connection(
-                    &api,
+                api.observe_connection(
                     &initial_grant,
                     initial_grant.generation,
                     Closed::InvalidFrame,
@@ -29195,8 +29307,7 @@ async fn serve_external_workdir_provider(
         ..
     } = registration_frame
     else {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -29217,8 +29328,7 @@ async fn serve_external_workdir_provider(
     let expected_capabilities = match external_workdir_capabilities(&initial_grant.permissions) {
         Ok(capabilities) => capabilities,
         Err(error) => {
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 initial_grant.generation,
                 Closed::ActivationFailed,
@@ -29235,8 +29345,7 @@ async fn serve_external_workdir_provider(
         }
     };
     if registration.read_limits != workdir::BoundedReadLimits::EXTERNAL_DEFAULT {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -29267,8 +29376,7 @@ async fn serve_external_workdir_provider(
         || registration.capabilities != expected_capabilities
         || registration.generation == 0
     {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -29286,155 +29394,12 @@ async fn serve_external_workdir_provider(
         .await;
         return;
     }
-    let stage_api = api.clone();
-    let stage_grant = initial_grant.clone();
-    let registration_generation = registration.generation;
-    let registration_capabilities = registration.capabilities;
     let activation = api
-        .store
-        .db_executor()
-        .run(move || -> Result<_> {
-            let api = stage_api;
-            let initial_grant = stage_grant;
-            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            let expires_at = match external_workdir_expires_at(&initial_grant) {
-                Ok(value) => value,
-                Err(error) => {
-                    let _retained = external_grant_failure::save_connection(
-                        &api,
-                        &initial_grant,
-                        registration_generation,
-                        Closed::ActivationFailed,
-                        Some(external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantActivationFailed,
-                        )),
-                    );
-                    return Ok(None);
-                }
-            };
-            let activated = api.store.activate_external_workdir_grant(
-                &initial_grant.workspace_id,
-                &initial_grant.grant_id,
-                &initial_grant.provider_instance_id,
-                registration_generation,
-                &now,
-            );
-            match activated {
-                Ok(true) => {
-                    let current = api
-                        .store
-                        .get_external_workdir_grant(
-                            &initial_grant.workspace_id,
-                            &initial_grant.grant_id,
-                        )?
-                        .ok_or_else(|| {
-                            Error::Store("Activated External Workdir disappeared".into())
-                        })?;
-                    schedule_external_workdir_expiry(&api, &current)?;
-                }
-                Ok(false) => return Ok(None),
-                Err(error) => {
-                    let _retained = external_grant_failure::save_connection(
-                        &api,
-                        &initial_grant,
-                        registration_generation,
-                        Closed::ActivationFailed,
-                        Some(external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantActivationFailed,
-                        )),
-                    );
-                    return Ok(None);
-                }
-            }
-            if let Err(error) = api.store.record_external_workdir_audit(
-                &initial_grant.workspace_id,
-                "account",
-                &initial_grant.created_by,
-                "external_workdir_provider_connected",
-                &initial_grant.grant_id,
-                None,
-                "online",
-                &format!(
-                    "workdir_id={} generation={}",
-                    initial_grant.workdir_id, registration_generation
-                ),
-                &now,
-            ) {
-                let mut primary =
-                    external_grant_failure::connection_error(error, Reason::GrantAuditFailed);
-                if let Err(error) = api
-                    .store
-                    .update_external_workdir_grant_state(
-                        &initial_grant.workspace_id,
-                        &initial_grant.grant_id,
-                        &initial_grant.provider_instance_id,
-                        registration_generation,
-                        "offline",
-                        &now,
-                    )
-                    .and_then(|updated| {
-                        if updated {
-                            refresh_external_workdir_expiry(&api, &initial_grant.grant_id)?;
-                        }
-                        Ok(())
-                    })
-                {
-                    primary = external_grant_failure::combine(
-                        primary,
-                        external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantConnectionStateFailed,
-                        ),
-                    );
-                }
-                let _retained = external_grant_failure::save_connection(
-                    &api,
-                    &initial_grant,
-                    registration_generation,
-                    Closed::ActivationFailed,
-                    Some(primary),
-                );
-                return Ok(None);
-            }
-            let (sender, commands) = tokio::sync::mpsc::channel(32);
-            let connection = Arc::new(ExternalProviderConnection {
-                grant_id: initial_grant.grant_id.clone(),
-                workdir_id: initial_grant.workdir_id.clone(),
-                provider_instance_id: initial_grant.provider_instance_id.clone(),
-                generation: registration_generation,
-                expires_at,
-                capabilities: registration_capabilities,
-                access_fenced: std::sync::atomic::AtomicBool::new(false),
-                admission: Arc::new(tokio::sync::Semaphore::new(16)),
-                shutdown_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                sender,
-            });
-            // Publish with the accepted activation stage, never in its cancellable waiter.
-            if api
-                .external_workdir_providers
-                .lock()
-                .expect("External Workdir provider registry poisoned")
-                .connected(connection.clone())
-                .is_some()
-            {
-                let _retained = external_grant_failure::save_connection(
-                    &api,
-                    &initial_grant,
-                    registration_generation,
-                    Closed::ActivationFailed,
-                    Some(external_grant_failure::connection_error(
-                        Error::WorkdirAttachmentConflict(
-                            "External provider registry already has a connection".into(),
-                        ),
-                        Reason::AttachmentConflict,
-                    )),
-                );
-                return Ok(None);
-            }
-            Ok(Some((connection, commands)))
-        })
+        .activate(
+            &initial_grant,
+            registration.generation,
+            registration.capabilities,
+        )
         .await;
     let (connection, mut commands) = match activation {
         Ok(Some(activated)) => activated,
@@ -29443,14 +29408,13 @@ async fn serve_external_workdir_provider(
             return;
         }
         Err(error) => {
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
-                .disconnect(&initial_grant.grant_id, registration_generation);
-            external_grant_failure::observe_connection(
-                &api,
+                .disconnect(&initial_grant.grant_id, registration.generation);
+            api.observe_connection(
                 &initial_grant,
-                registration_generation,
+                registration.generation,
                 Closed::ActivationFailed,
                 external_grant_failure::connection_error(error, Reason::GrantActivationFailed),
             )
@@ -29469,32 +29433,17 @@ async fn serve_external_workdir_provider(
         send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &registered).await
     {
         let primary = Arc::new(error);
-        let stage_primary = primary.clone();
-        let stage_api = api.clone();
-        let stage_grant = initial_grant.clone();
-        let stage_connection = connection.clone();
         if let Err(error) = api
-            .store
-            .db_executor()
-            .run(move || -> Result<()> {
-                let _retained = external_grant_failure::registration_failed(
-                    &stage_api,
-                    &stage_grant,
-                    &stage_connection,
-                    stage_primary,
-                );
-                Ok(())
-            })
+            .registration_failed(&initial_grant, &connection, primary.clone())
             .await
         {
             // A generation-bound in-memory fence is safe for Unknown. Never
             // guess or resend the rejected durable state mutation.
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
                 .disconnect(&connection.grant_id, connection.generation);
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 connection.generation,
                 Closed::RegistrationSendFailed,
@@ -29637,7 +29586,7 @@ async fn serve_external_workdir_provider(
                 external_receive_test::selected(&initial_grant.grant_id);
                 #[cfg(test)]
                 external_receive_test::received(&initial_grant.grant_id).await;
-                let incoming = if external_provider_membership(&api, &initial_grant).await.is_ok() {
+                let incoming = if api.membership(&initial_grant).await.is_ok() {
                     incoming
                 } else {
                     None
@@ -29704,102 +29653,19 @@ async fn serve_external_workdir_provider(
     };
     pending.clear();
     let terminal_error = terminal_error.map(Arc::new);
-    let stage_error = terminal_error.clone();
-    let stage_api = api.clone();
-    let stage_grant = initial_grant.clone();
-    let stage_connection = connection.clone();
     let terminal_update = api
-        .store
-        .db_executor()
-        .run(move || -> Result<_> {
-            let api = stage_api;
-            let initial_grant = stage_grant;
-            let connection = stage_connection;
-            api.external_workdir_providers
-                .lock()
-                .expect("External Workdir provider registry poisoned")
-                .disconnect(&connection.grant_id, connection.generation);
-            let mut primary = stage_error.map(|error| {
-                external_grant_failure::connection_error(
-                    Error::ExternalWorkdirConnectionSource(error),
-                    if closed_reason == Closed::InvalidFrame {
-                        Reason::GrantConnectionProtocolFailed
-                    } else {
-                        Reason::GrantConnectionTransportFailed
-                    },
-                )
-            });
-            let state_updated = match api.store.update_external_workdir_grant_state(
-                &initial_grant.workspace_id,
-                &initial_grant.grant_id,
-                &connection.provider_instance_id,
-                connection.generation,
-                terminal_status,
-                &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-            ) {
-                Ok(updated) => updated,
-                Err(error) => {
-                    let followup = external_grant_failure::connection_error(
-                        error,
-                        Reason::GrantConnectionStateFailed,
-                    );
-                    primary = Some(match primary {
-                        Some(error) => external_grant_failure::combine(error, followup),
-                        None => followup,
-                    });
-                    false
-                }
-            };
-            if state_updated
-                && terminal_status == "offline"
-                && let Err(error) = refresh_external_workdir_expiry(&api, &initial_grant.grant_id)
-            {
-                let followup = external_grant_failure::connection_error(
-                    error,
-                    Reason::GrantConnectionStateFailed,
-                );
-                primary = Some(match primary {
-                    Some(error) => external_grant_failure::combine(error, followup),
-                    None => followup,
-                });
-            }
-            if state_updated
-                && let Err(error) = api.store.record_external_workdir_audit(
-                    &initial_grant.workspace_id,
-                    "account",
-                    &initial_grant.created_by,
-                    "external_workdir_provider_disconnected",
-                    &initial_grant.grant_id,
-                    None,
-                    terminal_status,
-                    &format!(
-                        "workdir_id={} generation={}",
-                        initial_grant.workdir_id, connection.generation
-                    ),
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                )
-            {
-                let followup =
-                    external_grant_failure::connection_error(error, Reason::GrantAuditFailed);
-                primary = Some(match primary {
-                    Some(error) => external_grant_failure::combine(error, followup),
-                    None => followup,
-                });
-            }
-            let primary = external_grant_failure::save_connection(
-                &api,
-                &initial_grant,
-                connection.generation,
-                closed_reason,
-                primary,
-            );
-            Ok((state_updated, primary))
-        })
+        .closed(
+            &initial_grant,
+            &connection,
+            terminal_status,
+            closed_reason,
+            terminal_error.clone(),
+        )
         .await;
     let (state_updated, primary) = match terminal_update {
         Ok(result) => result,
         Err(error) => {
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
                 .disconnect(&connection.grant_id, connection.generation);
@@ -29819,8 +29685,7 @@ async fn serve_external_workdir_provider(
                 ),
                 None => followup,
             };
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 connection.generation,
                 closed_reason,
@@ -29834,8 +29699,7 @@ async fn serve_external_workdir_provider(
     // evidence/audit failures do not authorize another mutation or release.
     if state_updated
         && matches!(terminal_status, "expired" | "revoked")
-        && let Err(error) =
-            cleanup_external_workdir_attachments(&api, &initial_grant.workdir_id).await
+        && let Err(error) = api.cleanup(&initial_grant).await
     {
         let mut release = external_grant_failure::connection_error(
             error.error,
@@ -29846,14 +29710,8 @@ async fn serve_external_workdir_provider(
             Some(primary) => external_grant_failure::combine(primary, release),
             None => release,
         };
-        external_grant_failure::observe_connection(
-            &api,
-            &initial_grant,
-            connection.generation,
-            closed_reason,
-            error,
-        )
-        .await;
+        api.observe_connection(&initial_grant, connection.generation, closed_reason, error)
+            .await;
     }
 }
 
@@ -29874,6 +29732,9 @@ fn completed_external_workdir_response(
         return Ok(None);
     };
     if creator != actor.account_id {
+        if operation == workdir::management_failure::WorkdirManagementOperation::GrantInspect {
+            return Err(external_workdir_inspection_creator_error(true));
+        }
         return Err(ApiError::workdir_management_source(
             Error::WorkspacePermissionDenied(
                 "External Workdir history requires the grant creator".into(),
@@ -29889,6 +29750,26 @@ fn completed_external_workdir_response(
         response.generation,
     );
     Ok(Some(response))
+}
+
+fn external_workdir_inspection_missing() -> ApiError {
+    ApiError::workdir_management_source(
+        Error::InvalidInput("Unknown External Workdir grant".into()),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
+    )
+}
+
+fn external_workdir_inspection_creator_error(retired: bool) -> ApiError {
+    ApiError::workdir_management_source(
+        Error::WorkspacePermissionDenied(if retired {
+            "External Workdir history requires the grant creator".into()
+        } else {
+            "External Workdir grant inspection requires the grant creator".into()
+        }),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
+    )
 }
 
 async fn scoped_get_external_workdir_grant(
@@ -29927,21 +29808,9 @@ async fn scoped_get_external_workdir_grant(
             let grant = stage_api
                 .store
                 .get_external_workdir_grant(&stage_workspace_id, &stage_grant_id)?
-                .ok_or_else(|| {
-                    ApiError::workdir_management_source(
-                        Error::InvalidInput("Unknown External Workdir grant".into()),
-                        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
-                    )
-                })?;
+                .ok_or_else(external_workdir_inspection_missing)?;
             if grant.created_by != actor.account_id {
-                return Err(ApiError::workdir_management_source(
-                    Error::WorkspacePermissionDenied(
-                        "External Workdir grant inspection requires the grant creator".into(),
-                    ),
-                    workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                    workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
-                ));
+                return Err(external_workdir_inspection_creator_error(false));
             }
             Ok(grant)
         })
@@ -36677,6 +36546,7 @@ pub(crate) fn authorize_browser_worker_method(
         other @ (protocol::Method::ConfigList { .. }
         | protocol::Method::ConfigGet { .. }
         | protocol::Method::ConfigSet { .. }
+        | protocol::Method::ModelListRefresh { .. }
         | protocol::Method::ListPendingSubmissions
         | protocol::Method::CancelPendingSubmission { .. }
         | protocol::Method::ClearPendingSubmissions { .. }

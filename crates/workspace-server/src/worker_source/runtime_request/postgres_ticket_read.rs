@@ -3,9 +3,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     sync::LazyLock,
 };
 
+use merge_request::MergeRequest;
 use serde::Deserialize;
 use server_api::{RequestActor, TicketDetail, TicketShowRequest};
 use ticket::{
@@ -15,8 +17,16 @@ use ticket::{
 };
 use tokio_postgres::Transaction;
 
+use super::super::mr_source::changed_source;
+pub(super) use super::super::mr_source::{TicketSourceObservation, TicketSourceReads};
 use super::{require_workspace_access, unavailable};
-use crate::{Error, Result, records, worker_source::PostgresCatalog};
+use crate::{
+    Error, Result,
+    authority::{TicketSourceCommitResolver, UnresolvedTicketSourceCommitResolver},
+    records,
+    store::{RepositoryRecord, WorkspaceRuntimeBinding},
+    worker_source::PostgresCatalog,
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TicketCore {
@@ -313,7 +323,16 @@ impl TicketCore {
         Ok(core)
     }
 
-    pub(super) fn into_query_detail(self) -> Result<(TicketDetail, String, Vec<TicketEvent>)> {
+    pub(super) async fn into_query_detail<F>(
+        self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        sources: &mut TicketSourceReads<'_>,
+        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+    ) -> Result<(TicketDetail, String, Vec<TicketEvent>)>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
         let body = self.initial_post.body.clone();
         let events = std::iter::once(self.initial_post.clone().into_domain(true))
             .chain(
@@ -323,7 +342,15 @@ impl TicketCore {
                     .map(|event| event.into_domain(false)),
             )
             .collect();
-        let detail = self.into_detail(TicketShowRequest::default())?;
+        let detail = self
+            .into_detail_with_sources(
+                tx,
+                workspace,
+                TicketShowRequest::default(),
+                sources,
+                observe,
+            )
+            .await?;
         Ok((detail, body, events))
     }
 }
@@ -351,6 +378,20 @@ impl StoredEvent {
     }
 }
 
+struct ObservedTicketSource(TicketSourceObservation);
+
+impl TicketSourceCommitResolver for ObservedTicketSource {
+    fn resolve_source_commit(
+        &self,
+        _ticket_id: &str,
+        _merge_request_id: &str,
+        _repository_id: &str,
+        _selector: &str,
+    ) -> TicketSourceObservation {
+        self.0.clone()
+    }
+}
+
 impl PostgresCatalog {
     pub(crate) async fn read_ticket_detail(
         &self,
@@ -359,14 +400,41 @@ impl PostgresCatalog {
         reference: &str,
         request: TicketShowRequest,
     ) -> Result<TicketDetail> {
+        self.read_ticket_detail_with_source(
+            workspace,
+            actor,
+            reference,
+            request,
+            None,
+            |_, _, _| std::future::ready(changed_source()),
+        )
+        .await
+    }
+
+    pub(crate) async fn read_ticket_detail_with_source<F>(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        reference: &str,
+        request: TicketShowRequest,
+        binding: Option<&WorkspaceRuntimeBinding>,
+        observe: impl Fn(RepositoryRecord, String, String) -> F + Sync,
+    ) -> Result<TicketDetail>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let mut sources = TicketSourceReads::new(binding, self.pool().budget);
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
                 // Materialize related facts in one statement after the authority locks.
                 let core = load_core(tx, workspace, reference).await?;
-                let mut detail = core.into_detail(request)?;
+                let mut detail = core
+                    .into_detail_with_sources(tx, workspace, request, &mut sources, &observe)
+                    .await?;
                 project_post_identities(tx, workspace, &mut detail).await?;
                 super::edit::project_editable(actor, &mut detail)?;
+                sources.flush(tx, workspace).await?;
                 Ok(detail)
             })
             .await
@@ -441,11 +509,43 @@ pub(super) async fn project_posts(
 }
 
 impl TicketCore {
-    pub(super) fn into_detail(self, request: TicketShowRequest) -> Result<TicketDetail> {
+    pub(super) fn into_detail(mut self, request: TicketShowRequest) -> Result<TicketDetail> {
+        let merge_requests = std::mem::take(&mut self.merge_requests)
+            .into_iter()
+            .map(|stored| Ok((stored.into_domain()?, None)))
+            .collect::<Result<Vec<_>>>()?;
+        self.project_detail(request, merge_requests)
+    }
+
+    pub(super) async fn into_detail_with_sources<F>(
+        mut self,
+        tx: &Transaction<'_>,
+        workspace: &str,
+        request: TicketShowRequest,
+        sources: &mut TicketSourceReads<'_>,
+        observe: &(impl Fn(RepositoryRecord, String, String) -> F + Sync),
+    ) -> Result<TicketDetail>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let mut merge_requests = Vec::with_capacity(self.merge_requests.len());
+        for stored in std::mem::take(&mut self.merge_requests) {
+            let (mr, repository_key) = stored.into_domain()?;
+            let source = sources.read(tx, workspace, &self.id, &mr, observe).await?;
+            merge_requests.push(((mr, repository_key), source));
+        }
+        self.project_detail(request, merge_requests)
+    }
+
+    fn project_detail(
+        self,
+        request: TicketShowRequest,
+        linked: Vec<((MergeRequest, String), Option<TicketSourceObservation>)>,
+    ) -> Result<TicketDetail> {
         use crate::authority::{
-            UnresolvedTicketSourceCommitResolver, ticket_event_detail, ticket_event_page,
-            ticket_evidence_event, ticket_evidence_summary, ticket_merge_request_summary,
-            ticket_requirement_approved, ticket_write_target_repository_keys,
+            ticket_event_detail, ticket_event_page, ticket_evidence_event, ticket_evidence_summary,
+            ticket_merge_request_summary, ticket_requirement_approved,
+            ticket_write_target_repository_keys,
         };
         let relations = self.relations();
         let content_digest = ticket::ticket_content_digest_for_parts(
@@ -470,12 +570,16 @@ impl TicketCore {
                 events.push(ticket_event_detail(sequence, &event));
             }
         }
-        let mut requests = Vec::with_capacity(self.merge_requests.len());
-        let mut merge_requests = Vec::with_capacity(self.merge_requests.len());
-        for stored in self.merge_requests {
-            let (mr, repository_key) = stored.into_domain()?;
+        let mut requests = Vec::with_capacity(linked.len());
+        let mut merge_requests = Vec::with_capacity(linked.len());
+        for ((mr, repository_key), source) in linked {
+            let observed = source.map(ObservedTicketSource);
+            let resolver = observed.as_ref().map_or(
+                &UnresolvedTicketSourceCommitResolver as &dyn TicketSourceCommitResolver,
+                |observed| observed,
+            );
             merge_requests.push(ticket_merge_request_summary(
-                &UnresolvedTicketSourceCommitResolver,
+                resolver,
                 &self.id,
                 &mr,
                 repository_key,

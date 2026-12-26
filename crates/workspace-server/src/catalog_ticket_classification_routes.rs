@@ -4,7 +4,8 @@
 use super::*;
 use crate::worker_source::TicketClassificationActor;
 use server_api::server_api_operations::{
-    TicketChildrenQuery, TicketGet, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
+    TicketChildrenQuery, TicketGet, TicketImplementationResult, TicketImplementationResultBrowser,
+    TicketImplementationResultGet, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
     TicketRelationQuery, TicketRelationRecord, TicketRelationRemove, TicketRelationView,
     TicketTagsSet, WorkspaceTicketTagList, WorkspaceTicketTagMutate,
 };
@@ -16,6 +17,18 @@ pub(in crate::server) fn postgres_ticket_classification_router(
     use axum::routing::{get, post, put};
     Router::new()
         .route(TicketGet::METADATA.path, get(get_ticket))
+        .route(
+            TicketImplementationResult::METADATA.path,
+            post(record_implementation_result),
+        )
+        .route(
+            TicketImplementationResultBrowser::METADATA.path,
+            post(record_implementation_result),
+        )
+        .route(
+            TicketImplementationResultGet::METADATA.path,
+            get(read_implementation_result),
+        )
         .route(WorkspaceTicketTagList::METADATA.path, get(list_tags))
         .route(WorkspaceTicketTagMutate::METADATA.path, post(mutate_tag))
         .route(TicketTagsSet::METADATA.path, put(set_tags))
@@ -94,9 +107,33 @@ async fn get_ticket(
     axum::Extension(actor): axum::Extension<TicketClassificationActor>,
     AxumPath(path): AxumPath<ScopedRecordPath>,
 ) -> Response {
-    postgres_ticket_page(routes, async |store| {
+    if let TicketClassificationActor::Account(account) = actor {
+        return ticket_detail(routes, account, path, Default::default()).await;
+    }
+    let ticket_source_runtime = match &routes {
+        WorkspaceCatalogRoutes::Postgres {
+            ticket_source_runtime,
+            ..
+        } => ticket_source_runtime.clone(),
+        _ => None,
+    };
+    let binding = ticket_source_runtime
+        .as_ref()
+        .map(|native| native.binding.clone());
+    postgres_ticket_page(routes, async move |store| {
         store
-            .get_ticket_for_classification(&path.workspace_id, &actor, &path.id)
+            .get_ticket_for_classification(
+                &path.workspace_id,
+                &actor,
+                &path.id,
+                binding,
+                move |repository, digest, selector| {
+                    let native = ticket_source_runtime.clone();
+                    async move {
+                        observe_ticket_source(native.as_ref(), repository, digest, selector).await
+                    }
+                },
+            )
             .await
     })
     .await
@@ -283,6 +320,33 @@ async fn remove_relation(
             )
             .await
             .map(server_api::TicketRelationRecord)
+    })
+    .await
+}
+
+async fn record_implementation_result(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath((workspace, ticket)): AxumPath<(String, String)>,
+    Json(request): Json<server_api::TicketImplementationResultRequest>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .record_ticket_implementation_result(&workspace, &actor, ticket, request)
+            .await
+    })
+    .await
+}
+
+async fn read_implementation_result(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath((workspace, ticket, result)): AxumPath<(String, String, String)>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .read_ticket_implementation_result(&workspace, &actor, ticket, result)
+            .await
     })
     .await
 }

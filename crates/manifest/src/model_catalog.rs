@@ -29,6 +29,8 @@ use crate::{AuthRef, ModelManifest, ReasoningControl, SchemeKind};
 use agen::llm_client::capability::ModelCapability;
 use serde::{Deserialize, Serialize};
 
+pub use agen::providers::model_list::ModelListFormat;
+
 const BUILTIN_PROVIDERS: &str = include_str!("../../../resources/providers/builtin.toml");
 const BUILTIN_MODELS: &str = include_str!("../../../resources/models/builtin.toml");
 
@@ -95,6 +97,18 @@ pub enum AuthHint {
     CodexOAuth,
 }
 
+/// Optional model-list source for a provider.
+///
+/// `url` is independent of the inference [`ProviderEntry::base_url`] and is only
+/// contacted when the user requests a list refresh (or, at the Worker layer, as a
+/// best-effort startup refresh). `format` is declared explicitly; a URL alone
+/// never implies a response shape or an authentication scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelListSource {
+    pub url: String,
+    pub format: ModelListFormat,
+}
+
 /// One provider catalog entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderEntry {
@@ -113,6 +127,19 @@ pub struct ProviderEntry {
     /// Uses [`DEFAULT_CONTEXT_WINDOW`] if omitted.
     #[serde(default)]
     pub default_context_window: Option<u64>,
+    /// Optional model-list fetch source. When absent, no list request is made.
+    #[serde(default)]
+    pub model_list: Option<ModelListSource>,
+}
+
+impl ProviderEntry {
+    /// Runtime [`AuthRef`] template corresponding to [`ProviderEntry::auth_hint`].
+    ///
+    /// Execution layers use this for model-list authentication so a list
+    /// request follows exactly the same credential rules as inference.
+    pub fn auth_ref(&self) -> AuthRef {
+        auth_hint_to_ref(&self.auth_hint)
+    }
 }
 
 /// One model catalog entry.
@@ -123,6 +150,9 @@ pub struct ProviderEntry {
 pub struct ModelEntry {
     pub id: String,
     pub provider: String,
+    /// Optional display label for selection UIs. Falls back to `id` when absent.
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Per-model capability override, falling back to
     /// `ProviderEntry::default_capability` if omitted.
     #[serde(default)]
@@ -166,7 +196,7 @@ struct ModelCatalogFile {
 }
 
 /// Returns an [`AuthRef`] template corresponding to `auth_hint`.
-fn auth_hint_to_ref(hint: &AuthHint) -> AuthRef {
+pub fn auth_hint_to_ref(hint: &AuthHint) -> AuthRef {
     match hint {
         AuthHint::None => AuthRef::None,
         AuthHint::ApiKey => AuthRef::ApiKey { file: None },
@@ -390,10 +420,12 @@ mod tests {
                 auth_hint: AuthHint::None,
                 default_capability: None,
                 default_context_window: Some(100_000),
+                model_list: None,
             }],
             vec![ModelEntry {
                 id: "test-model".to_string(),
                 provider: "test-provider".to_string(),
+                display_name: None,
                 context_window: Some(100_000),
                 max_context_window: Some(80_000),
                 capability: None,
@@ -483,6 +515,7 @@ mod tests {
         models.push(ModelEntry {
             id: "namespace/model".to_string(),
             provider: "test-provider".to_string(),
+            display_name: None,
             context_window: None,
             max_context_window: None,
             capability: None,
@@ -622,16 +655,18 @@ mod tests {
 
         let providers = load_builtin_providers().unwrap();
         let models = load_builtin_models().unwrap();
-        for (provider, model_id, base_url, secret_ref) in [
+        for (provider, model_id, scheme, base_url, secret_ref) in [
             (
                 "opencode-go",
                 "deepseek-v4-pro",
-                "https://opencode.ai/inference/go/openai",
+                SchemeKind::OpenaiResponses,
+                "https://opencode.ai/inference/go/openai/v1",
                 "providers/opencode-go/default",
             ),
             (
                 "command-code",
                 "deepseek/deepseek-v4-flash",
+                SchemeKind::OpenaiChat,
                 "https://api.commandcode.ai/provider",
                 "providers/command-code/default",
             ),
@@ -639,7 +674,7 @@ mod tests {
             let manifest: ModelManifest =
                 toml::from_str(&format!("ref = \"{provider}/{model_id}\"")).unwrap();
             let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
-            assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+            assert_eq!(config.scheme, scheme, "{provider}");
             assert_eq!(config.model_id, model_id, "{provider}");
             assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
             assert_eq!(
@@ -676,16 +711,18 @@ mod tests {
     fn builtin_subscription_unknown_models_keep_minimal_defaults_without_provider_substitution() {
         let providers = load_builtin_providers().unwrap();
         let models = load_builtin_models().unwrap();
-        for (provider, other_model_id, base_url, secret_ref) in [
+        for (provider, other_model_id, scheme, base_url, secret_ref) in [
             (
                 "opencode-go",
                 "deepseek/deepseek-v4-flash",
-                "https://opencode.ai/inference/go/openai",
+                SchemeKind::OpenaiResponses,
+                "https://opencode.ai/inference/go/openai/v1",
                 "providers/opencode-go/default",
             ),
             (
                 "command-code",
                 "deepseek-v4-pro",
+                SchemeKind::OpenaiChat,
                 "https://api.commandcode.ai/provider",
                 "providers/command-code/default",
             ),
@@ -697,7 +734,7 @@ mod tests {
                 };
                 let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
                 assert_eq!(config.model_id, model_id, "{provider}");
-                assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+                assert_eq!(config.scheme, scheme, "{provider}");
                 assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
                 assert_eq!(
                     config.auth,
@@ -858,6 +895,64 @@ auth_hint = { kind = "none" }
         std::fs::write(&path, "this is not valid ][ toml").unwrap();
         let err = load_providers_from(&path).unwrap_err();
         assert!(matches!(err, CatalogError::Parse { .. }));
+    }
+
+    #[test]
+    fn provider_model_list_source_deserializes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[provider]]
+id = "custom"
+display_name = "Custom"
+scheme = "openai_chat"
+auth_hint = { kind = "none" }
+model_list = { format = "openai_models", url = "https://custom.example.invalid/v1/models" }
+"#,
+        )
+        .unwrap();
+        let entries = load_providers_from(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        let source = entries[0].model_list.as_ref().unwrap();
+        assert_eq!(source.format, ModelListFormat::OpenAiModels);
+        assert_eq!(source.url, "https://custom.example.invalid/v1/models");
+    }
+
+    #[test]
+    fn builtin_subscription_providers_declare_model_list_sources() {
+        let providers = load_builtin_providers().unwrap();
+        let opencode = providers.iter().find(|p| p.id == "opencode-go").unwrap();
+        let codex = providers.iter().find(|p| p.id == "codex-oauth").unwrap();
+        assert_eq!(
+            opencode.model_list.as_ref().map(|s| s.format),
+            Some(ModelListFormat::OpenAiModels)
+        );
+        assert_eq!(
+            codex.model_list.as_ref().map(|s| s.format),
+            Some(ModelListFormat::SignInWithChatGpt)
+        );
+        // The ChatGPT OAuth credential is scoped to the ChatGPT backend;
+        // the Platform API endpoint rejects it (verified: HTTP 403), and
+        // the backend requires a `client_version` query parameter.
+        assert_eq!(
+            codex.model_list.as_ref().map(|s| s.url.as_str()),
+            Some("https://chatgpt.com/backend-api/codex/models?client_version=0.179.0")
+        );
+        assert_eq!(
+            opencode.model_list.as_ref().map(|s| s.url.as_str()),
+            Some("https://opencode.ai/inference/go/openai/v1/models")
+        );
+        // Providers without a list source stay offline-only (no fetch).
+        assert!(
+            providers
+                .iter()
+                .find(|p| p.id == "anthropic")
+                .unwrap()
+                .model_list
+                .is_none()
+        );
     }
 
     /// Test guard pointing `YOI_CONFIG_DIR` to a temporary directory.

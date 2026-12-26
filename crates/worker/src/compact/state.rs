@@ -61,14 +61,21 @@ struct AutomaticCompactRuntimeState {
     failure_diagnostic: Option<String>,
 }
 
+/// Automatic-compaction thresholds, replaceable at a run boundary through
+/// the `core.compaction` configuration owner.
+#[derive(Debug, Clone, Copy)]
+struct Thresholds {
+    /// Proactive threshold checked before a fresh user run starts.
+    compact: Option<u64>,
+    /// Safety threshold checked immediately before every provider request.
+    request: Option<u64>,
+    retained: u64,
+}
+
 /// Tracks automatic compaction thresholds and the current logical-run guard.
 #[derive(Debug)]
 pub(crate) struct CompactState {
-    /// Proactive threshold checked before a fresh user run starts.
-    compact_threshold: Option<u64>,
-    /// Safety threshold checked immediately before every provider request.
-    request_threshold: Option<u64>,
-    retained_tokens: u64,
+    thresholds: Mutex<Thresholds>,
     runtime: Mutex<AutomaticCompactRuntimeState>,
 }
 
@@ -79,9 +86,11 @@ impl CompactState {
         retained_tokens: u64,
     ) -> Self {
         Self {
-            compact_threshold,
-            request_threshold,
-            retained_tokens,
+            thresholds: Mutex::new(Thresholds {
+                compact: compact_threshold,
+                request: request_threshold,
+                retained: retained_tokens,
+            }),
             runtime: Mutex::new(AutomaticCompactRuntimeState {
                 guard: AutomaticCompactGuard::Ready,
                 attempt_claimed: false,
@@ -93,12 +102,34 @@ impl CompactState {
     }
 
     pub(crate) fn retained_tokens(&self) -> u64 {
-        self.retained_tokens
+        self.thresholds
+            .lock()
+            .expect("thresholds poisoned")
+            .retained
+    }
+
+    /// Current thresholds as `(proactive, request, retained)`.
+    pub(crate) fn thresholds(&self) -> (Option<u64>, Option<u64>, u64) {
+        let thresholds = self.thresholds.lock().expect("thresholds poisoned");
+        (thresholds.compact, thresholds.request, thresholds.retained)
+    }
+
+    /// Replace thresholds at a configuration run boundary. Per-run guard
+    /// state is untouched: a claimed attempt stays claimed for this run.
+    pub(crate) fn set_thresholds(&self, compact: Option<u64>, request: Option<u64>, retained: u64) {
+        *self.thresholds.lock().expect("thresholds poisoned") = Thresholds {
+            compact,
+            request,
+            retained,
+        };
     }
 
     pub(crate) fn pre_run_eligible(&self, total_tokens: u64) -> bool {
         if !self
-            .compact_threshold
+            .thresholds
+            .lock()
+            .expect("thresholds poisoned")
+            .compact
             .is_some_and(|threshold| total_tokens > threshold)
         {
             return false;
@@ -121,7 +152,10 @@ impl CompactState {
     /// run's automatic attempt when eligible.
     pub(crate) fn evaluate_pre_run(&self, total_tokens: u64) -> AutomaticCompactDecision {
         if !self
-            .compact_threshold
+            .thresholds
+            .lock()
+            .expect("thresholds poisoned")
+            .compact
             .is_some_and(|threshold| total_tokens > threshold)
         {
             return AutomaticCompactDecision::Continue;
@@ -133,7 +167,10 @@ impl CompactState {
     /// automatic attempt or returns the typed reason the request must stop.
     pub(crate) fn evaluate_request(&self, total_tokens: u64) -> AutomaticCompactDecision {
         if !self
-            .request_threshold
+            .thresholds
+            .lock()
+            .expect("thresholds poisoned")
+            .request
             .is_some_and(|threshold| total_tokens > threshold)
         {
             return AutomaticCompactDecision::Continue;

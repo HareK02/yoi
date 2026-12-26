@@ -29,7 +29,10 @@ pub(crate) use runtime_request::EnrollmentReader;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 #[cfg(unix)]
 pub(crate) use runtime_request::{
-    AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
+    CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
+    ConfirmedCheckoutRejection, ExternalGrantInspection, ExternalProviderOwnership,
+    PublishedSourceCheck, SourceCheckout, SourceWorkdirs, SubjectBodyStartAdmission,
 };
 #[cfg(unix)]
 #[doc(hidden)]

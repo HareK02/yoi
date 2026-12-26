@@ -83,22 +83,29 @@ pub(crate) fn read(
     let mut observations = Vec::new();
     for row in rows {
         let (grant_generation, connection_generation, reason, raw) = row?;
-        // Optional historical evidence is not an alternate source of causes.
-        let Ok(closed_reason) = serde_json::from_value(serde_json::Value::String(reason)) else {
-            continue;
-        };
-        let failures = raw
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(StoredFailure::from_storage)
-            .collect();
-        observations.push(ConnectionObservation {
-            grant_generation: grant_generation as u64,
-            connection_generation: connection_generation as u64,
-            closed_reason,
-            failures,
-        });
+        observations.extend(decode(grant_generation, connection_generation, reason, raw));
     }
     Ok(observations)
+}
+
+/// Optional historical evidence is not an alternate source of causes.
+pub(crate) fn decode(
+    grant_generation: i64,
+    connection_generation: i64,
+    reason: String,
+    raw: Option<String>,
+) -> Option<ConnectionObservation> {
+    let closed_reason = serde_json::from_value(serde_json::Value::String(reason)).ok()?;
+    let failures = raw
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(StoredFailure::from_storage)
+        .collect();
+    Some(ConnectionObservation {
+        grant_generation: u64::try_from(grant_generation).ok()?,
+        connection_generation: u64::try_from(connection_generation).ok()?,
+        closed_reason,
+        failures,
+    })
 }

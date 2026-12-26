@@ -494,7 +494,7 @@ fn workdir_create_has_archived_ssh(
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM workdir_create_legacy_ssh_archives WHERE workspace_id=?1 AND operation_id=?2)", params![workspace_id,operation_id], |r| r.get(0))?)
 }
 
-fn read_workdir_create_operation(
+pub(crate) fn read_workdir_create_operation(
     conn: &rusqlite::Connection,
     workspace_id: &str,
     operation_id: &str,

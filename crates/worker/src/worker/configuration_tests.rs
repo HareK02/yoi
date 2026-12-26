@@ -25,6 +25,33 @@ impl LlmClient for EmptyClient {
         Ok(Box::pin(futures::stream::empty()))
     }
 }
+#[derive(Clone)]
+struct GateClient {
+    calls: Arc<AtomicU64>,
+    gate: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl LlmClient for GateClient {
+    fn clone_boxed(&self) -> Box<dyn LlmClient> {
+        Box::new(self.clone())
+    }
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError> {
+        use agen::llm_client::{Event, ResponseStatus, StatusEvent};
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+        self.gate.notified().await;
+        Ok(Box::pin(futures::stream::iter([
+            Ok(Event::text_block_start(0)),
+            Ok(Event::text_delta(0, "done")),
+            Ok(Event::text_block_stop(0, None)),
+            Ok(Event::Status(StatusEvent {
+                status: ResponseStatus::Completed,
+            })),
+        ])))
+    }
+}
 fn manifest() -> WorkerManifest {
     WorkerManifest::from_toml("[worker]\nname='config-fixture'\n[model]\nscheme='openai_chat'\nmodel_id='initial'\nauth={kind='none'}\ncontext_window=20000\n[engine]\ninstruction=''\n[scope]\n").unwrap()
 }
@@ -68,6 +95,7 @@ impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for F
             writable: self.writable,
             apply_at: self.boundary,
             choices: vec![],
+            metadata: None,
         }
     }
     fn initial_value(&self) -> Threshold {
@@ -310,15 +338,16 @@ async fn owner_immediate_readonly_unknown_cancel_and_preparation_failure() {
             ..
         }
     ));
-    second
-        .configuration
-        .definitions
-        .lock()
-        .unwrap()
-        .get_mut("feature.fixture.threshold")
-        .unwrap()
-        .descriptor
-        .writable = true;
+    {
+        let mut definitions = second.configuration.definitions.lock().unwrap();
+        let definition = definitions.get_mut("feature.fixture.threshold").unwrap();
+        let factory = definition.descriptor.clone();
+        definition.descriptor = Arc::new(move || {
+            let mut descriptor = factory();
+            descriptor.writable = true;
+            descriptor
+        });
+    }
     response(
         &second,
         set("prepare-fail", 0, json!({"count":9,"enabled":true})),
@@ -329,6 +358,66 @@ async fn owner_immediate_readonly_unknown_cancel_and_preparation_failure() {
     response(&second, set("cancel", 1, json!({"count":2,"enabled":true})));
     assert!(state(&second).pending.is_none());
     assert!(state(&second).failure.is_none());
+}
+
+#[tokio::test]
+async fn model_list_refresh_replies_listed_and_protects_current_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = make_worker(store.clone()).await;
+    worker
+        .register_config_owner(MainModelOwner::new(
+            "initial".into(),
+            worker.manifest.model.clone(),
+            BTreeMap::new(),
+        ))
+        .unwrap();
+
+    // Replace the refresh trigger with a recorder: the handler wiring is
+    // observed without any network activity or catalog-file access.
+    let protected_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let seen = protected_seen.clone();
+        let mut definitions = worker.configuration.definitions.lock().unwrap();
+        definitions.get_mut("core.model").unwrap().refresh =
+            Some(Arc::new(move |protected: Vec<String>| {
+                seen.lock().unwrap().extend(protected);
+            }));
+    }
+
+    let result = response(
+        &worker,
+        Method::ModelListRefresh {
+            request_id: "refresh-1".into(),
+        },
+    );
+    match &result {
+        ConfigResponse::Listed { settings } => {
+            let descriptor = settings.iter().find(|s| s.key == "core.model").unwrap();
+            assert!(
+                descriptor
+                    .choices
+                    .iter()
+                    .any(|choice| choice.value == json!("initial"))
+            );
+        }
+        other => panic!("expected Listed snapshot, got {other:?}"),
+    }
+    // The effective (initial) selection is protected from removal, and the
+    // refresh did not change the persisted selection state.
+    assert_eq!(*protected_seen.lock().unwrap(), vec!["initial".to_string()]);
+    let state = match response(
+        &worker,
+        Method::ConfigGet {
+            request_id: "read".into(),
+            key: "core.model".into(),
+        },
+    ) {
+        ConfigResponse::Value { state } => state,
+        other => panic!("expected core.model state, got {other:?}"),
+    };
+    assert_eq!(state.effective, json!({"ref":"initial","reasoning":null}));
+    assert!(state.pending.is_none());
 }
 
 #[derive(Clone)]
@@ -640,7 +729,104 @@ async fn before_and_after_commit_errors_fence_effects_until_reopen() {
 }
 
 #[tokio::test]
-async fn controller_config_ack_precedes_subsequent_submit_application() {
+async fn config_set_requests_apply_until_application() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = make_worker(session_store::FsStore::new(root.path()).unwrap()).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    assert!(!worker.take_configuration_apply_request());
+    response(&worker, set("flag-1", 0, json!({"count":2,"enabled":true})));
+    assert!(worker.take_configuration_apply_request());
+    assert!(!worker.take_configuration_apply_request());
+    worker.apply_pending_configuration().unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert!(!worker.take_configuration_apply_request());
+    let sequence = state(&worker).state_sequence;
+    response(
+        &worker,
+        set("flag-2", sequence, json!({"count":3,"enabled":true})),
+    );
+    assert!(worker.take_configuration_apply_request());
+    worker.run_text("explicit run").await.unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 3);
+    assert!(!worker.take_configuration_apply_request());
+}
+
+async fn wait_for_threshold(
+    handle: &crate::WorkerHandle,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    request_prefix: &str,
+    predicate: impl Fn(&protocol::ConfigState) -> bool,
+) -> protocol::ConfigState {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut attempt = 0_u64;
+    loop {
+        let request_id = format!("{request_prefix}-{attempt}");
+        attempt += 1;
+        handle
+            .send(Method::ConfigGet {
+                request_id: request_id.clone(),
+                key: "feature.fixture.threshold".into(),
+            })
+            .await
+            .unwrap();
+        let current = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(Event::ConfigResult {
+                        request_id: id,
+                        result,
+                    }) if id == request_id => {
+                        return match result {
+                            ConfigResponse::Value { state } => state,
+                            other => panic!("unexpected config response: {other:?}"),
+                        };
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(error) => panic!("event stream closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("config get response timed out");
+        if predicate(&current) {
+            return current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for threshold state {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_worker_state(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    expected: protocol::WorkerState,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(Event::WorkerState { snapshot }) if snapshot.state == expected => break,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("event stream closed: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn controller_idle_config_applies_without_submit() {
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -667,12 +853,35 @@ async fn controller_config_ack_precedes_subsequent_submit_application() {
         ))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5),async {
-        loop { if let Event::ConfigResult {request_id,result}=streams.events.recv().await.unwrap() {
-            if request_id=="through-protocol" {assert!(matches!(result,ConfigResponse::Value {state} if state.pending.is_some() && state.effective["count"]==1));break;}
-        }}
-    }).await.unwrap();
-    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    // The set acknowledgement still reports the pre-apply state, but the
+    // idle loop applies the pending selection on its own.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ConfigResult { request_id, result } = streams.events.recv().await.unwrap() {
+                if request_id == "through-protocol" {
+                    assert!(matches!(result, ConfigResponse::Value { state } if state.pending.is_some() && state.effective["count"] == 1));
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let applied = wait_for_threshold(&handle, &mut streams.events, "idle-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    // A later submit still runs normally and does not re-apply.
     handle
         .send(Method::Submit {
             submission_request_id: "after-setting".into(),
@@ -680,17 +889,279 @@ async fn controller_config_ack_precedes_subsequent_submit_application() {
         })
         .await
         .unwrap();
+    wait_for_worker_state(&mut streams.events, protocol::WorkerState::Idle).await;
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_running_config_applies_after_run_without_new_input() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let calls = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(GateClient {
+            calls: calls.clone(),
+            gate: gate.clone(),
+        }),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store,
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(Method::Submit {
+            submission_request_id: "run-1".into(),
+            input: vec![protocol::Segment::text("hold")],
+        })
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if actual.load(AtomicOrdering::SeqCst) == 2 {
-                break;
-            }
-            let _ = streams.events.recv().await.unwrap();
+        while calls.load(AtomicOrdering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(handle.committed_entries().iter().any(|entry|matches!(entry,LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)));
+    handle
+        .send(set("during-run", 0, json!({"count":2,"enabled":true})))
+        .await
+        .unwrap();
+    // While the run is in flight the change stays pending and the old
+    // effective value remains authoritative.
+    let pending = wait_for_threshold(&handle, &mut streams.events, "running-read", |state| {
+        state.pending.is_some()
+    })
+    .await;
+    assert_eq!(pending.effective["count"], 1);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    gate.notify_one();
+    // Once the run ends, the idle loop applies it without further input.
+    let applied = wait_for_threshold(&handle, &mut streams.events, "applied-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_paused_config_applies_without_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(crate::worker::build_summary_prompt_tests::PauseResumeClient::new()),
+    );
+    engine.register_tool(
+        crate::worker::build_summary_prompt_tests::counting_pending_tool(tool_calls.clone()),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store,
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    worker.add_pre_tool_call_hook(crate::worker::build_summary_prompt_tests::PauseOnceHook {
+        should_pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(Method::Submit {
+            submission_request_id: "pause-run".into(),
+            input: vec![protocol::Segment::text("pause fixture")],
+        })
+        .await
+        .unwrap();
+    wait_for_worker_state(
+        &mut streams.events,
+        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+            protocol::WorkerRunState::Paused,
+        )),
+    )
+    .await;
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 0);
+    handle
+        .send(set("while-paused", 0, json!({"count":2,"enabled":true})))
+        .await
+        .unwrap();
+    // Paused applies immediately: no Continue is sent before this point.
+    let applied = wait_for_threshold(&handle, &mut streams.events, "paused-read", |state| {
+        state.pending.is_none() && state.effective["count"] == 2
+    })
+    .await;
+    assert_eq!(applied.effective["count"], 2);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert!(
+        !handle
+            .committed_entries()
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::RunResumed { .. })),
+        "paused position must be retained until Continue"
+    );
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 0);
+    handle
+        .send(Method::Resume {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tool_calls.load(AtomicOrdering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_worker_state(&mut streams.events, protocol::WorkerState::Idle).await;
+    assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        handle
+            .committed_entries()
+            .iter()
+            .filter(|entry| matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN))
+            .count(),
+        1
+    );
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(2),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn controller_idle_config_failure_keeps_effective_and_reports_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let mut worker = make_worker(store).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(set("failing-change", 0, json!({"count":9,"enabled":true})))
+        .await
+        .unwrap();
+    // Preparation fails at the idle boundary: the old effective value is
+    // kept, the change is not shown as applied, and the failure is
+    // recorded for the client instead.
+    let failed = wait_for_threshold(&handle, &mut streams.events, "failure-read", |state| {
+        state.failure.is_some()
+    })
+    .await;
+    assert_eq!(failed.effective["count"], 1);
+    assert!(failed.pending.is_some());
+    assert!(
+        failed
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("fixture preparation rejected")
+    );
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    // The failed idle attempt does not spin: the state sequence settles.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let settled = wait_for_threshold(&handle, &mut streams.events, "settled-read", |state| {
+        state.failure.is_some()
+    })
+    .await;
+    assert_eq!(settled.state_sequence, failed.state_sequence);
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
     handle
         .send(Method::Shutdown {
             command: protocol::WorkerCommandEnvelope::new(1),
@@ -773,6 +1244,7 @@ impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for N
             writable: true,
             apply_at: ConfigApplyAt::RunBoundary,
             choices: vec![],
+            metadata: None,
         }
     }
     fn initial_value(&self) -> u64 {
@@ -1153,9 +1625,10 @@ async fn legacy_checkpoint_reopens_with_engine_effort_and_migrates_pending_befor
 }
 
 // Reopen a real Session with provider-bound history. A same-endpoint edit
-// keeps that client; even a compatible target must not inherit opaque items.
+// keeps that client and its reasoning; a client transfer excludes the old
+// client's opaque items instead of rejecting the switch.
 #[tokio::test]
-async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() {
+async fn opaque_history_allows_effort_edit_reopen_and_client_transfer_with_exclusion() {
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -1220,16 +1693,41 @@ async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() 
         &worker,
         select_model("transfer", 2, json!("ollama-local/llama3.3")),
     );
-    assert!(worker.apply_pending_configuration().is_err());
-    let failed = model_state(&worker);
-    assert!(
-        failed
-            .failure
-            .unwrap()
-            .contains("opaque or signed reasoning")
+    // Client transfer succeeds: the old client's provider-bound reasoning
+    // is excluded from candidate validation and dropped from the
+    // in-memory history when the switch applies; the switch failure
+    // state is not recorded.
+    worker.apply_pending_configuration().unwrap();
+    let switched = model_state(&worker);
+    assert_eq!(switched.effective["ref"], "ollama-local/llama3.3");
+    assert!(switched.failure.is_none());
+    assert!(!worker.history().contains(&opaque));
+    drop(worker);
+    // The append-only log still holds the original item; restore
+    // re-derives the exclusion from the boundary recorded at switch
+    // time. Reasoning from the new client (appended after the switch
+    // boundary) is retained.
+    let new_opaque = Item::reasoning("").with_encrypted_content("new-opaque");
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::AnnotatedAssistantItem {
+                ts: 2,
+                entry: to_logged_history_entry(&HistoryEntry::new(
+                    new_opaque.clone(),
+                    SessionHistoryMetadata::legacy_unknown(),
+                )),
+            },
+        )
+        .unwrap();
+    let worker = reopen().await.unwrap();
+    assert_eq!(
+        model_state(&worker).effective["ref"],
+        "ollama-local/llama3.3"
     );
-    assert_eq!(failed.effective, edit);
-    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    assert!(!worker.history().contains(&opaque));
+    assert!(worker.history().contains(&new_opaque));
 }
 
 // Drive actual metadata activation twice without any intervening config_set.
@@ -1564,4 +2062,197 @@ async fn pending_return_to_profile_preserves_overrides_across_restart() {
         assert_eq!(body["model"], "special-a");
         assert_eq!(body["reasoning_effort"], "high");
     }
+}
+
+fn select_compaction(id: &str, sequence: u64, value: Value) -> Method {
+    Method::ConfigSet {
+        request_id: id.into(),
+        key: "core.compaction".into(),
+        expected_state_sequence: sequence,
+        value,
+    }
+}
+
+fn compaction_state<St: Store + Clone + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+) -> protocol::ConfigState {
+    let ConfigResponse::Value { state } = response(
+        worker,
+        Method::ConfigGet {
+            request_id: "read-compaction".into(),
+            key: "core.compaction".into(),
+        },
+    ) else {
+        panic!("missing core.compaction")
+    };
+    state
+}
+
+fn compaction_test_models() -> BTreeMap<String, manifest::ModelManifest> {
+    let mut initial = manifest().model;
+    initial.model_id = Some("initial-compaction".into());
+    let mut llama = initial.clone();
+    llama.model_id = Some("llama3.3".into());
+    BTreeMap::from([
+        ("ollama-local/llama3.3".to_string(), llama),
+        (
+            "catalog/disabled".to_string(),
+            manifest::ModelManifest {
+                auth: Some(manifest::AuthRef::ApiKey { file: None }),
+                model_id: Some("disabled".into()),
+                ..manifest().model
+            },
+        ),
+    ])
+}
+
+async fn compaction_worker(
+    store: session_store::FsStore,
+) -> Worker<Box<dyn LlmClient>, session_store::FsStore> {
+    let mut worker = make_worker(store).await;
+    let mut initial_model = manifest().model;
+    initial_model.model_id = Some("initial-compaction".into());
+    worker.manifest.compaction = Some(manifest::CompactionConfig {
+        threshold: Some(100),
+        request_threshold: Some(200),
+        retained_tokens: 50,
+        model: Some(initial_model),
+        ..Default::default()
+    });
+    worker.install_compaction_feature().unwrap();
+    worker
+        .register_config_owner(CompactionOwner::new(
+            worker.manifest.compaction.as_ref(),
+            compaction_test_models(),
+        ))
+        .unwrap();
+    worker.materialize_durable_session_head().await.unwrap();
+    worker
+}
+
+// Production compaction owner: string/object patches, boundary apply,
+// disable, and rejection all flow through the shared ConfigSet journal.
+#[tokio::test]
+async fn compaction_config_patch_applies_at_run_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = compaction_worker(store).await;
+
+    let initial = compaction_state(&worker);
+    assert_eq!(initial.effective["enabled"], json!(true));
+    assert_eq!(
+        initial.effective["model"]["ref"],
+        json!("initial-compaction")
+    );
+    assert_eq!(initial.effective["threshold"], json!(100));
+
+    for invalid in [
+        json!("catalog/missing"),
+        json!({"model": {"ref": "catalog/missing", "reasoning": null}}),
+        json!({"model": {"ref": "ollama-local/llama3.3", "reasoning": "high"}}),
+        json!({"unknown_field": 1}),
+    ] {
+        assert!(matches!(
+            response(&worker, select_compaction("invalid", 0, invalid)),
+            ConfigResponse::Rejected {
+                code: ConfigErrorCode::InvalidValue,
+                ..
+            }
+        ));
+    }
+    assert_eq!(initial, compaction_state(&worker));
+
+    // String shorthand: model only, thresholds retained.
+    let accepted = response(
+        &worker,
+        select_compaction("model", 0, json!("ollama-local/llama3.3")),
+    );
+    assert!(matches!(accepted, ConfigResponse::Value { .. }));
+    worker.apply_pending_configuration().unwrap();
+    let applied = compaction_state(&worker);
+    assert_eq!(
+        applied.effective["model"]["ref"],
+        json!("ollama-local/llama3.3")
+    );
+    assert_eq!(applied.effective["threshold"], json!(100));
+    let feature = worker.compaction_feature.clone().unwrap();
+    let snapshot = feature.config_snapshot().unwrap();
+    assert_eq!(
+        snapshot.model.as_ref().unwrap().model_id.as_deref(),
+        Some("llama3.3")
+    );
+    assert_eq!(snapshot.threshold, Some(100));
+    assert_eq!(feature.state().thresholds(), (Some(100), Some(200), 50));
+
+    // Object patch: thresholds and model cleared (main-client fallback).
+    let sequence = compaction_state(&worker).state_sequence;
+    response(
+        &worker,
+        select_compaction(
+            "patch",
+            sequence,
+            json!({"threshold": 300, "retained_tokens": 60, "model": null}),
+        ),
+    );
+    worker.apply_pending_configuration().unwrap();
+    let snapshot = feature.config_snapshot().unwrap();
+    assert_eq!(snapshot.threshold, Some(300));
+    assert_eq!(snapshot.retained_tokens, 60);
+    assert!(snapshot.model.is_none());
+    assert_eq!(feature.state().thresholds(), (Some(300), Some(200), 60));
+    assert!(matches!(
+        feature.state().evaluate_pre_run(250),
+        crate::compact::state::AutomaticCompactDecision::Continue
+    ));
+
+    // Null disables compaction entirely.
+    let sequence = compaction_state(&worker).state_sequence;
+    response(&worker, select_compaction("disable", sequence, Value::Null));
+    worker.apply_pending_configuration().unwrap();
+    assert!(feature.config_snapshot().is_none());
+    assert!(worker.manifest.compaction.is_none());
+    assert_eq!(compaction_state(&worker).effective["enabled"], json!(false));
+}
+
+// A checkpointed compaction configuration restores its pinned config
+// even when the fresh owner only knows the profile manifest.
+#[tokio::test]
+async fn compaction_config_restore_reapplies_pinned_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = compaction_worker(store.clone()).await;
+    let profile_config = worker.manifest.compaction.clone();
+    response(
+        &worker,
+        select_compaction("model", 0, json!("ollama-local/llama3.3")),
+    );
+    worker.apply_pending_configuration().unwrap();
+
+    let entries = store
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let config = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+    let (state, recovery) = {
+        let journal = config.journal.lock().unwrap();
+        (
+            journal.states["core.compaction"].clone(),
+            journal.recovery["core.compaction"].clone(),
+        )
+    };
+
+    // Fresh owner from the profile manifest alone, then restore.
+    let feature = worker.compaction_feature.clone().unwrap();
+    feature.set_config(Some(manifest::CompactionConfig {
+        retained_tokens: 50,
+        ..Default::default()
+    }));
+    let owner = CompactionOwner::new(profile_config.as_ref(), compaction_test_models());
+    let value = serde_json::from_value(state.effective.clone()).unwrap();
+    let prepared = owner.restore(&worker, value, &recovery).unwrap();
+    (prepared.apply)(&mut worker);
+    let restored = feature.config_snapshot().unwrap();
+    assert_eq!(
+        restored.model.as_ref().unwrap().model_id.as_deref(),
+        Some("llama3.3")
+    );
 }

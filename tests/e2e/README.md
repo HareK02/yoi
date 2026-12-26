@@ -146,9 +146,8 @@ Ticket 分類の署名付き HTTP と既存 Worker クライアントは、通�
 Drive は `drive_data_root` による既存配置を照合し、再起動後の読み取りと失効を確認する。配置済みなのに設定がない、または物理配置が異なる場合は起動を拒否する。共有 DB と Drive 専用ストアは区別する。
 検証専用の Runtime 設定・ルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
 起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
-新規 PG カタログは v14。既設は v12・v13・v14 に対応し、最古対応の v12 より古い版は更新しない。
-起動試験では、v11 の無変更拒否、v12 から v14 への更新時の Drive 履歴・採番と Ticket 履歴の保持、Ticket 操作受領票の追加に失敗した際のロールバックを確認する。
-採用済み v13 の `executing` Worker 除去は v14 への更新後も未送信とみなさず、復旧できない構成での起動を拒否する。検証選択（`postgres-catalog-validation`）では、空の v12 Drive 高水位テーブルに値を補わないことも確認する。
+起動試験では、対応外の旧版を変更せず拒否し、対応する最古の版と直前の採用版からの更新で Drive 履歴・採番、Ticket 履歴と操作受領票を維持する。実装結果テーブルと通知元の確定処理を追加し、後段の DDL が失敗すれば中間の schema 更新も巻き戻す。
+旧版の `executing` Worker 除去は更新後も未送信とみなさず、復旧できない構成での起動を拒否する。検証選択（`postgres-catalog-validation`）では、空の Drive 高水位テーブルに値を補わないことも確認する。
 
 PG 17 (`nix shell .#postgresql-test`) と Git を PATH に置き、専用 checkout と出力で実行する。
 Worker/Workdir 復旧ケースは指定した通常 `yoi-server` と、テスト実行ファイルにリンクした Runtime・Worker を使う。別の `yoi-runtime` や Worker 実行ファイルは不要。テストプロセスにも私有 HOME/XDG を与え、呼出元の `YOI_RUNTIME_DIR` やプロキシ設定を継承しない。
@@ -163,6 +162,53 @@ YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
   timeout -k 15s 25m cargo test --offline --locked -p yoi-e2e --features e2e \
   --test postgres_catalog_startup -- postgres_selection_ ticket_classification_signed:: --test-threads=1
 ```
+
+### Signed Merge Request parity (T-1093 #88/#89/#93)
+
+Run the same HTTP scenario against ordinary PostgreSQL startup and the legacy
+SQLite selector, each with its own temporary state, loopback Server and Runtime,
+and a real local bare Git repository. The fixture registers a newly generated
+Runtime identity and creates the Worker and Repository Workdir through product
+HTTP. MR requests use the Runtime's signed Worker proof; Ticket projection uses
+the ordinary account read path. There are no preseeded MR rows or external Git
+operations. PostgreSQL runs with the shared SQLite path blocked. The ordinary
+catalog initialization installs the MR schema and notification SQL.
+
+Use an already-built ordinary `yoi-server` with the MR routes, Git and the pinned
+PostgreSQL 17 tools on `PATH`. Select these cases with `e2e` only:
+
+```sh
+(
+  run="$(mktemp -d)"
+  trap 'rm -rf -- "$run"' EXIT
+  mkdir -m 700 "$run/home" "$run/config" "$run/data" "$run/cache" "$run/run" "$run/yoi"
+  # Compile first using the existing Cargo/Rustup installation and cache.
+  cargo test --offline --locked -p yoi-e2e --features e2e \
+    --test postgres_catalog_startup --no-run
+  # Use the executable path printed by Cargo, not a stale test binary.
+  HOME="$run/home" XDG_CONFIG_HOME="$run/config" XDG_DATA_HOME="$run/data" \
+    XDG_CACHE_HOME="$run/cache" XDG_RUNTIME_DIR="$run/run" YOI_RUNTIME_DIR="$run/yoi" \
+    YOI_E2E_SERVER_BIN=/absolute/path/to/yoi-server \
+    timeout -k 10s 180s /path/from/cargo/postgres_catalog_startup-HASH \
+    signed_merge_request_parity --test-threads=1
+)
+```
+
+The scenarios verify OPEN, initial assignment, discussion and replay, duplicate
+and stale-owner rejection, assignment competition, provider source movement and
+per-owner notification capture. They exercise formal review, stale verdict
+cancellation, manual completion, automatic publication, limited Subject authority
+and revocation. Account and signed Worker Ticket detail distinguish live,
+unavailable and completed source evidence; account rich query also captures
+source movement independently of a later MR read. Run the same binary with
+`postgres_selection_publication` to cover the PostgreSQL-only response fence
+and source movement between saved approval and dispatch. The fixtures verify
+durable MR results and notification sources, not delivery, legacy-data import,
+or live model execution.
+
+### 実装結果と関連 MR の移行後の通常 HTTP 経路
+
+`product_signed_implementation_result_and_linked_mr_survive_sqlite_cutover` は、停止した合成 SQLite に確定済み結果と MR の参照を用意し、退避の取込みと独立照合後に両 SQLite ファイルを外す。移行 fixture 用の E2E features は下節と同じだが、`YOI_E2E_SERVER_BIN` には追加 feature なしの通常 Server を指定する。私有 Runtime を登録して署名付きの許可／拒否と新規結果の保存を確認し、Server 再起動後に旧・新の結果と関連 MR を通常 HTTP で照合する。旧操作の再送や配送は行わない。
 
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 

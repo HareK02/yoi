@@ -1,5 +1,7 @@
 import { invocationInput } from "./composer-invocation.ts";
+import { CLIENT_COMMANDS } from "#lib/generated/protocol.ts";
 import type { Segment } from "#lib/generated/protocol.ts";
+import type { GenericConfigCommand } from "./worker-config.ts";
 
 export type WorkerConsoleInputKind =
   | "user"
@@ -16,7 +18,13 @@ export type WorkerConsoleInputRequest = {
 };
 
 export type ComposerCommandResult =
-  | { ok: true; request?: WorkerConsoleInputRequest; action?: "rewind"; notice?: string }
+  | {
+    ok: true;
+    request?: WorkerConsoleInputRequest;
+    action?: "rewind";
+    config?: GenericConfigCommand;
+    notice?: string;
+  }
   | { ok: false; message: string };
 
 type CommandSpec = {
@@ -24,42 +32,24 @@ type CommandSpec = {
   description: string;
 };
 
-export const COMMANDS: Record<string, CommandSpec> = {
-  help: {
-    usage: ":help [command]",
-    description:
-      "Show available Web Console commands or details for one command.",
-  },
-  "?": {
-    usage: ":? [command]",
-    description: "Alias for :help.",
-  },
-  noop: {
-    usage: ":noop",
-    description: "Validate command dispatch without side effects.",
-  },
-  compact: {
-    usage: ":compact",
-    description: "Request immediate Worker context compaction.",
-  },
-  rewind: {
-    usage: ":rewind",
-    description: "Select a user input in Console history with ↑/↓, then Enter to rewind.",
-  },
-  rollback: {
-    usage: ":rollback",
-    description: "Alias for :rewind.",
-  },
-  peer: {
-    usage: ":peer <worker-name>",
-    description:
-      "Register another existing Worker as a reciprocal metadata peer.",
-  },
-  notify: {
-    usage: ":notify <message>",
-    description: "Send an agent-visible notification to the Worker.",
-  },
-};
+// Command names, aliases, usage, and descriptions are owned by the Rust
+// protocol crate's shared spec table; this client only adds execution.
+const WEB_COMMANDS = CLIENT_COMMANDS.filter((spec) =>
+  spec.surfaces.includes("web")
+);
+
+export const COMMANDS: Record<string, CommandSpec> = Object.fromEntries(
+  WEB_COMMANDS.flatMap((spec) => {
+    const entry: CommandSpec = {
+      usage: `:${spec.usage}`,
+      description: spec.description,
+    };
+    return [
+      [spec.name, entry],
+      ...spec.aliases.map((alias) => [alias, entry] as const),
+    ];
+  }),
+);
 
 export function buildComposerRequest(value: string): ComposerCommandResult {
   const content = value.trim();
@@ -219,6 +209,35 @@ function buildColonCommand(commandLine: string): ComposerCommandResult {
       }
       return { ok: true, request: { kind: "notify", content: message } };
     }
+    case "config": {
+      const rest = commandLine.trim().slice(name.length).trimStart();
+      const [sub = "", ...subArgv] = rest.length > 0 ? rest.split(/\s+/) : [];
+      if (rest.length === 0 || sub === "list") {
+        if (subArgv.length > 0) return invalidUsage("config");
+        return { ok: true, config: { kind: "list" } };
+      }
+      if (sub === "show") {
+        if (subArgv.length > 1) return invalidUsage("config");
+        return {
+          ok: true,
+          config: { kind: "show", ...(subArgv[0] ? { key: subArgv[0] } : {}) },
+        };
+      }
+      if (sub === "set") {
+        const key = subArgv[0] ?? "";
+        const afterSet = rest.slice(sub.length).trimStart();
+        const valueRaw = afterSet.slice(key.length).trim();
+        if (!key || !valueRaw) return invalidUsage("config");
+        let value: unknown;
+        try {
+          value = JSON.parse(valueRaw);
+        } catch {
+          value = valueRaw;
+        }
+        return { ok: true, config: { kind: "set", key, value } };
+      }
+      return invalidUsage("config");
+    }
     default:
       return {
         ok: false,
@@ -245,8 +264,8 @@ function helpCommand(argv: string[]): ComposerCommandResult {
       notice: `command: ${name} — usage: ${spec.usage}. ${spec.description}`,
     };
   }
-  const list = ["help", "noop", "compact", "rewind", "peer", "notify"]
-    .map((command) => `${command} (${COMMANDS[command].usage})`)
+  const list = WEB_COMMANDS
+    .map((spec) => `${spec.name} (${COMMANDS[spec.name].usage})`)
     .join(", ");
   return {
     ok: true,

@@ -2641,6 +2641,23 @@ async fn controller_loop<C, St>(
             // start it while repair/cleanup attention is required.
             pending = None;
         }
+        // Configuration changes accepted while idle or paused apply at
+        // this non-running boundary, without waiting for the next input
+        // or Continue. A staged run keeps its own boundary semantics:
+        // Submit/Resume apply in pre-run preparation, and notification
+        // continuations deliberately do not.
+        if pending.is_none()
+            && !worker.has_failed_segment_activation()
+            && !worker.has_pending_compaction_cleanup()
+            && worker.take_configuration_apply_request()
+        {
+            if let Err(error) = worker.apply_pending_configuration() {
+                tracing::warn!(
+                    error = %error,
+                    "idle configuration application failed; recorded in configuration state"
+                );
+            }
+        }
         // here so the status flip → drive_turn → finish sequence lives
         // in one place, regardless of which Method caused it.
         if let Some(run) = pending.take() {
@@ -3470,7 +3487,10 @@ async fn controller_loop<C, St>(
 
             // ListCompletions is handled by the Host protocol adapter (direct
             // response). If it reaches the controller, ignore it.
-            Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. } => {}
+            Method::ConfigList { .. }
+            | Method::ConfigGet { .. }
+            | Method::ConfigSet { .. }
+            | Method::ModelListRefresh { .. } => {}
             Method::ListCompletions { .. } => {}
 
             Method::WorkerEvent(event) => {
@@ -3997,7 +4017,12 @@ where
                             pending: pending_submissions.snapshot(),
                         });
                     }
-                    Some(Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. }) => {}
+                    Some(
+                        Method::ConfigList { .. }
+                        | Method::ConfigGet { .. }
+                        | Method::ConfigSet { .. }
+                        | Method::ModelListRefresh { .. },
+                    ) => {}
                     Some(Method::ListCompletions { .. }) => {}
                     Some(Method::ListWorkers | Method::RestoreWorker { .. } | Method::RegisterPeer { .. }) => {
                         let _ = working_event_tx.send(Event::Error {

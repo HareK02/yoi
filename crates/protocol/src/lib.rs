@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 pub mod background_failure;
+pub mod client_commands;
+pub use client_commands::{CLIENT_COMMANDS, ClientCommandSpec, ClientSurface, client_commands_for};
 pub mod config;
 pub mod control_failure;
 pub use config::{
@@ -396,6 +398,15 @@ pub enum Method {
         // the same lock as admission. Exact replay includes this original input,
         // but precedes CAS and returns the original receipt, not current state.
         expected_state_sequence: u64,
+    },
+    /// Start a best-effort refresh of dynamically discovered provider model
+    /// lists (currently the `core.model` catalog). The reply is the current
+    /// settings snapshot (`Listed`); completion is observed by re-reading
+    /// `ConfigList`, whose `core.model` descriptor metadata reports
+    /// per-provider loading/ok/empty/error states. A refresh never changes
+    /// the effective selection and never blocks on the network.
+    ModelListRefresh {
+        request_id: String,
     },
     /// Durably accept typed input for immediate activation or the session FIFO.
     /// Running or Paused Workers queue Submit for a later turn; use Notify for

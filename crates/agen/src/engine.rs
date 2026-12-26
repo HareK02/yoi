@@ -678,6 +678,13 @@ pub struct Engine<C: LlmClient, S: EngineState = Mutable, A: Send + Sync = ()> {
     max_turns: Option<u32>,
     /// Selected tool-call execution start boundary.
     tool_call_dispatch_mode: ToolCallDispatchMode,
+    /// Dispatch configuration the early-dispatch deferral warning was last
+    /// emitted for, as `(mode, provider_supports_early,
+    /// interceptor_supports_early)`. The warning describes the loaded
+    /// client rather than an individual request, so it fires once per
+    /// distinct configuration and again after `replace_client` loads a
+    /// new client.
+    early_dispatch_deferred_warned_for: Option<(ToolCallDispatchMode, bool, bool)>,
     /// Caller-selected policy for interrupting started provider operations.
     tool_execution_policy: ToolExecutionPolicy,
     /// AgentTurn-start callbacks (1:1 with LlmCall today)
@@ -2779,21 +2786,37 @@ impl<C: LlmClient, S: EngineState, A: Send + Sync> Engine<C, S, A> {
                 == ToolCallDispatchMode::OnToolCallComplete
                 && provider_supports_early
                 && interceptor_supports_early;
-            if self.tool_call_dispatch_mode == ToolCallDispatchMode::OnToolCallComplete
+            // The deferral is a property of the loaded client and dispatch
+            // mode, so surface it once when that configuration first takes
+            // effect instead of repeating it on every request.
+            let deferral_warning = if self.tool_call_dispatch_mode
+                == ToolCallDispatchMode::OnToolCallComplete
                 && !provider_supports_early
             {
-                self.emit_warning(
+                Some(
                     "tool-call early dispatch deferred until response completion: provider does not expose a trustworthy per-call completion boundary",
-                );
-            }
-            if self.tool_call_dispatch_mode == ToolCallDispatchMode::OnToolCallComplete
+                )
+            } else if self.tool_call_dispatch_mode == ToolCallDispatchMode::OnToolCallComplete
                 && provider_supports_early
                 && !interceptor_supports_early
             {
-                self.emit_warning(
+                Some(
                     "tool-call early dispatch deferred until response completion: interceptor requires the whole-response turn-end gate",
-                );
+                )
+            } else {
+                None
+            };
+            let dispatch_configuration = (
+                self.tool_call_dispatch_mode,
+                provider_supports_early,
+                interceptor_supports_early,
+            );
+            if let Some(warning) = deferral_warning
+                && self.early_dispatch_deferred_warned_for != Some(dispatch_configuration)
+            {
+                self.emit_warning(warning);
             }
+            self.early_dispatch_deferred_warned_for = Some(dispatch_configuration);
             if early_dispatch {
                 let response_id = format!("assistant-response-{current_turn}-{current_llm_call}");
                 self.append_history_items(
@@ -3723,30 +3746,32 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
     /// The host decides whether configuration actually changed, serializes this
     /// check with history/tool changes, and commits its durable switch record
     /// before calling [`replace_client`](Self::replace_client). No model request
-    /// is sent. Opaque/provider-identified reasoning cannot safely cross model
-    /// identities; unsigned text is accepted only when the candidate preserves it.
+    /// is sent. Provider-bound reasoning ([`Item::is_opaque_or_signed_reasoning`])
+    /// belongs to the current client and cannot cross model identities, so it is
+    /// excluded from the candidate request; the host drops the same items from
+    /// its in-memory history when the switch applies. Unsigned reasoning text
+    /// remains and is accepted only when the candidate preserves it.
     /// Deferred tools must be materialized before validation so their schemas
     /// participate in capability and context checks.
     pub fn validate_client_change(&self, client: &C, history: &History<A>) -> Result<(), String> {
-        if history.items().any(|item| {
-            matches!(item, Item::Reasoning {
-            id, encrypted_content, signature, ..
-        } if id.is_some() || encrypted_content.is_some() || signature.is_some())
-        }) {
-            return Err("model change cannot safely transfer opaque or signed reasoning".into());
-        }
         if self.tool_server.has_pending() {
             return Err("materialize deferred tools before model-change validation".into());
         }
         let definitions = self.tool_server.tool_definitions_sorted();
-        let request = self.build_request(&definitions, &history.items_cloned());
+        let items: Vec<Item> = history
+            .items()
+            .filter(|item| !item.is_opaque_or_signed_reasoning())
+            .cloned()
+            .collect();
+        let request = self.build_request(&definitions, &items);
         client.validate_request_for_client_change(&request)
     }
 
     /// Adopt a prepared client after the host's durable boundary has committed.
     ///
     /// The caller must first validate this client against unchanged history and
-    /// tool definitions. This operation is infallible and does not reset an
+    /// tool definitions (provider-bound reasoning excluded; the host drops
+    /// those items when the switch applies). This operation is infallible and does not reset an
     /// interrupted run's budget, tool ownership, callbacks, or history. Provider
     /// completion capabilities are read from the new client on every request.
     ///
@@ -3760,6 +3785,9 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
         self.token_estimator = None;
         self.savings_estimator = None;
         self.cache_anchor = None;
+        // A newly loaded client re-arms the early-dispatch deferral
+        // warning so it surfaces once for the new configuration.
+        self.early_dispatch_deferred_warned_for = None;
     }
 
     /// Create a new annotated Engine (in Mutable state).
@@ -3797,6 +3825,7 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
             tool_execution_batch_count: 0,
             max_turns: None,
             tool_call_dispatch_mode: ToolCallDispatchMode::default(),
+            early_dispatch_deferred_warned_for: None,
             tool_execution_policy: ToolExecutionPolicy::default(),
             turn_start_cbs: Vec::new(),
             turn_end_cbs: Vec::new(),
@@ -4084,6 +4113,7 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
             tool_execution_batch_count: self.tool_execution_batch_count,
             max_turns: self.max_turns,
             tool_call_dispatch_mode: self.tool_call_dispatch_mode,
+            early_dispatch_deferred_warned_for: self.early_dispatch_deferred_warned_for,
             tool_execution_policy: self.tool_execution_policy,
             turn_start_cbs: self.turn_start_cbs,
             turn_end_cbs: self.turn_end_cbs,
@@ -4269,6 +4299,7 @@ impl<C: LlmClient, A: Send + Sync> Engine<C, Locked, A> {
             tool_execution_batch_count: self.tool_execution_batch_count,
             max_turns: self.max_turns,
             tool_call_dispatch_mode: self.tool_call_dispatch_mode,
+            early_dispatch_deferred_warned_for: self.early_dispatch_deferred_warned_for,
             tool_execution_policy: self.tool_execution_policy,
             turn_start_cbs: self.turn_start_cbs,
             turn_end_cbs: self.turn_end_cbs,

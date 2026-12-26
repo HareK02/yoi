@@ -24,6 +24,32 @@ pub struct TicketRelatedWorkerAddRequest {
     pub operation_key: String,
 }
 
+impl TicketRelatedWorkerAddRequest {
+    /// Validate the identity fields required by both a new addition and exact
+    /// replay. This does not authorize the actor or resolve the Ticket or Worker.
+    pub fn validate_identity(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        for value in [
+            workspace_id,
+            ticket_id,
+            &self.runtime_id,
+            &self.worker_id,
+            &self.operation_key,
+            actor,
+        ] {
+            if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control)
+            {
+                return Err(TicketError::Conflict("related Worker identities must be nonempty, without controls and at most 1024 bytes".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TicketRelatedWorkerProvenance {
@@ -161,18 +187,7 @@ pub fn sqlite_ticket_add_related_worker_in_transaction(
             "related Worker addition requires a Host transaction".into(),
         ));
     }
-    for value in [
-        workspace_id,
-        ticket_id,
-        &request.runtime_id,
-        &request.worker_id,
-        &request.operation_key,
-        actor,
-    ] {
-        if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
-            return Err(TicketError::Conflict("related Worker identities must be nonempty, without controls and at most 1024 bytes".into()));
-        }
-    }
+    request.validate_identity(workspace_id, ticket_id, actor)?;
     if !source_context.is_object()
         || source_context
             .as_object()

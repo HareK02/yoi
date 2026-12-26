@@ -662,7 +662,10 @@ pub(crate) use postgres::classification_authorization_pair;
 pub(crate) use postgres::runtime_enrollment::EnrollmentReader;
 #[cfg(unix)]
 pub(crate) use postgres::{
-    AccountWorkerFinalization, AccountWorkerLaunch, SubjectBodyStartAdmission,
+    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
+    CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
+    ConfirmedCheckoutRejection, ExternalProviderOwnership, PublishedSourceCheck, SourceCheckout,
+    SourceWorkdirs, SubjectBodyStartAdmission, external_workdir::ExternalGrantInspection,
 };
 
 #[cfg(all(test, unix))]

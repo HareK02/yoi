@@ -4,8 +4,12 @@ import {
   type ConfigMethod,
   type ConfigResponse,
   type ConfigState,
+  modelChoices,
+  modelListStatuses,
+  modelListsRefreshing,
   selectedModel,
   WorkerConfigClient,
+  WorkerGenericConfig,
   WorkerModelSettings,
 } from "./worker-config.ts";
 
@@ -391,4 +395,247 @@ Deno.test("switching carries only supported pending reasoning and never converts
     await f.model.select(second.value, "invented");
     equal(f.sent.filter((m) => m.method === "config_set").length, 1);
   }
+});
+
+function genericFixture() {
+  const sent: ConfigMethod[] = [];
+  const client = new WorkerConfigClient((method) => {
+    sent.push(method);
+  });
+  const reply = (method: ConfigMethod, result: ConfigResponse) =>
+    client.receive({
+      event: "config_result",
+      data: { request_id: method.params.request_id, result },
+    });
+  async function untilSent(count: number) {
+    for (let i = 0; i < 50 && sent.length < count; i++) {
+      await Promise.resolve();
+    }
+    equal(sent.length, count);
+  }
+  return { sent, reply, untilSent, generic: new WorkerGenericConfig(client) };
+}
+
+const compactionDescriptor: ConfigDescriptor = {
+  key: "core.compaction",
+  owner: "core",
+  value_schema: {},
+  writable: true,
+  apply_at: "run_boundary",
+  choices: [],
+};
+
+Deno.test("generic config lists settings and shows one value", async () => {
+  const f = genericFixture();
+  const listing = f.generic.run({ kind: "list" });
+  await f.untilSent(1);
+  equal(f.sent[0].method, "config_list");
+  f.reply(f.sent[0], {
+    kind: "listed",
+    settings: [compactionDescriptor, descriptor],
+  });
+  equal(
+    await listing,
+    "Config settings:\ncore.compaction (core, writable, run_boundary)\ncore.model (core, writable, run_boundary)",
+  );
+
+  const showing = f.generic.run({ kind: "show", key: "core.compaction" });
+  await f.untilSent(2);
+  f.reply(f.sent[1], {
+    kind: "value",
+    state: {
+      key: "core.compaction",
+      state_sequence: 3,
+      effective: { enabled: true, threshold: 100 },
+      pending: null,
+      failure: null,
+    },
+  });
+  equal(await showing, 'core.compaction: {"enabled":true,"threshold":100}');
+});
+
+Deno.test("generic config set reads sequence, writes, and reconciles", async () => {
+  const f = genericFixture();
+  const current: ConfigState = {
+    key: "core.compaction",
+    state_sequence: 3,
+    effective: { enabled: true, threshold: 100 },
+    pending: null,
+    failure: null,
+  };
+  const setting = f.generic.run({
+    kind: "set",
+    key: "core.compaction",
+    value: { threshold: 300 },
+  });
+  await f.untilSent(1);
+  equal(f.sent[0].method, "config_get");
+  f.reply(f.sent[0], { kind: "value", state: current });
+  await f.untilSent(2);
+  equal(f.sent[1].method, "config_set");
+  equal(f.sent[1].params, {
+    request_id: f.sent[1].params.request_id,
+    key: "core.compaction",
+    value: { threshold: 300 },
+    expected_state_sequence: 3,
+  });
+  const applied: ConfigState = {
+    ...current,
+    state_sequence: 4,
+    pending: { threshold: 300 },
+  };
+  f.reply(f.sent[1], { kind: "value", state: applied });
+  await f.untilSent(3);
+  equal(f.sent[2].method, "config_get");
+  f.reply(f.sent[2], { kind: "value", state: applied });
+  equal(
+    await setting,
+    'core.compaction: {"enabled":true,"threshold":100}; pending: {"threshold":300}',
+  );
+});
+
+Deno.test("generic config refuses core.model writes", async () => {
+  const f = genericFixture();
+  let message = "";
+  try {
+    await f.generic.run({ kind: "set", key: "core.model", value: "x" });
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  equal(message, "Use the model picker to change core.model.");
+  equal(f.sent.length, 0);
+});
+
+Deno.test("model list statuses parse descriptor metadata defensively", async () => {
+  equal(modelListStatuses(null), []);
+  equal(modelListStatuses(descriptor), []);
+  const statuses = modelListStatuses({
+    ...descriptor,
+    metadata: {
+      model_lists: {
+        fixture: { state: "ok", count: 3 },
+        gone: { state: "empty" },
+        broken: { state: "error", message: "timed out" },
+        weird: { state: "mystery" },
+        bad: "nope",
+      },
+    },
+  });
+  equal(statuses, [
+    { provider: "fixture", state: "ok", count: 3 },
+    { provider: "gone", state: "empty" },
+    { provider: "broken", state: "error", message: "timed out" },
+  ]);
+  equal(modelListsRefreshing(statuses), false);
+  equal(
+    modelListsRefreshing(modelListStatuses({
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    })),
+    true,
+  );
+  const [fetched] = modelChoices({
+    ...descriptor,
+    choices: [{
+      label: "Fetched",
+      value: "catalog/fetched",
+      metadata: { dynamic: true },
+    }],
+  });
+  equal(fetched.dynamic, true);
+  equal(fetched.label, "Fetched");
+});
+
+Deno.test("model list refresh polls until loading clears", async () => {
+  const f = fixture();
+  await f.read();
+  const refreshing = f.model.refreshModelLists();
+  await Promise.resolve();
+  const start = f.sent.at(-1)!;
+  equal(start.method, "model_list_refresh");
+  f.reply(start, {
+    kind: "listed",
+    settings: [{
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const get = f.sent.at(-1)!;
+  equal(get.method, "config_get");
+  f.reply(get, { kind: "value", state: initial });
+  await Promise.resolve();
+  // The poll re-reads after its interval; wait for those sends to appear.
+  const beforePoll = f.sent.length;
+  for (let i = 0; i < 100 && f.sent.length <= beforePoll; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  ok(f.sent.length > beforePoll, "expected a polling re-read");
+  const fetched = {
+    ...descriptor,
+    choices: [
+      ...descriptor.choices,
+      { label: "Fetched", value: "catalog/fetched", metadata: { dynamic: true } },
+    ],
+    metadata: { model_lists: { fixture: { state: "ok", count: 1 } } },
+  };
+  f.reply(f.sent.at(-1)!, { kind: "value", state: initial });
+  f.reply(f.sent.at(-2)!, { kind: "listed", settings: [fetched] });
+  await refreshing;
+  equal(f.model.snapshot().ready, true);
+  // A successful refresh stays silent: no notification is raised.
+  equal(f.alerts, []);
+  equal(modelListStatuses(f.model.snapshot().descriptor), [
+    { provider: "fixture", state: "ok", count: 1 },
+  ]);
+  ok(
+    f.model.snapshot().descriptor?.choices.some((c) => c.value === "catalog/fetched"),
+  );
+});
+
+Deno.test("model list refresh failures notify per provider without failing the read", async () => {
+  const f = fixture();
+  await f.read();
+  const refreshing = f.model.refreshModelLists();
+  await Promise.resolve();
+  const start = f.sent.at(-1)!;
+  equal(start.method, "model_list_refresh");
+  f.reply(start, {
+    kind: "listed",
+    settings: [{
+      ...descriptor,
+      metadata: { model_lists: { fixture: { state: "loading" } } },
+    }],
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const get = f.sent.at(-1)!;
+  equal(get.method, "config_get");
+  f.reply(get, { kind: "value", state: initial });
+  await Promise.resolve();
+  const beforePoll = f.sent.length;
+  for (let i = 0; i < 100 && f.sent.length <= beforePoll; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  ok(f.sent.length > beforePoll, "expected a polling re-read");
+  const failed = {
+    ...descriptor,
+    metadata: {
+      model_lists: {
+        fixture: {
+          state: "error",
+          message: "model list endpoint returned HTTP 403",
+        },
+      },
+    },
+  };
+  f.reply(f.sent.at(-1)!, { kind: "value", state: initial });
+  f.reply(f.sent.at(-2)!, { kind: "listed", settings: [failed] });
+  await refreshing;
+  equal(f.model.snapshot().ready, true);
+  equal(f.model.snapshot().error, null);
+  equal(f.alerts, [
+    "Model list update failed for fixture: model list endpoint returned HTTP 403",
+  ]);
 });

@@ -23,6 +23,76 @@ pub struct SetMergeRequestWorker {
     pub now: DateTime<Utc>,
 }
 
+impl SetMergeRequestWorker {
+    #[doc(hidden)]
+    pub fn validate(&self) -> Result<(), MergeRequestError> {
+        for (name, value) in [
+            ("workspace_id", self.workspace_id.as_str()),
+            ("merge_request_id", &self.merge_request_id),
+            ("operation_id", &self.operation_id),
+            ("actor runtime_id", &self.assigned_by.runtime_id),
+            ("actor worker_id", &self.assigned_by.worker_id),
+        ] {
+            nonempty(name, value)?;
+        }
+        if let Some(operation_id) = &self.expected_operation_id {
+            nonempty("expected_operation_id", operation_id)?;
+        }
+        if let Some(worker) = &self.worker {
+            nonempty("worker runtime_id", &worker.runtime_id)?;
+            nonempty("worker worker_id", &worker.worker_id)?;
+        }
+        Ok(())
+    }
+
+    /// Replay uses the Workspace-wide operation key, before current-owner CAS.
+    #[doc(hidden)]
+    pub fn replay(
+        &self,
+        mr_id: &str,
+        kind: &str,
+        payload: &str,
+    ) -> Result<WorkerAssignedEvent, MergeRequestError> {
+        if mr_id == self.merge_request_id && kind == "worker_assigned" {
+            let event: WorkerAssignedEvent = json(payload)?;
+            if event.previous_operation_id == self.expected_operation_id
+                && event.worker == self.worker
+                && event.assigned_by == self.assigned_by
+            {
+                return Ok(event);
+            }
+        }
+        Err(MergeRequestError::Conflict(
+            "worker assignment operation fingerprint mismatch".into(),
+        ))
+    }
+
+    #[doc(hidden)]
+    pub fn require_expected_owner(&self, mr: &MergeRequest) -> Result<(), MergeRequestError> {
+        if mr.current_worker().map(|event| &event.operation_id)
+            != self.expected_operation_id.as_ref()
+        {
+            return Err(MergeRequestError::Conflict(
+                "current MR Worker assignment changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn event(&self, sequence: u64) -> WorkerAssignedEvent {
+        WorkerAssignedEvent {
+            event_id: Uuid::now_v7().to_string(),
+            sequence,
+            operation_id: self.operation_id.clone(),
+            previous_operation_id: self.expected_operation_id.clone(),
+            worker: self.worker.clone(),
+            assigned_by: self.assigned_by.clone(),
+            created_at: self.now,
+        }
+    }
+}
+
 impl MergeRequest {
     /// Requires the full thread. An absent event means ownership was never recorded;
     /// an event with no Worker is an explicit release and retains its CAS identity.
@@ -31,6 +101,25 @@ impl MergeRequest {
             MergeRequestThreadEvent::WorkerAssigned(event) => Some(event),
             _ => None,
         })
+    }
+
+    /// Checks the retained ownership fence only; callers must admit repository and actor access.
+    #[doc(hidden)]
+    pub fn require_worker_owner(&self, auth: &MergeRequestAuth) -> Result<(), MergeRequestError> {
+        let current = self.current_worker().ok_or_else(|| {
+            MergeRequestError::Unauthorized(
+                "MR Worker ownership is unassigned; legacy ownership must be explicitly assigned"
+                    .into(),
+            )
+        })?;
+        if current.operation_id != auth.assignment_id
+            || current.worker.as_ref() != Some(&auth.actor())
+        {
+            return Err(MergeRequestError::Unauthorized(
+                "not current MR Worker or stale ownership operation".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -66,22 +155,7 @@ impl MergeRequestStore {
         i: SetMergeRequestWorker,
         admit: impl Fn(&Connection) -> Result<(), MergeRequestError>,
     ) -> Result<WorkerAssignedEvent, MergeRequestError> {
-        for (name, value) in [
-            ("workspace_id", i.workspace_id.as_str()),
-            ("merge_request_id", &i.merge_request_id),
-            ("operation_id", &i.operation_id),
-            ("actor runtime_id", &i.assigned_by.runtime_id),
-            ("actor worker_id", &i.assigned_by.worker_id),
-        ] {
-            nonempty(name, value)?;
-        }
-        if let Some(operation_id) = &i.expected_operation_id {
-            nonempty("expected_operation_id", operation_id)?;
-        }
-        if let Some(worker) = &i.worker {
-            nonempty("worker runtime_id", &worker.runtime_id)?;
-            nonempty("worker worker_id", &worker.worker_id)?;
-        }
+        i.validate()?;
         let mut connection = self.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -94,34 +168,14 @@ impl MergeRequestStore {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
         if let Some((mr_id, kind, payload)) = existing {
-            if mr_id == i.merge_request_id && kind == "worker_assigned" {
-                let event: WorkerAssignedEvent = json(&payload)?;
-                if event.previous_operation_id == i.expected_operation_id
-                    && event.worker == i.worker
-                    && event.assigned_by == i.assigned_by
-                {
-                    return Ok(event);
-                }
-            }
-            return Err(MergeRequestError::Conflict(
-                "worker assignment operation fingerprint mismatch".into(),
-            ));
+            return i.replay(&mr_id, &kind, &payload);
         }
-        if mr.current_worker().map(|event| &event.operation_id) != i.expected_operation_id.as_ref()
-        {
-            return Err(MergeRequestError::Conflict(
-                "current MR Worker assignment changed".into(),
-            ));
-        }
-        let event = WorkerAssignedEvent {
-            event_id: Uuid::now_v7().to_string(),
-            sequence: next_seq(&transaction, &i.workspace_id, &i.merge_request_id)?,
-            operation_id: i.operation_id,
-            previous_operation_id: i.expected_operation_id,
-            worker: i.worker,
-            assigned_by: i.assigned_by,
-            created_at: i.now,
-        };
+        i.require_expected_owner(&mr)?;
+        let event = i.event(next_seq(
+            &transaction,
+            &i.workspace_id,
+            &i.merge_request_id,
+        )?);
         insert_event(
             &transaction,
             &i.workspace_id,
@@ -145,20 +199,7 @@ impl MergeRequestStore {
         mr: &MergeRequest,
     ) -> Result<(), MergeRequestError> {
         self.repo(auth, &mr.repository_id)?;
-        let current = mr.current_worker().ok_or_else(|| {
-            MergeRequestError::Unauthorized(
-                "MR Worker ownership is unassigned; legacy ownership must be explicitly assigned"
-                    .into(),
-            )
-        })?;
-        if current.operation_id != auth.assignment_id
-            || current.worker.as_ref() != Some(&auth.actor())
-        {
-            return Err(MergeRequestError::Unauthorized(
-                "not current MR Worker or stale ownership operation".into(),
-            ));
-        }
-        Ok(())
+        mr.require_worker_owner(auth)
     }
 }
 

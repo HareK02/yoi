@@ -1105,6 +1105,8 @@ async fn handle_console_event<T: Socket>(
             let refresh_model = matches!(event, Event::Snapshot { .. } | Event::Greeting { .. });
             if matches!(event, Event::Error { .. }) {
                 app.model_config_delivery_failed();
+                app.config_settings_delivery_failed();
+                app.config_settings_delivery_failed();
             }
             if matches!(event, Event::Snapshot { .. }) {
                 // Reconnect rebuilds the selected body from its own snapshot,
@@ -1132,6 +1134,7 @@ async fn handle_console_event<T: Socket>(
             app.cancel_completion();
             app.connected = false;
             app.model_config_delivery_failed();
+            app.config_settings_delivery_failed();
             app.mark_orphan_compacts_incomplete();
             app.push_error("Connection lost");
         }
@@ -1205,7 +1208,10 @@ async fn run_loop<T: Socket>(
             &mut upload_rx,
             app.connected,
             client.next_console_event(),
-            app.running || app.selected_worker_view().running || app.model_config_needs_tick(),
+            app.running
+                || app.selected_worker_view().running
+                || app.model_config_needs_tick()
+                || app.config_settings_needs_tick(),
             animation_tick.tick(),
         )
         .await
@@ -1215,7 +1221,10 @@ async fn run_loop<T: Socket>(
             }
             LoopInput::Upload(result) => client.finish_upload(app, result).await,
             LoopInput::Worker(event) => handle_console_event(app, client, event?).await?,
-            LoopInput::Tick => app.expire_model_config(),
+            LoopInput::Tick => {
+                app.expire_model_config();
+                app.expire_config_settings();
+            }
         }
 
         terminal.draw(|f| ui::draw(f, app))?;
@@ -1325,6 +1334,7 @@ async fn send_console_method<T: Socket>(
             Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. }
         ) {
             app.model_config_delivery_failed();
+            app.config_settings_delivery_failed();
             app.push_error(format!("Settings delivery failed: {error}. The outcome may be unknown; no new change was retried automatically."));
             return Ok(());
         }
@@ -2409,6 +2419,7 @@ mod tests {
                             value: serde_json::json!("catalog/custom"),
                             metadata: None,
                         }],
+                        metadata: None,
                     }],
                 },
             })),

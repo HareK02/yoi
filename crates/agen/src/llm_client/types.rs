@@ -174,6 +174,17 @@ pub enum Item {
 }
 
 impl Item {
+    /// Whether this is reasoning bound to the client that produced it:
+    /// opaque encrypted content, a provider signature, or a
+    /// provider-assigned item id. Such items cannot cross model
+    /// identities; unsigned reasoning text (none of the three) is plain
+    /// text a candidate scheme may preserve or reject on its merits.
+    pub fn is_opaque_or_signed_reasoning(&self) -> bool {
+        matches!(self, Item::Reasoning {
+            id, encrypted_content, signature, ..
+        } if id.is_some() || encrypted_content.is_some() || signature.is_some())
+    }
+
     // ========================================================================
     // Message constructors
     // ========================================================================

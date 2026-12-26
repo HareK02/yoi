@@ -589,14 +589,11 @@ impl<S: Scheme + Clone + 'static> LlmClient for HttpTransport<S> {
                         image_estimate = image_estimate.saturating_add(pixels);
                     }
                 }
-                Item::Reasoning {
-                    id,
-                    summary,
-                    encrypted_content,
-                    signature,
-                    ..
-                } => {
-                    if id.is_some() || encrypted_content.is_some() || signature.is_some() {
+                Item::Reasoning { summary, .. } => {
+                    // The engine excludes provider-bound reasoning before
+                    // validation; a direct caller passing it unfiltered
+                    // still fails here rather than sending it cross-model.
+                    if item.is_opaque_or_signed_reasoning() {
                         return Err(
                             "model change cannot safely transfer opaque or signed reasoning".into(),
                         );

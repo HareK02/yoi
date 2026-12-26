@@ -19,8 +19,60 @@ use super::OpenAIScheme;
 pub struct OpenAIStreamState {
     thinking: std::collections::BTreeSet<usize>,
     pub(super) tools: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    pub(super) completed_tools:
+        std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    pub(super) tool_argument_scans: std::collections::BTreeMap<(usize, usize), ToolArgumentScan>,
     pub(super) finished_choices: std::collections::BTreeSet<usize>,
     done: bool,
+}
+
+/// Incremental bracket scan over one call's streamed argument fragments.
+///
+/// A call's arguments are a single JSON value; once its outermost bracket
+/// closes, no further fragment can extend it without invalidating the
+/// value. That makes bracket closure a per-call completion boundary that
+/// interleaving with other indices cannot disturb.
+#[derive(Default)]
+pub(super) struct ToolArgumentScan {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    started: bool,
+}
+
+impl ToolArgumentScan {
+    /// Feed one fragment; returns true when it completes the top-level value.
+    pub(super) fn feed(&mut self, fragment: &str) -> bool {
+        for char in fragment.chars() {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if char == '\\' {
+                    self.escaped = true;
+                } else if char == '"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match char {
+                '"' => self.in_string = true,
+                '{' | '[' => {
+                    self.depth += 1;
+                    self.started = true;
+                }
+                '}' | ']' => {
+                    if self.started && self.depth > 0 {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 fn thinking_stop(index: usize) -> Event {
@@ -70,6 +122,8 @@ impl Scheme for OpenAIScheme {
         if data.trim() == "[DONE]" {
             state.done = true;
             state.tools.clear();
+            state.completed_tools.clear();
+            state.tool_argument_scans.clear();
             return Ok(std::mem::take(&mut state.thinking)
                 .into_iter()
                 .map(thinking_stop)

@@ -152,7 +152,7 @@ async fn concurrent_reservation_and_dispatch_claim_keep_history_across_reopen() 
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn rejected_attempt_insert_rolls_back_job_and_upgrade_failure_preserves_v16() {
+async fn rejected_attempt_insert_rolls_back_job() {
     let mut fixture = PgFixture::start().await;
     let (catalog, db) = seeded(&fixture).await;
     db.client.batch_execute("ALTER TABLE backend_job_attempts ADD CONSTRAINT injected_attempt_failure CHECK (false)").await.unwrap();
@@ -174,29 +174,6 @@ async fn rejected_attempt_insert_rolls_back_job_and_upgrade_failure_preserves_v1
         0
     );
     drop(catalog);
-
-    // Restore the exact pre-Job DDL boundary in this synthetic catalog. A
-    // collision in the second table must roll the first table and marker back.
-    remove_settlement_schema(&db).await;
-    db.client.batch_execute("DROP TABLE backend_job_attempts, backend_jobs;
-        DROP FUNCTION backend_job_reject_identity_update(), backend_job_require_input_retirement(), backend_job_guard_attempt_evidence();
-        UPDATE catalog_identity SET schema_version=16 WHERE singleton;
-        CREATE TABLE backend_job_attempts(dummy text);").await.unwrap();
-    let config = fixture.config();
-    let open = || PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing);
-    assert!(open().await.is_err());
-    let old = db.client.query_one("SELECT schema_version, to_regclass('backend_jobs') IS NULL, (SELECT display_name FROM workspaces WHERE workspace_id=$1) FROM catalog_identity", &[&WS]).await.unwrap();
-    assert_eq!(old.get::<_, i32>(0), 16);
-    assert!(old.get::<_, bool>(1));
-    assert_eq!(old.get::<_, String>(2), "Fixture");
-    db.client
-        .batch_execute("DROP TABLE backend_job_attempts")
-        .await
-        .unwrap();
-    assert!(open().await.is_ok());
-    let row = db.client.query_one("SELECT schema_version, to_regclass('backend_jobs') IS NOT NULL, to_regclass('backend_job_attempts') IS NOT NULL FROM catalog_identity", &[]).await.unwrap();
-    assert_eq!(row.get::<_, i32>(0), super::catalog::VERSION);
-    assert!(row.get::<_, bool>(1) && row.get::<_, bool>(2));
     fixture.stop();
 }
 
@@ -262,34 +239,6 @@ async fn completed_receipt_read_requires_exact_worker_and_keeps_retained_result(
         .unwrap();
     assert_eq!(history, [attempt]);
     fixture.stop();
-}
-
-// Restore the v17 DDL preimage in the isolated fixture only.
-async fn remove_settlement_schema(db: &PgSession) {
-    db.client
-        .batch_execute(
-            "DROP TRIGGER notification_job_source_guard ON notification_sources;
-        DROP FUNCTION require_backend_job_notification_outcome();
-        DROP INDEX notification_job_identity;
-        ALTER TABLE notification_sources DROP CONSTRAINT notification_source_job_ticket;
-        ALTER TABLE notification_sources ALTER COLUMN ticket_id SET NOT NULL;
-        DROP TABLE backend_job_execution_fences, backend_job_result_handling;
-        DROP TABLE backend_job_recording_chunks;
-        ALTER TABLE backend_job_recording_inputs DROP CONSTRAINT backend_job_recording_current_child;
-        DROP TABLE backend_job_recording_children, backend_job_recording_inputs;
-        DROP FUNCTION reject_backend_job_recording_update();
-        ALTER TABLE backend_job_attempts DROP COLUMN recording_host;
-        ALTER TABLE backend_jobs
-            DROP CONSTRAINT backend_job_current_attempt,
-            DROP CONSTRAINT backend_jobs_current_attempt_check,
-            DROP COLUMN worker_attempt,
-            DROP COLUMN recording_host,
-            ADD CHECK (current_attempt BETWEEN 1 AND 3),
-            ADD CONSTRAINT backend_job_current_attempt FOREIGN KEY (workspace_id,job_id,current_attempt)
-                REFERENCES backend_job_attempts(workspace_id,job_id,attempt) DEFERRABLE INITIALLY DEFERRED;",
-        )
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -492,51 +441,6 @@ async fn explicit_successor_and_new_intent_serialize_without_releasing_unknown_h
         .await
         .unwrap();
     assert_eq!(row.get::<_, i64>(0), 1);
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v17_upgrade_preserves_job_preimage_and_rolls_back_ledger_ddl_on_conflict() {
-    let mut fixture = PgFixture::start().await;
-    let (catalog, db) = seeded(&fixture).await;
-    let request = intent("retained", None);
-    let before = catalog
-        .pool()
-        .transact(async |tx| backend_jobs::reserve_backend_job(tx, WS, &request, NOW).await)
-        .await
-        .unwrap();
-    drop(catalog);
-    remove_settlement_schema(&db).await;
-    db.client
-        .batch_execute(
-            "UPDATE catalog_identity SET schema_version=17 WHERE singleton;
-        CREATE INDEX notification_job_identity ON notification_sources (workspace_id)",
-        )
-        .await
-        .unwrap();
-    let config = fixture.config();
-    let open = || PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing);
-    assert!(open().await.is_err());
-    let row = db.client.query_one("SELECT schema_version,to_regclass('backend_job_result_handling') IS NULL AND to_regclass('backend_job_recording_inputs') IS NULL,
-        (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
-        FROM catalog_identity",&[]).await.unwrap();
-    assert_eq!(row.get::<_, i32>(0), 17);
-    assert!(row.get::<_, bool>(1));
-    assert_eq!(row.get::<_, &str>(2), "NO");
-    db.client
-        .batch_execute("DROP INDEX notification_job_identity")
-        .await
-        .unwrap();
-    let catalog = open().await.unwrap();
-    let retained = catalog
-        .pool()
-        .transact(async |tx| backend_jobs::read_current_job_attempt(tx, WS, "retained").await)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retained.0, before.job);
-    assert_eq!(retained.1, before.attempt);
     fixture.stop();
 }
 

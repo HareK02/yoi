@@ -25,8 +25,8 @@ pub struct CleanupResourceTarget {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CleanupResourceSnapshot {
-    target: Option<CleanupResourceTarget>,
+pub(crate) struct CleanupResourceSnapshot {
+    pub(crate) target: Option<CleanupResourceTarget>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +105,14 @@ pub struct CleanupOperation {
 }
 
 impl CleanupOperation {
+    pub(crate) fn append_failures(&mut self, failures: &[BackgroundFailure]) {
+        self.failures.extend(
+            failures
+                .iter()
+                .map(|failure| failure.as_storage_str().to_owned()),
+        );
+    }
+
     pub fn failures(&self) -> Vec<StoredFailure> {
         self.failures
             .iter()
@@ -135,6 +143,28 @@ impl std::fmt::Debug for LoadedCleanupOperation {
 }
 
 impl LoadedCleanupOperation {
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub(crate) fn decode(raw: String) -> Result<Self> {
+        Ok(Self {
+            operation: parse(&raw)?,
+            raw,
+        })
+    }
+
+    pub(crate) fn encode(operation: CleanupOperation) -> Result<Self> {
+        validate_operation(&operation)?;
+        let raw = serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupV1(
+            operation.clone(),
+        ))
+        .map_err(|_| {
+            Error::RegistryInconsistency("External cleanup operation encoding failed".into())
+        })?;
+        Ok(Self { operation, raw })
+    }
+
     pub fn operation(&self) -> &CleanupOperation {
         &self.operation
     }
@@ -161,6 +191,63 @@ impl std::fmt::Debug for LoadedCleanupIntent {
 }
 
 impl LoadedCleanupIntent {
+    pub(crate) fn matches_binding(
+        &self,
+        workspace: &str,
+        grant: &str,
+        provider: &str,
+        generation: u64,
+        workdir: &str,
+    ) -> bool {
+        self.workspace_id == workspace
+            && self.grant_id == grant
+            && self.provider_instance_id == provider
+            && self.grant_generation == generation
+            && self.working_directory_id == workdir
+    }
+
+    pub(crate) fn identity(&self) -> (&str, &str, &str) {
+        (
+            &self.workspace_id,
+            &self.grant_id,
+            &self.working_directory_id,
+        )
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub(crate) fn admit(
+        &self,
+        request: &CleanupRequest,
+        failures: &[BackgroundFailure],
+    ) -> Result<LoadedCleanupOperation> {
+        LoadedCleanupOperation::encode(new_operation(request, self.failures.clone(), failures))
+    }
+
+    pub(crate) fn with_failures(&self, failures: &[BackgroundFailure]) -> Result<Self> {
+        let mut saved = self.clone();
+        saved.failures.extend(
+            failures
+                .iter()
+                .map(|failure| failure.as_storage_str().to_owned()),
+        );
+        saved.raw = serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupIntentV1 {
+            workspace_id: saved.workspace_id.clone(),
+            grant_id: saved.grant_id.clone(),
+            provider_instance_id: saved.provider_instance_id.clone(),
+            grant_generation: saved.grant_generation,
+            working_directory_id: saved.working_directory_id.clone(),
+            resource_snapshot: saved.resource_snapshot.clone(),
+            failures: saved.failures.clone(),
+        })
+        .map_err(|_| {
+            Error::RegistryInconsistency("External cleanup intent encoding failed".into())
+        })?;
+        Ok(saved)
+    }
+
     pub fn resource_target(&self) -> Option<&CleanupResourceTarget> {
         self.resource_snapshot
             .as_ref()
@@ -194,6 +281,28 @@ enum CleanupDocument {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ResourceOwner {
+    NeverAttached,
+    Attached { target: CleanupResourceTarget },
+}
+
+/// NULL is unknown legacy ownership, not proof of never having attached.
+pub(crate) fn decode_resource_owner(raw: Option<&str>) -> Result<Option<CleanupResourceSnapshot>> {
+    raw.map(|raw| {
+        let owner = serde_json::from_str(raw).map_err(|_| {
+            Error::RegistryInconsistency("External Workdir resource owner cannot be read".into())
+        })?;
+        let target = match owner {
+            ResourceOwner::NeverAttached => None,
+            ResourceOwner::Attached { target } => Some(target),
+        };
+        Ok(CleanupResourceSnapshot { target })
+    })
+    .transpose()
+}
+
 /// Current ownership outranks the fence-time locator. Empty historical snapshots
 /// are not absence evidence; only the grant's atomic never-attached state is.
 fn current_resource_snapshot(
@@ -218,7 +327,7 @@ fn current_resource_snapshot(
     Ok(retained.filter(|snapshot| snapshot.target.is_some()))
 }
 
-fn encode_intent(
+pub(crate) fn encode_intent(
     workspace: &str,
     grant: &str,
     provider: &str,
@@ -280,6 +389,31 @@ pub(crate) fn read_intent(
         )
         .optional()?
         .flatten();
+    let Some(mut intent) = decode_intent(raw)? else {
+        return Ok(None);
+    };
+    if intent.workspace_id != workspace || intent.grant_id != grant {
+        return Err(conflict());
+    }
+    ensure_grant_binding(
+        conn,
+        workspace,
+        grant,
+        &intent.provider_instance_id,
+        intent.grant_generation,
+        &intent.working_directory_id,
+    )?;
+    intent.resource_snapshot = current_resource_snapshot(
+        conn,
+        workspace,
+        grant,
+        &intent.working_directory_id,
+        intent.resource_snapshot,
+    )?;
+    Ok(Some(intent))
+}
+
+pub(crate) fn decode_intent(raw: Option<String>) -> Result<Option<LoadedCleanupIntent>> {
     let Some(raw) = raw.filter(|raw| !legacy_observation_only(Some(raw))) else {
         return Ok(None);
     };
@@ -296,24 +430,6 @@ pub(crate) fn read_intent(
     else {
         return Ok(None);
     };
-    if workspace_id != workspace || grant_id != grant {
-        return Err(conflict());
-    }
-    ensure_grant_binding(
-        conn,
-        &workspace_id,
-        &grant_id,
-        &provider_instance_id,
-        grant_generation,
-        &working_directory_id,
-    )?;
-    let resource_snapshot = current_resource_snapshot(
-        conn,
-        workspace,
-        grant,
-        &working_directory_id,
-        resource_snapshot,
-    )?;
     Ok(Some(LoadedCleanupIntent {
         workspace_id,
         grant_id,
@@ -335,22 +451,7 @@ pub(crate) fn append_intent_failures(
     now: &str,
 ) -> Result<LoadedCleanupIntent> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut saved = expected.clone();
-    saved.failures.extend(
-        failures
-            .iter()
-            .map(|failure| failure.as_storage_str().to_owned()),
-    );
-    let raw = serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupIntentV1 {
-        workspace_id: saved.workspace_id.clone(),
-        grant_id: saved.grant_id.clone(),
-        provider_instance_id: saved.provider_instance_id.clone(),
-        grant_generation: saved.grant_generation,
-        working_directory_id: saved.working_directory_id.clone(),
-        resource_snapshot: saved.resource_snapshot.clone(),
-        failures: saved.failures.clone(),
-    })
-    .map_err(|_| Error::RegistryInconsistency("External cleanup intent encoding failed".into()))?;
+    let saved = expected.with_failures(failures)?;
     let changed = tx.execute(
         "UPDATE external_workdir_grants SET cleanup_error=?6,cleanup_updated_at=?7
          WHERE workspace_id=?1 AND grant_id=?2 AND provider_instance_id=?3
@@ -362,7 +463,7 @@ pub(crate) fn append_intent_failures(
             expected.provider_instance_id,
             i64::try_from(expected.grant_generation).map_err(|_| conflict())?,
             expected.working_directory_id,
-            raw,
+            saved.raw(),
             now,
             expected.raw
         ],
@@ -371,7 +472,6 @@ pub(crate) fn append_intent_failures(
         return Err(conflict());
     }
     tx.commit()?;
-    saved.raw = raw;
     Ok(saved)
 }
 
@@ -380,11 +480,11 @@ pub enum CleanupAdmission {
     Existing(LoadedCleanupOperation),
 }
 
-fn conflict() -> Error {
+pub(crate) fn conflict() -> Error {
     Error::WorkdirAttachmentConflict("External grant cleanup operation changed".into())
 }
 
-fn valid_request(request: &CleanupRequest) -> bool {
+pub(crate) fn valid_request(request: &CleanupRequest) -> bool {
     !request.operation_id.is_empty()
         && request.grant_generation > 0
         && request.target.as_ref().is_none_or(|target| {
@@ -408,6 +508,11 @@ fn parse(raw: &str) -> Result<CleanupOperation> {
     else {
         return Err(conflict());
     };
+    validate_operation(&operation)?;
+    Ok(operation)
+}
+
+fn validate_operation(operation: &CleanupOperation) -> Result<()> {
     if !valid_request(&operation.request)
         || (operation.observation_only && operation.runtime_dispatched)
         || (operation.runtime_status.is_some() && !operation.runtime_dispatched)
@@ -424,7 +529,7 @@ fn parse(raw: &str) -> Result<CleanupOperation> {
             "Invalid External cleanup operation".into(),
         ));
     }
-    Ok(operation)
+    Ok(())
 }
 
 pub(crate) fn diagnostic_failures(raw: &str) -> Vec<StoredFailure> {
@@ -673,30 +778,8 @@ pub(crate) fn begin(
         }
     };
 
-    let operation = CleanupOperation {
-        request: request.clone(),
-        release_confirmed: false,
-        runtime_dispatched: false,
-        runtime_status: None,
-        settled: false,
-        resources_absent: false,
-        observation_only: false,
-        legacy_evidence: None,
-        failures: retained_failures
-            .into_iter()
-            .chain(
-                failures
-                    .iter()
-                    .map(|failure| failure.as_storage_str().to_owned()),
-            )
-            .collect(),
-    };
-    let raw = serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupV1(
-        operation.clone(),
-    ))
-    .map_err(|_| {
-        Error::RegistryInconsistency("External cleanup operation encoding failed".into())
-    })?;
+    let saved =
+        LoadedCleanupOperation::encode(new_operation(request, retained_failures, failures))?;
     let changed = tx.execute(
         "UPDATE external_workdir_grants SET cleanup_error=?6,cleanup_updated_at=?7
          WHERE workspace_id=?1 AND grant_id=?2 AND provider_instance_id=?3
@@ -708,7 +791,7 @@ pub(crate) fn begin(
             request.provider_instance_id,
             request.grant_generation as i64,
             request.working_directory_id,
-            raw,
+            saved.raw(),
             now,
             previous_raw
         ],
@@ -717,10 +800,27 @@ pub(crate) fn begin(
         return Err(conflict());
     }
     tx.commit()?;
-    Ok(CleanupAdmission::Admitted(LoadedCleanupOperation {
-        operation,
-        raw,
-    }))
+    Ok(CleanupAdmission::Admitted(saved))
+}
+
+fn new_operation(
+    request: &CleanupRequest,
+    retained_failures: Vec<String>,
+    failures: &[BackgroundFailure],
+) -> CleanupOperation {
+    let mut operation = CleanupOperation {
+        request: request.clone(),
+        release_confirmed: false,
+        runtime_dispatched: false,
+        runtime_status: None,
+        settled: false,
+        resources_absent: false,
+        observation_only: false,
+        legacy_evidence: None,
+        failures: retained_failures,
+    };
+    operation.append_failures(failures);
+    operation
 }
 
 fn save_in_transaction(
@@ -733,13 +833,8 @@ fn save_in_transaction(
         return Err(conflict());
     }
     ensure_binding(conn, &operation.request)?;
-    let raw = serde_json::to_string(&CleanupDocument::ExternalWorkdirCleanupV1(
-        operation.clone(),
-    ))
-    .map_err(|_| {
-        Error::RegistryInconsistency("External cleanup operation encoding failed".into())
-    })?;
-    let request = &operation.request;
+    let saved = LoadedCleanupOperation::encode(operation)?;
+    let request = &saved.operation.request;
     let changed = conn.execute(
         "UPDATE external_workdir_grants SET cleanup_error=?6,cleanup_updated_at=?7,
            cleanup_state=CASE WHEN ?9 THEN 'completed' ELSE cleanup_state END
@@ -752,16 +847,16 @@ fn save_in_transaction(
             request.provider_instance_id,
             request.grant_generation as i64,
             request.working_directory_id,
-            raw,
+            saved.raw(),
             now,
             expected.raw,
-            operation.settled
+            saved.operation.settled
         ],
     )?;
     if changed != 1 {
         return Err(conflict());
     }
-    Ok(LoadedCleanupOperation { operation, raw })
+    Ok(saved)
 }
 
 /// Called only after the owner confirmed provider/session close. The exact
@@ -832,6 +927,32 @@ pub(crate) fn mark_runtime_dispatched(
     Ok(saved)
 }
 
+/// The wire Worker ref has no Runtime ID. Callers must obtain the observation
+/// from the Runtime that owns the saved target, never from a replacement.
+pub(crate) fn validate_runtime_receipt(
+    operation: &CleanupOperation,
+    observed: &runtime_api::WorkerWorkdirAttachmentsOperationObservation,
+) -> Result<()> {
+    use runtime_api::WorkerWorkdirAttachmentsOperationOutcome as Outcome;
+    let target = operation.request.target.as_ref().ok_or_else(conflict)?;
+    let Outcome::Receipt { receipt } = &observed.result else {
+        return Err(conflict());
+    };
+    let request = operation.request.runtime_request().ok_or_else(conflict)?;
+    if !operation.runtime_dispatched
+        || observed.worker_ref.worker_id.to_string() != target.worker.worker_id
+        || observed.request != request
+        || receipt.worker_ref != observed.worker_ref
+        || receipt.request != request
+        || receipt.resulting_generation.is_empty()
+        || Some(&receipt.resulting_generation) == target.expected_generation.as_ref()
+        || observed.current_generation.as_deref() != Some(receipt.resulting_generation.as_str())
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 /// Only the original receipt plus its still-current Runtime generation can
 /// settle this child. A same-set replacement, Worker reincarnation or superseded
 /// receipt cannot be attributed to the frozen request. Unknown stays historical.
@@ -841,7 +962,6 @@ pub(crate) fn settle(
     observation: Option<&runtime_api::WorkerWorkdirAttachmentsOperationObservation>,
     now: &str,
 ) -> Result<LoadedCleanupOperation> {
-    use runtime_api::WorkerWorkdirAttachmentsOperationOutcome as Outcome;
     let operation = &expected.operation;
     if operation.settled || !operation.release_confirmed {
         return Err(conflict());
@@ -860,23 +980,7 @@ pub(crate) fn settle(
                 return Err(conflict());
             }
         }
-        (Some(target), Some(observed)) if operation.runtime_dispatched => {
-            let Outcome::Receipt { receipt } = &observed.result else {
-                return Err(conflict());
-            };
-            let request = operation.request.runtime_request().ok_or_else(conflict)?;
-            if observed.worker_ref.worker_id.to_string() != target.worker.worker_id
-                || observed.request != request
-                || receipt.worker_ref != observed.worker_ref
-                || receipt.request != request
-                || receipt.resulting_generation.is_empty()
-                || Some(&receipt.resulting_generation) == target.expected_generation.as_ref()
-                || observed.current_generation.as_deref()
-                    != Some(receipt.resulting_generation.as_str())
-            {
-                return Err(conflict());
-            }
-        }
+        (Some(_), Some(observed)) => validate_runtime_receipt(operation, observed)?,
         _ => return Err(conflict()),
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;

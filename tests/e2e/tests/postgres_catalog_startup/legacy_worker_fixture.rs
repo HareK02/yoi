@@ -100,10 +100,10 @@ pub(super) struct WorkerEvidence {
 
 impl LegacyWorkerFixture {
     pub(in super::super) async fn start() -> Self {
-        Self::start_with_cases(&[]).await
+        Self::start_with_cases(&[], false).await
     }
 
-    async fn start_with_cases(cases: &'static [FinalizeCase]) -> Self {
+    async fn start_with_cases(cases: &'static [FinalizeCase], participant_only: bool) -> Self {
         let server = MockServer::start().await;
         assert!(server.address().ip().is_loopback());
         let state = Arc::new(Mutex::new(RuntimeState::default()));
@@ -142,7 +142,7 @@ impl LegacyWorkerFixture {
                     }
                     _ => panic!("unexpected synthetic create {name}"),
                 }
-            }).expect(4..=4 + cases.iter().filter(|case| !case.deleted).count() as u64).mount(&server).await;
+            }).expect(if participant_only { 1..=1 } else { 4..=4 + cases.iter().filter(|case| !case.deleted).count() as u64 }).mount(&server).await;
         let list = state.clone();
         Mock::given(method("GET"))
             .and(path("/v1/workers"))
@@ -203,7 +203,9 @@ impl LegacyWorkerFixture {
                     ResponseTemplate::new(503)
                 }
             });
-        if cases.is_empty() {
+        if participant_only {
+            delete_mock.expect(0).mount(&server).await;
+        } else if cases.is_empty() {
             delete_mock.expect(1).mount(&server).await;
         } else {
             delete_mock.mount(&server).await;
@@ -248,6 +250,23 @@ impl LegacyWorkerFixture {
         )
         .await;
         assert_eq!(registered["runtime_id"], RUNTIME);
+    }
+
+    pub(super) async fn create_participant(
+        http: &Client,
+        url: &str,
+        workspace: &str,
+        token: &str,
+    ) -> (&'static str, String) {
+        let fixture = Self::start_with_cases(&[], true).await;
+        fixture.register(http, url, workspace, token).await;
+        let created = response(
+            create(http, url, workspace, token, CONFIRMED[0]),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(created["runtime_id"], RUNTIME);
+        (RUNTIME, created["worker_id"].as_str().unwrap().to_owned())
     }
 
     pub(super) async fn populate(
@@ -802,7 +821,7 @@ impl LegacyWorkerFixture {
 // Restore only the synthetic Workspace issuer kept outside SQLite. The fresh
 // Runtime generates its own identity and has no Worker, grants, or receipts
 // from the source. The product probes and uses the normal signed connection.
-fn stage_fixture_issuer(product: &Product, legacy: &Legacy, source: &ArchivedWorkspace) {
+pub(crate) fn stage_fixture_issuer(product: &Product, legacy: &Legacy, source: &ArchivedWorkspace) {
     let db = checked_sqlite(&source.path);
     let (key, public, material_ref): (String, String, String) = db
         .query_row(
@@ -1085,7 +1104,7 @@ async fn sqlite_accepted_worker_finalize_failures_preserve_compensation_evidence
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let runtime = LegacyWorkerFixture::start_with_cases(&FINALIZE_CASES).await;
+        let runtime = LegacyWorkerFixture::start_with_cases(&FINALIZE_CASES, false).await;
         let first = legacy.serve(&product, &home, &http).await;
         let created = response(
             http.post(format!("{}{}", first.url, super::WORKSPACES))

@@ -24,6 +24,7 @@ use agen::llm_client::{
     transport::{HttpTransport, ResolvedAuth, TransportPolicy},
 };
 use agen::providers::codex::CodexAuthProvider;
+use agen::providers::model_list::{self, ModelListAuth, ModelListEntry};
 
 use manifest::{AuthRef, ModelManifest, SchemeKind, model_catalog as catalog};
 use secrets::{SecretStore, SecretValue};
@@ -54,6 +55,12 @@ pub enum ProviderError {
 
     #[error("failed to resolve model manifest: {0}")]
     ManifestResolve(#[from] catalog::ResolveError),
+
+    /// Model-list fetch failure. The message is sanitized by
+    /// [`fetch_provider_model_list`]: it never contains credential values,
+    /// request headers, or response bodies.
+    #[error("model list fetch failed: {0}")]
+    ModelList(String),
 }
 
 /// Resolve `AuthRef` into runtime-usable [`ResolvedAuth`].
@@ -121,6 +128,70 @@ fn resolve_auth_with_resolver(
             Ok(ResolvedAuth::ApiKey(value.into_string()))
         }
     }
+}
+
+/// Resolve a provider's [`AuthRef`] into model-list authentication.
+///
+/// This reuses [`resolve_auth`] unchanged, so secret-store, API-key-file, and
+/// Codex OAuth (`~/.codex/auth.json`, with token refresh) credentials resolve
+/// with exactly the same rules as inference requests. A resolved API key is
+/// sent as a Bearer token; a Codex OAuth credential is sent through its
+/// [`agen::llm_client::auth::AuthProvider`] headers.
+fn resolve_model_list_auth(
+    scheme: SchemeKind,
+    auth: &AuthRef,
+) -> Result<ModelListAuth, ProviderError> {
+    match resolve_auth(scheme, auth)? {
+        ResolvedAuth::None => Ok(ModelListAuth::None),
+        ResolvedAuth::ApiKey(key) => Ok(ModelListAuth::Bearer(key)),
+        ResolvedAuth::Custom(provider) => Ok(ModelListAuth::Provider(provider)),
+    }
+}
+
+/// Map a credential-resolution failure to a message that is safe to surface
+/// in model-selection UI: logical secret ids and store paths are dropped,
+/// while Codex login guidance (which contains no secret material) is kept.
+fn sanitized_auth_error(error: &ProviderError) -> String {
+    match error {
+        ProviderError::ApiKeyMissing { .. } => "authentication is not configured".into(),
+        ProviderError::SecretStore { .. } => "authentication failed".into(),
+        ProviderError::Config(message) => message.clone(),
+        ProviderError::ModelList(message) => message.clone(),
+        ProviderError::AuthMismatch { .. }
+        | ProviderError::SchemeNotImplemented { .. }
+        | ProviderError::ManifestResolve(_) => "authentication failed".into(),
+    }
+}
+
+/// Sanitized, UI-safe message for a [`fetch_provider_model_list`] failure.
+pub(crate) fn model_list_error_message(error: &ProviderError) -> String {
+    match error {
+        ProviderError::ModelList(message) => message.clone(),
+        other => sanitized_auth_error(other),
+    }
+}
+
+/// Fetch one provider's declared model list.
+///
+/// Providers without a `model_list` source are never contacted: this returns
+/// [`ProviderError::ModelList`] without any network activity, and callers
+/// should normally filter on `provider.model_list.is_some()` first. All
+/// failures (authentication, HTTP status, timeout, invalid response) are
+/// reported through the sanitized [`ProviderError::ModelList`] message so an
+/// empty-but-valid list (`Ok(vec![])`) stays distinguishable from an error.
+pub(crate) async fn fetch_provider_model_list(
+    provider: &catalog::ProviderEntry,
+) -> Result<Vec<ModelListEntry>, ProviderError> {
+    let Some(source) = provider.model_list.as_ref() else {
+        return Err(ProviderError::ModelList(
+            "model list is not configured for this provider".into(),
+        ));
+    };
+    let auth = resolve_model_list_auth(provider.scheme, &provider.auth_ref())
+        .map_err(|error| ProviderError::ModelList(sanitized_auth_error(&error)))?;
+    model_list::fetch(&source.url, source.format, auth)
+        .await
+        .map_err(|error| ProviderError::ModelList(error.to_string()))
 }
 
 /// `AuthRef::CodexOAuth` defaults to the ChatGPT backend when `base_url` is unset.
@@ -230,6 +301,21 @@ fn chat_transport_policy(config: &ModelConfig) -> TransportPolicy {
     }
 }
 
+fn responses_transport_policy(config: &ModelConfig) -> TransportPolicy {
+    if matches!(config.auth, AuthRef::CodexOAuth) {
+        return TransportPolicy::openai_compatible_zstd();
+    }
+    if config
+        .base_url
+        .as_deref()
+        .map(|url| url.trim_end_matches('/'))
+        == Some("https://opencode.ai/inference/go/openai/v1")
+    {
+        return TransportPolicy::opencode_go();
+    }
+    TransportPolicy::standard()
+}
+
 fn chat_uses_reasoning_content(config: &ModelConfig) -> bool {
     matches!(
         config
@@ -263,12 +349,7 @@ fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, Provide
         ),
         SchemeKind::OpenaiResponses => {
             let scheme = responses_scheme(config);
-            let policy = if matches!(config.auth, AuthRef::CodexOAuth) {
-                TransportPolicy::openai_compatible_zstd()
-            } else {
-                TransportPolicy::standard()
-            };
-            build_transport(scheme, config, resolved, policy)
+            build_transport(scheme, config, resolved, responses_transport_policy(config))
         }
     }
 }
@@ -480,6 +561,31 @@ mod tests {
     }
 
     #[test]
+    fn model_list_auth_maps_none_missing_and_file_keys() {
+        assert!(matches!(
+            resolve_model_list_auth(SchemeKind::OpenaiChat, &AuthRef::None),
+            Ok(ModelListAuth::None)
+        ));
+        assert!(matches!(
+            resolve_model_list_auth(SchemeKind::OpenaiChat, &AuthRef::ApiKey { file: None }),
+            Err(ProviderError::ApiKeyMissing { .. })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.txt");
+        std::fs::write(&key_path, "  sk-list\n").unwrap();
+        match resolve_model_list_auth(
+            SchemeKind::OpenaiChat,
+            &AuthRef::ApiKey {
+                file: Some(key_path),
+            },
+        ) {
+            Ok(ModelListAuth::Bearer(key)) => assert_eq!(key, "sk-list"),
+            _ => panic!("expected Bearer model-list auth"),
+        }
+    }
+
+    #[test]
     fn resolve_from_file() {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("key.txt");
@@ -577,6 +683,28 @@ mod tests {
         config.base_url = Some("https://api.commandcode.ai/provider".into());
         assert_eq!(chat_transport_policy(&config), TransportPolicy::standard());
         assert!(chat_uses_reasoning_content(&config));
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/inference/go/openai/v1/",
+        ] {
+            config.base_url = Some(endpoint.into());
+            assert_eq!(
+                responses_transport_policy(&config),
+                TransportPolicy::opencode_go()
+            );
+            assert!(!chat_uses_reasoning_content(&config));
+        }
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai",
+            "https://opencode.ai/inference/go/openai/v1.evil",
+            "https://api.openai.com/v1",
+        ] {
+            config.base_url = Some(endpoint.into());
+            assert_eq!(
+                responses_transport_policy(&config),
+                TransportPolicy::standard()
+            );
+        }
         for endpoint in [
             None,
             Some("https://opencode.ai/inference/openai/v1"),

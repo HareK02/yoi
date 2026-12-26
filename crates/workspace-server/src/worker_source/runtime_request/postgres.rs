@@ -33,6 +33,8 @@ mod config_plugins;
 mod drive;
 #[path = "postgres_drive_grants.rs"]
 mod drive_grants;
+#[path = "postgres_external_workdir.rs"]
+pub(crate) mod external_workdir;
 #[path = "postgres_feature_worker_launch.rs"]
 mod feature_worker_launch;
 #[path = "postgres_flow_sources.rs"]
@@ -43,6 +45,34 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_mr.rs"]
+mod mr;
+pub(crate) use mr::CatalogMrSnapshot;
+#[path = "postgres_catalog_manual.rs"]
+mod catalog_manual;
+#[path = "postgres_catalog_publication.rs"]
+mod catalog_publication;
+pub(crate) use catalog_publication::{
+    CatalogPublicationEvidence, CatalogPublicationNoDispatch, CatalogPublicationObservation,
+    CatalogPublicationPreparation,
+};
+#[path = "postgres_catalog_review.rs"]
+mod catalog_review;
+#[path = "postgres_mr_authority.rs"]
+mod mr_authority;
+#[path = "postgres_mr_completion.rs"]
+mod mr_completion;
+#[path = "postgres_mr_read.rs"]
+mod mr_read;
+#[path = "postgres_mr_source.rs"]
+mod mr_source;
+pub(crate) use mr_source::{
+    ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs,
+};
+#[path = "postgres_mr_review.rs"]
+mod mr_review;
+#[path = "postgres_mr_write.rs"]
+mod mr_write;
 #[path = "postgres_repository_access.rs"]
 mod repository_access;
 #[path = "postgres_runtime_enrollment.rs"]
@@ -70,6 +100,11 @@ mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
 pub(crate) use ticket_store::classification_authorization_pair;
+#[path = "postgres_external_grant_cleanup.rs"]
+mod external_grant_cleanup;
+#[path = "postgres_external_grant_write.rs"]
+mod external_grant_write;
+pub(crate) use external_grant_write::ExternalProviderOwnership;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]
@@ -80,6 +115,8 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_restore.rs"]
+mod worker_restore;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
 #[path = "postgres_user_notifications.rs"]
 mod user_notifications;

@@ -318,20 +318,23 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                let workspace_routes = WorkspaceCatalogRoutes::Postgres {
+                let mut workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials: signing_materials.clone(),
                     browser_origins: browser_origins.clone(),
                     notification_changes: Default::default(),
+                    ticket_source_runtime: None,
                 };
+                let external = external_sharing::PostgresExternalSharing::new(postgres.clone());
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
                     .merge(workspace_routes.postgres_membership_routes())
-                    .merge(workspace_routes.postgres_ticket_routes())
                     .merge(super::catalog_repository_access_routes::router(
                         workspace_routes.clone(),
                         postgres.clone(),
-                    ));
+                    ))
+                    .merge(workspace_routes.postgres_external_workdir_inspection())
+                    .merge(external.router(workspace_routes.clone()));
                 let listen = listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;
@@ -373,20 +376,29 @@ impl CatalogLaunch {
                         // A saved signer is not an outbound Runtime selection.
                         // Browser Drive does not require a connected Runtime.
                         let mut router = router
+                            .merge(workspace_routes.postgres_ticket_routes())
                             .merge(workspace_routes.postgres_local_runtime_trust_routes())
                             .merge(super::catalog_hosting_routes::postgres_ticket_classification_router(
                                 workspace_routes.clone(),
                                 None,
                             ));
+                        // Read-only Workspace inventory stays available
+                        // without a selected Runtime; creation and Runtime
+                        // operations remain unmounted in this branch.
+                        let detached = Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
+                            postgres.clone(),
+                            None,
+                        ));
+                        router = router.merge(
+                            detached
+                                .clone()
+                                .workspace_workdir_list_router(workspace_routes.clone()),
+                        );
                         if postgres.has_drive_storage() {
-                            let detached =
-                                Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
-                                    postgres.clone(),
-                                    None,
-                                ));
                             router = router
                                 .merge(workspace_routes.postgres_drive_routes(listen, detached));
                         }
+                        external.recover(&workspaces).await?;
                         return Ok((
                             router.merge(super::configuration_adoption::postgres_routes(
                                 workspace_routes,
@@ -415,6 +427,14 @@ impl CatalogLaunch {
                     }
                     _ => return Err(unsupported_runtime_startup()),
                 };
+                if let WorkspaceCatalogRoutes::Postgres {
+                    ticket_source_runtime,
+                    ..
+                } = &mut workspace_routes
+                {
+                    *ticket_source_runtime = creation.clone();
+                }
+                let router = router.merge(workspace_routes.postgres_ticket_routes());
                 let router = router.merge(super::configuration_adoption::postgres_routes(
                     workspace_routes.clone(),
                     postgres.clone(),
@@ -425,12 +445,25 @@ impl CatalogLaunch {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
                         postgres.clone(),
                         native,
+                        external.clone(),
                     ))
                 });
+                let router = if let (Some(native), Some(attachments)) = (&creation, &attachments) {
+                    router.merge(super::catalog_mr_routes::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                        listen,
+                        native.clone(),
+                        attachments.clone(),
+                    ))
+                } else {
+                    router
+                };
                 let mut create = catalog_worker_create::PostgresWorkerCreate::new(
                     postgres.clone(),
                     creation.clone(),
-                );
+                )
+                .with_external_sharing(external.clone());
                 create.job_owners = job_owners;
                 create.recover_workdir_removals().await?;
                 if product {
@@ -452,7 +485,14 @@ impl CatalogLaunch {
                         }
                     });
                 }
-                let mut create_router = create.clone().router(workspace_routes.clone());
+                let mut create_router = create
+                    .clone()
+                    .router(workspace_routes.clone())
+                    .merge(create.clone().restore_router(workspace_routes.clone()));
+                if let Some(attachments) = &attachments {
+                    external.bind_attachments(attachments);
+                }
+                external.recover(&workspaces).await?;
                 if !runtime_detached {
                     create_router =
                         create_router.merge(super::backend_job_receipt::postgres_receipt_router(
