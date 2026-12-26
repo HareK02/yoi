@@ -1207,6 +1207,18 @@ async fn signed_memory_reserved_attempt_dispatches_after_restart() {
 
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_new_dispatch_releases_claim_when_supply_is_revoked() {
+    memory_producer_fixture(MemoryProducerCase::RefusedAfterClaim { reserved: false }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_reserved_dispatch_releases_claim_when_supply_is_revoked() {
+    memory_producer_fixture(MemoryProducerCase::RefusedAfterClaim { reserved: true }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn signed_memory_lost_create_binds_original_worker_without_submit() {
     memory_producer_fixture(MemoryProducerCase::LostCreate(OriginalCreation::Matches)).await;
 }
@@ -1237,6 +1249,7 @@ enum OriginalCreation {
 enum MemoryProducerCase {
     Terminal { submit_result: bool },
     Reserved { restart: bool },
+    RefusedAfterClaim { reserved: bool },
     LostCreate(OriginalCreation),
 }
 
@@ -1588,46 +1601,54 @@ async fn memory_producer_fixture(case: MemoryProducerCase) {
     let catalog_observer = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
         .await
         .unwrap();
-    let mut blockers = Vec::new();
-    if matches!(case, MemoryProducerCase::Reserved { .. }) {
-        // Seed only unrelated quota usage, not Memory intent or a Runtime Worker.
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        for slot in 0..DEFAULT_MAX_CONCURRENT_JOBS {
-            let request = BackendJobRequest {
-                job_id: format!("synthetic-quota-slot-{slot}"),
-                purpose: "fixture_quota_blocker".into(),
-                input_ref: "synthetic-input".into(),
-                input: json!({"slot": slot}),
-                instruction: "Quota fixture; never sent to Runtime".into(),
-                profile: "builtin:backend-job".into(),
-                grants: Default::default(),
-                serialization_key: None,
-                source_worker: None,
-                notification_target: None,
-                limits: Default::default(),
-            };
-            catalog_observer
-                .pool()
-                .transact(async |tx| {
-                    let reserved =
-                        super::backend_jobs::reserve_backend_job(tx, &workspace, &request, &now)
-                            .await?;
-                    let (_, claimed) = super::backend_jobs::claim_backend_job_attempt_dispatch(
-                        tx,
-                        &workspace,
-                        &request.job_id,
-                        &reserved.attempt.attempt_id,
-                        &now,
-                    )
-                    .await?;
-                    assert!(claimed, "seed synthetic quota blocker");
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            blockers.push(request.job_id);
+    let quota_slots = match case {
+        MemoryProducerCase::Reserved { .. }
+        | MemoryProducerCase::RefusedAfterClaim { reserved: true } => DEFAULT_MAX_CONCURRENT_JOBS,
+        MemoryProducerCase::RefusedAfterClaim { reserved: false } => {
+            DEFAULT_MAX_CONCURRENT_JOBS - 1
         }
+        _ => 0,
+    };
+    // Seed only unrelated quota usage, not Memory intent or a Runtime Worker.
+    let mut blockers = Vec::new();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    for slot in 0..quota_slots {
+        let request = BackendJobRequest {
+            job_id: format!("synthetic-quota-slot-{slot}"),
+            purpose: "fixture_quota_blocker".into(),
+            input_ref: "synthetic-input".into(),
+            input: json!({"slot": slot}),
+            instruction: "Quota fixture; never sent to Runtime".into(),
+            profile: "builtin:backend-job".into(),
+            grants: Default::default(),
+            serialization_key: None,
+            source_worker: None,
+            notification_target: None,
+            limits: Default::default(),
+        };
+        catalog_observer
+            .pool()
+            .transact(async |tx| {
+                let reserved =
+                    super::backend_jobs::reserve_backend_job(tx, &workspace, &request, &now)
+                        .await?;
+                let (_, claimed) = super::backend_jobs::claim_backend_job_attempt_dispatch(
+                    tx,
+                    &workspace,
+                    &request.job_id,
+                    &reserved.attempt.attempt_id,
+                    &now,
+                )
+                .await?;
+                assert!(claimed, "seed synthetic quota blocker");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        blockers.push(request.job_id);
     }
+    let preflight_gate = matches!(case, MemoryProducerCase::RefusedAfterClaim { .. })
+        .then(|| catalog.pause_next_job_preflight());
     let launch = CatalogLaunch::postgres(catalog, signing_root.clone(), Some(address));
     let (ready, app) = tokio::sync::oneshot::channel();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1733,21 +1754,6 @@ async fn memory_producer_fixture(case: MemoryProducerCase) {
         })
         .await
         .unwrap();
-    let (status, response) = consolidate(&app).await;
-    if matches!(case, MemoryProducerCase::LostCreate(_)) {
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
-    } else {
-        assert_eq!(status, StatusCode::OK, "{response}");
-        assert_eq!(response["status"], "started");
-        if !matches!(case, MemoryProducerCase::Reserved { restart: true }) {
-            let (status, response) = consolidate(&app).await;
-            assert_eq!(
-                (status, response["status"].as_str()),
-                (StatusCode::OK, Some("skipped_existing_job")),
-                "{response}"
-            );
-        }
-    }
     let reopen = async |runtime_endpoint| {
         timeout(LIMIT, async {
             let mut reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
@@ -1766,24 +1772,255 @@ async fn memory_producer_fixture(case: MemoryProducerCase) {
         .await
         .expect("reopen Server with saved PG/native state")
     };
-    let job_id: String = db
-        .query_one(
+    let memory_job_id = async || {
+        db.query_one(
             "SELECT job_id FROM backend_jobs WHERE workspace_id=$1 AND memory_origin_json IS NOT NULL",
             &[&workspace],
         )
         .await
         .unwrap()
-        .get(0);
-    let read_job = async || {
+        .get::<_, String>(0)
+    };
+    let load_job = async |id: &str| {
         catalog_observer
             .pool()
             .transact(async |tx| {
-                super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
+                super::backend_jobs::read_current_job_attempt(tx, &workspace, id).await
             })
             .await
             .unwrap()
             .unwrap()
     };
+    if let MemoryProducerCase::RefusedAfterClaim { reserved } = case {
+        let original = if reserved {
+            // The signed request commits a Reserved job with no free slot. Only
+            // the live scanner can claim it once exactly one blocker is removed.
+            let (status, response) = consolidate(&app).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["status"], "started");
+            let (_, attempt) = load_job(&memory_job_id().await).await;
+            assert_eq!(attempt.state, BackendJobAttemptState::Reserved);
+            traffic.assert_effects(0, 0);
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
+                    &[&workspace, &blockers.pop().unwrap()],
+                )
+                .await
+                .unwrap(),
+                1,
+            );
+            Some(attempt)
+        } else {
+            None
+        };
+        let mutate_policy = async |mutation: &SubjectPermissionPolicyMutation| {
+            timeout(
+                LIMIT,
+                catalog_observer.pool().transact(async |tx| {
+                    mutate(tx, &workspace, OWNER, &subject, mutation, registry.host()).await
+                }),
+            )
+            .await
+            .expect("policy update while dispatch is paused")
+            .unwrap()
+            .0
+        };
+        let active_slots = async || {
+            db.query_one(
+                "SELECT count(*) FROM backend_job_attempts
+                 WHERE workspace_id=$1 AND state IN ('dispatching','dispatched')",
+                &[&workspace],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+        };
+        let assert_no_reservation = async |attempt_id: &str| {
+            let key = allocation_key(attempt_id);
+            assert!(
+                db.query_opt(
+                    "SELECT 1 FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$2",
+                    &[&workspace, &key],
+                )
+                .await
+                .unwrap()
+                .is_none(),
+                "a refused dispatch must not reserve a Worker"
+            );
+        };
+        let (reached, resume) = preflight_gate.unwrap();
+        let full = i64::from(DEFAULT_MAX_CONCURRENT_JOBS);
+        let (response, (claimed, pending, revoked)) = tokio::join!(
+            async {
+                if !reserved {
+                    Some(consolidate(&app).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                let claimed = timeout(Duration::from_secs(15), reached)
+                    .await
+                    .expect("native dispatch did not reach post-claim preflight")
+                    .unwrap();
+                let (pending, observed) = load_job(&claimed.job_id).await;
+                assert_eq!(observed, claimed, "observe the acknowledged claim in PG");
+                assert_eq!(pending.state, BackendJobState::Pending);
+                assert_eq!(claimed.state, BackendJobAttemptState::Dispatching);
+                assert!(claimed.worker.is_none());
+                assert!(claimed.runtime_run_id.is_none());
+                assert!(claimed.dispatched_at.is_none());
+                assert!(claimed.allocation_precluded_at.is_none());
+                if let Some(mut original) = original {
+                    original.state = BackendJobAttemptState::Dispatching;
+                    original.updated_at.clone_from(&claimed.updated_at);
+                    assert_eq!(
+                        original, claimed,
+                        "scanner must claim the original reservation"
+                    );
+                }
+                assert_eq!(active_slots().await, full);
+                assert_no_reservation(&claimed.attempt_id).await;
+                traffic.assert_effects(0, 0);
+
+                // Keep request admission and every other permission unchanged.
+                let mut action = policy.action.clone();
+                let SubjectPermissionPolicyAction::Replace { execution, .. } = &mut action else {
+                    unreachable!();
+                };
+                let [PermissionReference::Namespace(memory)] = execution.grants.as_mut_slice()
+                else {
+                    unreachable!();
+                };
+                let supply = PermissionKey::parse("memory.consolidation.supply").unwrap();
+                let count = memory.keys.len();
+                memory.keys.retain(|key| key != &supply);
+                assert_eq!(memory.keys.len() + 1, count);
+                let revoked = mutate_policy(&SubjectPermissionPolicyMutation {
+                    operation_id: "remove-memory-supply-after-claim".into(),
+                    expected_change_id: saved_policy.change_id.clone(),
+                    action,
+                })
+                .await;
+                resume.send(()).unwrap();
+                (claimed, pending, revoked)
+            }
+        );
+        if let Some((status, denial)) = response {
+            assert_eq!(status, StatusCode::FORBIDDEN, "native preflight: {denial}");
+        }
+        // For the scanner there is no HTTP response. read_current_job_attempt
+        // joins the two current rows in one PG snapshot; neither may fail alone.
+        let (failed, precluded) = timeout(LIMIT, async {
+            loop {
+                let (job, attempt) = load_job(&claimed.job_id).await;
+                if job.state == BackendJobState::Failed
+                    || attempt.state == BackendJobAttemptState::Failed
+                {
+                    break (job, attempt);
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("preflight refusal must fail the Job and preclude allocation");
+        assert_eq!(failed.state, BackendJobState::Failed);
+        assert_eq!(precluded.state, BackendJobAttemptState::Failed);
+        assert!(precluded.allocation_precluded_at.is_some());
+        assert_eq!(precluded.allocation_precluded_at, precluded.completed_at);
+        assert_eq!(precluded.completed_at, failed.completed_at);
+        assert_eq!(failed.request, pending.request);
+        assert_eq!(failed.current_attempt, pending.current_attempt);
+        assert_eq!(
+            failed.failure_category.as_deref(),
+            Some("execution_rejected")
+        );
+        assert_eq!(precluded.failure_category, failed.failure_category);
+        assert_eq!(precluded.attempt_id, claimed.attempt_id);
+        assert_eq!(precluded.input_digest, claimed.input_digest);
+        assert_eq!(precluded.deadline_at, claimed.deadline_at);
+        assert!(precluded.worker.is_none());
+        assert!(precluded.runtime_run_id.is_none());
+        assert!(precluded.dispatched_at.is_none());
+        assert_no_reservation(&claimed.attempt_id).await;
+        assert_eq!(active_slots().await, full - 1);
+        traffic.assert_effects(0, 0);
+        assert!(execution.allocations.lock().unwrap().is_empty());
+        assert!(execution.submits.lock().unwrap().is_empty());
+
+        drop(app);
+        stop_initial.take().unwrap()().await;
+        let app = reopen(Some(address)).await;
+        let listener = tokio::net::TcpListener::from_std(backend_listener).unwrap();
+        let router = app.clone();
+        tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        assert_eq!(
+            load_job(&claimed.job_id).await,
+            (failed.clone(), precluded.clone())
+        );
+        assert_no_reservation(&claimed.attempt_id).await;
+        traffic.assert_effects(0, 0);
+
+        mutate_policy(&SubjectPermissionPolicyMutation {
+            operation_id: "restore-memory-supply-after-refusal".into(),
+            expected_change_id: revoked.change_id,
+            action: policy.action.clone(),
+        })
+        .await;
+        // Still only one free slot. The same signed Subject body (new proof)
+        // must get a new Job, not reuse the previous Subject resource owner.
+        let (status, response) = consolidate(&app).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["status"], "started");
+        let replacement: String = db.query_one(
+            "SELECT job_id FROM backend_jobs WHERE workspace_id=$1 AND memory_origin_json IS NOT NULL AND job_id<>$2",
+            &[&workspace, &claimed.job_id],
+        ).await.unwrap().get(0);
+        let (new_job, dispatched) = load_job(&replacement).await;
+        assert_eq!(new_job.request.source_worker, failed.request.source_worker);
+        assert_eq!(new_job.request.grants, failed.request.grants);
+        assert_eq!(dispatched.state, BackendJobAttemptState::Dispatched);
+        assert_ne!(dispatched.attempt_id, claimed.attempt_id);
+        let worker = dispatched.worker.unwrap();
+        let run = runtime_run_id(&dispatched.attempt_id);
+        assert_eq!(dispatched.runtime_run_id.as_deref(), Some(run.as_str()));
+        let workers = execution.allocations.lock().unwrap().clone();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(
+            worker,
+            RuntimeWorkerRef::new(RUNTIME, workers[0].worker_id.to_string())
+        );
+        assert_eq!(
+            execution.submits.lock().unwrap().as_slice(),
+            &[(workers[0].clone(), run)]
+        );
+        assert_eq!(load_job(&claimed.job_id).await, (failed, precluded));
+        assert_no_reservation(&claimed.attempt_id).await;
+        assert_eq!(active_slots().await, full);
+        traffic.assert_effects(1, 1);
+        drop(app);
+        tasks.shutdown().await;
+        pg.stop();
+        return;
+    }
+    let (status, response) = consolidate(&app).await;
+    if matches!(case, MemoryProducerCase::LostCreate(_)) {
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+    } else {
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["status"], "started");
+        if !matches!(case, MemoryProducerCase::Reserved { restart: true }) {
+            let (status, response) = consolidate(&app).await;
+            assert_eq!(
+                (status, response["status"].as_str()),
+                (StatusCode::OK, Some("skipped_existing_job")),
+                "{response}"
+            );
+        }
+    }
+    let job_id = memory_job_id().await;
+    let read_job = async || load_job(&job_id).await;
     let (job, attempt) = read_job().await;
     assert_eq!(
         job.request.source_worker,
@@ -1991,6 +2228,7 @@ async fn memory_producer_fixture(case: MemoryProducerCase) {
             pg.stop();
             return;
         }
+        MemoryProducerCase::RefusedAfterClaim { .. } => unreachable!("handled before dispatch"),
         MemoryProducerCase::Terminal { submit_result } => submit_result,
     };
     let worker = attempt.worker.as_ref().unwrap();
