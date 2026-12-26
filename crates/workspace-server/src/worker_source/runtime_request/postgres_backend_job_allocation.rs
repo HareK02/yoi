@@ -320,7 +320,7 @@ impl PostgresCatalog {
                             continue;
                         }
                         match self
-                            .bind_recovered_generic_job(
+                            .bind_recovered_job_allocation(
                                 workspace,
                                 selected,
                                 id,
@@ -362,7 +362,7 @@ impl PostgresCatalog {
         }
     }
 
-    async fn bind_recovered_generic_job(
+    async fn bind_recovered_job_allocation(
         &self,
         workspace: &str,
         selected: &WorkspaceRuntimeBinding,
@@ -373,16 +373,35 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_current_job_launch_workspace(tx, selected).await?;
-                super::worker_lifecycle::lock_worker_authority(tx, workspace, &allocation.worker.worker_id).await?;
-                let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await?
-                else {
+                let Some(saved) = backend_jobs::read_job_inner(tx, workspace, job_id, false).await? else {
                     return Ok(false);
                 };
-                // Admission and policy for Subject-specific grants stay with the
-                // producer owner; this continuation only binds generic Jobs.
-                if !job.request.grants.is_empty() || job.load_executable_request().is_err() {
+                saved.load_executable_request()?;
+                let domain_job = match (&saved.request.grants.subjektiv_consolidation, &saved.request.grants.subjektiv_journal) {
+                    (None, None) => false,
+                    (Some(_), None) => {
+                        let Some(origin) = backend_jobs::read_memory_origin(tx, workspace, job_id).await? else {
+                            return Ok(false);
+                        };
+                        super::subject_memory_job::require_producer_request(tx, self, workspace, &origin, &saved.request).await?;
+                        true
+                    }
+                    (None, Some(_)) => {
+                        // Retain the finite parent and its current-child link
+                        // before taking the child lock, as in ordinary dispatch.
+                        super::journal_producer::require_linked_child(tx, self, workspace, &saved.request).await?;
+                        true
+                    }
+                    (Some(_), Some(_)) => return Ok(false),
+                };
+                if domain_job && allocation.frozen_profile.is_none() {
                     return Ok(false);
                 }
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, &allocation.worker.worker_id).await?;
+                let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await? else {
+                    return Ok(false);
+                };
+                if job != saved { return Ok(false); }
                 if selected.workspace_id != workspace
                     || selected.runtime_id != allocation.worker.runtime_id
                     || read_original_job_allocation(tx, workspace, job_id)
@@ -409,6 +428,18 @@ impl PostgresCatalog {
                     super::worker_lifecycle::mark_create_completed(tx, workspace, &allocation.worker).await?;
                 }
                 let attempt_id = &allocation.binding.attempt_id;
+                if domain_job {
+                    // The creation receipt proves a Worker, not input delivery.
+                    // Keep Dispatching and no run ID so domain handlers cannot
+                    // mistake this observation for a live execution admission.
+                    let changed = tx.execute("UPDATE backend_job_attempts SET runtime_id=$4,worker_id=$5,updated_at=$6
+                         WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='dispatching'
+                           AND runtime_id IS NULL AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL",
+                        &[&workspace,&job_id,&attempt_id,&allocation.worker.runtime_id,&allocation.worker.worker_id,&now],
+                    ).await.map_err(unavailable)?;
+                    if changed != 1 { return Err(Error::RepositoryConflict("Job allocation observation changed".into())); }
+                    return Ok(true);
+                }
                 let owner = JobHostOwner {
                     workspace_id: workspace.into(),
                     job_id: job_id.into(),
