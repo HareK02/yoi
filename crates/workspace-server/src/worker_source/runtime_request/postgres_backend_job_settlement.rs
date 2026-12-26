@@ -7,9 +7,9 @@ use crate::{
     Error, Result,
     backend_job::{
         BackendJobAttemptRecord, BackendJobAttemptState, BackendJobState,
-        BackendJobWorkerCleanupState, delivery_id,
+        BackendJobWorkerCleanupState, JobResultApplicationDisposition, delivery_id,
         execution_evidence::{allocation_precluded, retained_fence_matches},
-        job_notification_facts,
+        job_notification_facts, result_digest, validate_current_allocation_intent,
     },
     store::no_recipient_decision,
 };
@@ -49,8 +49,9 @@ pub(super) async fn execution_finished(
 }
 
 /// The Job row lock serializes settlement with current-attempt transitions.
-/// No lock or transaction crosses a Runtime call. Domain Jobs are left alone
-/// until their erasure, application and notification checks share this boundary.
+/// No lock or transaction crosses a Runtime call. For Memory, the previously
+/// applied domain outcome is immutable evidence, not authority to re-run a
+/// candidate decision or regenerate a surface after restart.
 pub(super) async fn settle_fenced_backend_job(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -60,14 +61,39 @@ pub(super) async fn settle_fenced_backend_job(
     let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await? else {
         return Ok(false);
     };
-    if job.state != BackendJobState::Finalizing || !job.request.grants.is_empty() {
+    if job.state != BackendJobState::Finalizing || job.request.grants.subjektiv_journal.is_some() {
         return Ok(false);
     }
+    let memory = job.request.grants.subjektiv_consolidation.is_some();
     let history = backend_jobs::list_backend_job_attempts(tx, workspace, job_id).await?;
     let current = history
         .iter()
         .find(|attempt| attempt.attempt == job.current_attempt)
         .ok_or_else(|| Error::Store("Finalizing Job has no current attempt".into()))?;
+    if memory {
+        validate_current_allocation_intent(workspace, &job, current)?;
+        // Failure and timeout do not have this success-only application receipt.
+        if history.iter().any(|attempt| {
+            attempt.state != BackendJobAttemptState::Completed
+                || attempt.result_application_disposition
+                    != Some(JobResultApplicationDisposition::Applied)
+                || attempt.result_application_recorded_at.is_none()
+        }) {
+            return Ok(false);
+        }
+        for attempt in &history {
+            let result = attempt
+                .result
+                .as_ref()
+                .ok_or_else(|| Error::Store("Applied Memory Job has no retained result".into()))?;
+            let (digest, _) = result_digest(result, job.request.limits.max_result_bytes)?;
+            if attempt.result_digest.as_deref() != Some(digest.as_str()) {
+                return Err(Error::Store(
+                    "Applied Memory Job result digest disagrees".into(),
+                ));
+            }
+        }
+    }
     for attempt in &history {
         if !execution_finished(tx, workspace, &history, attempt).await? {
             return Ok(false);
@@ -99,6 +125,9 @@ pub(super) async fn settle_fenced_backend_job(
             "Backend Job settlement compare-and-set failed".into(),
         ));
     }
+    // Memory's terminal receiver has no additional effect for an applied
+    // result. Its handling row is complete only once execution is also fenced.
+    let handling = if memory { "completed" } else { "pending" };
     for attempt in history {
         let id = delivery_id(job_id, &attempt.attempt_id);
         let facts = job_notification_facts(
@@ -112,8 +141,8 @@ pub(super) async fn settle_fenced_backend_job(
         .to_string();
         tx.execute(
             "INSERT INTO backend_job_result_handling(workspace_id,job_id,attempt_id,state,updated_at)
-             VALUES ($1,$2,$3,'pending',$4) ON CONFLICT DO NOTHING",
-            &[&workspace,&job_id,&attempt.attempt_id,&now],
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            &[&workspace,&job_id,&attempt.attempt_id,&handling,&now],
         ).await.map_err(unavailable)?;
         tx.execute(
             "INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)

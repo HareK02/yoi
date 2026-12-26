@@ -1067,7 +1067,35 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
         .with_backend_job_receipt(&workspace, &source, |job, attempt| Ok((job, attempt)))
         .await
         .unwrap();
-    assert_eq!(retained, (accepted.job, accepted.attempt));
+    assert_eq!(retained, (accepted.job.clone(), accepted.attempt.clone()));
+    catalog
+        .recover_settleable_backend_jobs(&workspace)
+        .await
+        .unwrap();
+    let retained = catalog
+        .with_backend_job_receipt(&workspace, &source, |job, attempt| Ok((job, attempt)))
+        .await
+        .unwrap();
+    assert_eq!(retained, (accepted.job.clone(), accepted.attempt.clone()));
+
+    // Seed only the independently retained execution fence. No Runtime is
+    // running in this fixture, and the application came from the real receiver.
+    use crate::backend_job::execution_evidence::ExecutionBinding;
+    let owner = crate::backend_job_host_effects::JobHostOwner::try_from(&accepted.attempt).unwrap();
+    let host = serde_json::to_string(&owner).unwrap();
+    let stopped = serde_json::json!({
+        "normal_stopped": true, "worker": owner.worker, "observation_token": "fixture-stopped"
+    })
+    .to_string();
+    let history = serde_json::to_string(&[ExecutionBinding::from(&accepted.attempt)]).unwrap();
+    db.execute(
+        "INSERT INTO backend_job_execution_fences
+         (workspace_id,job_id,attempt_id,owner_json,history_json,controller_json,host_json,recorded_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$4,$7)",
+        &[&workspace,&owner.job_id,&owner.attempt_id,&host,&history,&stopped,&now],
+    )
+    .await
+    .unwrap();
     db.execute(
         "DELETE FROM worker_singleton_owners WHERE workspace_id=$1 AND singleton_key=$2",
         &[&workspace, &body.key],
@@ -1076,9 +1104,62 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
     .unwrap();
     assert!(matches!(
         catalog
-            .execute_subject_memory_operation(workspace, source, list())
+            .execute_subject_memory_operation(workspace.clone(), source, list())
             .await,
         Err(Error::WorkspacePermissionDenied(_))
     ));
+    drop(catalog);
+    // Detach this synthetic Runtime before restarting without a Runtime endpoint.
+    db.execute(
+        "UPDATE workspace_runtime_bindings SET revoked_at=$3 WHERE workspace_id=$1 AND runtime_id=$2",
+        &[&workspace, &RUNTIME, &now],
+    )
+    .await
+    .unwrap();
+
+    // The ordinary detached startup owner must settle exactly once without
+    // live Subject authority, native Memory access, or Runtime operations.
+    let config = pg.config();
+    for _ in 0..2 {
+        let reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        let router = crate::server::postgres_flow_test_router(
+            crate::server::CatalogLaunch::postgres(reopened, data.path().join("signers"), None),
+        )
+        .await;
+        drop(router);
+    }
+    let reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let (job, attempt) = reopened
+        .pool()
+        .transact(async |tx| {
+            super::backend_jobs::read_current_job_attempt(tx, &workspace, &owner.job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Completed);
+    assert_eq!(attempt, accepted.attempt);
+    let sources = db.query(
+        "SELECT s.input_event_id, s.facts_json::jsonb ->> 'result_digest', h.state, d.reason
+           FROM notification_sources s
+           JOIN backend_job_result_handling h ON h.workspace_id=s.workspace_id AND h.job_id=$2 AND h.attempt_id=$3
+           JOIN notification_decisions d ON d.source_sequence=s.sequence
+          WHERE s.workspace_id=$1 AND s.role='backend_job'",
+        &[&workspace, &owner.job_id, &owner.attempt_id],
+    ).await.unwrap();
+    let [row] = sources.as_slice() else {
+        panic!("expected one Memory result decision")
+    };
+    assert_eq!(
+        row.get::<_, String>(0),
+        crate::backend_job::delivery_id(&owner.job_id, &owner.attempt_id)
+    );
+    assert_eq!(row.get::<_, Option<String>>(1), attempt.result_digest);
+    assert_eq!(row.get::<_, &str>(2), "completed");
+    assert_eq!(row.get::<_, &str>(3), "no_recipient");
     pg.stop();
 }
