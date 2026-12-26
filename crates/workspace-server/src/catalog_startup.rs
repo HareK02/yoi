@@ -572,6 +572,19 @@ impl CatalogLaunch {
                                     "Journal reservation scan unavailable"
                                 );
                             }
+                            // Expiry may strand an already accepted, childless
+                            // dependent. Reconcile it without running the startup
+                            // continuation (which can select new prefixes).
+                            if catalog
+                                .reconcile_blocked_journal_parents(&scan_workspace)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    workspace = scan_workspace,
+                                    "Journal dependency scan unavailable"
+                                );
+                            }
                             drop(create);
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         }

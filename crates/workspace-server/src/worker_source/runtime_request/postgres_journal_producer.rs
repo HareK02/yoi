@@ -315,6 +315,7 @@ impl PostgresCatalog {
                     .map_err(domain)?;
                 let start = cursor(&store, &host)?;
                 if pos(start) < pos(input.scope.start) {
+                    catalog.reconcile_blocked_parent(&handle, &input)?;
                     return Ok(None);
                 }
                 if pos(start) >= pos(input.scope.end) {
@@ -374,6 +375,83 @@ impl PostgresCatalog {
                 })
             })
             .await
+    }
+
+    fn reconcile_blocked_parent(
+        &self,
+        handle: &tokio::runtime::Handle,
+        input: &BackendJobRecordingInput,
+    ) -> Result<()> {
+        if input.current_child_job_id.is_some() {
+            return Ok(());
+        }
+        self.native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
+            .with_writer_fence(&input.workspace_id, |reader| {
+                let database = reader
+                    .database_identity()
+                    .map_err(crate::server::subjektiv_store_error)?;
+                if database != subjektiv::DatabaseIdentity::from(&input.scope.database) {
+                    return Err(denied());
+                }
+                let attr = require_scope_attribution(reader, input)?;
+                let host =
+                    JournalHostContext::validated_recording_source(reader, attr).map_err(domain)?;
+                let start = cursor(reader, &host)?;
+                if pos(start) >= pos(input.scope.start) {
+                    return Ok(());
+                }
+                handle.block_on(self.pool().transact(async |tx| {
+                    recording_input::fail_blocked_parent(tx, input, start, &now()).await
+                }))
+            })
+    }
+
+    /// The periodic pass can settle an already accepted, childless dependent;
+    /// unlike continuation it cannot select sources, reserve or return a child.
+    pub(crate) async fn reconcile_blocked_journal_parents(
+        self: &Arc<Self>,
+        workspace: &str,
+    ) -> Result<()> {
+        let Some(placement) = &self.native_subjects else {
+            return Ok(());
+        };
+        let mut after: Option<String> = None;
+        loop {
+            let parents = self
+                .pool()
+                .transact(async |tx| {
+                    recording_input::blocked_parent_candidates(tx, workspace, after.as_deref())
+                        .await
+                })
+                .await?;
+            for parent in &parents {
+                let result = async {
+                    let Some(input) = self
+                        .pool()
+                        .transact(async |tx| recording_input::read(tx, workspace, parent).await)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    let catalog = self.clone();
+                    let handle = tokio::runtime::Handle::current();
+                    placement
+                        .executor()?
+                        .run(move || catalog.reconcile_blocked_parent(&handle, &input))
+                        .await
+                }
+                .await;
+                if let Err(error) = result {
+                    tracing::debug!(workspace, parent, %error, "Journal dependency remains held");
+                }
+            }
+            if parents.len() < 100 {
+                return Ok(());
+            }
+            after = parents.into_iter().last();
+        }
     }
 
     /// Unlike startup/recording continuation, the periodic queue never selects

@@ -1,7 +1,7 @@
 //! Native catalog persistence for a finite recording snapshot. The caller owns
 //! authorization, the physical Feature fence, and commit/rollback of the transaction.
 
-use session_store::capture::{CaptureBody, SessionCapture};
+use session_store::capture::{CaptureBody, RecordingPosition, SessionCapture};
 use tokio_postgres::{GenericClient, Row, Transaction};
 
 use super::{backend_job_settlement::execution_finished, backend_jobs, unavailable};
@@ -244,6 +244,210 @@ pub(super) async fn read(
     .transpose()
 }
 
+/// Periodic discovery is only a hint. Do not open the native store for
+/// childless inputs that have no earlier failed owner in their exact lifetime.
+pub(super) async fn blocked_parent_candidates(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    after: Option<&str>,
+) -> Result<Vec<String>> {
+    tx.query(
+        "SELECT i.job_id FROM backend_job_recording_inputs i
+         JOIN backend_jobs j USING (workspace_id,job_id)
+         WHERE i.workspace_id=$1 AND j.state='pending' AND i.current_child_job_id IS NULL
+           AND ($2::text IS NULL OR i.job_id COLLATE \"C\">$2)
+           AND EXISTS (
+             SELECT 1 FROM backend_job_recording_inputs p
+             JOIN backend_jobs prior USING (workspace_id,job_id)
+             WHERE p.workspace_id=i.workspace_id AND prior.state='failed'
+               AND (p.scope_json::jsonb - 'start' - 'end')=(i.scope_json::jsonb - 'start' - 'end')
+               AND ROW((p.scope_json::jsonb#>>'{start,canonical_order}')::numeric,
+                       (p.scope_json::jsonb#>>'{start,byte_offset}')::numeric)
+                 < ROW((i.scope_json::jsonb#>>'{start,canonical_order}')::numeric,
+                       (i.scope_json::jsonb#>>'{start,byte_offset}')::numeric))
+         ORDER BY i.job_id COLLATE \"C\" LIMIT 100",
+        &[&workspace, &after],
+    )
+    .await
+    .map_err(unavailable)?
+    .iter()
+    .map(|row| row.try_get(0).map_err(unavailable))
+    .collect()
+}
+
+fn position(value: RecordingPosition) -> (u64, u64) {
+    (value.canonical_order, value.byte_offset)
+}
+
+fn require_frozen_host(job: &BackendJobRecord, input: &BackendJobRecordingInput) -> Result<()> {
+    require_host(job)?;
+    if job.load_executable_request()?.input != scope_digest_input(&input.scope_digest) {
+        return Err(corrupt(
+            "Host Job no longer binds the saved recording input",
+        ));
+    }
+    Ok(())
+}
+
+/// Reconcile metadata only. The caller holds the native writer fence across
+/// the cursor read and this commit, so neither applying nor accepting a new
+/// prefix can invalidate the prefix observation. Take the dependent parent,
+/// then covering earlier parents, then their children; none of these locks
+/// is held while entering the native fence or calling Runtime.
+pub(super) async fn fail_blocked_parent(
+    tx: &Transaction<'_>,
+    expected: &BackendJobRecordingInput,
+    cursor: RecordingPosition,
+    now: &str,
+) -> Result<()> {
+    let workspace = expected.workspace_id.as_str();
+    let id = expected.job_id.as_str();
+    if expected.current_child_job_id.is_some() || position(cursor) >= position(expected.scope.start)
+    {
+        return Ok(());
+    }
+    let Some(job) = backend_jobs::read_job_inner(tx, workspace, id, true).await? else {
+        return Ok(());
+    };
+    if job.state != BackendJobState::Pending
+        || read(tx, workspace, id).await?.as_ref() != Some(expected)
+    {
+        return Ok(());
+    }
+    require_frozen_host(&job, expected)?;
+
+    // Resolve at the native cursor, not at the latest accepted end or the
+    // immediately preceding Job id. Several later accepts can share one gap.
+    // Do not filter by state: live/ambiguous coverage must veto a failure.
+    let scope = serde_json::to_string(&expected.scope)
+        .map_err(|_| corrupt("Could not encode saved recording scope"))?;
+    let order = cursor.canonical_order.to_string();
+    let byte = cursor.byte_offset.to_string();
+    let candidates = tx.query(
+        "SELECT i.job_id FROM backend_job_recording_inputs i
+         JOIN backend_jobs j USING (workspace_id,job_id)
+         WHERE i.workspace_id=$1
+           AND (i.scope_json::jsonb - 'start' - 'end')=($2::text::jsonb - 'start' - 'end')
+           AND ROW((i.scope_json::jsonb#>>'{start,canonical_order}')::numeric,
+                   (i.scope_json::jsonb#>>'{start,byte_offset}')::numeric) <= ROW($3::text::numeric,$4::text::numeric)
+           AND ROW($3::text::numeric,$4::text::numeric) < ROW((i.scope_json::jsonb#>>'{end,canonical_order}')::numeric,
+                                                             (i.scope_json::jsonb#>>'{end,byte_offset}')::numeric)
+         ORDER BY i.job_id COLLATE \"C\" LIMIT 2 FOR UPDATE OF j",
+        &[&workspace, &scope, &order, &byte],
+    ).await.map_err(unavailable)?;
+    // PG accepts non-overlapping intervals under the writer fence. Missing or
+    // ambiguous coverage is not a terminal outcome for any particular owner.
+    let [row] = candidates.as_slice() else {
+        return Ok(());
+    };
+    let prefix_id: &str = row.try_get(0).map_err(unavailable)?;
+    let Some(prefix_job) = backend_jobs::read_job(tx, workspace, prefix_id).await? else {
+        return Ok(());
+    };
+    if prefix_job.state != BackendJobState::Failed || prefix_job.completed_at.is_none() {
+        return Ok(());
+    }
+    let prefix = read(tx, workspace, prefix_id)
+        .await?
+        .ok_or_else(|| corrupt("Covering recording input is missing"))?;
+    require_frozen_host(&prefix_job, &prefix)?;
+    if position(prefix.scope.end) > position(expected.scope.start)
+        || !prefix_children_settled(tx, workspace, &prefix).await?
+    {
+        return Ok(());
+    }
+
+    let detail = format!(
+        "Earlier recording Job {prefix_id} failed before this input's start; retained inputs and checkpoints require recovery"
+    );
+    tx.execute(
+        "UPDATE backend_jobs SET state='failed',failure_category='recording_prefix_failed',
+                failure_detail=$3,completed_at=$4,updated_at=$4
+         WHERE workspace_id=$1 AND job_id=$2 AND state='pending' AND current_attempt=0
+           AND EXISTS (SELECT 1 FROM backend_job_recording_inputs
+                       WHERE workspace_id=$1 AND job_id=$2 AND current_child_job_id IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM backend_job_recording_children
+                           WHERE workspace_id=$1 AND host_job_id=$2)",
+        &[&workspace, &id, &detail, &now],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
+async fn prefix_children_settled(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    prefix: &BackendJobRecordingInput,
+) -> Result<bool> {
+    let rows = tx
+        .query(
+            "SELECT c.child_job_id FROM backend_job_recording_children c JOIN backend_jobs j
+           ON (j.workspace_id,j.job_id)=(c.workspace_id,c.child_job_id)
+         WHERE c.workspace_id=$1 AND c.host_job_id=$2
+         ORDER BY c.child_job_id COLLATE \"C\" FOR UPDATE OF j",
+            &[&workspace, &prefix.job_id],
+        )
+        .await
+        .map_err(unavailable)?;
+    if rows.is_empty() != prefix.current_child_job_id.is_none() {
+        return Ok(false);
+    }
+    for row in rows {
+        let id: &str = row.try_get(0).map_err(unavailable)?;
+        let Some((job, current)) =
+            backend_jobs::read_current_job_attempt(tx, workspace, id).await?
+        else {
+            return Ok(false);
+        };
+        let Some(grant) = &job.request.grants.subjektiv_journal else {
+            return Ok(false);
+        };
+        // Preserve the legacy partial-prefix recovery window; observing it
+        // does not grant PostgreSQL authority to reserve a retry.
+        let may_resume = job.state == BackendJobState::Failed
+            && matches!(
+                job.failure_category.as_deref(),
+                Some("journal_attempt_fenced" | "journal_execution_terminated")
+            )
+            && job.input_disposition == crate::backend_job::JobInputDisposition::Available
+            && job.current_attempt < job.request.limits.max_attempts;
+        let scope = &prefix.scope;
+        if grant.subject_id != scope.subject_id
+            || grant.session_id != scope.session_id
+            || grant.binding_id != scope.binding_id
+            || job.request.source_worker.as_ref() != Some(&scope.worker)
+            || grant.selected_ranges.iter().any(|range| {
+                (range.source.order, range.bytes.start) < position(scope.start)
+                    || (range.source.order, range.bytes.end) > position(scope.end)
+            })
+            || !matches!(
+                (job.state, current.state),
+                (BackendJobState::Failed, BackendJobAttemptState::Failed)
+                    | (
+                        BackendJobState::Completed,
+                        BackendJobAttemptState::Completed
+                    )
+            )
+            || may_resume
+        {
+            return Ok(false);
+        }
+        let attempts = backend_jobs::list_backend_job_attempts(tx, workspace, id).await?;
+        if attempts.len() != usize::from(job.current_attempt) {
+            return Ok(false);
+        }
+        for attempt in &attempts {
+            if attempt.input_digest != job.input_digest
+                || !execution_finished(tx, workspace, &attempts, attempt).await?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Return the whole finite snapshot only if the exact persisted body verifies.
 /// The mutable child pointer is not part of the input identity.
 pub(super) async fn read_chunks(
@@ -270,12 +474,7 @@ pub(super) async fn read_chunks(
     let host = backend_jobs::read_job(tx, workspace, id)
         .await?
         .ok_or_else(|| corrupt("Host recording Job is missing"))?;
-    require_host(&host)?;
-    if host.load_executable_request()?.input != scope_digest_input(&input.scope_digest) {
-        return Err(corrupt(
-            "Host Job no longer binds the saved recording input",
-        ));
-    }
+    require_frozen_host(&host, input)?;
 
     let mut captures = Vec::with_capacity(input.chunk_count);
     let mut chunk_digests = Vec::with_capacity(input.chunk_count);
