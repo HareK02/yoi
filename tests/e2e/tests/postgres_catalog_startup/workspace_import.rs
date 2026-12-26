@@ -219,7 +219,16 @@ pub(super) async fn stop_and_archive_source(
     http: &Client,
     keep_drive_source: Option<bool>,
 ) -> ArchivedWorkspace {
-    archive_workspace(product, legacy, http, None, keep_drive_source, false, |_, _, _| {}).await
+    archive_workspace(
+        product,
+        legacy,
+        http,
+        None,
+        keep_drive_source,
+        false,
+        |_, _, _| {},
+    )
+    .await
 }
 
 pub(super) async fn stop_and_archive_with_workers(
@@ -228,7 +237,16 @@ pub(super) async fn stop_and_archive_with_workers(
     http: &Client,
     worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
 ) -> ArchivedWorkspace {
-    archive_workspace(product, legacy, http, worker_fixture, None, false, |_, _, _| {}).await
+    archive_workspace(
+        product,
+        legacy,
+        http,
+        worker_fixture,
+        None,
+        false,
+        |_, _, _| {},
+    )
+    .await
 }
 
 pub(super) async fn stop_and_archive_with_ticket_evidence(

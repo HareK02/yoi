@@ -1124,7 +1124,9 @@ impl Snapshot {
                     let trigger = match table.name {
                         USER_NOTIFICATIONS => Some("user_notification_created"),
                         "passkey_credentials" => Some("passkey_metadata_insert"),
-                        implementation_results::RESULTS => Some("notification_implementation_result"),
+                        implementation_results::RESULTS => {
+                            Some("notification_implementation_result")
+                        }
                         _ => None,
                     }
                     .filter(|_| !rows.is_empty());
