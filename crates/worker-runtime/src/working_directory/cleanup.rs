@@ -6,8 +6,7 @@
 //! unmanaged processes, which must be quiescent.
 //!
 //! Keep `.git` until the payload is gone and the materialization record until last. Missing
-//! tracked files remain dirty on retry; ignored entries in a pending checkout cannot be attributed
-//! to the earlier attempt. Once Git is unusable, only an empty or absent checkout with a valid
+//! tracked files remain dirty on retry; ignored entries never block removal. Once Git is unusable, only an empty or absent checkout with a valid
 //! materialization record can finish automatically. A fresh explicit partial-discard request may
 //! remove managed pending residue if the standalone Git layout is incomplete, but cannot override
 //! a dirty or unrelated usable checkout. Final rmdir refusal restores the management record only
@@ -163,7 +162,7 @@ fn remove_with_mount_info(
                             &record.root,
                             &record.working_directory.evidence.resolved_commit,
                         )?;
-                        check_clean_checkout(&record.root, pending && !discard_partial)?;
+                        check_clean_checkout(&record.root)?;
                     }
                     Err(_)
                         if pending
@@ -314,7 +313,11 @@ fn check_creation_commit(
 }
 
 #[cfg(target_os = "linux")]
-fn check_clean_checkout(root: &Path, pending: bool) -> Result<(), WorkingDirectoryDiagnostic> {
+fn check_clean_checkout(root: &Path) -> Result<(), WorkingDirectoryDiagnostic> {
+    // Ignored entries never block removal: they are not tracked work, and
+    // the deletion the user already confirmed discards them with the rest
+    // of the checkout. Only tracked changes and visible untracked files
+    // count as remaining work.
     let status = [
         "status",
         "--porcelain",
@@ -323,9 +326,6 @@ fn check_clean_checkout(root: &Path, pending: bool) -> Result<(), WorkingDirecto
     ];
     if !inspect_git(root, &status)? {
         return Err(cause(WorkdirManagementReason::CleanupChangesPresent));
-    }
-    if pending && !inspect_git(root, &[&status[..], &["--ignored=matching"]].concat())? {
-        return Err(cause(WorkdirManagementReason::CleanupChangesUnknown));
     }
     Ok(())
 }

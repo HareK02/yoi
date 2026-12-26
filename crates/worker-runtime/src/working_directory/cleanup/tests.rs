@@ -211,7 +211,7 @@ fn failure_after_git_removal_can_retry_empty_checkout_but_not_new_content() {
 }
 
 #[test]
-fn ordinary_retry_does_not_discard_new_untracked_or_ignored_work() {
+fn ordinary_retry_blocks_on_new_untracked_but_discards_ignored_work() {
     let (runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     fs::write(binding.root.join(".git/info/exclude"), "result\n").unwrap();
@@ -228,12 +228,9 @@ fn ordinary_retry_does_not_discard_new_untracked_or_ignored_work() {
         "working_directory_cleanup_changes_present"
     );
     fs::remove_file(binding.root.join("new-file")).unwrap();
-    assert_eq!(
-        restarted.cleanup_working_directory(id).unwrap_err().code,
-        "working_directory_cleanup_changes_unknown"
-    );
-    assert_eq!(fs::read(binding.root.join("result")).unwrap(), b"ignored");
-    restarted.discard_partial_working_directory(id).unwrap();
+    // Ignored entries are not remaining work: ordinary retry discards
+    // them with the rest of the checkout.
+    restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
 
