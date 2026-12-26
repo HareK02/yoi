@@ -2,8 +2,8 @@
 //! have no transaction-local retries and never run while a DB lock is held.
 use super::{backend_job_settlement, backend_jobs, catalog::PostgresCatalog, unavailable};
 use crate::backend_job::{
-    BackendJobAttemptRecord, BackendJobAttemptState, BackendJobRequest, BackendJobReservation,
-    BackendJobState, MemoryJobOrigin,
+    BackendJobAttemptRecord, BackendJobAttemptState, BackendJobRecord, BackendJobRequest,
+    BackendJobReservation, BackendJobState, MemoryJobOrigin,
     execution_evidence::{ExecutionBinding, validate_fence},
 };
 use crate::backend_job_host_effects::{JobHostDrain, JobHostOwner};
