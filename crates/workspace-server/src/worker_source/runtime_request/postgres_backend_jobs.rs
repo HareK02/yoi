@@ -371,15 +371,44 @@ pub(super) async fn reserve_backend_job(
     request: &BackendJobRequest,
     now: &str,
 ) -> Result<BackendJobReservation> {
+    reserve_for_domain(tx, workspace, request, now, None).await
+}
+
+fn require_domain(request: &BackendJobRequest, memory_subject: Option<&str>) -> Result<()> {
+    let Some(subject) = memory_subject else {
+        return require_generic(request);
+    };
+    if request.grants.subjektiv_journal.is_some()
+        || request
+            .grants
+            .subjektiv_consolidation
+            .as_ref()
+            .map(|g| g.subject_id.as_str())
+            != Some(subject)
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "Backend Job domain differs from authorized Memory scope".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn reserve_for_domain(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    request: &BackendJobRequest,
+    now: &str,
+    memory_subject: Option<&str>,
+) -> Result<BackendJobReservation> {
     let fingerprint = request.fingerprint()?; // includes common request validation
-    require_generic(request)?;
+    require_domain(request, memory_subject)?;
     let request_json = serde_json::to_string(request)
         .map_err(|e| Error::InvalidInput(format!("serialize Backend Job request: {e}")))?;
     let deadline = deadline(now, request.limits.timeout_seconds)?;
     let job_id = request.job_id.as_str();
     lock_namespace(tx, "yoi-backend-job-id", workspace, job_id).await?;
     if let Some((job, attempt)) = read_current_job_attempt(tx, workspace, job_id).await? {
-        require_generic(&job.request)?;
+        require_domain(&job.request, memory_subject)?;
         if job.intent_fingerprint != fingerprint {
             return Err(Error::InvalidInput(format!(
                 "Backend Job id `{job_id}` was reused with different intent"
@@ -396,7 +425,7 @@ pub(super) async fn reserve_backend_job(
     if let Some(key) = &resource_key {
         lock_namespace(tx, "yoi-backend-job-resource", workspace, key).await?;
         if let Some((job, attempt)) = resource_owner(tx, workspace, key).await? {
-            require_generic(&job.request)?;
+            require_domain(&job.request, memory_subject)?;
             return Ok(BackendJobReservation {
                 job,
                 attempt,
@@ -452,11 +481,22 @@ pub(super) async fn claim_backend_job_attempt_dispatch(
     id: &str,
     now: &str,
 ) -> Result<(BackendJobReservation, bool)> {
+    claim_for_domain(tx, workspace, job_id, id, now, None).await
+}
+
+pub(super) async fn claim_for_domain(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job_id: &str,
+    id: &str,
+    now: &str,
+    memory_subject: Option<&str>,
+) -> Result<(BackendJobReservation, bool)> {
     lock_namespace(tx, "yoi-backend-job-dispatch", workspace, "").await?;
     let job = read_job_inner(tx, workspace, job_id, true)
         .await?
         .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job `{job_id}`")))?;
-    require_generic(&job.request)?;
+    require_domain(&job.request, memory_subject)?;
     let request = job.load_executable_request()?;
     let attempt = read_attempt(tx, workspace, job_id, id)
         .await?

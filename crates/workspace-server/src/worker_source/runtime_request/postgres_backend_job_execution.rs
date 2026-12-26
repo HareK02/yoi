@@ -3,7 +3,7 @@
 use super::{backend_job_settlement, backend_jobs, catalog::PostgresCatalog, unavailable};
 use crate::backend_job::{
     BackendJobAttemptRecord, BackendJobAttemptState, BackendJobRequest, BackendJobReservation,
-    BackendJobState,
+    BackendJobState, MemoryJobOrigin,
     execution_evidence::{ExecutionBinding, validate_fence},
 };
 use crate::backend_job_host_effects::{JobHostDrain, JobHostOwner};
@@ -91,11 +91,63 @@ impl PostgresCatalog {
             .await
     }
 
+    pub(crate) async fn reserve_memory_job(
+        &self,
+        workspace: &str,
+        request: &BackendJobRequest,
+        origin: &MemoryJobOrigin,
+        now: &str,
+    ) -> Result<BackendJobReservation> {
+        self.pool()
+            .transact(async |tx| {
+                let subject = super::subject_memory_job::require_producer_request(
+                    tx, self, workspace, origin, request,
+                )
+                .await?;
+                backend_jobs::reserve_for_domain(tx, workspace, request, now, Some(&subject)).await
+            })
+            .await
+    }
+
+    pub(crate) async fn claim_memory_job(
+        &self,
+        workspace: &str,
+        reserved: BackendJobReservation,
+        origin: &MemoryJobOrigin,
+        now: &str,
+    ) -> Result<(BackendJobReservation, bool)> {
+        if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
+            return Ok((reserved, false));
+        }
+        self.pool()
+            .transact(async |tx| {
+                let subject = super::subject_memory_job::require_producer_request(
+                    tx,
+                    self,
+                    workspace,
+                    origin,
+                    &reserved.job.request,
+                )
+                .await?;
+                backend_jobs::claim_for_domain(
+                    tx,
+                    workspace,
+                    &reserved.attempt.job_id,
+                    &reserved.attempt.attempt_id,
+                    now,
+                    Some(&subject),
+                )
+                .await
+            })
+            .await
+    }
+
     /// Only the original allocation owner calls this, with the exact registered
     /// Worker and deterministic run ID; a stale claim may not be rebound.
-    pub(crate) async fn bind_generic_job_owner(
+    pub(crate) async fn bind_job_owner(
         &self,
         owner: &JobHostOwner,
+        origin: Option<&MemoryJobOrigin>,
         now: &str,
     ) -> Result<BackendJobAttemptRecord> {
         let JobHostOwner {
@@ -108,6 +160,22 @@ impl PostgresCatalog {
         } = owner;
         self.pool()
             .transact(async |tx| {
+                let memory_intent = if let Some(origin) = origin {
+                    let saved = backend_jobs::read_job_inner(tx, workspace_id, job_id, false)
+                        .await?
+                        .ok_or_else(|| Error::Store("Allocated Memory Job is missing".into()))?;
+                    super::subject_memory_job::require_producer_request(
+                        tx,
+                        self,
+                        workspace_id,
+                        origin,
+                        &saved.request,
+                    )
+                    .await?;
+                    Some(saved.intent_fingerprint)
+                } else {
+                    None
+                };
                 let job = backend_jobs::read_job_inner(tx, workspace_id, job_id, true)
                     .await?
                     .ok_or_else(|| Error::Store("Allocated Backend Job is missing".into()))?;
@@ -116,7 +184,11 @@ impl PostgresCatalog {
                     .ok_or_else(|| {
                         Error::Store("Allocated Backend Job attempt is missing".into())
                     })?;
-                if !job.request.grants.is_empty()
+                let domain_ok = match memory_intent {
+                    Some(intent) => intent == job.intent_fingerprint,
+                    None => job.request.grants.is_empty(),
+                };
+                if !domain_ok
                     || job.state != BackendJobState::Pending
                     || attempt.state != BackendJobAttemptState::Dispatching
                     || attempt.worker.is_some()

@@ -1,9 +1,10 @@
-//! The catalog dispatch stages for a trusted Job producer. Until the normal
-//! Subject/Journal producer can pass its allocation and policy checks, only
-//! grant-free fixtures exercise this adapter. Never convert a domain Job to a
-//! generic one; the independent Host and domain fences are not interchangeable.
+//! The catalog dispatch stages for a trusted Job producer. The common runner
+//! owns execution; a domain producer separately owns the bounded input and
+//! immutable origin and rechecks its authority at each admission.
 use super::*;
-use crate::backend_job::{BackendJobRecord, allocation_key, input_request, receipt_matches};
+use crate::backend_job::{
+    BackendJobRecord, MemoryJobOrigin, allocation_key, input_request, receipt_matches,
+};
 use crate::backend_job_host_effects::{JobHostEffects, JobHostOwner};
 use crate::worker_source::PostgresCatalog;
 
@@ -30,7 +31,6 @@ impl JobOwners {
             .cloned())
     }
 
-    #[allow(dead_code)] // Called by an admitted Job producer, not a receipt reader.
     pub(super) fn for_producer(
         &self,
         workspace: &str,
@@ -48,14 +48,14 @@ impl JobOwners {
 /// Native producer transport. Both the ordinary Workspace runner and this
 /// path derive the same Job launch intent and restrict Profiles identically.
 /// The caller owns authority for the input and host storage placement.
-#[allow(dead_code)] // Connected by the authorized PG producer, not a browser launch.
-pub(super) async fn dispatch_native_generic(
+pub(super) async fn dispatch_native(
     catalog: &PostgresCatalog,
     native: &super::catalog_worker_create::VerifiedWorkerRuntime,
     owners: &JobOwners,
     host_storage: &std::path::Path,
     cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
     request: &BackendJobRequest,
+    origin: Option<&MemoryJobOrigin>,
 ) -> Result<BackendJobReservation> {
     use crate::hosts::WorkspaceWorkerRuntime as _;
     let workspace = native.binding.workspace_id.as_str();
@@ -71,14 +71,14 @@ pub(super) async fn dispatch_native_generic(
         &config,
         cache,
     )?;
-    dispatch_generic(catalog, owners.for_producer(workspace)?, host_storage, workspace, request,
+    dispatch(catalog, owners.for_producer(workspace)?, host_storage, workspace, request, origin,
         async |job, attempt, operation| {
             let mut spawn = super::backend_job_profile::spawn_request(workspace, job, attempt, profile, bundle)?;
             spawn.resolved_workspace_api = Some(worker_runtime::catalog::WorkspaceApiRef {
                 workspace_id: workspace.into(), base_url: native.base_url.clone(),
             });
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            let create = catalog.reserve_generic_job_worker(&native.binding, attempt, &operation, &spawn, &config.projection_digest, &now).await?;
+            let create = catalog.reserve_job_worker(&native.binding, attempt, &operation, &spawn, origin, &config.projection_digest, &now).await?;
             let expected = RuntimeWorkerRef::new(&native.binding.runtime_id, create.worker_id.to_string());
             let fingerprint = create.create_fingerprint.clone();
             let result = native.runtime.spawn_remote_worker(create, spawn).await;
@@ -112,11 +112,7 @@ pub(super) async fn dispatch_native_generic(
     ).await
 }
 
-/// The producer must authorize and prepare the frozen Profile before admission.
-/// `allocate` must return the accepted, catalog-registered Worker for the exact
-/// existing create operation; a status or an unbound lookup is not acceptance.
-/// The one-shot closures are external effects, never invoked inside a DB transaction.
-#[allow(dead_code)] // The ordinary PG Subject/Journal producer is not installed yet.
+#[cfg(test)]
 pub(crate) async fn dispatch_generic(
     catalog: &PostgresCatalog,
     owners: Arc<backend_job_recovery::RecoveryOwners>,
@@ -131,13 +127,55 @@ pub(crate) async fn dispatch_generic(
     submit: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
     observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
 ) -> Result<BackendJobReservation> {
+    dispatch(
+        catalog,
+        owners,
+        host_storage,
+        workspace,
+        request,
+        None,
+        allocate,
+        submit,
+        observe,
+    )
+    .await
+}
+
+/// The producer must authorize and prepare the frozen Profile before admission.
+/// `allocate` must return the accepted, catalog-registered Worker for the exact
+/// existing create operation; a status or an unbound lookup is not acceptance.
+/// The one-shot closures are external effects, never invoked inside a DB transaction.
+async fn dispatch(
+    catalog: &PostgresCatalog,
+    owners: Arc<backend_job_recovery::RecoveryOwners>,
+    host_storage: &std::path::Path,
+    workspace: &str,
+    request: &BackendJobRequest,
+    origin: Option<&MemoryJobOrigin>,
+    allocate: impl AsyncFnOnce(
+        &BackendJobRecord,
+        &BackendJobAttemptRecord,
+        WorkerControlOperation,
+    ) -> Result<RuntimeWorkerRef>,
+    submit: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
+    observe: impl AsyncFnOnce(&RuntimeWorkerRef, WorkerInputRequest) -> Result<WorkerInputResult>,
+) -> Result<BackendJobReservation> {
     let now = || Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let reserved = catalog
-        .reserve_generic_job(workspace, request, &now())
-        .await?;
-    let (mut reserved, claimed) = catalog
-        .claim_generic_job(workspace, reserved, &now())
-        .await?;
+    let (mut reserved, claimed) = if let Some(origin) = origin {
+        let reserved = catalog
+            .reserve_memory_job(workspace, request, origin, &now())
+            .await?;
+        catalog
+            .claim_memory_job(workspace, reserved, origin, &now())
+            .await?
+    } else {
+        let reserved = catalog
+            .reserve_generic_job(workspace, request, &now())
+            .await?;
+        catalog
+            .claim_generic_job(workspace, reserved, &now())
+            .await?
+    };
     if !claimed {
         // An earlier dispatch (including one that lost its response) owns it.
         // The caller can use the existing read-only receipt observations.
@@ -163,7 +201,7 @@ pub(crate) async fn dispatch_generic(
     tokio::task::spawn_blocking(move || registered.initially_admit(job_owner, &path))
         .await
         .map_err(|_| Error::DbExecutorUnavailable)??;
-    let attempt = match catalog.bind_generic_job_owner(&owner, &now()).await {
+    let attempt = match catalog.bind_job_owner(&owner, origin, &now()).await {
         Ok(attempt) => attempt,
         Err(error) => {
             // A lost binding response is not permission to supply input. The

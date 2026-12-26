@@ -703,6 +703,34 @@ impl BackendJobGrants {
     }
 }
 
+/// Authority handed from the signed Memory producer to each catalog write.
+/// The reservation is not a permit to supply input after the body changes.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct MemoryJobOrigin {
+    pub(crate) source: crate::worker_source::VerifiedRuntimeRequestSource,
+    pub(crate) body: crate::store::WorkerSingletonLease,
+}
+
+#[cfg(unix)]
+pub(crate) struct MemoryJobPlan {
+    pub(crate) candidate_count: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) action: MemoryJobAction,
+}
+
+#[cfg(unix)]
+pub(crate) enum MemoryJobAction {
+    Skip {
+        status: &'static str,
+        summary: String,
+    },
+    Dispatch {
+        origin: MemoryJobOrigin,
+        request: Box<BackendJobRequest>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SubjektivConsolidationGrant {

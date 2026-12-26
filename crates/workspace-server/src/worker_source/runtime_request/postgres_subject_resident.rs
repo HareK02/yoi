@@ -38,6 +38,11 @@ impl PostgresCatalog {
         {
             return Ok(resource);
         }
+        if operation == "memory.consolidation.request" {
+            return self
+                .authorize_memory_producer_operation(&workspace, &source)
+                .await;
+        }
         if !matches!(
             operation.as_str(),
             "memory.resident.read"

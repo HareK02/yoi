@@ -4,8 +4,9 @@ use super::*;
 use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
-    BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
-    SubjektivWorkerConnection, WorkerControlSpawn,
+    BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend,
+    SubjektivMemoryConsolidation, SubjektivRecordSession, SubjektivWorkerConnection,
+    WorkerControlSpawn,
 };
 
 #[derive(Clone)]
@@ -42,6 +43,10 @@ pub(in crate::server) fn postgres_worker_read_router(
         .route(
             OperationAuthorize::METADATA.path,
             axum::routing::post(authorize_operation),
+        )
+        .route(
+            SubjektivMemoryConsolidation::METADATA.path,
+            axum::routing::post(consolidate_memory),
         )
         .route(
             SubjektivMemoryBackend::METADATA.path,
@@ -364,6 +369,38 @@ async fn authorize_bound(
             error.into(),
             workdir::authorization::HostAuthorizationVerification::RequestVerified,
         )),
+    }
+}
+
+async fn consolidate_memory(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Memory consolidation requires a verified Subject Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(input)) =
+        Json::<server_api::MemoryConsolidateStagingRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match route
+        .create
+        .consolidate_memory(workspace_id, source, input.force)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
     }
 }
 

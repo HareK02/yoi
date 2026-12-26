@@ -53,6 +53,17 @@ fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
 }
 
 async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
+    catalog_with_signers(
+        config,
+        Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+    )
+    .await
+}
+
+async fn catalog_with_signers(
+    config: &Config,
+    signers: Arc<dyn crate::workspace_signing_identity::WorkspaceSigningMaterialStore>,
+) -> (PostgresCatalog, String, PgSession) {
     let catalog = PostgresCatalog::open(endpoint(config), OpenCatalog::InitializeEmpty)
         .await
         .unwrap();
@@ -75,7 +86,7 @@ async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
                 repository: None,
             },
             OWNER.into(),
-            Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+            signers,
         )
         .await
         .unwrap()
@@ -1161,5 +1172,418 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
     assert_eq!(row.get::<_, Option<String>>(1), attempt.result_digest);
     assert_eq!(row.get::<_, &str>(2), "completed");
     assert_eq!(row.get::<_, &str>(3), "no_recipient");
+    pg.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
+    use crate::{
+        backend_job::{BackendJobState, JobResultApplicationDisposition, result_digest},
+        server::{CatalogLaunch, postgres_test_router_at},
+        workspace_signing_identity::{FsWorkspaceSigningMaterialStore, public_key_fingerprint},
+    };
+    use api_macros::Operation as _;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+    use worker_runtime::execution::{WorkspaceConfigFetchRequest, WorkspaceConfigFetchResult};
+    use worker_runtime::{
+        Runtime, RuntimeOptions,
+        auth::{
+            RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial,
+            RuntimeRequestSourceSigner, WORKSPACE_REQUEST_PERMISSION, unix_now_seconds,
+        },
+        execution::{
+            WorkerExecutionBackend, WorkerExecutionOperation, WorkerExecutionResult,
+            WorkerExecutionSpawnRequest, WorkerExecutionSpawnResult,
+        },
+        http_server::{WorkspaceRuntimeHttpAuth, runtime_http_router_with_workspace_auth},
+        identity::WorkerRef,
+        interaction::WorkerInput,
+        workspace_issuer::{
+            InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+            WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+        },
+    };
+
+    struct ExecutionDouble {
+        config_signer: RuntimeRequestSourceSigner,
+        allocations: Mutex<Vec<WorkerRef>>,
+        submits: Mutex<Vec<(WorkerRef, String)>>,
+    }
+    impl WorkerExecutionBackend for ExecutionDouble {
+        fn backend_id(&self) -> &str {
+            "pg-memory-producer-fixture"
+        }
+        fn fetch_workspace_config(
+            &self,
+            request: WorkspaceConfigFetchRequest,
+        ) -> Result<WorkspaceConfigFetchResult, String> {
+            let profile = match &request.profile {
+                worker_runtime::catalog::ProfileSelector::Builtin(profile)
+                | worker_runtime::catalog::ProfileSelector::Named(profile) => profile,
+            };
+            let url = reqwest::Url::parse_with_params(
+                &format!(
+                    "{}/api/w/{}/runtime-config",
+                    request.workspace_api.base_url, request.workspace_api.workspace_id
+                ),
+                [("profile", profile)],
+            )
+            .map_err(|e| e.to_string())?;
+            let target = format!("{}?{}", url.path(), url.query().unwrap());
+            let proof = self
+                .config_signer
+                .issue(
+                    &request.workspace_api.base_url,
+                    &request.workspace_api.workspace_id,
+                    None,
+                    worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
+                    "GET",
+                    &target,
+                    &[],
+                    i64::try_from(unix_now_seconds()).unwrap(),
+                    30,
+                )
+                .map_err(|e| e.to_string())?;
+            let response = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(LIMIT)
+                .build()
+                .map_err(|e| e.to_string())?
+                .get(url)
+                .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+                .send()
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "signed Runtime config fixture fetch"
+            );
+            let bundle = response.json().map_err(|e| e.to_string())?;
+            Ok(WorkspaceConfigFetchResult::Modified(bundle))
+        }
+        fn spawn_worker(&self, job: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
+            let binding = job.request.backend_job.as_ref().unwrap();
+            assert!(binding.subjektiv_consolidation && !binding.subjektiv_journal);
+            self.allocations.lock().unwrap().push(job.worker_ref);
+            WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), vec![])
+        }
+        fn dispatch_input(&self, worker: &WorkerRef, input: WorkerInput) -> WorkerExecutionResult {
+            let run = input.submission_request_id.unwrap();
+            self.submits
+                .lock()
+                .unwrap()
+                .push((worker.clone(), run.clone()));
+            WorkerExecutionResult::accepted_submission(
+                WorkerExecutionOperation::Input,
+                run,
+                Uuid::now_v7().to_string(),
+                protocol::SubmissionDisposition::Started,
+            )
+            .with_worker_state(protocol::WorkerStatus::Idle.into())
+        }
+    }
+
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let data = tempfile::tempdir().unwrap();
+    let native_root = data.path().canonicalize().unwrap();
+    let signing_root = native_root.join("signers");
+    let material = Arc::new(FsWorkspaceSigningMaterialStore::new(signing_root.clone()));
+    let (mut catalog, workspace, observer) = catalog_with_signers(&config, material.clone()).await;
+    std::fs::create_dir_all(native_root.join("server/feature-storage")).unwrap();
+    catalog
+        .bind_drive_storage(Some(native_root), true)
+        .await
+        .unwrap();
+    let memory = catalog
+        .native_subjects
+        .as_ref()
+        .unwrap()
+        .open(&workspace)
+        .unwrap();
+    let subject = memory
+        .create_subject(SubjectRole::new("Normal Memory Producer fixture").unwrap())
+        .unwrap()
+        .id;
+    let db = &observer.client;
+    let body_worker = Uuid::now_v7().to_string();
+    seed_body(db, &workspace, &subject, &body_worker, "created").await;
+    db.execute(
+        "INSERT INTO worker_registry (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ($1,$2,$3,'Subject body fixture','normal','1','1')", &[&workspace,&RUNTIME,&body_worker],
+    ).await.unwrap();
+    let identity = catalog
+        .enrollment_identity(&workspace, material.as_ref())
+        .await
+        .unwrap();
+    let runtime_identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    db.execute("UPDATE workspace_runtime_bindings SET base_url=$3,public_key=$4,public_key_fingerprint=$5 WHERE workspace_id=$1 AND runtime_id=$2",
+        &[&workspace,&RUNTIME,&format!("http://{address}"),&runtime_identity.public_key,&public_key_fingerprint(&runtime_identity.public_key).unwrap()],
+    ).await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_address = backend_listener.local_addr().unwrap();
+    let backend = format!("http://{backend_address}");
+    let verifier = WorkspaceCapabilityVerifier::new(
+        vec![WorkspaceIssuerTrustRecord {
+            workspace_id: workspace.clone(),
+            backend_url: backend.clone(),
+            key_id: identity.key_id,
+            algorithm: identity.algorithm,
+            public_key: identity.public_key.unwrap(),
+            public_key_fingerprint: identity.public_key_fingerprint.unwrap(),
+            trust_id: "isolated-memory-fixture".into(),
+            state: WorkspaceIssuerTrustState::Active,
+            registered_at_unix: now,
+            updated_at_unix: now,
+        }],
+        Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+    )
+    .unwrap();
+    let execution = Arc::new(ExecutionDouble {
+        config_signer: RuntimeRequestSourceSigner::from_identity(&runtime_identity),
+        allocations: Default::default(),
+        submits: Default::default(),
+    });
+    let runtime =
+        Runtime::with_execution_backend(RuntimeOptions::default(), execution.clone()).unwrap();
+    let router = runtime_http_router_with_workspace_auth(
+        runtime,
+        None,
+        WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: RUNTIME.into(),
+        },
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let catalog_observer = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    // Policy reads require the same bound native storage placement.
+    let app = postgres_test_router_at(
+        CatalogLaunch::postgres(catalog, signing_root, Some(address)),
+        backend_address,
+    )
+    .await;
+    let backend_router = app.clone();
+    tasks.spawn(async move { axum::serve(backend_listener, backend_router).await.unwrap() });
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime_identity);
+    let post = async |path: &str, worker: &str, payload: Value| {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let proof = signer
+            .issue(
+                &backend,
+                &workspace,
+                Some(worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                "POST",
+                path,
+                &bytes,
+                i64::try_from(unix_now_seconds()).unwrap(),
+                30,
+            )
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+                    .header("content-type", "application/json")
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body))),
+        )
+    };
+    let path = format!("/api/w/{workspace}/subjektiv/consolidation");
+    let (denied, denial) = post(&path, &body_worker, json!({"force":true})).await;
+    assert_eq!(denied, StatusCode::FORBIDDEN, "{denial}");
+    assert!(execution.allocations.lock().unwrap().is_empty());
+    let registry = worker::feature::permissions::builtin_permission_registry(
+        WorkspaceId::parse(&workspace).unwrap(),
+    )
+    .unwrap();
+    let policy = SubjectPermissionPolicyMutation {
+        operation_id: "authorize-producer-fixture".into(),
+        expected_change_id: None,
+        action: SubjectPermissionPolicyAction::Replace {
+            execution: PermissionAssignment {
+                grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                    namespace: NamespaceId::parse("memory").unwrap(),
+                    keys: [
+                        "memory.consolidation.request",
+                        "memory.consolidation.supply",
+                        "memory.surface.prepare",
+                        "memory.surface.fail",
+                    ]
+                    .into_iter()
+                    .map(|key| PermissionKey::parse(key).unwrap())
+                    .collect(),
+                })],
+                ..Default::default()
+            },
+            delegation: Default::default(),
+        },
+    };
+    catalog_observer
+        .pool()
+        .transact(async |tx| {
+            mutate(tx, &workspace, OWNER, &subject, &policy, registry.host()).await
+        })
+        .await
+        .unwrap();
+    let (status, response) = post(&path, &body_worker, json!({"force":true})).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["status"], "started");
+    let (status, response) = post(&path, &body_worker, json!({"force":true})).await;
+    assert_eq!(
+        (status, response["status"].as_str()),
+        (StatusCode::OK, Some("skipped_existing_job")),
+        "{response}"
+    );
+    let job_id: String = db
+        .query_one(
+            "SELECT job_id FROM backend_jobs WHERE workspace_id=$1",
+            &[&workspace],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let (job, attempt) = catalog_observer
+        .pool()
+        .transact(async |tx| {
+            super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = attempt.worker.as_ref().unwrap();
+    assert_eq!(
+        job.request.source_worker,
+        Some(RuntimeWorkerRef::new(RUNTIME, &body_worker))
+    );
+    assert_eq!(
+        job.request
+            .grants
+            .subjektiv_consolidation
+            .as_ref()
+            .unwrap()
+            .subject_id,
+        subject
+    );
+    assert_eq!(job.request.input["candidate_ids"], json!([])); // Initial surface-only batch, not a seeded attempt.
+    {
+        let allocations = execution.allocations.lock().unwrap();
+        let submits = execution.submits.lock().unwrap();
+        assert_eq!(allocations.len(), 1);
+        assert_eq!(allocations[0].worker_id.to_string(), worker.worker_id);
+        assert_eq!(
+            submits.as_slice(),
+            &[(
+                allocations[0].clone(),
+                attempt.runtime_run_id.clone().unwrap()
+            )]
+        );
+    }
+    // Keep completion domain-owned even in the double: use the real signed
+    // Memory routes to persist an actual terminal surface generation receipt.
+    use server_api::{
+        SubjektivMemoryBackendOperation as Op, SubjektivMemoryBackendRequest,
+        SubjektivMemoryBackendResponse as Res, SubjektivSurfaceFailureRequest,
+        SubjektivSurfacePrepareRequest,
+    };
+    let memory_path = server_api::server_api_operations::SubjektivMemoryBackend::METADATA
+        .path
+        .replace("{workspace_id}", &workspace);
+    let call_memory = async |operation| {
+        let (status, result) = post(
+            &memory_path,
+            &worker.worker_id,
+            serde_json::to_value(SubjektivMemoryBackendRequest { operation }).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        serde_json::from_value::<Res>(result).unwrap()
+    };
+    let Res::SurfacePrepared(prepared) =
+        call_memory(Op::PrepareSurface(SubjektivSurfacePrepareRequest {})).await
+    else {
+        panic!("missing prepared surface");
+    };
+    let reason = "fixture-terminal-failure";
+    assert!(matches!(
+        call_memory(Op::FailSurface(SubjektivSurfaceFailureRequest {
+            generation_id: prepared.generation_id.clone(),
+            reason_code: reason.into(),
+            detail: None
+        }))
+        .await,
+        Res::SurfaceFailed(_)
+    ));
+    let result = json!({"subject_id":subject,"candidate_ids":[],"surface":{
+        "generation_id":prepared.generation_id,"memory_fingerprint":prepared.memory_fingerprint,"availability":"failed","reason_code":reason,
+    }});
+    let expected = job::receipt::ResultIdentity {
+        workspace_id: workspace.clone(),
+        job_id: job_id.clone(),
+        attempt_id: attempt.attempt_id.clone(),
+        input_digest: attempt.input_digest,
+        submission_digest: result_digest(&result, job.request.limits.max_result_bytes)
+            .unwrap()
+            .0,
+    };
+    let (status, receipt) = post(
+        &format!("/api/w/{workspace}/workers/self/backend-job-result"),
+        &worker.worker_id,
+        serde_json::to_value(job::receipt::SubmitResult {
+            dispatch_id: "memory-producer-fixture".into(),
+            expected: expected.clone(),
+            result,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(
+        serde_json::from_value::<job::receipt::ResultReceipt>(receipt).unwrap(),
+        job::receipt::ResultReceipt::Accepted { identity: expected }
+    );
+    let (job, attempt) = catalog_observer
+        .pool()
+        .transact(async |tx| {
+            super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Finalizing);
+    assert_eq!(
+        attempt.result_application_disposition,
+        Some(JobResultApplicationDisposition::Applied)
+    );
+    assert_eq!(
+        attempt.result.as_ref().unwrap()["candidate_dispositions"],
+        json!([])
+    );
+    assert_eq!(job.result_digest, attempt.result_digest);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
     pg.stop();
 }

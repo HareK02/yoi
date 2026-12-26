@@ -77,9 +77,9 @@ async fn runtime_config(
         Ok(query) => query,
         Err(rejection) => return rejection.into_response(),
     };
-    let (created_at, state) = match route
+    let (created_at, state, reserved) = match route
         .store
-        .read_runtime_config(&workspace_id, &source)
+        .read_runtime_config(&workspace_id, &source, &query.profile)
         .await
     {
         Ok(config) => config,
@@ -91,6 +91,9 @@ async fn runtime_config(
         .and_then(|header| header.to_str().ok())
         .map(str::to_owned);
     let result = tokio::task::spawn_blocking(move || {
+        if let Some(bundle) = reserved {
+            return Ok(runtime_config_bundle_response(bundle, if_none_match));
+        }
         let schema = builtin_workspace_config_schema_registry()
             .compose()
             .map_err(contract_error)?;

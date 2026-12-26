@@ -80,6 +80,74 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    pub(super) async fn consolidate_memory(
+        &self,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+        force: bool,
+    ) -> Result<server_api::MemoryConsolidationResponse> {
+        use crate::backend_job::MemoryJobAction;
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+            .ok_or_else(|| {
+                Error::Config("Selected Workspace Runtime required for Memory Job".into())
+            })?;
+        let plan = self
+            .store
+            .prepare_memory_job(workspace.clone(), source, force)
+            .await?;
+        let response = match plan.action {
+            MemoryJobAction::Skip { status, summary } => MemoryConsolidationOutput {
+                status: status.into(),
+                summary,
+                candidate_count: plan.candidate_count,
+                total_bytes: plan.total_bytes,
+            },
+            MemoryJobAction::Dispatch { origin, request } => {
+                let batch_len = request
+                    .grants
+                    .subjektiv_consolidation
+                    .as_ref()
+                    .map_or(0, |g| g.candidate_ids.len());
+                let path = self.store.job_host_storage(&workspace)?;
+                // Transfer ownership past cancellation of the HTTP waiter. A
+                // lost response cannot grant another dispatch for this subject.
+                let job_owners = self.job_owners.clone();
+                let store = self.store.clone();
+                let native = native.clone();
+                let cache = self.prompt_cache.clone();
+                let reserved = tokio::spawn(async move {
+                    super::catalog_backend_job::dispatch_native(
+                        &store,
+                        &native,
+                        &job_owners,
+                        &path,
+                        &cache,
+                        &request,
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+                .map_err(|_| Error::DbOperationOutcomeUnknown)??;
+                super::subjektiv_job::consolidation_started(
+                    reserved,
+                    batch_len,
+                    plan.candidate_count,
+                    plan.total_bytes,
+                )
+            }
+        };
+        Ok(server_api::MemoryConsolidationResponse {
+            status: response.status,
+            summary: response.summary,
+            candidate_count: response.candidate_count,
+            total_bytes: response.total_bytes,
+        })
+    }
+
     pub(super) async fn list_workspace_workers(
         &self,
         context: server_api::ServerRequestContext,

@@ -74,7 +74,7 @@ mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
-mod subjektiv_job;
+pub(crate) mod subjektiv_job;
 pub(crate) mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
@@ -5170,11 +5170,15 @@ mod catalog_flow_routes;
 mod catalog_repository_access_routes;
 #[cfg(all(unix, test))]
 pub(crate) async fn postgres_flow_test_router(launch: CatalogLaunch) -> Router {
-    launch
-        .prepare(Some("127.0.0.1:3137".parse().unwrap()))
-        .await
-        .unwrap()
-        .0
+    postgres_test_router_at(launch, "127.0.0.1:3137".parse().unwrap()).await
+}
+
+#[cfg(all(unix, test))]
+pub(crate) async fn postgres_test_router_at(
+    launch: CatalogLaunch,
+    listen: std::net::SocketAddr,
+) -> Router {
+    launch.prepare(Some(listen)).await.unwrap().0
 }
 
 #[cfg(all(unix, test))]
@@ -26888,25 +26892,28 @@ fn project_workspace_runtime_config(
                 Vec::new(),
             )
         })?;
+    Ok(runtime_config_bundle_response(bundle, if_none_match))
+}
+
+fn runtime_config_bundle_response(
+    bundle: worker_runtime::config_bundle::ConfigBundle,
+    if_none_match: Option<String>,
+) -> server_api::server_api_responses::WorkspaceRuntimeConfig {
     let etag = worker_runtime::config_bundle::workspace_config_etag(&bundle.metadata.digest);
     let header_cache_control = "no-cache".to_owned();
     if if_none_match.is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == etag))
     {
-        return Ok(
-            server_api::server_api_responses::WorkspaceRuntimeConfig::Status304 {
-                header_etag: etag,
-                header_cache_control,
-            },
-        );
-    }
-    let body = server_api::WorkspaceRuntimeConfigResponse::from(bundle);
-    Ok(
-        server_api::server_api_responses::WorkspaceRuntimeConfig::Status200 {
-            body,
+        return server_api::server_api_responses::WorkspaceRuntimeConfig::Status304 {
             header_etag: etag,
             header_cache_control,
-        },
-    )
+        };
+    }
+    let body = server_api::WorkspaceRuntimeConfigResponse::from(bundle);
+    server_api::server_api_responses::WorkspaceRuntimeConfig::Status200 {
+        body,
+        header_etag: etag,
+        header_cache_control,
+    }
 }
 
 async fn scoped_list_runtimes(

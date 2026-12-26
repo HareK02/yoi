@@ -343,3 +343,211 @@ pub(super) async fn require_memory_receipt_authority(
     }
     Ok(())
 }
+
+/// The normal producer starts from a registered, signed Subject body, never
+/// from a caller-chosen subject, candidate ID batch, or Profile.
+async fn producer_body(
+    tx: &impl GenericClient,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+) -> Result<(crate::store::WorkerSingletonLease, String)> {
+    let worker_id = source.worker_id.as_deref().ok_or_else(denied)?;
+    lock_worker_authority(tx, workspace, worker_id).await?;
+    let body = current_worker_origin(
+        tx,
+        workspace,
+        &source.runtime_id,
+        worker_id,
+        &source.authentication_binding_id,
+        true,
+    )
+    .await?
+    .singleton
+    .ok_or_else(denied)?;
+    let subject = crate::server::subjektiv_worker_initialization::subject_body_connection(
+        workspace, &body.key,
+    )?
+    .subject_id
+    .ok_or_else(denied)?;
+    if subject_release_pending(tx, workspace, &body.worker).await? {
+        return Err(denied());
+    }
+    Ok((body, subject))
+}
+
+async fn require_producer_operation(
+    tx: &impl GenericClient,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    subject: &str,
+    operation: &str,
+) -> Result<()> {
+    require_body_operation(
+        tx,
+        catalog,
+        workspace,
+        subject,
+        &ScopedPermission {
+            operation: operation.into(),
+            resource: resource(workspace, subject),
+        },
+    )
+    .await
+}
+
+async fn legacy_consolidator_present(
+    tx: &impl GenericClient,
+    workspace: &str,
+    subject: &str,
+) -> Result<bool> {
+    let key = format!(
+        "{}{subject}",
+        crate::hosts::SUBJEKTIV_CONSOLIDATION_SINGLETON_PREFIX
+    );
+    Ok(tx.query_opt("SELECT 1 FROM worker_singleton_owners WHERE workspace_id=$1 AND singleton_key=$2 FOR SHARE", &[&workspace, &key])
+        .await.map_err(unavailable)?.is_some())
+}
+
+pub(super) async fn require_producer_request(
+    tx: &impl GenericClient,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    origin: &crate::backend_job::MemoryJobOrigin,
+    request: &crate::backend_job::BackendJobRequest,
+) -> Result<String> {
+    let (body, subject) = producer_body(tx, workspace, &origin.source).await?;
+    if body != origin.body
+        || request.source_worker.as_ref() != Some(&body.worker)
+        || request
+            .grants
+            .subjektiv_consolidation
+            .as_ref()
+            .map(|g| g.subject_id.as_str())
+            != Some(subject.as_str())
+        || request.grants.subjektiv_journal.is_some()
+        || request.notification_target.is_some()
+    {
+        return Err(denied());
+    }
+    require_producer_operation(
+        tx,
+        catalog,
+        workspace,
+        &subject,
+        "memory.consolidation.request",
+    )
+    .await?;
+    require_producer_operation(
+        tx,
+        catalog,
+        workspace,
+        &subject,
+        "memory.consolidation.supply",
+    )
+    .await?;
+    if legacy_consolidator_present(tx, workspace, &subject).await? {
+        return Err(Error::RepositoryConflict(
+            "Legacy Memory consolidator still owns this Subject".into(),
+        ));
+    }
+    Ok(subject)
+}
+
+impl PostgresCatalog {
+    pub(super) async fn authorize_memory_producer_operation(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<PermissionResource> {
+        self.pool()
+            .transact(async |tx| {
+                let (_, subject) = producer_body(tx, workspace, source).await?;
+                require_producer_operation(
+                    tx,
+                    self,
+                    workspace,
+                    &subject,
+                    "memory.consolidation.request",
+                )
+                .await?;
+                Ok(resource(workspace, &subject))
+            })
+            .await
+    }
+
+    pub(crate) async fn prepare_memory_job(
+        self: &Arc<Self>,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+        force: bool,
+    ) -> Result<crate::backend_job::MemoryJobPlan> {
+        use crate::backend_job::{MemoryJobAction, MemoryJobOrigin, MemoryJobPlan};
+        use crate::server::subjektiv_job;
+        let (body, subject) = self
+            .pool()
+            .transact(async |tx| {
+                let (body, subject) = producer_body(tx, &workspace, &source).await?;
+                require_producer_operation(
+                    tx,
+                    self,
+                    &workspace,
+                    &subject,
+                    "memory.consolidation.request",
+                )
+                .await?;
+                Ok((body, subject))
+            })
+            .await?;
+        let origin = MemoryJobOrigin { source, body };
+        let catalog = self.clone();
+        let runtime = tokio::runtime::Handle::current();
+        self.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?.executor()?.run(move || {
+            let placement = catalog.native_subjects.as_ref().ok_or(Error::DbExecutorUnavailable)?;
+            placement.with_writer_fence(&workspace, |store| {
+                let lease = runtime.block_on(catalog.pool().retain_admission(async |tx| {
+                    let (body, current) = producer_body(tx, &workspace, &origin.source).await?;
+                    if body != origin.body || current != subject { return Err(denied()); }
+                    require_producer_operation(tx, &catalog, &workspace, &subject, "memory.consolidation.request").await
+                }))?;
+                let (candidate_count, total_bytes) = store.pending_staging_backlog(&subject).map_err(crate::server::subjektiv_store_error)?;
+                let availability = store.resident_surface(&subject).map_err(crate::server::subjektiv_store_error)?.availability;
+                let action = if !subjektiv::job::consolidation_required(candidate_count, total_bytes, force, availability) {
+                    MemoryJobAction::Skip {
+                        status: if candidate_count == 0 { "skipped_empty" } else { "skipped_below_threshold" },
+                        summary: format!("Subject Memory staging backlog has {candidate_count} candidate(s), {total_bytes} byte(s); the surface is current."),
+                    }
+                } else {
+                    let ids = subjektiv_job::bounded_candidate_batch(
+                        store.pending_staging_candidates(&subject, subjektiv_job::CANDIDATE_BATCH_LIMIT).map_err(crate::server::subjektiv_store_error)?.into_iter().map(|c| c.id),
+                        crate::backend_job::DEFAULT_MAX_RESULT_BYTES,
+                    )?;
+                    MemoryJobAction::Dispatch {
+                        request: Box::new(subjektiv_job::consolidation_request(&subject, Some(origin.body.worker.clone()), ids)),
+                        origin,
+                    }
+                };
+                drop(lease);
+                Ok(MemoryJobPlan { candidate_count, total_bytes, action })
+            })
+        }).await
+    }
+
+    /// Host admission is durable in the bound physical placement; the path is
+    /// not a SQLite database and is never supplied by a Worker.
+    pub(crate) fn job_host_storage(&self, workspace: &str) -> Result<std::path::PathBuf> {
+        feature_permissions::WorkspaceId::parse(workspace)
+            .map_err(|_| Error::InvalidInput("Invalid Job Host Workspace".into()))?;
+        let placement = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?;
+        placement.host_placement().verify_directories()?;
+        Ok(
+            crate::server::ServerConfig::workspace_backend_data_root_for_data_dir(
+                placement.host_data_root(),
+                workspace,
+            )
+            .join("job-host"),
+        )
+    }
+}

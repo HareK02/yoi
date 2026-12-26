@@ -6,8 +6,8 @@ use super::{
     feature_worker_launch, unavailable,
 };
 use crate::backend_job::{
-    BackendJobAttemptRecord, BackendJobAttemptState, BackendJobState, allocation_key,
-    validate_current_allocation_intent,
+    BackendJobAttemptRecord, BackendJobAttemptState, BackendJobState, MemoryJobOrigin,
+    allocation_key, validate_current_allocation_intent,
 };
 use crate::backend_job_host_effects::JobHostOwner;
 use crate::hosts::{RemoteWorkerRuntime, WorkspaceWorkerRuntime};
@@ -135,12 +135,35 @@ impl PostgresCatalog {
     /// Reserve exactly once for the already claimed attempt. A failed or unknown
     /// commit grants no create authority to the caller. A subsequent observation
     /// can only reconcile the existing Runtime receipt, not reissue this Worker.
+    #[cfg(test)]
     pub(crate) async fn reserve_generic_job_worker(
         &self,
         selected: &WorkspaceRuntimeBinding,
         expected: &BackendJobAttemptRecord,
         operation: &crate::hosts::WorkerControlOperation,
         spawn: &crate::hosts::WorkerSpawnRequest,
+        config_projection: &str,
+        now: &str,
+    ) -> Result<crate::hosts::WorkerCreateBinding> {
+        self.reserve_job_worker(
+            selected,
+            expected,
+            operation,
+            spawn,
+            None,
+            config_projection,
+            now,
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_job_worker(
+        &self,
+        selected: &WorkspaceRuntimeBinding,
+        expected: &BackendJobAttemptRecord,
+        operation: &crate::hosts::WorkerControlOperation,
+        spawn: &crate::hosts::WorkerSpawnRequest,
+        origin: Option<&MemoryJobOrigin>,
         config_projection: &str,
         now: &str,
     ) -> Result<crate::hosts::WorkerCreateBinding> {
@@ -164,15 +187,26 @@ impl PostgresCatalog {
         };
         self.pool().transact(async |tx| {
             require_current_job_launch_workspace(tx, selected).await?;
+            let memory_intent = if let Some(origin) = origin {
+                let saved = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, false).await?
+                    .ok_or_else(|| Error::RepositoryConflict("Memory Job create owner missing".into()))?;
+                super::subject_memory_job::require_producer_request(tx, self, workspace, origin, &saved.request).await?;
+                Some(saved.intent_fingerprint)
+            } else { None };
             let Some(job) = backend_jobs::read_job_inner(tx, workspace, &expected.job_id, true).await? else {
                 return Err(Error::RepositoryConflict("Job create owner missing".into()));
             };
             let current = backend_jobs::read_attempt(tx, workspace, &expected.job_id, &expected.attempt_id).await?;
             validate_current_allocation_intent(workspace, &job, expected)?;
             let frozen_job = matches!(&spawn.intent, crate::hosts::WorkerSpawnIntent::BackendJob {
-                job_id, attempt_id, purpose, input_digest, subjektiv_consolidation: false, subjektiv_journal: false,
-            } if job_id == &expected.job_id && attempt_id == &expected.attempt_id && purpose == &job.request.purpose && input_digest == &expected.input_digest);
-            if job.state != BackendJobState::Pending || !job.request.grants.is_empty()
+                job_id, attempt_id, purpose, input_digest, subjektiv_consolidation, subjektiv_journal: false,
+            } if job_id == &expected.job_id && attempt_id == &expected.attempt_id && purpose == &job.request.purpose
+                && input_digest == &expected.input_digest && *subjektiv_consolidation == origin.is_some());
+            let domain_ok = match memory_intent {
+                Some(intent) => intent == job.intent_fingerprint,
+                None => job.request.grants.is_empty(),
+            };
+            if job.state != BackendJobState::Pending || !domain_ok
                 || !frozen_job || current.as_ref() != Some(expected)
                 || expected.state != BackendJobAttemptState::Dispatching || expected.worker.is_some() || expected.runtime_run_id.is_some()
                 || operation.operation_id != allocation_key(&expected.attempt_id)
@@ -187,17 +221,27 @@ impl PostgresCatalog {
                 return Err(Error::RepositoryConflict("Workspace Job Profile changed before allocation".into()));
             }
             super::worker_lifecycle::lock_worker_authority(tx, workspace, &worker.worker_id).await?;
-            // No Feature connection, singleton, or inherited core grant for a
-            // generic Job. Save this explicit empty initialization preimage.
-            let (_, canonical) = crate::store::feature_initialization::decode_saved(Some("[]"))?;
+            // Dedicated Jobs never inherit singleton or core grants. For Memory,
+            // the canonical frozen connection comes from the bounded Job grant.
+            let expected_initialization = match job.request.grants.subjektiv_consolidation.as_ref() {
+                Some(grant) => crate::server::subjektiv_worker_initialization::consolidation_connection(workspace, grant.subject_id.clone())?,
+                None => Default::default(),
+            };
+            if spawn.resolved_feature_initialization != expected_initialization || spawn.singleton_key.is_some()
+                || spawn.resolved_core_execution_grant.is_some() || spawn.resolved_execution_grant.is_some()
+            {
+                return Err(Error::WorkspacePermissionDenied("Job launch differs from its exact dedicated authority".into()));
+            }
+            let canonical = serde_json::to_string(&expected_initialization)
+                .map_err(|_| Error::Store("Cannot encode Job Feature initialization".into()))?;
             let evidence = crate::store::feature_initialization::CreateEvidence {
                 workspace, worker: &worker, request: &operation.input_fingerprint,
                 create: &create, initialization: &canonical, memory_language: None, plugin_plan: None,
             }.fingerprint();
             let inserted = tx.execute("INSERT INTO worker_create_reservations
                 (workspace_id,allocation_key,runtime_id,worker_id,create_fingerprint,state,created_at,updated_at,request_fingerprint,initialization_binding,feature_initialization_json)
-                VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,'[]') ON CONFLICT DO NOTHING",
-                &[&workspace,&operation.operation_id,&worker.runtime_id,&worker.worker_id,&create,&now,&operation.input_fingerprint,&evidence]).await.map_err(unavailable)?;
+                VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,$9) ON CONFLICT DO NOTHING",
+                &[&workspace,&operation.operation_id,&worker.runtime_id,&worker.worker_id,&create,&now,&operation.input_fingerprint,&evidence,&canonical]).await.map_err(unavailable)?;
             if inserted != 1 {
                 return Err(Error::RepositoryConflict("Existing Job Worker allocation requires receipt reconciliation".into()));
             }
@@ -398,4 +442,53 @@ async fn require_current_job_launch_workspace(
     .ok_or_else(|| Error::WorkspacePermissionDenied("Active Job Workspace required".into()))?
     .try_get(0)
     .map_err(unavailable)
+}
+
+/// A Runtime-config fetch is Runtime-scoped (no Worker yet). A hidden Memory
+/// Profile is supplied only from matching in-flight create evidence for this
+/// Runtime. Do not expose it as a generally selectable Workspace Profile or
+/// recompute a saved launch from possibly changed configuration.
+pub(super) async fn read_memory_launch_bundle(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    runtime: &str,
+    profile: &str,
+) -> Result<Option<worker_runtime::config_bundle::ConfigBundle>> {
+    if profile != crate::server::subjektiv_job::CONSOLIDATION_PROFILE {
+        return Ok(None);
+    }
+    let prefix = allocation_key("");
+    let rows = tx.query(
+        "SELECT DISTINCT b.config_bundle_json FROM worker_create_reservations r
+           JOIN worker_create_operation_bindings b USING (workspace_id,allocation_key)
+           JOIN backend_job_attempts a ON a.workspace_id=r.workspace_id AND r.allocation_key=$4 || a.attempt_id
+           JOIN backend_jobs j ON j.workspace_id=a.workspace_id AND j.job_id=a.job_id AND j.current_attempt=a.attempt
+          WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND b.profile=$3 AND r.state='reserved'
+            AND r.singleton_key IS NULL AND j.state='pending' AND a.state='dispatching' AND a.worker_id IS NULL
+            AND r.request_fingerprint=j.intent_fingerprint AND b.caller_fingerprint=j.intent_fingerprint
+            AND j.request_json::jsonb #> '{grants,subjektiv_consolidation}' IS NOT NULL
+            AND j.request_json::jsonb #> '{grants,subjektiv_journal}' IS NULL
+          LIMIT 2", &[&workspace,&runtime,&profile,&prefix],
+    ).await.map_err(unavailable)?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => {
+            let raw: &str = row.try_get(0).map_err(unavailable)?;
+            let bundle: worker_runtime::config_bundle::ConfigBundle = serde_json::from_str(raw)
+                .map_err(|_| Error::Store("Invalid frozen Memory Job Profile bundle".into()))?;
+            if bundle.metadata.workspace_id != workspace
+                || bundle.computed_digest() != bundle.metadata.digest
+            {
+                return Err(Error::Store(
+                    "Frozen Memory Job Profile bundle disagrees with its scope or digest".into(),
+                ));
+            }
+            Ok(Some(bundle))
+        }
+        // The existing fetch selector does not identify a Worker pre-create.
+        // Conflicting saved bundle preimages are not a basis to choose one.
+        _ => Err(Error::RepositoryConflict(
+            "Conflicting frozen Memory Job Profile bundles".into(),
+        )),
+    }
 }

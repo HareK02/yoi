@@ -226,7 +226,7 @@ pub(crate) fn subject_connection(subject_id: String) -> Result<FeatureInitializa
     FeatureInitializations::new(vec![record]).map_err(Error::InvalidInput)
 }
 
-pub(super) fn consolidation_connection(
+pub(crate) fn consolidation_connection(
     workspace: &str,
     subject: String,
 ) -> Result<FeatureInitializations> {
