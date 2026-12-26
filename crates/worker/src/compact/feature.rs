@@ -60,6 +60,10 @@ use crate::worker::{
 pub(crate) struct Snapshot {
     pub source: SessionRewriteSource,
     pub history: Vec<HistoryEntry<SessionHistoryMetadata>>,
+    /// Recording-level history ids at snapshot time, before scheme
+    /// projection drops entries (e.g. summarized reasoning items).
+    /// Derivation sources must name these to match recording replay.
+    pub recording_history_ids: Vec<crate::session_history::SessionHistoryEntryId>,
     pub usage: Vec<UsageRecord>,
     pub retained_tokens: u64,
     pub frozen_context: Vec<LoggedSystemHistoryEntry>,
@@ -452,6 +456,7 @@ impl CompactionFeature {
         let Snapshot {
             source,
             history,
+            recording_history_ids,
             usage,
             retained_tokens,
             frozen_context,
@@ -929,11 +934,11 @@ impl CompactionFeature {
              The following TaskList tool result presents the same state through the tool lane."
         ));
 
-        let original_entries = &history;
-        let derived_sources = original_entries
-            .iter()
-            .map(|entry| entry.annotation.entry_id.clone())
-            .collect::<Vec<_>>();
+        // Derivation sources name the session recording, not the projected
+        // session view: recording replay compares them against recording
+        // entries, including entries the active scheme's projection
+        // drops from session history (e.g. summarized reasoning items).
+        let derived_sources = recording_history_ids;
         let generic_summary_input = session_store::SystemInputEnvelope::new(
             summary_message
                 .as_text()
