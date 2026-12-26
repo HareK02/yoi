@@ -327,12 +327,19 @@ impl CatalogLaunch {
                                 workspace_routes.clone(),
                                 None,
                             ));
+                        // Read-only Workspace inventory stays available
+                        // without a selected Runtime; creation and Runtime
+                        // operations remain unmounted in this branch.
+                        let detached = Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
+                            postgres.clone(),
+                            None,
+                        ));
+                        router = router.merge(
+                            detached
+                                .clone()
+                                .workspace_workdir_list_router(workspace_routes.clone()),
+                        );
                         if postgres.has_drive_storage() {
-                            let detached =
-                                Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
-                                    postgres.clone(),
-                                    None,
-                                ));
                             router = router
                                 .merge(workspace_routes.postgres_drive_routes(listen, detached));
                         }

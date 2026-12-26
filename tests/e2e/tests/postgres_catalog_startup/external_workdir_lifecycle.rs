@@ -152,6 +152,22 @@ async fn pending_grant_reconnects_with_fresh_observations_and_retires(
     assert_eq!(pending.provider_instance_id, create.provider_instance_id);
     assert_eq!(pending.permissions, create.permissions);
     assert!(pending.connection_observations.is_empty());
+    // Detached product (no Runtime selected): the read-only Workspace
+    // inventory must already list the pending grant.
+    let listed = workspace_json(
+        http.get(format!("{base}/api/w/{workspace}/working-directories"))
+            .bearer_auth(owner),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["working_directory_id"] == pending.working_directory_id),
+        "pending grant missing from detached Workspace inventory: {listed}"
+    );
 
     let base = restart().await;
     let endpoint = format!("{base}{path}/{}", pending.grant_id);
@@ -229,6 +245,21 @@ async fn pending_grant_reconnects_with_fresh_observations_and_retires(
     )
     .await;
     assert_eq!(grant(get(), StatusCode::OK).await, revoked);
+    // After retirement the detached Workspace inventory excludes the grant.
+    let listed = workspace_json(
+        http.get(format!("{base}/api/w/{workspace}/working-directories"))
+            .bearer_auth(owner),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        !listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["working_directory_id"] == revoked.working_directory_id),
+        "retired grant still in detached Workspace inventory: {listed}"
+    );
     revoked
 }
 

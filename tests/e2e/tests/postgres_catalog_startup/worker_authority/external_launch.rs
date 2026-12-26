@@ -135,6 +135,22 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
         json!({"read": true, "write": false, "command": false})
     );
     assert!(listed["occupied_by"].is_null(), "{listed}");
+    // The Workspace detail resolves the same grant without a Runtime.
+    let detail = workspace_json(
+        http.get(format!(
+            "{backend}{base}/working-directories/{}",
+            pending.working_directory_id
+        ))
+        .bearer_auth(token),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(detail["runtime_id"].is_null(), "{detail}");
+    assert_eq!(
+        detail["item"]["working_directory_id"],
+        pending.working_directory_id
+    );
+    assert_eq!(detail["item"]["source"]["kind"], "external_grant");
 
     let mut payload = account_create_payload("product-external-worker");
     payload["workdir_attachments"] = json!([
@@ -207,6 +223,23 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
     assert_eq!(listed["occupied_by"]["runtime_id"], RUNTIME_ID);
     assert_eq!(listed["occupied_by"]["worker_id"], worker);
     assert!(listed["occupied_by"]["display_name"].is_string());
+    // The Runtime-scoped inventory never mixes External sources in.
+    let runtime_listed = workspace_json(
+        http.get(format!(
+            "{backend}{base}/runtimes/{RUNTIME_ID}/working-directories"
+        ))
+        .bearer_auth(token),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        !runtime_listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["working_directory_id"] == pending.working_directory_id),
+        "External grant leaked into Runtime inventory: {runtime_listed}"
+    );
     let connection_id = link["connection_id"].as_str().unwrap();
     assert!(!connection_id.is_empty());
     let path = WorkdirPath::new("external-marker.txt").unwrap();
@@ -446,6 +479,15 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
             .is_none(),
         "revoked/retired External grant must leave the Workspace inventory"
     );
+    workspace_json(
+        http.get(format!(
+            "{backend}{base}/working-directories/{}",
+            pending.working_directory_id
+        ))
+        .bearer_auth(token),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
     let settled = cleanup(true).await;
     assert_eq!(settled["request"], unsettled["request"]);
     assert_eq!(settled["settled"], true);

@@ -120,6 +120,19 @@ impl PostgresWorkerCreate {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    /// Read-only Workspace Workdir inventory for the detached (no Runtime
+    /// selected) catalog. Account authentication and Workspace permission
+    /// checks are the same `account_context` layer as the full router, but no
+    /// Runtime operation, Worker creation or mutation route is enabled.
+    pub(super) fn workspace_workdir_list_router(
+        self: Arc<Self>,
+        routes: WorkspaceCatalogRoutes,
+    ) -> Router {
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
+        server_api::server_api_axum::workspace_workdir_list(service)
+            .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
     pub(super) async fn list_workspace_workers(
         &self,
         context: server_api::ServerRequestContext,
@@ -206,19 +219,16 @@ impl PostgresWorkerCreate {
         // Like SQLite's Workspace inventory, return the saved projection when
         // there is no Runtime to observe. Do not select an archived binding or
         // use this path for a Runtime-scoped read, a session or a mutation.
-        let items = self
+        let entries = self
             .store
             .list_workspace_workdirs(workspace, &actor.account_id, 200)
-            .await?
-            .iter()
-            .filter_map(|entry| {
-                workdir_creation_backend::project_workspace_entry(entry).map(Into::into)
-            })
-            .collect();
+            .await?;
+        let (items, diagnostics) =
+            workdir_creation_backend::workspace_inventory_projection(&entries);
         Ok(BrowserWorkingDirectoryListResponse {
             workspace_id: workspace.to_owned(),
             items,
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 

@@ -381,6 +381,25 @@ impl PostgresCatalog {
         }).await
     }
 
+    pub(crate) async fn workspace_workdir_projection(
+        &self,
+        workspace: &str,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<crate::store::WorkdirCatalogEntry>> {
+        self.pool().transact(async |tx| {
+            require_access(tx, workspace, account).await?;
+            tx.query_opt(&format!("SELECT {COLUMNS},p.repository_key,l.runtime_id,l.worker_id,w.display_name,l.linked_at,g.permissions
+                FROM workdir_registry r
+                LEFT JOIN repositories p ON (p.workspace_id,p.repository_id)=(r.workspace_id,r.repository_id)
+                LEFT JOIN external_workdir_grants g ON (g.workspace_id,g.workdir_id,g.grant_id)=(r.workspace_id,r.workdir_id,r.external_grant_id)
+                LEFT JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(r.workspace_id,r.workdir_id) AND l.unlinked_at IS NULL
+                LEFT JOIN worker_registry w ON (w.workspace_id,w.runtime_id,w.worker_id)=(l.workspace_id,l.runtime_id,l.worker_id)
+                WHERE r.workspace_id=$1 AND r.workdir_id=$2 AND (r.source_kind='repository' OR (r.source_kind='external_grant' AND g.status NOT IN ('revoked', 'expired')))"), &[&workspace, &id])
+                .await.map_err(unavailable)?.map(read_projection).transpose()
+        }).await
+    }
+
     pub(crate) async fn refresh_repository_workdir(
         &self,
         account: &str,
