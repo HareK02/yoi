@@ -54,6 +54,7 @@ async fn authorize(
     workspace: &str,
     source: &VerifiedRuntimeRequestSource,
     operation: &str,
+    allow_receipt: bool,
 ) -> Result<Option<Scope>> {
     let id = source.worker_id.as_deref().ok_or_else(denied)?;
     let worker = RuntimeWorkerRef::new(&source.runtime_id, id);
@@ -84,8 +85,15 @@ async fn authorize(
         .ok_or_else(denied)?;
     validate_current_allocation_intent(workspace, &job, &attempt)?;
     job.load_executable_request()?;
-    if job.state != BackendJobState::Pending
-        || attempt.state != BackendJobAttemptState::Dispatched
+    let live = job.state == BackendJobState::Pending
+        && attempt.state == BackendJobAttemptState::Dispatched;
+    let saved = allow_receipt
+        && matches!(
+            job.state,
+            BackendJobState::Finalizing | BackendJobState::Completed
+        )
+        && attempt.state == BackendJobAttemptState::Completed;
+    if !(live || saved)
         || attempt.attempt_id != binding.attempt_id
         || attempt.worker.as_ref() != Some(&worker)
         || attempt.runtime_run_id.as_deref() != Some(runtime_run_id(&attempt.attempt_id).as_str())
@@ -175,6 +183,7 @@ impl Admission {
             &self.workspace,
             &self.source,
             self.operation,
+            false,
         )
         .await?
         .as_ref()
@@ -222,7 +231,7 @@ impl PostgresCatalog {
     ) -> Result<Option<PermissionResource>> {
         self.pool()
             .transact(async |tx| {
-                Ok(authorize(tx, self, workspace, source, operation)
+                Ok(authorize(tx, self, workspace, source, operation, false)
                     .await?
                     .map(|scope| resource(workspace, &scope.subject)))
             })
@@ -249,7 +258,7 @@ impl PostgresCatalog {
         };
         let expected = self
             .pool()
-            .transact(async |tx| authorize(tx, self, &workspace, &source, permission).await)
+            .transact(async |tx| authorize(tx, self, &workspace, &source, permission, false).await)
             .await?
             .ok_or_else(denied)?;
         let runtime = tokio::runtime::Handle::current();
@@ -304,4 +313,33 @@ impl PostgresCatalog {
             })
             .await
     }
+}
+
+/// Results still require the current origin and policy, but an exact saved
+/// receipt is not a fresh permit for Memory or surface operations.
+pub(super) async fn require_memory_receipt_authority(
+    tx: &impl GenericClient,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    job: &crate::backend_job::BackendJobRecord,
+    attempt: &crate::backend_job::BackendJobAttemptRecord,
+) -> Result<()> {
+    let scope = authorize(
+        tx,
+        catalog,
+        workspace,
+        source,
+        "memory.consolidation.supply",
+        true,
+    )
+    .await?
+    .ok_or_else(denied)?;
+    if scope.job_id != job.request.job_id
+        || scope.attempt_id != attempt.attempt_id
+        || scope.intent != job.intent_fingerprint
+    {
+        return Err(denied());
+    }
+    Ok(())
 }

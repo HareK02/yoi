@@ -190,7 +190,18 @@ pub(super) async fn read_owned_job_attempt(
     workspace: &str,
     worker: &RuntimeWorkerRef,
 ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
-    let observed = tx.query_opt(
+    Ok(read_receipt_candidate(tx, workspace, worker)
+        .await?
+        .filter(|(job, _)| job.request.grants.is_empty()))
+}
+
+/// A candidate is input for receipt authorization, not a domain grant.
+pub(super) async fn read_receipt_candidate(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
+    tx.query_opt(
         &format!("SELECT a.job_id,a.attempt_id,{JOB_COLUMNS},{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
           JOIN worker_registry r ON (r.workspace_id,r.runtime_id,r.worker_id)=(a.workspace_id,a.runtime_id,a.worker_id)
           WHERE j.workspace_id=$1 AND a.runtime_id=$2 AND a.worker_id=$3
@@ -202,8 +213,7 @@ pub(super) async fn read_owned_job_attempt(
     .map_err(unavailable)?
     .as_ref()
     .map(|row| job_and_attempt(row, workspace))
-    .transpose()?;
-    Ok(observed.filter(|(job, _)| job.request.grants.is_empty()))
+    .transpose()
 }
 
 /// Historical association for registry projection only, not current ownership.

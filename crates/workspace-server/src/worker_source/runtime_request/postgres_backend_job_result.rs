@@ -1,4 +1,4 @@
-//! Record a generic Job result in the caller's transaction. The endpoint owns
+//! Record a validated Job result in the caller's transaction. The endpoint owns
 //! authorization and deadline checks; acceptance is not execution finalization.
 
 use tokio_postgres::Transaction;
@@ -21,17 +21,28 @@ pub(super) async fn accept(
     source_worker: &RuntimeWorkerRef,
     submission: &BackendJobResultSubmission,
     now: &str,
+    memory_intent: Option<&str>,
 ) -> Result<BackendJobResultAcceptance> {
     let job_id = submission.job_id.as_str();
     let attempt_id = submission.attempt_id.as_str();
     let job = backend_jobs::read_job_inner(tx, workspace, job_id, true)
         .await?
         .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job `{job_id}`")))?;
-    if !job.request.grants.is_empty() {
-        return Err(Error::WorkspacePermissionDenied(
-            "Backend Job domain grant admission is not available for PostgreSQL storage".into(),
-        ));
-    }
+    let memory_applied = match memory_intent {
+        Some(intent)
+            if intent == job.intent_fingerprint
+                && job.request.grants.subjektiv_consolidation.is_some()
+                && job.request.grants.subjektiv_journal.is_none() =>
+        {
+            true
+        }
+        None if job.request.grants.is_empty() => false,
+        _ => {
+            return Err(Error::WorkspacePermissionDenied(
+                "Backend Job has no matching domain validation".into(),
+            ));
+        }
+    };
     let attempt = backend_jobs::read_attempt(tx, workspace, job_id, attempt_id)
         .await?
         .ok_or_else(|| {
@@ -54,15 +65,19 @@ pub(super) async fn accept(
 
     let current_attempt = i64::from(job.current_attempt);
     let cas_failed = || Error::Store("Backend Job result acceptance compare-and-set failed".into());
+    let application = memory_applied.then_some("applied");
+    let application_at = memory_applied.then_some(now);
     let attempt_changed = tx
         .execute(
             "UPDATE backend_job_attempts SET state='completed',result_json=$4,result_digest=$5,
              failure_category=NULL,failure_detail=NULL,failure_cause=NULL,
              worker_cleanup_state='pending',worker_cleanup_failure_category=NULL,
              worker_cleanup_failure_detail=NULL,worker_cleanup_failure_cause=NULL,
-             worker_cleanup_updated_at=$6,worker_cleanup_completed_at=NULL,completed_at=$6,updated_at=$6
+             worker_cleanup_updated_at=$6,worker_cleanup_completed_at=NULL,completed_at=$6,updated_at=$6,
+             result_application_disposition=$12,result_application_recorded_at=$13
              WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='dispatched'
-               AND attempt=$7 AND input_digest=$8 AND runtime_id=$9 AND worker_id=$10 AND runtime_run_id=$11",
+               AND attempt=$7 AND input_digest=$8 AND runtime_id=$9 AND worker_id=$10 AND runtime_run_id=$11
+               AND result_application_disposition IS NULL",
             &[
                 &workspace,
                 &job_id,
@@ -75,6 +90,8 @@ pub(super) async fn accept(
                 &source_worker.runtime_id,
                 &source_worker.worker_id,
                 &attempt.runtime_run_id,
+                &application,
+                &application_at,
             ],
         )
         .await

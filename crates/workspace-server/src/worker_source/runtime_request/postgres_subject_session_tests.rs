@@ -835,12 +835,14 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
 #[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
     use crate::backend_job::{
-        BackendJobRequest, SubjektivConsolidationGrant, allocation_key, attempt_id, runtime_run_id,
+        BackendJobRequest, BackendJobResultSubmission, BackendJobState, CatalogMemoryResult,
+        JobResultApplicationDisposition, SubjektivConsolidationGrant, allocation_key, attempt_id,
+        runtime_run_id,
     };
     use server_api::{
         SubjektivMemoryBackendOperation as Op, SubjektivMemoryBackendResponse,
         SubjektivMemoryCandidateListRequest, SubjektivMemoryCandidateReadRequest,
-        SubjektivSurfacePrepareRequest,
+        SubjektivSurfaceFailureRequest, SubjektivSurfacePrepareRequest,
     };
 
     let mut pg = PgFixture::start().await;
@@ -938,6 +940,7 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
                         "memory.staging.list",
                         "memory.staging.read",
                         "memory.surface.prepare",
+                        "memory.surface.fail",
                         "memory.consolidation.supply",
                     ]
                     .into_iter()
@@ -986,17 +989,85 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
             .await,
         Err(Error::WorkspacePermissionDenied(_))
     ));
+    let SubjektivMemoryBackendResponse::SurfacePrepared(prepared) = catalog
+        .execute_subject_memory_operation(
+            workspace.clone(),
+            source.clone(),
+            Op::PrepareSurface(SubjektivSurfacePrepareRequest {}),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected the original Job surface generation")
+    };
+    let owner = catalog
+        .with_backend_job_receipt(&workspace, &source, |_, attempt| {
+            crate::backend_job_host_effects::JobHostOwner::try_from(&attempt)
+        })
+        .await
+        .unwrap();
+    let reason = "fixture-terminal-failure";
+    let submission = BackendJobResultSubmission {
+        job_id: owner.job_id.clone(),
+        attempt_id: owner.attempt_id.clone(),
+        input_digest: owner.input_digest.clone(),
+        result: serde_json::json!({ "subject_id": &subject, "candidate_ids": [], "surface": {
+            "generation_id": &prepared.generation_id, "memory_fingerprint": &prepared.memory_fingerprint,
+            "availability": "failed", "reason_code": reason,
+        } }),
+    };
+    assert!(matches!(
+        catalog
+            .accept_memory_job_result(owner.clone(), source.clone(), submission.clone())
+            .await
+            .unwrap(),
+        CatalogMemoryResult::Correctable {
+            rebuild_surface: true
+        }
+    ));
     assert!(matches!(
         catalog
             .execute_subject_memory_operation(
                 workspace.clone(),
                 source.clone(),
-                Op::PrepareSurface(SubjektivSurfacePrepareRequest {})
+                Op::FailSurface(SubjektivSurfaceFailureRequest {
+                    generation_id: prepared.generation_id,
+                    reason_code: reason.into(),
+                    detail: None,
+                })
             )
             .await
             .unwrap(),
-        SubjektivMemoryBackendResponse::SurfacePrepared(_)
+        SubjektivMemoryBackendResponse::SurfaceFailed(_)
     ));
+    let CatalogMemoryResult::Accepted(accepted) = catalog
+        .accept_memory_job_result(owner, source.clone(), submission)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a persisted domain result")
+    };
+    assert_eq!(accepted.job.state, BackendJobState::Finalizing);
+    assert_eq!(
+        accepted.attempt.result_application_disposition,
+        Some(JobResultApplicationDisposition::Applied)
+    );
+    assert_eq!(
+        accepted.attempt.result.as_ref().unwrap()["candidate_dispositions"],
+        serde_json::json!([])
+    );
+    // Saving the domain result does not prove execution drain or reopen effects.
+    assert!(matches!(
+        catalog
+            .execute_subject_memory_operation(workspace.clone(), source.clone(), list())
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    let retained = catalog
+        .with_backend_job_receipt(&workspace, &source, |job, attempt| Ok((job, attempt)))
+        .await
+        .unwrap();
+    assert_eq!(retained, (accepted.job, accepted.attempt));
     db.execute(
         "DELETE FROM worker_singleton_owners WHERE workspace_id=$1 AND singleton_key=$2",
         &[&workspace, &body.key],

@@ -359,13 +359,34 @@ async fn route_postgres(
             input_digest: identity.input_digest.clone(),
             result: request.result,
         };
+        let memory = bound.job.request.grants.subjektiv_consolidation.is_some();
         // Own the accepted lease until the DB writer returns; cancellation of
         // an HTTP waiter must not create apparent absence of a Host callback.
         tokio::spawn(async move {
             let _lease = lease;
-            let accepted = catalog
-                .accept_generic_job_result(&workspace_id, &source, &owner, &submission)
-                .await?;
+            let accepted = if memory {
+                use crate::backend_job::CatalogMemoryResult as Outcome;
+                match catalog
+                    .accept_memory_job_result(owner.clone(), source, submission)
+                    .await?
+                {
+                    Outcome::Accepted(accepted) => *accepted,
+                    Outcome::Correctable { rebuild_surface } => {
+                        return Ok((
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            ResultReceipt::Correctable {
+                                identity,
+                                dispatch_id: request.dispatch_id,
+                                rebuild_surface,
+                            },
+                        ));
+                    }
+                }
+            } else {
+                catalog
+                    .accept_generic_job_result(&workspace_id, &source, &owner, &submission)
+                    .await?
+            };
             effects.close_admission(&owner)?;
             if BoundResult::from_records(owner.worker, accepted.job, accepted.attempt)?.saved()?
                 != identity

@@ -1110,6 +1110,11 @@ impl BackendJobReservation {
     }
 }
 
+pub(crate) enum CatalogMemoryResult {
+    Accepted(Box<BackendJobResultAcceptance>),
+    Correctable { rebuild_surface: bool },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BackendJobResultAcceptance {
     pub job: BackendJobRecord,
