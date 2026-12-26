@@ -55,7 +55,7 @@ impl CatalogStore {
 
 #[cfg(unix)]
 async fn recover_fenced_jobs(
-    catalog: &crate::worker_source::PostgresCatalog,
+    catalog: &Arc<crate::worker_source::PostgresCatalog>,
     workspaces: &[WorkspaceRecord],
     runtime: Option<&catalog_worker_create::VerifiedWorkerRuntime>,
 ) -> Result<()> {
@@ -65,6 +65,9 @@ async fn recover_fenced_jobs(
                 &workspace.workspace_id,
                 runtime.map(|native| (&native.binding, &native.runtime)),
             )
+            .await?;
+        catalog
+            .recover_unsent_memory_job_results(&workspace.workspace_id)
             .await?;
         catalog
             .recover_settleable_backend_jobs(&workspace.workspace_id)

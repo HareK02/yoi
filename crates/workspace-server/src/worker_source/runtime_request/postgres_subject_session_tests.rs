@@ -1178,6 +1178,16 @@ async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
+    memory_producer_fixture(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn restart_recovers_terminal_memory_effects_without_resending_or_assuming_stop() {
+    memory_producer_fixture(false).await;
+}
+
+async fn memory_producer_fixture(submit_result: bool) {
     use crate::{
         backend_job::{BackendJobState, JobResultApplicationDisposition, result_digest},
         server::{CatalogLaunch, postgres_test_router_at},
@@ -1189,7 +1199,10 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         http::Request,
     };
     use serde_json::{Value, json};
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tower::ServiceExt;
     use worker_runtime::execution::{WorkspaceConfigFetchRequest, WorkspaceConfigFetchResult};
     use worker_runtime::{
@@ -1215,6 +1228,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         config_signer: RuntimeRequestSourceSigner,
         allocations: Mutex<Vec<WorkerRef>>,
         submits: Mutex<Vec<(WorkerRef, String)>>,
+        stops: AtomicUsize,
     }
     impl WorkerExecutionBackend for ExecutionDouble {
         fn backend_id(&self) -> &str {
@@ -1274,6 +1288,10 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
             self.allocations.lock().unwrap().push(job.worker_ref);
             WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), vec![])
         }
+        fn stop_worker(&self, _: &WorkerRef) -> WorkerExecutionResult {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+            panic!("unsent-result recovery must not request Stop");
+        }
         fn dispatch_input(&self, worker: &WorkerRef, input: WorkerInput) -> WorkerExecutionResult {
             let run = input.submission_request_id.unwrap();
             self.submits
@@ -1299,7 +1317,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
     let (mut catalog, workspace, observer) = catalog_with_signers(&config, material.clone()).await;
     std::fs::create_dir_all(native_root.join("server/feature-storage")).unwrap();
     catalog
-        .bind_drive_storage(Some(native_root), true)
+        .bind_drive_storage(Some(native_root.clone()), true)
         .await
         .unwrap();
     let memory = catalog
@@ -1312,6 +1330,47 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         .create_subject(SubjectRole::new("Normal Memory Producer fixture").unwrap())
         .unwrap()
         .id;
+    use memory::{
+        extract::{CandidateKind, ExtractedCandidate, StagingEvidence, StagingRecord},
+        schema::{EvidenceKind, EvidenceOrigin, EvidenceOriginKind, SourceRef},
+    };
+    let candidate = "candidate-recovery-fixture";
+    let record = StagingRecord::from_candidate(
+        candidate,
+        "fixture-extract",
+        SourceRef {
+            segment_id: "fixture-segment".into(),
+            range: [1, 2],
+        },
+        ExtractedCandidate {
+            kind: CandidateKind::Constraint,
+            claim: "Retain confirmed evidence".into(),
+            why_useful: "Avoid replay".into(),
+            staleness: None,
+            evidence_ids: vec!["e1".into()],
+        },
+        vec![StagingEvidence {
+            id: "e1".into(),
+            kind: EvidenceKind::new(EvidenceKind::MESSAGE),
+            entry_range: Some([1, 2]),
+            origin: Some(EvidenceOrigin {
+                kind: EvidenceOriginKind::HumanInput,
+                account_id: Some(OWNER.into()),
+                workspace_id: Some(workspace.clone()),
+                runtime_id: None,
+                worker_id: None,
+                flow_selector: None,
+                flow_definition_id: None,
+                flow_definition_fingerprint: None,
+            }),
+            excerpt: Some("Keep committed results".into()),
+            summary: None,
+        }],
+        vec![],
+    );
+    memory
+        .stage_candidate(subjektiv::SubjectStagingRecord::attach(&subject, record))
+        .unwrap();
     let db = &observer.client;
     let body_worker = Uuid::now_v7().to_string();
     seed_body(db, &workspace, &subject, &body_worker, "created").await;
@@ -1353,6 +1412,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         config_signer: RuntimeRequestSourceSigner::from_identity(&runtime_identity),
         allocations: Default::default(),
         submits: Default::default(),
+        stops: Default::default(),
     });
     let runtime =
         Runtime::with_execution_backend(RuntimeOptions::default(), execution.clone()).unwrap();
@@ -1371,7 +1431,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         .unwrap();
     // Policy reads require the same bound native storage placement.
     let app = postgres_test_router_at(
-        CatalogLaunch::postgres(catalog, signing_root, Some(address)),
+        CatalogLaunch::postgres(catalog, signing_root.clone(), Some(address)),
         backend_address,
     )
     .await;
@@ -1430,6 +1490,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
                     keys: [
                         "memory.consolidation.request",
                         "memory.consolidation.supply",
+                        "memory.candidate.decide",
                         "memory.surface.prepare",
                         "memory.surface.fail",
                     ]
@@ -1458,6 +1519,21 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         (StatusCode::OK, Some("skipped_existing_job")),
         "{response}"
     );
+    let reopen = async || {
+        let mut reopened = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        reopened
+            .bind_drive_storage(Some(native_root.clone()), false)
+            .await
+            .unwrap();
+        let app = postgres_test_router_at(
+            CatalogLaunch::postgres(reopened, signing_root.clone(), None),
+            backend_address,
+        )
+        .await;
+        drop(app);
+    };
     let job_id: String = db
         .query_one(
             "SELECT job_id FROM backend_jobs WHERE workspace_id=$1",
@@ -1475,6 +1551,21 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         .unwrap()
         .unwrap();
     let worker = attempt.worker.as_ref().unwrap();
+    if !submit_result {
+        // At this cut there is no domain outcome to recover. Startup must
+        // neither advance this attempt nor try to execute it.
+        reopen().await;
+        let (still, active) = catalog_observer
+            .pool()
+            .transact(async |tx| {
+                super::backend_jobs::read_current_job_attempt(tx, &workspace, &job_id).await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still, job);
+        assert_eq!(active, attempt);
+    }
     assert_eq!(
         job.request.source_worker,
         Some(RuntimeWorkerRef::new(RUNTIME, &body_worker))
@@ -1488,7 +1579,7 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
             .subject_id,
         subject
     );
-    assert_eq!(job.request.input["candidate_ids"], json!([])); // Initial surface-only batch, not a seeded attempt.
+    assert_eq!(job.request.input["candidate_ids"], json!([candidate]));
     {
         let allocations = execution.allocations.lock().unwrap();
         let submits = execution.submits.lock().unwrap();
@@ -1522,6 +1613,26 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         assert_eq!(status, StatusCode::OK, "{result}");
         serde_json::from_value::<Res>(result).unwrap()
     };
+    use server_api::{
+        SubjektivMemoryCandidateCloseAction, SubjektivMemoryCandidateDecision,
+        SubjektivMemoryCandidateDecisionRequest,
+    };
+    call_memory(Op::DecideCandidate(
+        SubjektivMemoryCandidateDecisionRequest {
+            request_id: "fixture-decision".into(),
+            candidate_id: candidate.into(),
+            reason: "Synthetic record need not become Memory".into(),
+            decision: SubjektivMemoryCandidateDecision::Close {
+                action: SubjektivMemoryCandidateCloseAction::Discarded,
+                affected_memory: vec![],
+            },
+        },
+    ))
+    .await;
+    let disposition = memory
+        .staging_resolution(&subject, candidate)
+        .unwrap()
+        .unwrap();
     let Res::SurfacePrepared(prepared) =
         call_memory(Op::PrepareSurface(SubjektivSurfacePrepareRequest {})).await
     else {
@@ -1537,34 +1648,51 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
         .await,
         Res::SurfaceFailed(_)
     ));
-    let result = json!({"subject_id":subject,"candidate_ids":[],"surface":{
+    let result = json!({"subject_id":subject,"candidate_ids":[candidate],"surface":{
         "generation_id":prepared.generation_id,"memory_fingerprint":prepared.memory_fingerprint,"availability":"failed","reason_code":reason,
     }});
-    let expected = job::receipt::ResultIdentity {
-        workspace_id: workspace.clone(),
-        job_id: job_id.clone(),
-        attempt_id: attempt.attempt_id.clone(),
-        input_digest: attempt.input_digest,
-        submission_digest: result_digest(&result, job.request.limits.max_result_bytes)
+    if submit_result {
+        let expected = job::receipt::ResultIdentity {
+            workspace_id: workspace.clone(),
+            job_id: job_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            input_digest: attempt.input_digest.clone(),
+            submission_digest: result_digest(&result, job.request.limits.max_result_bytes)
+                .unwrap()
+                .0,
+        };
+        let (status, receipt) = post(
+            &format!("/api/w/{workspace}/workers/self/backend-job-result"),
+            &worker.worker_id,
+            serde_json::to_value(job::receipt::SubmitResult {
+                dispatch_id: "memory-producer-fixture".into(),
+                expected: expected.clone(),
+                result: result.clone(),
+            })
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(
+            serde_json::from_value::<job::receipt::ResultReceipt>(receipt).unwrap(),
+            job::receipt::ResultReceipt::Accepted { identity: expected }
+        );
+    } else {
+        assert_eq!(
+            db.query_one(
+                "SELECT state, result_json FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
+                &[&workspace, &job_id]
+            )
+            .await
             .unwrap()
-            .0,
-    };
-    let (status, receipt) = post(
-        &format!("/api/w/{workspace}/workers/self/backend-job-result"),
-        &worker.worker_id,
-        serde_json::to_value(job::receipt::SubmitResult {
-            dispatch_id: "memory-producer-fixture".into(),
-            expected: expected.clone(),
-            result,
-        })
-        .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{receipt}");
-    assert_eq!(
-        serde_json::from_value::<job::receipt::ResultReceipt>(receipt).unwrap(),
-        job::receipt::ResultReceipt::Accepted { identity: expected }
-    );
+            .get::<_, String>(0),
+            "pending"
+        );
+        // No result POST has ever been sent; startup only reads the saved
+        // domain evidence. A repeated restart cannot create another outcome.
+        reopen().await;
+        reopen().await;
+    }
     let (job, attempt) = catalog_observer
         .pool()
         .transact(async |tx| {
@@ -1580,9 +1708,35 @@ async fn signed_memory_consolidation_producer_dispatches_and_records_applied() {
     );
     assert_eq!(
         attempt.result.as_ref().unwrap()["candidate_dispositions"],
-        json!([])
+        json!([{"candidate_id": candidate, "action": "discarded"}])
+    );
+    assert_eq!(
+        memory
+            .staging_resolution(&subject, candidate)
+            .unwrap()
+            .unwrap()
+            .id,
+        disposition.id
     );
     assert_eq!(job.result_digest, attempt.result_digest);
+    assert_eq!(
+        attempt.result.as_ref().unwrap()["surface"],
+        result["surface"]
+    );
+    assert_eq!(execution.allocations.lock().unwrap().len(), 1);
+    assert_eq!(execution.submits.lock().unwrap().len(), 1);
+    assert_eq!(db.query_one("SELECT count(*) FROM notification_sources WHERE workspace_id=$1 AND role='backend_job'", &[&workspace]).await.unwrap().get::<_,i64>(0), 0);
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM backend_job_execution_fences WHERE workspace_id=$1 AND job_id=$2",
+            &[&workspace, &job_id]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
+    assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     pg.stop();

@@ -57,23 +57,48 @@ async fn authorize(
     allow_receipt: bool,
 ) -> Result<Option<Scope>> {
     let id = source.worker_id.as_deref().ok_or_else(denied)?;
-    let worker = RuntimeWorkerRef::new(&source.runtime_id, id);
-    let Some(binding) = backend_jobs::read_worker_job_binding(tx, workspace, &worker).await? else {
+    authorize_worker(
+        tx,
+        catalog,
+        workspace,
+        &RuntimeWorkerRef::new(&source.runtime_id, id),
+        &source.authentication_binding_id,
+        operation,
+        if allow_receipt {
+            MemoryAccess::Receipt
+        } else {
+            MemoryAccess::Live
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryAccess {
+    Live,
+    Receipt,
+    RecoverSavedDomainResult,
+}
+
+async fn authorize_worker(
+    tx: &impl GenericClient,
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+    runtime_binding: &str,
+    operation: &str,
+    access: MemoryAccess,
+) -> Result<Option<Scope>> {
+    let id = worker.worker_id.as_str();
+    let Some(binding) = backend_jobs::read_worker_job_binding(tx, workspace, worker).await? else {
         return Ok(None);
     };
     if !CONSOLIDATION_OPERATIONS.contains(&operation) {
         return Err(denied());
     }
     lock_worker_authority(tx, workspace, id).await?;
-    let launch = current_worker_origin(
-        tx,
-        workspace,
-        &source.runtime_id,
-        id,
-        &source.authentication_binding_id,
-        true,
-    )
-    .await?;
+    let launch =
+        current_worker_origin(tx, workspace, &worker.runtime_id, id, runtime_binding, true).await?;
     if launch.singleton.is_some() || launch.allocation != allocation_key(&binding.attempt_id) {
         return Err(denied());
     }
@@ -87,19 +112,19 @@ async fn authorize(
     job.load_executable_request()?;
     let live = job.state == BackendJobState::Pending
         && attempt.state == BackendJobAttemptState::Dispatched;
-    let saved = allow_receipt
+    let saved = access == MemoryAccess::Receipt
         && matches!(
             job.state,
             BackendJobState::Finalizing | BackendJobState::Completed
         )
         && attempt.state == BackendJobAttemptState::Completed;
+    let deadline = chrono::DateTime::parse_from_rfc3339(&attempt.deadline_at)
+        .map_err(|_| Error::Store("Invalid consolidation attempt deadline".into()))?;
     if !(live || saved)
         || attempt.attempt_id != binding.attempt_id
-        || attempt.worker.as_ref() != Some(&worker)
+        || attempt.worker.as_ref() != Some(worker)
         || attempt.runtime_run_id.as_deref() != Some(runtime_run_id(&attempt.attempt_id).as_str())
-        || chrono::DateTime::parse_from_rfc3339(&attempt.deadline_at)
-            .map_err(|_| Error::Store("Invalid consolidation attempt deadline".into()))?
-            <= chrono::Utc::now()
+        || (access != MemoryAccess::RecoverSavedDomainResult && deadline <= chrono::Utc::now())
         || job.request.grants.subjektiv_journal.is_some()
     {
         return Err(denied());
@@ -111,7 +136,7 @@ async fn authorize(
         .as_ref()
         .ok_or_else(denied)?;
     let origin = job.request.source_worker.as_ref().ok_or_else(denied)?;
-    if origin == &worker {
+    if origin == worker {
         return Err(denied());
     }
     lock_worker_authority(tx, workspace, &origin.worker_id).await?;
@@ -550,4 +575,156 @@ impl PostgresCatalog {
             .join("job-host"),
         )
     }
+}
+
+impl PostgresCatalog {
+    /// Only already persisted domain effects are recoverable. This does not
+    /// make a Runtime request, invent a signed source, or open Host admission.
+    pub(crate) async fn recover_unsent_memory_job_results(
+        self: &Arc<Self>,
+        workspace: &str,
+    ) -> Result<()> {
+        const PAGE: i64 = 100;
+        let Some(native) = self.native_subjects.as_ref() else {
+            return Ok(());
+        };
+        let mut after: Option<String> = None;
+        loop {
+            let ids: Vec<String> = self.pool().transact(async |tx| {
+                tx.query(
+                    "SELECT a.job_id FROM backend_job_attempts a JOIN backend_jobs j USING (workspace_id,job_id)
+                      WHERE a.workspace_id=$1 AND a.attempt=j.current_attempt AND j.state='pending'
+                        AND a.state='dispatched' AND a.worker_id IS NOT NULL AND a.runtime_run_id IS NOT NULL
+                        AND j.input_disposition='available'
+                        AND j.request_json::jsonb #> '{grants,subjektiv_consolidation}' IS NOT NULL
+                        AND j.request_json::jsonb #> '{grants,subjektiv_journal}' IS NULL
+                        AND ($2::text IS NULL OR a.job_id COLLATE \"C\" > $2)
+                      ORDER BY a.job_id COLLATE \"C\" LIMIT $3", &[&workspace, &after, &PAGE],
+                ).await.map_err(unavailable)?.iter().map(|r| r.try_get(0).map_err(unavailable)).collect()
+            }).await?;
+            for id in &ids {
+                let runtime = tokio::runtime::Handle::current();
+                let catalog = self.clone();
+                let (owned_workspace, job_id) = (workspace.to_owned(), id.clone());
+                let recovered = native
+                    .executor()?
+                    .run(move || {
+                        let placement = catalog
+                            .native_subjects
+                            .as_ref()
+                            .ok_or(Error::DbExecutorUnavailable)?;
+                        placement.with_writer_fence(&owned_workspace, |store| {
+                            runtime.block_on(catalog.pool().transact(async |tx| {
+                                reconcile_unsent_result(
+                                    tx,
+                                    &catalog,
+                                    store,
+                                    &owned_workspace,
+                                    &job_id,
+                                )
+                                .await
+                            }))
+                        })
+                    })
+                    .await;
+                match recovered {
+                    Ok(true) => {
+                        tracing::info!(workspace, job_id=%id, "Reconciled saved Memory Job domain result without replay")
+                    }
+                    Ok(false) => {}
+                    Err(
+                        Error::WorkspacePermissionDenied(_)
+                        | Error::InvalidInput(_)
+                        | Error::RepositoryConflict(_),
+                    ) => {
+                        tracing::warn!(workspace, job_id=%id, "Saved Memory Job result or authority cannot be reconciled; preserving attempt");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if ids.len() < PAGE as usize {
+                return Ok(());
+            }
+            after = ids.into_iter().last();
+        }
+    }
+}
+
+async fn reconcile_unsent_result(
+    tx: &tokio_postgres::Transaction<'_>,
+    catalog: &PostgresCatalog,
+    store: &subjektiv::SubjektivStore,
+    workspace: &str,
+    job_id: &str,
+) -> Result<bool> {
+    use crate::backend_job::BackendJobResultSubmission;
+    let Some((job, attempt)) =
+        backend_jobs::read_current_job_attempt(tx, workspace, job_id).await?
+    else {
+        return Ok(false);
+    };
+    if job.state != BackendJobState::Pending || attempt.state != BackendJobAttemptState::Dispatched
+    {
+        return Ok(false);
+    }
+    let owner = crate::backend_job_host_effects::JobHostOwner::try_from(&attempt)?;
+    let Some(row) = tx.query_opt(
+        "SELECT binding_id FROM workspace_runtime_bindings WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL",
+        &[&workspace,&owner.worker.runtime_id],
+    ).await.map_err(unavailable)? else { return Ok(false); };
+    let binding: &str = row.try_get(0).map_err(unavailable)?;
+    let Some(scope) = authorize_worker(
+        tx,
+        catalog,
+        workspace,
+        &owner.worker,
+        binding,
+        "memory.consolidation.supply",
+        MemoryAccess::RecoverSavedDomainResult,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    // authorize_worker holds the current Job row and its source/policy locks.
+    if scope.job_id != job_id
+        || scope.attempt_id != owner.attempt_id
+        || scope.intent != job.intent_fingerprint
+    {
+        return Ok(false);
+    }
+    let result = match subjektiv::job::lookup_result(
+        store,
+        &scope.subject,
+        &scope.candidate_ids,
+        job_id,
+        &scope.attempt_id,
+    ) {
+        Ok(Some(result)) => result,
+        Ok(None) => return Ok(false),
+        Err(subjektiv::api::OperationError::InvalidInput(_)) => {
+            return Err(Error::RepositoryConflict(
+                "Stale Memory domain outcome".into(),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let submission = BackendJobResultSubmission {
+        job_id: job_id.into(),
+        attempt_id: owner.attempt_id,
+        input_digest: owner.input_digest,
+        result,
+    };
+    super::backend_job_result::accept(
+        tx,
+        workspace,
+        &owner.worker,
+        &submission,
+        &chrono::Utc::now().to_rfc3339(),
+        Some(&scope.intent),
+    )
+    .await?;
+    // Domain application and result acceptance are atomic, but neither proves
+    // stop/Host drain. The regular fenced owner alone finalizes the Job.
+    Ok(true)
 }
