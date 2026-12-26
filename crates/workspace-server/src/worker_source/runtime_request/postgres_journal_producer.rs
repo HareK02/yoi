@@ -586,7 +586,16 @@ pub(super) async fn require_linked_child(
         .await?
         .ok_or_else(denied)?;
     let scope = &input.scope;
-    if job.state != BackendJobState::Pending
+    let frozen = JournalInput::decode(&request.input).map_err(domain)?;
+    if frozen.subject_id != grant.subject_id
+        || frozen.journal_id != grant.journal_id
+        || frozen.capture.session_id() != grant.session_id
+        || frozen.selected_ranges != grant.selected_ranges
+        || frozen.selected_ranges.iter().any(|range| {
+            (range.source.order, range.bytes.start) < pos(scope.start)
+                || (range.source.order, range.bytes.end) > pos(scope.end)
+        })
+        || job.state != BackendJobState::Pending
         || input.current_child_job_id.as_deref() != Some(&request.job_id)
         || scope.subject_id != grant.subject_id
         || scope.session_id != grant.session_id
