@@ -30,6 +30,9 @@ mod ticket_notifications;
 #[path = "sqlite_ticket_receipt_validation.rs"]
 mod ticket_receipts;
 
+#[path = "sqlite_remaining_import.rs"]
+mod remaining;
+
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const LEGACY_WORKFLOW: &str = "typed_ticket_legacy_workflow_snapshot";
 const OUTBOX: &str = "typed_ticket_service_outbox";
@@ -67,7 +70,7 @@ impl PostgresCatalog {
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        verify_workspace_with_placement(archive, endpoint, None, &[]).await
+        verify_workspace_with_placement(archive, endpoint, None, None, &[]).await
     }
 
     /// Import the Subject slice with the original, already-owned native stores.
@@ -82,7 +85,7 @@ impl PostgresCatalog {
         native_subjects: &[subjektiv::SubjektivStore],
     ) -> Result<()> {
         subject_import::verify_placement(data_root, archive, native_subjects)?;
-        Snapshot::read_with_subjects(archive, native_subjects)?
+        Snapshot::read_with_subjects_and_placement(archive, native_subjects, Some(data_root))?
             .import(endpoint, async |_| Ok(()))
             .await
     }
@@ -97,7 +100,14 @@ impl PostgresCatalog {
         native_subjects: &[subjektiv::SubjektivStore],
     ) -> Result<()> {
         let placement = subject_import::verify_placement(data_root, archive, native_subjects)?;
-        verify_workspace_with_placement(archive, endpoint, Some(placement), native_subjects).await
+        verify_workspace_with_placement(
+            archive,
+            endpoint,
+            Some(placement),
+            Some(data_root),
+            native_subjects,
+        )
+        .await
     }
 
     /// Reconcile the same offline archive and bind the existing Host's physical
@@ -112,7 +122,8 @@ impl PostgresCatalog {
     ) -> Result<()> {
         let placement =
             super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
-        verify_workspace_with_placement(archive, endpoint, Some(placement), &[]).await
+        verify_workspace_with_placement(archive, endpoint, Some(placement), Some(data_root), &[])
+            .await
     }
 }
 
@@ -120,9 +131,10 @@ async fn verify_workspace_with_placement(
     archive: &Path,
     endpoint: CatalogEndpoint<'_>,
     placement: Option<super::super::drive::Placement>,
+    data_root: Option<&Path>,
     native_subjects: &[subjektiv::SubjektivStore],
 ) -> Result<()> {
-    let expected = Snapshot::read_with_subjects(archive, native_subjects)?;
+    let expected = Snapshot::read_with_subjects_and_placement(archive, native_subjects, data_root)?;
     let id = endpoint.catalog_id.to_string();
     let store = import_store(endpoint)?;
     store
@@ -153,6 +165,7 @@ enum Kind {
     Text,
     Bytes,
     Int,
+    Int32,
     Flag,
     Bool,
 }
@@ -184,6 +197,11 @@ macro_rules! table {
 const TABLES: &[Table] = &[
     table!(accounts: account_id Text, kind Text, handle Text, display_name Text, created_at Text, updated_at Text),
     table!(users: user_id Text, account_id Text, handle Text, display_name Text, created_at Text, updated_at Text),
+    table!(browser_sessions: session_id Text, token_hash Text, user_id Text, created_at Text, expires_at Text, revoked_at Text),
+    table!(passkey_credentials: credential_id Text, user_id Text, public_key_cose Text, transports_json Text, sign_count Int, created_at Text, last_used_at Text),
+    table!(passkey_metadata: credential_id Text, key_reference Text, normal_login_verified_at Text),
+    table!(user_activations: user_id Text, issuance_id Text, code_hash Text, expires_at Text, failed_attempts Int32),
+    table!(workspace_deletion_operations: operation_id Text, request_fingerprint Text, workspace_id Text, workspace_display_name Text, workspace_updated_at Text, owner_account_id Text, actor_account_id Text, state Text, resource_counts_json Text, child_operation_ids_json Text, blockers_json Text, failure_category Text, created_at Text, updated_at Text, completed_at Text),
     table!(hosting_administrators: user_id Text, created_at Text),
     table!(api_tokens: token_id Text, token_hash Text, user_id Text, label Text, created_at Text, expires_at Text, revoked_at Text, last_used_at Text),
     table!(workspaces: workspace_id Text, display_name Text, state Text, created_at Text, updated_at Text, owner_account_id Text),
@@ -229,10 +247,15 @@ const TABLES: &[Table] = &[
     // No SQLite row represents a native launch, not even a created Worker.
     table!(core_worker_launch_bindings, Source::Empty; workspace_id Text, operation_id Text),
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
+    table!(plugin_installations: workspace_id Text, installation_id Text, alias Text, package_id Text, last_operation Text, uninstalled Bool),
+    table!(plugin_artifacts: workspace_id Text, installation_id Text, artifact_digest Text, package_digest Text, version Text, artifact_size Int, metadata_json Text, revoked Bool, revocation_reason Text),
+    table!(plugin_references: workspace_id Text, kind Text, owner Text, installation_id Text, artifact_digest Text),
+    table!(plugin_execution_plans: workspace_id Text, plan_id Text, actor Text, operation_key Text, fingerprint Text, plan_json Text, pin_state Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
     table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
+    table!(workdir_create_credential_candidates: workspace_id Text, operation_id Text, ordinal Int, role Text, credential_id Text, credential_fingerprint Text),
     table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text),
     table!(worker_workdir_links: workspace_id Text, runtime_id Text, worker_id Text, workdir_id Text, alias Text, linked_at Text, unlinked_at Text, connection_id Text, capabilities Text),
     table!(worker_workdir_attachment_reservations: workspace_id Text, workdir_id Text, reservation_id Text, reserved_at Text),
@@ -290,6 +313,7 @@ enum Cell {
     Text(Option<String>),
     Bytes(Vec<u8>),
     Int(Option<i64>),
+    Int32(i32),
     Flag(i32),
     Bool(Option<bool>),
 }
@@ -300,6 +324,7 @@ impl Cell {
             Self::Text(v) => v,
             Self::Bytes(v) => v,
             Self::Int(v) => v,
+            Self::Int32(v) => v,
             Self::Flag(v) => v,
             Self::Bool(v) => v,
         }
@@ -369,6 +394,9 @@ impl Table {
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
+                        (Kind::Int32, ValueRef::Integer(n)) => {
+                            Cell::Int32(i32::try_from(n).map_err(|_| invalid())?)
+                        }
                         (Kind::Flag, ValueRef::Integer(n @ (0 | 1))) => Cell::Flag(n as i32),
                         (Kind::Bool, ValueRef::Integer(n @ (0 | 1))) => Cell::Bool(Some(n == 1)),
                         (Kind::Bool, ValueRef::Null) => Cell::Bool(None),
@@ -436,6 +464,7 @@ impl Table {
                         Kind::Text => Cell::Text(row.try_get(i)?),
                         Kind::Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
+                        Kind::Int32 => Cell::Int32(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
                     })
@@ -888,6 +917,14 @@ impl Snapshot {
         path: &Path,
         native_subjects: &[subjektiv::SubjektivStore],
     ) -> Result<Self> {
+        Self::read_with_subjects_and_placement(path, native_subjects, None)
+    }
+
+    fn read_with_subjects_and_placement(
+        path: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        data_root: Option<&Path>,
+    ) -> Result<Self> {
         let conn = open_archive(path)?;
         let mapped = TABLES
             .iter()
@@ -995,6 +1032,7 @@ impl Snapshot {
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
+        remaining::validate(&conn, data_root)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
@@ -1036,16 +1074,30 @@ impl Snapshot {
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
                 for (table, rows) in TABLES.iter().zip(&self.tables) {
-                    if table.name == USER_NOTIFICATIONS && !rows.is_empty() {
-                        // On this fresh, uncommitted catalog, import the exact
-                        // old change rows instead of generating new ones.
-                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications DISABLE TRIGGER user_notification_created")
-                            .await.map_err(unavailable)?;
-                        table.insert(tx, rows).await?;
-                        tx.batch_execute("ALTER TABLE yoi_catalog.user_notifications ENABLE TRIGGER user_notification_created")
-                            .await.map_err(unavailable)?;
-                    } else {
-                        table.insert(tx, rows).await?;
+                    // On the fresh, uncommitted catalog, preserve saved dependent
+                    // rows instead of creating notification changes or key references.
+                    let trigger = match table.name {
+                        USER_NOTIFICATIONS => Some("user_notification_created"),
+                        "passkey_credentials" => Some("passkey_metadata_insert"),
+                        _ => None,
+                    }
+                    .filter(|_| !rows.is_empty());
+                    if let Some(trigger) = trigger {
+                        tx.batch_execute(&format!(
+                            "ALTER TABLE yoi_catalog.{} DISABLE TRIGGER {trigger}",
+                            table.name
+                        ))
+                        .await
+                        .map_err(unavailable)?;
+                    }
+                    table.insert(tx, rows).await?;
+                    if let Some(trigger) = trigger {
+                        tx.batch_execute(&format!(
+                            "ALTER TABLE yoi_catalog.{} ENABLE TRIGGER {trigger}",
+                            table.name
+                        ))
+                        .await
+                        .map_err(unavailable)?;
                     }
                 }
                 if has_ticket_operations {
