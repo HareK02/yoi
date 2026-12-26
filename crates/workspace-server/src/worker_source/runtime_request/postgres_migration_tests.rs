@@ -76,7 +76,7 @@ async fn seed_v14_catalog(db: &Client, schema: &str) {
         .unwrap();
 }
 
-async fn seed_supported_catalog(db: &Client, version: i32) {
+pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     match version {
         14 => seed_v14_catalog(db, include_str!("postgres_catalog_v14.sql")).await,
         15 => {

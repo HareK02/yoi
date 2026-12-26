@@ -733,6 +733,12 @@ async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket
             "INSERT INTO merge_request_thread_events VALUES ($1,'synthetic-mr','assigned',1,'worker_assigned',$2,'owner-op',$3)",
             &[&A,&serde_json::to_string(&owner).unwrap(),&AT],
         ).await.unwrap();
+        // The thread writer captures the notification explicitly in this transaction.
+        tx.query_one(
+            "SELECT emit_merge_request_notification(
+                $1,'synthetic-mr','mr-event:synthetic-mr:assigned','mr_worker_assigned',$2)",
+            &[&A,&"worker:fixture-runtime/fixture-assigner"],
+        ).await.unwrap();
         tx.execute(
             "INSERT INTO merge_request_source_observations(workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
              VALUES ($1,'synthetic-mr','before',NULL,$2), ($1,'synthetic-mr','after','before',$2)",
@@ -751,9 +757,14 @@ async fn mr_catalog_fragments_capture_owner_and_rollback_without_changing_ticket
              VALUES ($1,$2,50,'comment','fixture','must roll back','fixture-fault')",
             &[&A,&ticket.id],
         ).await.unwrap();
-        let error = tx.execute(
+        tx.execute(
             "INSERT INTO merge_request_thread_events VALUES ($1,'synthetic-mr','rejected',2,'comment','{}','comment-op',$2)",
             &[&A,&AT],
+        ).await.unwrap();
+        let error = tx.query_one(
+            "SELECT emit_merge_request_notification(
+                $1,'synthetic-mr','mr-event:synthetic-mr:rejected','mr_comment',$2)",
+            &[&A,&"worker:fixture-runtime/fixture-author"],
         ).await.unwrap_err();
         assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
         tx.rollback().await.unwrap();
