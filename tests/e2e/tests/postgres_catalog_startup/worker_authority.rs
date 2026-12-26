@@ -589,6 +589,33 @@ impl IsolatedWorkerRuntime {
         git_workdirs: Option<PathBuf>,
         layer: impl FnOnce(axum::Router) -> axum::Router,
     ) -> Self {
+        let issuer = db
+            .query_one(
+                "SELECT key_id,public_key,public_key_fingerprint
+         FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
+                &[&workspace],
+            )
+            .await
+            .unwrap();
+        Self::launch_with_issuer(
+            workspace,
+            backend,
+            (issuer.get(0), issuer.get(1), issuer.get(2)),
+            filesystem_runtime,
+            git_workdirs,
+            layer,
+        )
+        .await
+    }
+
+    async fn launch_with_issuer(
+        workspace: &str,
+        backend: &str,
+        (key_id, public_key, public_key_fingerprint): (String, String, String),
+        filesystem_runtime: bool,
+        git_workdirs: Option<PathBuf>,
+        layer: impl FnOnce(axum::Router) -> axum::Router,
+    ) -> Self {
         use std::sync::Arc;
         use worker_runtime::http_server::{
             WorkspaceRuntimeHttpAuth, runtime_http_router_with_workspace_auth,
@@ -602,23 +629,15 @@ impl IsolatedWorkerRuntime {
         };
         use worker_runtime::workspace_request::RuntimeWorkspaceRequestClient;
 
-        let issuer = db
-            .query_one(
-                "SELECT key_id,public_key,public_key_fingerprint
-         FROM yoi_catalog.workspace_signing_identities WHERE workspace_id=$1",
-                &[&workspace],
-            )
-            .await
-            .unwrap();
         let now = chrono::Utc::now().timestamp();
         let verifier = WorkspaceCapabilityVerifier::new(
             vec![WorkspaceIssuerTrustRecord {
                 workspace_id: workspace.to_owned(),
                 backend_url: backend.to_owned(),
-                key_id: issuer.get(0),
+                key_id,
                 algorithm: "ed25519".into(),
-                public_key: issuer.get(1),
-                public_key_fingerprint: issuer.get(2),
+                public_key,
+                public_key_fingerprint,
                 trust_id: uuid::Uuid::now_v7().to_string(),
                 state: WorkspaceIssuerTrustState::Active,
                 registered_at_unix: now,
@@ -1148,33 +1167,48 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
 #[path = "workdir_operations.rs"]
 mod workdir_operations;
 
-#[cfg(not(feature = "postgres-catalog-validation"))]
 #[path = "worker_authority/external_launch.rs"]
 mod external_launch;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "merge_request_parity.rs"]
+mod merge_request_parity;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "mr_linked_review_observation.rs"]
+mod mr_linked_review_observation;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "worker_authority/mr_publication_fence.rs"]
+mod mr_publication_fence;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
+fn fixture_git(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
 fn private_repository(root: &Path) -> PathBuf {
     let repo = root.join("repository");
     fs::create_dir(&repo).unwrap();
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(&repo)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", &repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-    };
+    let git = |args: &[&str]| fixture_git(&repo, args);
     git(&["init", "--initial-branch=main", "--template="]);
     fs::write(repo.join("marker.txt"), b"private Product Workdir\n").unwrap();
     git(&["add", "--", "marker.txt"]);
@@ -1260,8 +1294,6 @@ async fn runtime_worker_workdir_scenario() {
     let workdirs = product.fixture.root().join("workdirs");
     let deletes = Arc::new(AtomicUsize::new(0));
     let probe = deletes.clone();
-    let external_probe = Arc::new(external_launch::ReleaseProbe::default());
-    let probe_release = external_probe.clone();
     let runtime = IsolatedWorkerRuntime::launch(
         &db,
         workspace,
@@ -1272,11 +1304,7 @@ async fn runtime_worker_workdir_scenario() {
             app.layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let probe = probe.clone();
-                    let probe_release = probe_release.clone();
                     async move {
-                        if let Some(status) = probe_release.intercept(&request) {
-                            return axum::response::IntoResponse::into_response(status);
-                        }
                         if request.method() == axum::http::Method::DELETE
                             && request.uri().path().starts_with("/v1/working-directories/")
                         {
@@ -1548,24 +1576,6 @@ async fn runtime_worker_workdir_scenario() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, &str>(0), binding);
-
-    let restarted = external_launch::scenario(external_launch::Scenario {
-        db: &db,
-        http: &http,
-        backend: &backend,
-        workspace,
-        token,
-        runtime: &runtime,
-        probe: &external_probe,
-        serve: &serve,
-        server: restarted,
-    })
-    .await;
-    assert_eq!(
-        workspace_json(read(&issue()), StatusCode::OK).await["items"],
-        attachments["items"],
-        "external recovery and release did not change the repository Worker link",
-    );
 
     let revoked = workspace_json(
         http.delete(format!("{base}/runtimes/{RUNTIME_ID}/trust-key"))

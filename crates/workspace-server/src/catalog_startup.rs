@@ -281,11 +281,12 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                let workspace_routes = WorkspaceCatalogRoutes::Postgres {
+                let mut workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials: signing_materials.clone(),
                     browser_origins: browser_origins.clone(),
                     notification_changes: Default::default(),
+                    ticket_source_runtime: None,
                 };
                 let external = external_sharing::PostgresExternalSharing::new(postgres.clone());
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
@@ -357,6 +358,13 @@ impl CatalogLaunch {
                     }
                     _ => return Err(unsupported_runtime_startup()),
                 };
+                if let WorkspaceCatalogRoutes::Postgres {
+                    ticket_source_runtime,
+                    ..
+                } = &mut workspace_routes
+                {
+                    *ticket_source_runtime = creation.clone();
+                }
                 let runtime_detached = creation.is_none();
                 let attachments = creation.as_ref().map(|native| {
                     Arc::new(postgres_attachment::PostgresAttachmentHost::new(
@@ -365,6 +373,17 @@ impl CatalogLaunch {
                         external.clone(),
                     ))
                 });
+                let router = if let (Some(native), Some(attachments)) = (&creation, &attachments) {
+                    router.merge(super::catalog_mr_routes::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                        listen,
+                        native.clone(),
+                        attachments.clone(),
+                    ))
+                } else {
+                    router
+                };
                 let mut create = catalog_worker_create::PostgresWorkerCreate::new(
                     postgres.clone(),
                     creation.clone(),

@@ -41,29 +41,7 @@ impl PgFixture {
                 Err(err) => panic!("PostgreSQL fixture startup task failed: {err}"),
             });
 
-        // Exercise real authentication, not just the presence of a socket or pidfile.
-        let mut bootstrap = fixture.config();
-        bootstrap.dbname("postgres");
-        let deadline = time::Instant::now() + READY;
-        let (client, connection) = loop {
-            let attempt = deadline.min(time::Instant::now() + CONNECT);
-            let why = match time::timeout_at(attempt, bootstrap.connect(NoTls)).await {
-                Ok(Ok(connected)) => break connected,
-                Ok(Err(err)) => format!("{err:?}"),
-                Err(_) => "socket connection attempt timed out".into(),
-            };
-            match fixture.server.as_mut().unwrap().0.try_wait() {
-                Ok(Some(status)) => fixture.fail(&format!("postgres exited ({status}); {why}")),
-                Err(err) => fixture.fail(&format!("checking postgres status: {err}")),
-                Ok(None) => {}
-            }
-            if time::Instant::now() >= deadline {
-                fixture.fail(&format!(
-                    "not ready after {READY:?}; last connection error: {why}"
-                ));
-            }
-            time::sleep_until(deadline.min(time::Instant::now() + POLL)).await;
-        };
+        let (client, connection) = fixture.wait_ready("postgres").await;
 
         let provision = time::timeout(READY, async {
             tokio::select! {
@@ -79,6 +57,49 @@ impl PgFixture {
             Ok(Err(err)) => fixture.fail(&format!("creating {DATABASE}: {err}")),
             Err(_) => fixture.fail(&format!("creating {DATABASE} timed out after {READY:?}")),
         }
+    }
+
+    async fn wait_ready(
+        &mut self,
+        database: &str,
+    ) -> (
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
+    ) {
+        // Exercise real authentication, not just the presence of a socket or pidfile.
+        let mut bootstrap = self.config();
+        bootstrap.dbname(database);
+        let deadline = time::Instant::now() + READY;
+        loop {
+            let attempt = deadline.min(time::Instant::now() + CONNECT);
+            let why = match time::timeout_at(attempt, bootstrap.connect(NoTls)).await {
+                Ok(Ok(connected)) => return connected,
+                Ok(Err(err)) => format!("{err:?}"),
+                Err(_) => "socket connection attempt timed out".into(),
+            };
+            match self.server.as_mut().unwrap().0.try_wait() {
+                Ok(Some(status)) => self.fail(&format!("postgres exited ({status}); {why}")),
+                Err(err) => self.fail(&format!("checking postgres status: {err}")),
+                Ok(None) => {}
+            }
+            if time::Instant::now() >= deadline {
+                self.fail(&format!(
+                    "not ready after {READY:?}; last connection error: {why}"
+                ));
+            }
+            time::sleep_until(deadline.min(time::Instant::now() + POLL)).await;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn restart(&mut self) {
+        self.stop();
+        self.server = Some(Self::launch_postmaster(
+            &self.pg_ctl.with_file_name("postgres"),
+            self.dir.path(),
+            "restart.log",
+        ));
+        let _ = self.wait_ready(DATABASE).await;
     }
 
     pub(crate) fn config(&self) -> Config {
@@ -151,7 +172,9 @@ impl PgFixture {
             .and_then(Path::parent)
             .expect("workspace-server must be under <workdir>/crates")
             .canonicalize()
-            .expect("resolve Workdir for PostgreSQL fixture");
+            .expect("resolve Workdir for PostgreSQL fixture")
+            .join("target/pg");
+        fs::create_dir_all(&root).expect("create ignored PostgreSQL fixture root");
         let dir = tempfile::Builder::new()
             .prefix(".pg-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -174,12 +197,6 @@ impl PgFixture {
             "PostgreSQL fixture socket path is too long: {}; use a shorter Workdir path",
             socket.display(),
         );
-        let socket_dir = path
-            .to_str()
-            .expect("PostgreSQL fixture path must be UTF-8");
-        // unix_socket_directories is a comma-separated GUC list.
-        let socket_dir = format!("\"{}\"", socket_dir.replace('"', "\"\""));
-
         let search_path = env::var_os("PATH").unwrap_or_default();
         let postgres = env::split_paths(&search_path)
             .filter(|dir| dir.is_absolute())
@@ -231,10 +248,25 @@ impl PgFixture {
             panic!("PostgreSQL fixture initdb failed (run as non-root): {err}")
         });
 
-        let mut start = command(&postgres, path);
+        let server = Self::launch_postmaster(&postgres, path, "postgres.log");
+        Self {
+            server: Some(server),
+            dir,
+            pg_ctl,
+        }
+    }
+
+    fn launch_postmaster(postgres: &Path, path: &Path, log: &str) -> OwnedChild {
+        let socket_dir = path
+            .to_str()
+            .expect("PostgreSQL fixture path must be UTF-8");
+        // unix_socket_directories is a comma-separated GUC list.
+        let socket_dir = format!("\"{}\"", socket_dir.replace('"', "\"\""));
+
+        let mut start = command(postgres, path);
         start
             .arg("-D")
-            .arg(data)
+            .arg(path.join("data"))
             .arg("-k")
             .arg(socket_dir)
             .arg("-p")
@@ -245,13 +277,8 @@ impl PgFixture {
                 "-c",
                 "unix_socket_permissions=0700",
             ]);
-        let server = OwnedChild::spawn(&mut start, &path.join("postgres.log"))
-            .unwrap_or_else(|err| panic!("PostgreSQL fixture could not launch {start:?}: {err}"));
-        Self {
-            server: Some(server),
-            dir,
-            pg_ctl,
-        }
+        OwnedChild::spawn(&mut start, &path.join(log))
+            .unwrap_or_else(|err| panic!("PostgreSQL fixture could not launch {start:?}: {err}"))
     }
 
     fn fail(&self, why: &str) -> ! {

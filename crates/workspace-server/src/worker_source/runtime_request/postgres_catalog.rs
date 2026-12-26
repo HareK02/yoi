@@ -30,11 +30,10 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-// Formal order: v15 is T-1093 MR storage (merged in develop), v16 is the
-// #15 lane (MR history tables, not yet integrated into this branch), and
-// v17 is this external Workdir lane. When the v16 lane merges, insert its
-// schema step before the external step in migrate_catalog; do not publish
-// this local candidate before that integration.
+// Formal order: v15 is T-1093 MR storage, v16 is the #15 lane (Ticket
+// implementation results and MR history), and v17 is the external
+// Workdir lane. This local combination must not be published before the
+// v16 lane is integrated into develop.
 pub(in crate::worker_source::runtime_request) const VERSION: i32 = 17;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
@@ -60,8 +59,14 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
-const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
+const MERGE_REQUEST_SCHEMA_V15: &str = concat!(
+    include_str!("postgres_mr_schema.sql"),
+    "\n",
+    include_str!("postgres_mr_notifications.sql")
+);
+const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementation_result.sql");
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
+const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -480,23 +485,25 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        13 | 14 | 15 | 16 | VERSION => (),
+        14 | 15 | 16 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
-    // Do not repair or reinterpret a marker whose baseline is absent, or
-    // accept another catalog that happens to carry the v17 number without
-    // the external Workdir tables installed.
+    // The test-only MR schema also used marker 14, but never installed the
+    // adopted worker removal dispatch constraint. Do not reinterpret it as
+    // v14, and do not accept a marker whose own-generation tables are absent.
     let baseline_present: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
-                AND (
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
-                    AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL
-                ) AND ($1 < 14 OR EXISTS (
-                    SELECT 1 FROM pg_attribute
-                    WHERE attrelid = to_regclass('yoi_catalog.worker_removal_operations')
-                      AND attname = 'dispatch_phase' AND attnum > 0 AND NOT attisdropped
-                )) AND ($1 < 17 OR (
+                AND to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
+                AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = to_regclass('yoi_catalog.worker_removal_operations')
+                      AND conname = 'worker_removal_dispatch_matches_state'
+                )
+                AND ($1 < 15 OR to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL)
+                AND ($1 < 16 OR to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL)
+                AND ($1 < 17 OR (
                     to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
                     AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
@@ -515,14 +522,16 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if version == VERSION {
         return Ok(());
     }
-    if version < 14 {
-        tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
+    if version < 15 {
+        tx.batch_execute(MERGE_REQUEST_SCHEMA_V15)
             .await
             .map_err(unavailable)?;
     }
-    // Insertion point: the v15 (MR storage) and v16 (#15 history) schema
-    // steps belong before this external step once those lanes are merged
-    // into this branch. They are absent from this local candidate.
+    if version < 16 {
+        tx.batch_execute(IMPLEMENTATION_RESULT_SCHEMA_V16)
+            .await
+            .map_err(unavailable)?;
+    }
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
         .await
         .map_err(unavailable)?;
@@ -643,6 +652,12 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(MERGE_REQUEST_SCHEMA_V15)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(IMPLEMENTATION_RESULT_SCHEMA_V16)
         .await
         .map_err(unavailable)?;
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)

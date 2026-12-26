@@ -135,88 +135,92 @@ impl Tool for Echo {
 
 #[tokio::test]
 async fn completed_chat_calls_execute_once_and_feed_committed_results_to_next_request() {
-    for mode in [None, Some(ToolCallDispatchMode::AfterResponse)] {
-        let finish = chunk(json!({}), Some("tool_calls"));
-        let frames = vec![
-            chunk(
-                json!({"role":"assistant", "tool_calls":[tool_start(0,"call_a", "{\"n\":"), tool_start(1,"call_b", "{")]}),
-                None,
-            ),
-            chunk(
-                json!({"tool_calls":[{"index":1,"function":{"arguments":"\"n\":2}"}},{"index":0,"function":{"arguments":"1}"}}]}),
-                None,
-            ),
-            finish.clone(),
-            finish,
-            "[DONE]".into(),
-            "[DONE]".into(),
-        ];
-        let client = ChatClient::new(frames);
-        let requests = client.requests.clone();
-        let tool = Echo::default();
-        let mut engine = Engine::new(client);
-        if let Some(mode) = mode {
-            engine.set_tool_call_dispatch_mode(mode);
-        }
-        engine.register_tool(tool.definition());
-        let published = Arc::new(AtomicUsize::new(0));
-        let probe = published.clone();
-        engine.on_tool_result(move |_| {
-            probe.fetch_add(1, Ordering::SeqCst);
-        });
-        let mut history = History::new();
-        let output = tokio::time::timeout(
-            Duration::from_secs(5),
-            engine.run(&mut history, "echo twice"),
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(output.result, EngineRunExit::Finished),
-            "{:?}",
-            output.result
-        );
-        let mut inputs = tool.0.lock().unwrap().clone();
-        inputs.sort_by_key(|v| v["n"].as_u64());
-        assert_eq!(
-            inputs,
-            vec![json!({"n":1}), json!({"n":2})],
-            "mode {mode:?}"
-        );
-        assert_eq!(published.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            history
-                .items()
-                .filter(|i| matches!(i, Item::ToolCall { .. }))
-                .count(),
-            2
-        );
-        assert_eq!(
-            history
-                .items()
-                .filter(|i| matches!(i, Item::ToolResult { .. }))
-                .count(),
-            2
-        );
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let messages = requests[1]["messages"].as_array().unwrap();
-        let calls = messages
-            .iter()
-            .find_map(|m| m.get("tool_calls"))
-            .unwrap()
-            .as_array()
+    // Some compatible providers end tool-calling turns with `stop` instead
+    // of `tool_calls`; a non-truncating finish still completes the calls.
+    for finish_reason in ["tool_calls", "stop"] {
+        for mode in [None, Some(ToolCallDispatchMode::AfterResponse)] {
+            let finish = chunk(json!({}), Some(finish_reason));
+            let frames = vec![
+                chunk(
+                    json!({"role":"assistant", "tool_calls":[tool_start(0,"call_a", "{\"n\":"), tool_start(1,"call_b", "{")]}),
+                    None,
+                ),
+                chunk(
+                    json!({"tool_calls":[{"index":1,"function":{"arguments":"\"n\":2}"}},{"index":0,"function":{"arguments":"1}"}}]}),
+                    None,
+                ),
+                finish.clone(),
+                finish,
+                "[DONE]".into(),
+                "[DONE]".into(),
+            ];
+            let client = ChatClient::new(frames);
+            let requests = client.requests.clone();
+            let tool = Echo::default();
+            let mut engine = Engine::new(client);
+            if let Some(mode) = mode {
+                engine.set_tool_call_dispatch_mode(mode);
+            }
+            engine.register_tool(tool.definition());
+            let published = Arc::new(AtomicUsize::new(0));
+            let probe = published.clone();
+            engine.on_tool_result(move |_| {
+                probe.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut history = History::new();
+            let output = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.run(&mut history, "echo twice"),
+            )
+            .await
             .unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0]["id"], "call_a");
-        assert_eq!(calls[1]["id"], "call_b");
-        for id in ["call_a", "call_b"] {
-            let results: Vec<_> = messages
+            assert!(
+                matches!(output.result, EngineRunExit::Finished),
+                "{:?}",
+                output.result
+            );
+            let mut inputs = tool.0.lock().unwrap().clone();
+            inputs.sort_by_key(|v| v["n"].as_u64());
+            assert_eq!(
+                inputs,
+                vec![json!({"n":1}), json!({"n":2})],
+                "mode {mode:?}"
+            );
+            assert_eq!(published.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                history
+                    .items()
+                    .filter(|i| matches!(i, Item::ToolCall { .. }))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                history
+                    .items()
+                    .filter(|i| matches!(i, Item::ToolResult { .. }))
+                    .count(),
+                2
+            );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let messages = requests[1]["messages"].as_array().unwrap();
+            let calls = messages
                 .iter()
-                .filter(|m| m["role"] == "tool" && m["tool_call_id"] == id)
-                .collect();
-            assert_eq!(results.len(), 1);
-            assert!(results[0]["content"].as_str().unwrap().contains("echo:"));
+                .find_map(|m| m.get("tool_calls"))
+                .unwrap()
+                .as_array()
+                .unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["id"], "call_a");
+            assert_eq!(calls[1]["id"], "call_b");
+            for id in ["call_a", "call_b"] {
+                let results: Vec<_> = messages
+                    .iter()
+                    .filter(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                    .collect();
+                assert_eq!(results.len(), 1);
+                assert!(results[0]["content"].as_str().unwrap().contains("echo:"));
+            }
         }
     }
 }
@@ -236,9 +240,10 @@ async fn unfinished_or_truncated_chat_calls_never_execute() {
                 vec![chunk(json!({}), Some("content_filter")), "[DONE]".into()],
             ),
         ] {
-            // Even syntactically valid arguments do not prove provider completion.
+            // Arguments that never close prove nothing: without a closing
+            // bracket or a non-truncating finish, the call never completes.
             let mut frames = vec![chunk(
-                json!({"tool_calls":[tool_start(0,"unfinished", "{}")] }),
+                json!({"tool_calls":[tool_start(0,"unfinished", "{")] }),
                 None,
             )];
             frames.extend(tail);

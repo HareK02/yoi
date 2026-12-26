@@ -516,8 +516,20 @@ pub(crate) fn parse_sse(
 
                 let mut stop_blocks = std::mem::take(&mut pending.deferred_thinking_stops);
                 stop_blocks.extend(state.take_active_reasoning_slots(ev.output_index));
+                // A reasoning item with no text, summary, or encrypted
+                // content carries no material. Synthesizing a block for it
+                // would surface an empty Thinking block (and persist an
+                // empty reasoning item), so drop it silently.
+                let has_material = !pending.text.is_empty()
+                    || pending.summary.iter().any(|part| !part.is_empty())
+                    || encrypted_content
+                        .as_deref()
+                        .is_some_and(|blob| !blob.is_empty());
                 let reasoning = pending.into_reasoning_data(encrypted_content.clone());
 
+                if stop_blocks.is_empty() && !has_material {
+                    return Ok(Vec::new());
+                }
                 if stop_blocks.is_empty() {
                     let info =
                         state.allocate(SlotKey::OutputItem(ev.output_index), BlockType::Thinking);
@@ -1886,6 +1898,34 @@ mod tests {
         assert_eq!(r.text.as_deref(), Some(""));
         assert!(r.summary.is_empty());
         assert_eq!(r.encrypted_content.as_deref(), Some("BLOB"));
+    }
+
+    #[test]
+    fn reasoning_done_without_any_material_emits_nothing() {
+        // Some translated streams end with a bare reasoning item done
+        // (id only, no text/summary/encrypted content). That must not
+        // synthesize an empty Thinking block.
+        let mut state = OpenAIResponsesState::default();
+        with(
+            &mut state,
+            "response.output_item.added",
+            r#"{"output_index":2,"item":{"type":"reasoning","id":"r9"}}"#,
+        );
+        let evs = with(
+            &mut state,
+            "response.output_item.done",
+            r#"{"output_index":2,"item":{"type":"reasoning","id":"r9"}}"#,
+        );
+        assert!(evs.is_empty());
+
+        // The same holds when the done arrives without a prior added event.
+        let mut state = OpenAIResponsesState::default();
+        let evs = with(
+            &mut state,
+            "response.output_item.done",
+            r#"{"output_index":0,"item":{"type":"reasoning"}}"#,
+        );
+        assert!(evs.is_empty());
     }
 
     #[test]

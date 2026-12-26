@@ -25,6 +25,10 @@ use super::{
     ready, workspace_json,
 };
 
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[path = "implementation_result_import.rs"]
+mod implementation_result_import;
+
 const TICKET_GET: &str = "ticket_get";
 const TAG_LIST: &str = "workspace_ticket_tag_list";
 const TAG_MUTATE: &str = "workspace_ticket_tag_mutate";
@@ -40,6 +44,8 @@ const RELATION_QUERY: &str = "ticket_relation_query";
 
 const FULL: &[&str] = &[
     "ticket.read",
+    "ticket.implementation_result.read",
+    "ticket.implementation_result.write",
     "ticket.tag.list",
     "ticket.tag.create",
     "ticket.tag.rename",

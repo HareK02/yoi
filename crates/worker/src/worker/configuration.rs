@@ -44,6 +44,21 @@ pub trait TypedConfigOwner<C: LlmClient, St: Store>: Send + Sync + 'static {
     fn prepare_immediate(&self, _value: Self::Value) -> Result<PreparedImmediateConfig, String> {
         Err("setting owner does not support immediate application".into())
     }
+    /// Best-effort refresh of dynamically discovered choices (for example a
+    /// provider model list). Default: no-op. Implementations must only update
+    /// the candidate catalog published by `descriptor()`; they must never
+    /// change the effective selection or any live execution snapshot.
+    /// `protected` lists references (effective/pending selections) that a
+    /// refresh must retain even when a fetched list no longer contains them.
+    fn spawn_model_list_refresh(&self, _protected: Vec<String>) {}
+    /// Awaitable form of [`Self::spawn_model_list_refresh`] for owners that
+    /// support refresh. Default: resolves immediately without doing work.
+    fn refresh_model_lists<'a>(
+        &'a self,
+        _protected: &'a [String],
+    ) -> impl std::future::Future<Output = ()> + Send + 'a {
+        async {}
+    }
 }
 pub(crate) type Prepare<C, St> =
     Arc<dyn Fn(&Worker<C, St>, Value) -> Result<PreparedConfig<C, St>, String> + Send + Sync>;
@@ -84,6 +99,11 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         }
         let validator_owner = owner.clone();
         let immediate_owner = owner.clone();
+        // Published choices must stay live after registration: the model
+        // owner merges dynamically fetched models into its shared catalog and
+        // this factory re-reads that catalog on every `ConfigList`.
+        let descriptor_owner = owner.clone();
+        let refresh_owner = owner.clone();
         let prepare_immediate = if descriptor.apply_at == protocol::ConfigApplyAt::Immediate {
             Some(Arc::new(move |value: Value| {
                 let typed = serde_json::from_value(value)
@@ -116,7 +136,10 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         self.configuration.definitions.lock().unwrap().insert(
             key.clone(),
             Definition {
-                descriptor,
+                descriptor: Arc::new(move || descriptor_owner.descriptor()),
+                refresh: Some(Arc::new(move |protected: Vec<String>| {
+                    refresh_owner.spawn_model_list_refresh(protected)
+                })),
                 prepare_immediate,
                 validate: Arc::new(move |value, current| validator_owner.selection(value, current)),
             },
@@ -158,7 +181,14 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         }
     }
 
+    pub(crate) fn take_configuration_apply_request(&self) -> bool {
+        self.configuration.take_apply_request()
+    }
+
     pub(crate) fn apply_pending_configuration(&mut self) -> Result<(), WorkerError> {
+        // Any application path (run boundary or idle/paused) satisfies
+        // the controller loop's deferred-apply request.
+        self.configuration.take_apply_request();
         self.engine().tool_server_handle().flush_pending();
         self.segment_state.ensure_append_allowed()?;
         let writer = self.log_writer_handle();
@@ -241,7 +271,10 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
     }
 }
 
+mod compaction;
 mod model;
+#[cfg(test)]
+use compaction::CompactionOwner;
 #[cfg(test)]
 use model::MainModelOwner;
 

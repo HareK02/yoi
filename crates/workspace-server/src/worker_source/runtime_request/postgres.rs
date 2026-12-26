@@ -24,6 +24,34 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_mr.rs"]
+mod mr;
+pub(crate) use mr::CatalogMrSnapshot;
+#[path = "postgres_catalog_manual.rs"]
+mod catalog_manual;
+#[path = "postgres_catalog_publication.rs"]
+mod catalog_publication;
+pub(crate) use catalog_publication::{
+    CatalogPublicationEvidence, CatalogPublicationNoDispatch, CatalogPublicationObservation,
+    CatalogPublicationPreparation,
+};
+#[path = "postgres_catalog_review.rs"]
+mod catalog_review;
+#[path = "postgres_mr_authority.rs"]
+mod mr_authority;
+#[path = "postgres_mr_completion.rs"]
+mod mr_completion;
+#[path = "postgres_mr_read.rs"]
+mod mr_read;
+#[path = "postgres_mr_source.rs"]
+mod mr_source;
+pub(crate) use mr_source::{
+    ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs,
+};
+#[path = "postgres_mr_review.rs"]
+mod mr_review;
+#[path = "postgres_mr_write.rs"]
+mod mr_write;
 #[path = "postgres_subject_body.rs"]
 mod subject_body;
 #[path = "postgres_subject_core_grant.rs"]

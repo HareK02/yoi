@@ -10,7 +10,10 @@ use serde_json::Value;
 use session_store::{LogEntry, Store};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const DOMAIN: &str = "worker.configuration.v1";
@@ -24,10 +27,19 @@ pub struct PreparedImmediateConfig {
 type Validator = Arc<dyn Fn(&Value, &ConfigState) -> Result<Value, String> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Definition {
-    pub descriptor: ConfigDescriptor,
+    /// Live descriptor factory. Owners whose published choices can change
+    /// after registration (the model catalog) capture themselves here so
+    /// `ConfigList` always observes the current catalog instead of the
+    /// registration-time snapshot.
+    pub descriptor: Arc<dyn Fn() -> ConfigDescriptor + Send + Sync>,
     pub validate: Validator,
     pub prepare_immediate:
         Option<Arc<dyn Fn(Value) -> Result<PreparedImmediateConfig, String> + Send + Sync>>,
+    /// Optional best-effort refresh trigger for dynamically discovered
+    /// choices. Receives the references that must never be dropped by a
+    /// refresh (the effective and pending selections). Only owners that
+    /// override `TypedConfigOwner::spawn_model_list_refresh` act on it.
+    pub refresh: Option<Arc<dyn Fn(Vec<String>) + Send + Sync>>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Journal {
@@ -49,6 +61,10 @@ struct Receipt {
 pub(crate) struct SharedConfiguration {
     pub journal: Arc<Mutex<Journal>>,
     pub definitions: Arc<Mutex<BTreeMap<String, Definition>>>,
+    /// Set when a change leaves a selection pending for the next
+    /// non-running boundary. The controller loop takes it at
+    /// idle/paused points; run-boundary application clears it too.
+    apply_requested: Arc<AtomicBool>,
 }
 impl SharedConfiguration {
     pub(crate) fn checkpoint(entries: &[LogEntry]) -> Option<&Value> {
@@ -73,6 +89,14 @@ impl SharedConfiguration {
             ..Self::default()
         })
     }
+    /// Mark that a selection is pending for the next non-running boundary
+    /// (idle/paused application by the controller loop).
+    pub(crate) fn request_apply(&self) {
+        self.apply_requested.store(true, Ordering::Release);
+    }
+    pub(crate) fn take_apply_request(&self) -> bool {
+        self.apply_requested.swap(false, Ordering::AcqRel)
+    }
     pub fn extension(&self) -> session_store::SessionExtension {
         session_store::SessionExtension::new(
             DOMAIN,
@@ -91,6 +115,29 @@ pub(crate) fn rejected(code: ConfigErrorCode, message: impl Into<String>) -> Con
         message: message.into(),
     }
 }
+
+/// References a model-list refresh must never drop for `core.model`: the
+/// effective selection and any pending selection. Values are either a bare
+/// reference string (legacy) or a `{ref, reasoning}` pair.
+fn model_selection_refs(state: &ConfigState) -> Vec<String> {
+    let reference_of = |value: &Value| -> Option<String> {
+        value
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| value["ref"].as_str().map(str::to_string))
+    };
+    let mut refs = Vec::new();
+    if let Some(reference) = reference_of(&state.effective) {
+        refs.push(reference);
+    }
+    if let Some(pending) = &state.pending
+        && let Some(reference) = reference_of(pending)
+        && !refs.contains(&reference)
+    {
+        refs.push(reference);
+    }
+    refs
+}
 impl<St: Store + Clone> ConfigHandle<St> {
     pub fn handle(&self, method: &Method) -> Option<protocol::Event> {
         let (request_id, result) = match method {
@@ -103,7 +150,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
                         .lock()
                         .unwrap()
                         .values()
-                        .map(|def| def.descriptor.clone())
+                        .map(|def| (def.descriptor)())
                         .collect(),
                 },
             ),
@@ -140,6 +187,60 @@ impl<St: Store + Clone> ConfigHandle<St> {
                 request_id,
                 self.set(request_id, key, value, *expected_state_sequence),
             ),
+            Method::ModelListRefresh { request_id } => {
+                if self.writer.state.ensure_append_allowed().is_err() {
+                    return Some(protocol::Event::ConfigResult {
+                        request_id: request_id.clone(),
+                        result: rejected(
+                            ConfigErrorCode::Unavailable,
+                            "configuration outcome unknown; restore and reconcile before continuing",
+                        ),
+                    });
+                }
+                // The refresh runs in the background and only updates the
+                // candidate catalog; it never changes the effective
+                // selection. The reply below is the current snapshot
+                // (already reporting `loading` for fetched providers).
+                // Clients observe completion by re-reading `ConfigList`.
+                let protected = {
+                    let journal = self.shared.journal.lock().unwrap();
+                    journal
+                        .states
+                        .get("core.model")
+                        .map(model_selection_refs)
+                        .unwrap_or_default()
+                };
+                let refresh = self
+                    .shared
+                    .definitions
+                    .lock()
+                    .unwrap()
+                    .get("core.model")
+                    .and_then(|definition| definition.refresh.clone());
+                let Some(refresh) = refresh else {
+                    return Some(protocol::Event::ConfigResult {
+                        request_id: request_id.clone(),
+                        result: rejected(
+                            ConfigErrorCode::Unavailable,
+                            "model list refresh unavailable",
+                        ),
+                    });
+                };
+                refresh(protected);
+                (
+                    request_id,
+                    ConfigResponse::Listed {
+                        settings: self
+                            .shared
+                            .definitions
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .map(|def| (def.descriptor)())
+                            .collect(),
+                    },
+                )
+            }
             _ => return None,
         };
         Some(protocol::Event::ConfigResult {
@@ -188,7 +289,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
         let Some(definition) = definitions.get(key) else {
             return rejected(ConfigErrorCode::UnknownKey, "unknown setting key");
         };
-        if !definition.descriptor.writable {
+        if !(definition.descriptor)().writable {
             return rejected(ConfigErrorCode::ReadOnly, "setting is read-only");
         }
         let Some(current) = journal.states.get(key) else {
@@ -276,6 +377,9 @@ impl<St: Store + Clone> ConfigHandle<St> {
             (prepared.apply)();
         }
         *journal = candidate;
+        if journal.states.values().any(|state| state.pending.is_some()) {
+            self.shared.request_apply();
+        }
         response
     }
 }

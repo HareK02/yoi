@@ -8,7 +8,9 @@ use worker_runtime::catalog::{
     RepositoryPublicationResult,
 };
 
-fn runtime_binding(b: &PublicationBinding) -> ApiResult<RepositoryPublicationBinding> {
+pub(in crate::server) fn runtime_binding(
+    b: &PublicationBinding,
+) -> ApiResult<RepositoryPublicationBinding> {
     Ok(RepositoryPublicationBinding {
         workspace_id: b.workspace_id.clone(),
         merge_request_id: b.merge_request_id.clone(),
@@ -167,7 +169,7 @@ pub(super) fn with_completion_authority<T>(
 
 // Keep reasons local and closed: raw Runtime and storage errors can contain
 // credentials, internal paths or details about inaccessible resources.
-fn workdir_problem(error: ApiError) -> &'static str {
+pub(in crate::server) fn workdir_problem(error: ApiError) -> &'static str {
     match error.error {
         Error::RuntimeOperationFailed { code, .. } => match code.as_str() {
             "source_workdir_dirty" => "Not dispatched: source Workdir not confirmed clean",
@@ -209,7 +211,10 @@ fn workdir_problem(error: ApiError) -> &'static str {
     }
 }
 
-fn observation_problem(error: ApiError, fallback: &'static str) -> &'static str {
+pub(in crate::server) fn observation_problem(
+    error: ApiError,
+    fallback: &'static str,
+) -> &'static str {
     let Error::RuntimeOperationFailed { code, .. } = error.error else {
         return fallback;
     };
@@ -420,7 +425,7 @@ fn publish(
     })
 }
 
-fn confirm(
+pub(in crate::server) fn confirm(
     expected: &RepositoryPublicationBinding,
     result: std::result::Result<
         RepositoryPublicationResult,
@@ -757,11 +762,15 @@ pub(super) fn validate_completion_source(
 
 // A guard exists only while the attempt runs; response loss never retains it.
 // Normal non-force Git updates also protect against external publishers.
-struct TargetUse((String, String, String));
+pub(in crate::server) struct TargetUse((String, String, String));
 static TARGETS: std::sync::Mutex<Option<std::collections::HashSet<(String, String, String)>>> =
     std::sync::Mutex::new(None);
 impl TargetUse {
-    fn acquire(workspace: &str, repository: &str, target: &str) -> ApiResult<Self> {
+    pub(in crate::server) fn acquire(
+        workspace: &str,
+        repository: &str,
+        target: &str,
+    ) -> ApiResult<Self> {
         let key = (workspace.into(), repository.into(), target.into());
         let mut targets = TARGETS
             .lock()

@@ -6205,7 +6205,7 @@ pub struct RemoteWorkerRuntime {
 }
 
 #[cfg(unix)]
-fn is_workdir_management_request(method: &str, path: &str) -> bool {
+fn is_workdir_provider_request(method: &str, path: &str) -> bool {
     // Classify the Workdir route without dropping the query from the signed URI.
     let path = if method == "DELETE" {
         path.strip_suffix("?discard_partial=true").unwrap_or(path)
@@ -6214,6 +6214,7 @@ fn is_workdir_management_request(method: &str, path: &str) -> bool {
     };
     match (method, path) {
         ("GET" | "POST", "/v1/working-directories") => true,
+        ("POST", "/v1/repository-refs/observe") => true,
         ("GET" | "DELETE", path) => path
             .strip_prefix("/v1/working-directories/")
             .is_some_and(|id| validate_backend_identifier("working_directory_id", id).is_ok()),
@@ -6223,7 +6224,7 @@ fn is_workdir_management_request(method: &str, path: &str) -> bool {
 
 #[cfg(all(unix, test))]
 #[test]
-fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
+fn postgres_sync_workdir_authorization_is_limited_to_provider_routes() {
     for (method, path) in [
         ("POST", "/v1/working-directories"),
         ("GET", "/v1/working-directories"),
@@ -6234,10 +6235,22 @@ fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
             "/v1/working-directories/workdir-id?discard_partial=true",
         ),
     ] {
-        assert!(is_workdir_management_request(method, path));
+        assert!(is_workdir_provider_request(method, path));
         assert_eq!(workspace_runtime_operation(method, path), "workers:create");
         assert_eq!(worker_id_from_remote_path(path), None);
     }
+    assert!(is_workdir_provider_request(
+        "POST",
+        "/v1/repository-refs/observe"
+    ));
+    assert!(!is_workdir_provider_request(
+        "GET",
+        "/v1/repository-refs/observe"
+    ));
+    assert_eq!(
+        workspace_runtime_operation("POST", "/v1/repository-refs/observe"),
+        SSH_HOST_KEY_PROBE_OPERATION
+    );
     for (method, path) in [
         ("POST", "/v1/workers"),
         ("POST", "/v1/working-directories/repository-access"),
@@ -6247,7 +6260,7 @@ fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
         ),
         ("POST", "/v1/working-directories/workdir-id/sessions"),
     ] {
-        assert!(!is_workdir_management_request(method, path));
+        assert!(!is_workdir_provider_request(method, path));
     }
 }
 
@@ -7050,8 +7063,12 @@ impl RemoteWorkerRuntime {
                 Some(match &authorization.authority {
                     #[cfg(unix)]
                     WorkspaceRuntimeAuthority::Postgres(authority)
-                        if is_workdir_management_request(method, path) =>
+                        if is_workdir_provider_request(method, path)
+                            || publication_permission.is_some() =>
                     {
+                        // Publication stays on the admitted provider Host lane and
+                        // uses the exact operation/body capability, never a cached
+                        // or general Repository write grant.
                         authority.issue_for_workdir_blocking(
                             authorization,
                             method,

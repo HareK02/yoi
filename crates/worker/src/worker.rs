@@ -9803,6 +9803,7 @@ where
         model_snapshot: Option<manifest::ModelManifest>,
     ) -> Result<Self, WorkerError> {
         self.install_model_configuration(model_snapshot.as_ref())?;
+        self.install_compaction_configuration()?;
         if let Some(model_snapshot) = model_snapshot {
             self.manifest.model = model_snapshot;
         }
@@ -10404,6 +10405,7 @@ where
         };
         worker.configuration = configuration;
         worker.install_model_configuration(Some(&common.model_snapshot))?;
+        worker.install_compaction_configuration()?;
         // As at launch, keep the resolved endpoint used by the live client.
         // The public catalog reference lives in the configuration journal.
         worker.manifest.model = common.model_snapshot;

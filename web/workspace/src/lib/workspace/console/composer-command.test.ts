@@ -71,6 +71,41 @@ Deno.test("uploaded-file-only input remains a typed run request", () => {
   });
 });
 
+Deno.test("config command parses list, show, and set with JSON values", () => {
+  assertEquals(buildComposerRequest(":config"), {
+    ok: true,
+    config: { kind: "list" },
+  });
+  assertEquals(buildComposerRequest(":config show"), {
+    ok: true,
+    config: { kind: "show" },
+  });
+  assertEquals(buildComposerRequest(":config show core.compaction"), {
+    ok: true,
+    config: { kind: "show", key: "core.compaction" },
+  });
+  assertEquals(buildComposerRequest(':config set core.compaction {"threshold": 300}'), {
+    ok: true,
+    config: { kind: "set", key: "core.compaction", value: { threshold: 300 } },
+  });
+  assertEquals(buildComposerRequest(":config set core.compaction null"), {
+    ok: true,
+    config: { kind: "set", key: "core.compaction", value: null },
+  });
+  assertEquals(buildComposerRequest(":config set feature.x some-token"), {
+    ok: true,
+    config: { kind: "set", key: "feature.x", value: "some-token" },
+  });
+  assertEquals(buildComposerRequest(":config set"), {
+    ok: false,
+    message: "Invalid arguments. Usage: :config [show [key] | set <key> <value>]",
+  });
+  assertEquals(buildComposerRequest(":config wat"), {
+    ok: false,
+    message: "Invalid arguments. Usage: :config [show [key] | set <key> <value>]",
+  });
+});
+
 Deno.test("notify command exposes the operation instead of a System-role input", () => {
   assertEquals(buildComposerRequest(":notify reread the Ticket"), {
     ok: true,

@@ -2,6 +2,9 @@
 //! PostgreSQL 17 fixture (`.#postgresql-test`). Tests that use the server are
 //! opt-in; no running product catalog or external Repository is needed.
 
+#[path = "postgres_migration_tests.rs"]
+mod migrations;
+
 use tokio_postgres::{Config, GenericClient, config::Host};
 use uuid::Uuid;
 
@@ -230,64 +233,6 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
         catalog.resumable_workspace_deletion_operation_ids().await,
         Err(Error::DbExecutorUnavailable)
     ));
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn catalog_refuses_retired_v1_without_modifying_it() {
-    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
-
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;")
-        .await
-        .unwrap();
-    db.batch_execute(AUTHORITY_SCHEMA).await.unwrap();
-    db.batch_execute(PROOF_SCHEMA).await.unwrap();
-    db.batch_execute(include_str!("postgres_catalog_v1.sql"))
-        .await
-        .unwrap();
-    db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
-        &[&CATALOG_ID.to_string()],
-    )
-    .await
-    .unwrap();
-    db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
-         INSERT INTO workspaces VALUES ('v1-workspace', 'V1', 'active', '1', '1', 'owner');",
-    )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        PostgresCatalog::open(endpoint(&config, Uuid::from_u128(2)), OpenCatalog::Existing).await,
-        Err(Error::Config(_))
-    ));
-    let version_and_new_table = async || {
-        let row = db.query_one(
-            "SELECT schema_version, to_regclass('yoi_catalog.repositories') IS NOT NULL FROM catalog_identity",
-            &[],
-        ).await.unwrap();
-        (row.get::<_, i32>(0), row.get::<_, bool>(1))
-    };
-    assert_eq!(version_and_new_table().await, (1, false));
-    let open = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    assert!(matches!(open.await, Err(Error::Config(_))));
-    assert_eq!(version_and_new_table().await, (1, false));
-    assert_eq!(
-        db.query_one(
-            "SELECT display_name FROM workspaces WHERE workspace_id='v1-workspace'",
-            &[]
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0),
-        "V1"
-    );
     fixture.stop();
 }
 
@@ -910,122 +855,12 @@ async fn seed_v13_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v13_upgrade_rolls_back_external_workdir_schema_and_preserves_catalog_data() {
+async fn adopted_v14_upgrade_preserves_ticket_receipts() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_v13_catalog(db).await;
-    db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
-         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
-         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
-         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
-         INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 73);
-         INSERT INTO worker_registry
-             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
-         VALUES ('existing','runtime','fixture-worker','Retained Worker','normal','1','1');",
-    )
-    .await
-    .unwrap();
-    db.batch_execute(
-        "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
-             VALUES ('existing','owner','ticket','retained-event','{}','1');
-         INSERT INTO repositories
-             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
-             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1','url','https://example.test/repo','fixture-fingerprint');
-         INSERT INTO workdir_registry
-             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
-             VALUES ('existing','fixture-workdir','repository','runtime','repo','present','clean','1','2');
-         INSERT INTO worker_workdir_links
-             (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
-             VALUES ('existing','runtime','fixture-worker','fixture-workdir','src','1','2','former-link','read_only');",
-    )
-    .await
-    .unwrap();
-    let snapshot = async || {
-        db.query_one(
-            "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c),to_jsonb(w),to_jsonb(l),
-               (SELECT next_sequence FROM workspace_resource_key_counters
-                WHERE workspace_id='existing' AND resource_kind='ticket'),
-               (SELECT expires_at FROM worker_mutation_source_proof_jtis
-                WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti'),
-               (SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator)
-             )::text
-             FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
-             JOIN workdir_registry w ON w.workspace_id=n.workspace_id
-             JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(w.workspace_id,w.workdir_id)
-             WHERE n.source_event_id='retained-event' AND w.workdir_id='fixture-workdir'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0)
-    };
-    let retained = snapshot().await;
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // A dangling external row was representable before v15. Do not invent
-    // grant authority for it; failing the new FK must roll back v14–v15.
-    db.batch_execute(
-        "INSERT INTO workdir_registry
-             (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
-         VALUES ('existing','dangling','external_grant','no-grant','unknown','unknown','1','1')",
-    )
-    .await
-    .unwrap();
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    let rollback = db
-        .query_one(
-            "SELECT schema_version,
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL,
-                    NOT EXISTS (SELECT 1 FROM pg_attribute
-                        WHERE attrelid = 'worker_removal_operations'::regclass
-                          AND attname='dispatch_phase' AND NOT attisdropped),
-                    to_regclass('yoi_catalog.external_workdir_grants') IS NULL,
-                    EXISTS (SELECT 1 FROM workdir_registry WHERE workdir_id='dangling')
-             FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(rollback.get::<_, i32>(0), 13);
-    assert!((1..=5).all(|idx| rollback.get::<_, bool>(idx)));
-    assert_eq!(snapshot().await, retained);
-    db.batch_execute("DELETE FROM workdir_registry WHERE workdir_id='dangling'")
-        .await
-        .unwrap();
-    drop(open().await.unwrap());
-    let catalog = open().await.unwrap();
-    assert_eq!(
-        catalog.list_workspaces().await.unwrap()[0].workspace_id,
-        "existing"
-    );
-    assert_eq!(snapshot().await, retained);
-    let row = db
-        .query_one(
-            "SELECT schema_version,
-                    (SELECT count(*) FROM core_worker_launch_bindings),
-                    (SELECT count(*) FROM legacy_worker_registry_observations),
-                    (SELECT count(*) FROM worker_workdir_links WHERE unlinked_at IS NULL)
-             FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, i32>(0), VERSION);
-    assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v13_upgrade_preserves_ticket_receipts_and_adds_dispatch_phase() {
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    seed_v13_catalog(db).await;
+    migrations::seed_supported_catalog(db, 14).await;
     db.batch_execute(
         "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
@@ -1062,234 +897,6 @@ async fn adopted_v13_upgrade_preserves_ticket_receipts_and_adds_dispatch_phase()
         .await
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), VERSION);
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v14_upgrade_installs_external_workdir_authority_on_shared_tables() {
-    use super::{activation::wait_in_statement, pid};
-    use tokio_postgres::error::SqlState;
-
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    seed_v13_catalog(db).await;
-    db.batch_execute(include_str!("postgres_catalog_v14.sql"))
-        .await
-        .unwrap();
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    db.execute(
-        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
-        &[&VERSION],
-    )
-    .await
-    .unwrap();
-    assert!(matches!(open().await, Err(Error::Config(_))));
-    db.batch_execute("UPDATE catalog_identity SET schema_version=14 WHERE singleton")
-        .await
-        .unwrap();
-    drop(open().await.unwrap());
-    drop(open().await.unwrap());
-    assert_eq!(
-        db.query_one("SELECT schema_version FROM catalog_identity", &[])
-            .await
-            .unwrap()
-            .get::<_, i32>(0),
-        VERSION
-    );
-
-    db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
-         INSERT INTO workspaces VALUES ('existing','Workspace','active','1','1','owner');
-         INSERT INTO worker_registry (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
-           VALUES ('existing','runtime','worker','Worker','normal','1','1');",
-    )
-    .await
-    .unwrap();
-    let grant = "INSERT INTO external_workdir_grants
-           (workspace_id,grant_id,workdir_id,provider_instance_id,display_name,permissions,created_by,
-            generation,status,created_at,updated_at,session_credential_digest,reconnect_deadline_at,resource_owner)
-         VALUES ('existing','g','w','provider','External','read_only','owner',1,'offline','1','1',
-                 'fixture-digest','future','{\"state\":\"never_attached\"}')";
-    let registry = "INSERT INTO workdir_registry
-           (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
-         VALUES ('existing','w','external_grant','g','unknown','unknown','1','1')";
-    let expect_rejection = async |statement: &str, code: &SqlState| {
-        let error = db.batch_execute(statement).await.unwrap_err();
-        assert_eq!(error.code(), Some(code), "{error}");
-    };
-    expect_rejection(grant, &SqlState::FOREIGN_KEY_VIOLATION).await;
-    expect_rejection(registry, &SqlState::FOREIGN_KEY_VIOLATION).await;
-    let other_registry = registry.replace("'w'", "'other-workdir'");
-    expect_rejection(
-        &format!("{grant}; {registry}; {other_registry}"),
-        &SqlState::FOREIGN_KEY_VIOLATION,
-    )
-    .await;
-    db.batch_execute(&format!("{grant}; {registry}"))
-        .await
-        .unwrap();
-
-    let observations = "INSERT INTO external_workdir_connection_observations
-          (workspace_id,grant_id,provider_instance_id,grant_generation,connection_generation,closed_reason,observed_at)
-        VALUES ('existing','g','provider',1,1,'peer_closed','2'),
-               ('existing','g','provider',1,2,'activation_failed','2')";
-    db.batch_execute(observations).await.unwrap();
-    expect_rejection(
-        &observations.replace("activation_failed", "peer_closed"),
-        &SqlState::CHECK_VIOLATION,
-    )
-    .await;
-    expect_rejection(
-        "UPDATE external_workdir_connection_observations SET observed_at='3'",
-        &SqlState::CHECK_VIOLATION,
-    )
-    .await;
-    db.batch_execute("UPDATE external_workdir_grants SET generation=2")
-        .await
-        .unwrap();
-
-    // Exercise the shared low-level write shape, including the managed
-    // insert/upsert and reactivation of a previously detached row.
-    let link = "INSERT INTO worker_workdir_links
-          (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,connection_id,capabilities)
-        VALUES ('existing','runtime','worker','w','alias','2','connection-1','read_only')
-        ON CONFLICT (workspace_id,runtime_id,worker_id,workdir_id,alias) DO UPDATE SET
-            connection_id=excluded.connection_id, unlinked_at=NULL
-        WHERE worker_workdir_links.unlinked_at IS NOT NULL";
-    let detach = "UPDATE worker_workdir_links SET unlinked_at='3'";
-    let owner = async || {
-        db.query_one(
-            "SELECT resource_owner::jsonb #>> '{target,connection_id}',
-                    resource_owner::jsonb #>> '{target,worker,worker_id}',
-                    resource_owner::jsonb #>> '{target,worker,runtime_id}',
-                    resource_owner::jsonb #>> '{target,alias}',
-                    session_credential_digest, reconnect_deadline_at
-             FROM external_workdir_grants",
-            &[],
-        )
-        .await
-        .unwrap()
-    };
-    db.batch_execute(link).await.unwrap();
-    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
-    db.batch_execute(detach).await.unwrap();
-    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
-    db.batch_execute(&link.replace("connection-1", "connection-2"))
-        .await
-        .unwrap();
-    db.batch_execute("UPDATE worker_workdir_links SET connection_id='connection-3'")
-        .await
-        .unwrap();
-    let retained = owner().await;
-    for (i, expected) in [
-        "connection-3",
-        "worker",
-        "runtime",
-        "alias",
-        "fixture-digest",
-        "future",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(retained.get::<_, &str>(i), expected);
-    }
-
-    let mut gate = PgSession::connect(&config).await.unwrap();
-    let gate_pid = pid(&gate.client).await;
-    let waiter = PgSession::connect(&config).await.unwrap();
-    let waiter_pid = pid(&waiter.client).await;
-    for client in [&gate.client, &waiter.client] {
-        client
-            .batch_execute("SET search_path = yoi_catalog,pg_temp")
-            .await
-            .unwrap();
-    }
-    // Updating an active link (even only capabilities) must wait for and
-    // recheck an uncommitted terminal transition, not just read its snapshot.
-    let tx = gate.client.transaction().await.unwrap();
-    tx.batch_execute(
-        "UPDATE external_workdir_grants SET status='revoked', cleanup_state='completed'",
-    )
-    .await
-    .unwrap();
-    let change = waiter
-        .client
-        .batch_execute("UPDATE worker_workdir_links SET capabilities='all'");
-    tokio::pin!(change);
-    tokio::select! {
-        result = &mut change => panic!("active link update did not wait for revocation: {result:?}"),
-        () = wait_in_statement(db, waiter_pid, gate_pid, "UPDATE worker_workdir_links%") => {},
-    }
-    tx.commit().await.unwrap();
-    assert_eq!(
-        change.await.unwrap_err().code(),
-        Some(&SqlState::CHECK_VIOLATION)
-    );
-    assert_eq!(owner().await.get::<_, &str>(0), "connection-3");
-    db.batch_execute(detach).await.unwrap();
-    expect_rejection(link, &SqlState::CHECK_VIOLATION).await;
-
-    let receipt = "INSERT INTO external_workdir_cleanup_receipts
-          (workspace_id,grant_id,workdir_id,created_by,cleanup_document,response_json,connection_history_json,retired_at)
-        VALUES ('existing','g','w','owner','{}','{}','[]','4')";
-    expect_rejection(receipt, &SqlState::CHECK_VIOLATION).await;
-    db.batch_execute(&format!(
-        "{receipt}; DELETE FROM workdir_registry WHERE workdir_id='w'"
-    ))
-    .await
-    .unwrap();
-    let row = db
-        .query_one(
-            "SELECT (SELECT count(*) FROM external_workdir_grants),
-                    (SELECT count(*) FROM external_workdir_connection_observations),
-                    (SELECT count(*) FROM worker_workdir_links),
-                    (SELECT count(*) FROM external_workdir_cleanup_receipts)",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        std::array::from_fn::<_, 4, _>(|i| row.get::<_, i64>(i)),
-        [0, 0, 0, 1]
-    );
-    expect_rejection(
-        &grant.replace("'w'", "'other-workdir'"),
-        &SqlState::CHECK_VIOLATION,
-    )
-    .await;
-    expect_rejection(
-        &grant.replace("'g'", "'other-grant'"),
-        &SqlState::CHECK_VIOLATION,
-    )
-    .await;
-    expect_rejection(registry, &SqlState::CHECK_VIOLATION).await;
-
-    // Receipt replay/import and new registration serialize even with no live
-    // row to lock. The waiting writer must see the newly committed receipt.
-    let tx = gate.client.transaction().await.unwrap();
-    tx.batch_execute(
-        &receipt
-            .replace("'w'", "'race-workdir'")
-            .replace("'g'", "'race-grant'"),
-    )
-    .await
-    .unwrap();
-    let raced_registry = registry.replace("'w'", "'race-workdir'");
-    let create = waiter.client.batch_execute(&raced_registry);
-    tokio::pin!(create);
-    tokio::select! {
-        result = &mut create => panic!("registry insert did not wait for retirement: {result:?}"),
-        () = wait_in_statement(db, waiter_pid, gate_pid, "INSERT INTO workdir_registry%") => {},
-    }
-    tx.commit().await.unwrap();
-    assert_eq!(
-        create.await.unwrap_err().code(),
-        Some(&SqlState::CHECK_VIOLATION)
-    );
     fixture.stop();
 }
 
@@ -1566,6 +1173,442 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
         authority_rows().await,
         before,
         "samples are not grants or links"
+    );
+    fixture.stop();
+}
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v14_upgrade_rolls_back_external_workdir_schema_and_preserves_catalog_data() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_v13_catalog(db).await;
+    db.batch_execute(include_str!("postgres_catalog_v14.sql"))
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = 14 WHERE singleton",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
+         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
+         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
+         INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 73);
+         INSERT INTO worker_registry
+             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ('existing','runtime','fixture-worker','Retained Worker','normal','1','1');",
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
+             VALUES ('existing','owner','ticket','retained-event','{}','1');
+         INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1','url','https://example.test/repo','fixture-fingerprint');
+         INSERT INTO workdir_registry
+             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
+             VALUES ('existing','fixture-workdir','repository','runtime','repo','present','clean','1','2');
+         INSERT INTO worker_workdir_links
+             (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
+             VALUES ('existing','runtime','fixture-worker','fixture-workdir','src','1','2','former-link','read_only');",
+    )
+    .await
+    .unwrap();
+    let snapshot = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c),to_jsonb(w),to_jsonb(l),
+               (SELECT next_sequence FROM workspace_resource_key_counters
+                WHERE workspace_id='existing' AND resource_kind='ticket'),
+               (SELECT expires_at FROM worker_mutation_source_proof_jtis
+                WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti'),
+               (SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator)
+             )::text
+             FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
+             JOIN workdir_registry w ON w.workspace_id=n.workspace_id
+             JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(w.workspace_id,w.workdir_id)
+             WHERE n.source_event_id='retained-event' AND w.workdir_id='fixture-workdir'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained = snapshot().await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    // A dangling external row was representable before v17. Do not invent
+    // grant authority for it; failing the new FK must roll back v15-v17.
+    db.batch_execute(
+        "INSERT INTO workdir_registry
+             (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+         VALUES ('existing','dangling','external_grant','no-grant','unknown','unknown','1','1')",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    let rollback = db
+        .query_one(
+            "SELECT schema_version,
+                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
+                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_attribute
+                        WHERE attrelid = 'worker_removal_operations'::regclass
+                          AND attname='dispatch_phase' AND NOT attisdropped),
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NULL,
+                    EXISTS (SELECT 1 FROM workdir_registry WHERE workdir_id='dangling')
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollback.get::<_, i32>(0), 14);
+    assert!((1..=5).all(|idx| rollback.get::<_, bool>(idx)));
+    assert_eq!(snapshot().await, retained);
+    db.batch_execute("DELETE FROM workdir_registry WHERE workdir_id='dangling'")
+        .await
+        .unwrap();
+    drop(open().await.unwrap());
+    let catalog = open().await.unwrap();
+    assert_eq!(
+        catalog.list_workspaces().await.unwrap()[0].workspace_id,
+        "existing"
+    );
+    assert_eq!(snapshot().await, retained);
+    let row = db
+        .query_one(
+            "SELECT schema_version,
+                    (SELECT count(*) FROM core_worker_launch_bindings),
+                    (SELECT count(*) FROM legacy_worker_registry_observations),
+                    (SELECT count(*) FROM worker_workdir_links WHERE unlinked_at IS NULL)
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), VERSION);
+    assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v14_upgrade_installs_external_workdir_authority_on_shared_tables() {
+    use super::{activation::wait_in_statement, pid};
+    use tokio_postgres::error::SqlState;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_v13_catalog(db).await;
+    db.batch_execute(include_str!("postgres_catalog_v14.sql"))
+        .await
+        .unwrap();
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
+        &[&VERSION],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(open().await, Err(Error::Config(_))));
+    db.batch_execute("UPDATE catalog_identity SET schema_version=14 WHERE singleton")
+        .await
+        .unwrap();
+    drop(open().await.unwrap());
+    drop(open().await.unwrap());
+    assert_eq!(
+        db.query_one("SELECT schema_version FROM catalog_identity", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        VERSION
+    );
+
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Workspace','active','1','1','owner');
+         INSERT INTO worker_registry (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+           VALUES ('existing','runtime','worker','Worker','normal','1','1');",
+    )
+    .await
+    .unwrap();
+    let grant = "INSERT INTO external_workdir_grants
+           (workspace_id,grant_id,workdir_id,provider_instance_id,display_name,permissions,created_by,
+            generation,status,created_at,updated_at,session_credential_digest,reconnect_deadline_at,resource_owner)
+         VALUES ('existing','g','w','provider','External','read_only','owner',1,'offline','1','1',
+                 'fixture-digest','future','{\"state\":\"never_attached\"}')";
+    let registry = "INSERT INTO workdir_registry
+           (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+         VALUES ('existing','w','external_grant','g','unknown','unknown','1','1')";
+    let expect_rejection = async |statement: &str, code: &SqlState| {
+        let error = db.batch_execute(statement).await.unwrap_err();
+        assert_eq!(error.code(), Some(code), "{error}");
+    };
+    expect_rejection(grant, &SqlState::FOREIGN_KEY_VIOLATION).await;
+    expect_rejection(registry, &SqlState::FOREIGN_KEY_VIOLATION).await;
+    let other_registry = registry.replace("'w'", "'other-workdir'");
+    expect_rejection(
+        &format!("{grant}; {registry}; {other_registry}"),
+        &SqlState::FOREIGN_KEY_VIOLATION,
+    )
+    .await;
+    db.batch_execute(&format!("{grant}; {registry}"))
+        .await
+        .unwrap();
+
+    let observations = "INSERT INTO external_workdir_connection_observations
+          (workspace_id,grant_id,provider_instance_id,grant_generation,connection_generation,closed_reason,observed_at)
+        VALUES ('existing','g','provider',1,1,'peer_closed','2'),
+               ('existing','g','provider',1,2,'activation_failed','2')";
+    db.batch_execute(observations).await.unwrap();
+    expect_rejection(
+        &observations.replace("activation_failed", "peer_closed"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(
+        "UPDATE external_workdir_connection_observations SET observed_at='3'",
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    db.batch_execute("UPDATE external_workdir_grants SET generation=2")
+        .await
+        .unwrap();
+
+    // Exercise the shared low-level write shape, including the managed
+    // insert/upsert and reactivation of a previously detached row.
+    let link = "INSERT INTO worker_workdir_links
+          (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,connection_id,capabilities)
+        VALUES ('existing','runtime','worker','w','alias','2','connection-1','read_only')
+        ON CONFLICT (workspace_id,runtime_id,worker_id,workdir_id,alias) DO UPDATE SET
+            connection_id=excluded.connection_id, unlinked_at=NULL
+        WHERE worker_workdir_links.unlinked_at IS NOT NULL";
+    let detach = "UPDATE worker_workdir_links SET unlinked_at='3'";
+    let owner = async || {
+        db.query_one(
+            "SELECT resource_owner::jsonb #>> '{target,connection_id}',
+                    resource_owner::jsonb #>> '{target,worker,worker_id}',
+                    resource_owner::jsonb #>> '{target,worker,runtime_id}',
+                    resource_owner::jsonb #>> '{target,alias}',
+                    session_credential_digest, reconnect_deadline_at
+             FROM external_workdir_grants",
+            &[],
+        )
+        .await
+        .unwrap()
+    };
+    db.batch_execute(link).await.unwrap();
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
+    db.batch_execute(detach).await.unwrap();
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
+    db.batch_execute(&link.replace("connection-1", "connection-2"))
+        .await
+        .unwrap();
+    db.batch_execute("UPDATE worker_workdir_links SET connection_id='connection-3'")
+        .await
+        .unwrap();
+    let retained = owner().await;
+    for (i, expected) in [
+        "connection-3",
+        "worker",
+        "runtime",
+        "alias",
+        "fixture-digest",
+        "future",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(retained.get::<_, &str>(i), expected);
+    }
+
+    let mut gate = PgSession::connect(&config).await.unwrap();
+    let gate_pid = pid(&gate.client).await;
+    let waiter = PgSession::connect(&config).await.unwrap();
+    let waiter_pid = pid(&waiter.client).await;
+    for client in [&gate.client, &waiter.client] {
+        client
+            .batch_execute("SET search_path = yoi_catalog,pg_temp")
+            .await
+            .unwrap();
+    }
+    // Updating an active link (even only capabilities) must wait for and
+    // recheck an uncommitted terminal transition, not just read its snapshot.
+    let tx = gate.client.transaction().await.unwrap();
+    tx.batch_execute(
+        "UPDATE external_workdir_grants SET status='revoked', cleanup_state='completed'",
+    )
+    .await
+    .unwrap();
+    let change = waiter
+        .client
+        .batch_execute("UPDATE worker_workdir_links SET capabilities='all'");
+    tokio::pin!(change);
+    tokio::select! {
+        result = &mut change => panic!("active link update did not wait for revocation: {result:?}"),
+        () = wait_in_statement(db, waiter_pid, gate_pid, "UPDATE worker_workdir_links%") => {},
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        change.await.unwrap_err().code(),
+        Some(&SqlState::CHECK_VIOLATION)
+    );
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-3");
+    db.batch_execute(detach).await.unwrap();
+    expect_rejection(link, &SqlState::CHECK_VIOLATION).await;
+
+    let receipt = "INSERT INTO external_workdir_cleanup_receipts
+          (workspace_id,grant_id,workdir_id,created_by,cleanup_document,response_json,connection_history_json,retired_at)
+        VALUES ('existing','g','w','owner','{}','{}','[]','4')";
+    expect_rejection(receipt, &SqlState::CHECK_VIOLATION).await;
+    db.batch_execute(&format!(
+        "{receipt}; DELETE FROM workdir_registry WHERE workdir_id='w'"
+    ))
+    .await
+    .unwrap();
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM external_workdir_grants),
+                    (SELECT count(*) FROM external_workdir_connection_observations),
+                    (SELECT count(*) FROM worker_workdir_links),
+                    (SELECT count(*) FROM external_workdir_cleanup_receipts)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| row.get::<_, i64>(i)),
+        [0, 0, 0, 1]
+    );
+    expect_rejection(
+        &grant.replace("'w'", "'other-workdir'"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(
+        &grant.replace("'g'", "'other-grant'"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(registry, &SqlState::CHECK_VIOLATION).await;
+
+    // Receipt replay/import and new registration serialize even with no live
+    // row to lock. The waiting writer must see the newly committed receipt.
+    let tx = gate.client.transaction().await.unwrap();
+    tx.batch_execute(
+        &receipt
+            .replace("'w'", "'race-workdir'")
+            .replace("'g'", "'race-grant'"),
+    )
+    .await
+    .unwrap();
+    let raced_registry = registry.replace("'w'", "'race-workdir'");
+    let create = waiter.client.batch_execute(&raced_registry);
+    tokio::pin!(create);
+    tokio::select! {
+        result = &mut create => panic!("registry insert did not wait for retirement: {result:?}"),
+        () = wait_in_statement(db, waiter_pid, gate_pid, "INSERT INTO workdir_registry%") => {},
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        create.await.unwrap_err().code(),
+        Some(&SqlState::CHECK_VIOLATION)
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v15_and_v16_catalogs_upgrade_to_v17_external_workdir() {
+    // Genuine v15 catalog (MR storage applied, marker 15): startup must apply
+    // the v16 implementation-result schema and then the v17 external schema.
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    migrations::seed_supported_catalog(db, 15).await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    drop(open().await.unwrap());
+    let shape = db
+        .query_one(
+            "SELECT schema_version,
+                    to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL,
+                    to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL,
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            shape.get::<_, i32>(0),
+            shape.get::<_, bool>(1),
+            shape.get::<_, bool>(2),
+            shape.get::<_, bool>(3)
+        ),
+        (VERSION, true, true, true)
+    );
+    // Out-of-range marker must be refused without modification.
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
+        &[&(VERSION + 1)],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(open().await, Err(Error::Config(_))));
+    assert_eq!(
+        db.query_one("SELECT schema_version FROM catalog_identity", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        VERSION + 1
+    );
+    fixture.stop();
+
+    // Genuine v16 catalog (implementation results applied, marker 16):
+    // startup must apply only the v17 external schema on top.
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    migrations::seed_supported_catalog(db, 15).await;
+    db.batch_execute(include_str!("postgres_implementation_result.sql"))
+        .await
+        .unwrap();
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = 16 WHERE singleton",
+        &[],
+    )
+    .await
+    .unwrap();
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    drop(open().await.unwrap());
+    let shape = db
+        .query_one(
+            "SELECT schema_version,
+                    to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL,
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL,
+                    to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            shape.get::<_, i32>(0),
+            shape.get::<_, bool>(1),
+            shape.get::<_, bool>(2),
+            shape.get::<_, bool>(3)
+        ),
+        (VERSION, true, true, true)
     );
     fixture.stop();
 }

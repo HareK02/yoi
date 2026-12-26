@@ -10,6 +10,7 @@ mod cache;
 mod command;
 mod composer_history;
 mod composer_keys;
+mod config_settings;
 mod console;
 #[cfg(feature = "e2e-test")]
 mod e2e_observer;

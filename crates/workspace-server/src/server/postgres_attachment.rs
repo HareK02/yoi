@@ -136,6 +136,15 @@ impl PostgresAttachmentHost {
             .clone()
     }
 
+    /// Fence the same connection lifetimes as the ordinary attach/detach
+    /// workflow (added by the merged develop host; delegates to worker_lock).
+    pub(super) fn try_connection_use(
+        &self,
+        worker: &RuntimeWorkerRef,
+    ) -> std::result::Result<Fence, tokio::sync::TryLockError> {
+        self.worker_lock(worker).try_lock_owned().map(Arc::new)
+    }
+
     async fn observe(
         &self,
         worker: &RuntimeWorkerRef,

@@ -156,3 +156,105 @@ fn cancelled_and_missing_grant_records_are_not_misdiagnosed_as_consumed() {
     assert_eq!(unknown.verdict, ReviewVerdictState::Unknown);
     assert_eq!(unknown.next_action, ReviewNextAction::StopAndDiagnose);
 }
+
+#[test]
+fn request_decisions_preserve_exact_subjects_and_ordered_link_checks() {
+    let mut request = RequestMergeRequestReview {
+        merge_request_id: "MR".into(),
+        ticket_id: "T".into(),
+        ticket_content_digest: "saved-digest".into(),
+        ticket_merge_request_subjects: vec![
+            MergeRequestReviewSubject {
+                merge_request_id: "other".into(),
+                subject_ref: "two".into(),
+            },
+            MergeRequestReviewSubject {
+                merge_request_id: "MR".into(),
+                subject_ref: " one ".into(),
+            },
+        ],
+        subject_ref: " one ".into(),
+        child_session_id: "reviewer".into(),
+        capability_token: "unused".into(),
+        auth: auth(),
+        now: at(3),
+    };
+    request.validate().unwrap();
+    assert_eq!(
+        request.ticket_merge_request_subjects[0].subject_ref,
+        " one "
+    );
+    request
+        .validate_linked_ids(&["MR".into(), "other".into()])
+        .unwrap();
+    assert!(matches!(
+        request.validate_linked_ids(&["other".into(), "MR".into()]),
+        Err(MergeRequestError::Conflict(_))
+    ));
+    assert!(matches!(
+        request.validate_ticket_digest(None),
+        Err(MergeRequestError::NotFound)
+    ));
+    assert!(matches!(
+        request.validate_ticket_digest(Some("changed-digest")),
+        Err(MergeRequestError::Conflict(_))
+    ));
+}
+
+#[test]
+fn submission_uses_grant_identity_and_request_snapshot_for_distinct_decisions() {
+    let requester = WorkerIdentity {
+        runtime_id: "runtime".into(),
+        worker_id: "coder".into(),
+    };
+    let reviewer = WorkerIdentity {
+        runtime_id: "runtime".into(),
+        worker_id: "granted-reviewer".into(),
+    };
+    let request = ReviewRequestedEvent {
+        event_id: "request".into(),
+        sequence: 2,
+        subject_ref: "request-subject".into(),
+        ticket_content_digest: "saved-digest".into(),
+        ticket_merge_request_subjects: vec![MergeRequestReviewSubject {
+            merge_request_id: "MR".into(),
+            subject_ref: "request-subject".into(),
+        }],
+        requested_by: requester.clone(),
+        reviewer: requester,
+        created_at: at(3),
+    };
+    let approval = submit("unused", "grant-subject", ReviewDecision::Approve);
+    let ReviewSubmissionEvent::Review(mut review) = approval.event(
+        "review".into(),
+        3,
+        &request,
+        "grant-subject".into(),
+        reviewer.clone(),
+    ) else {
+        panic!("expected a verdict for the matching grant subject");
+    };
+    assert_eq!(review.reviewer, reviewer);
+    assert_eq!(review.subject_ref, "grant-subject");
+    assert_eq!(
+        review.ticket_merge_request_subjects,
+        request.ticket_merge_request_subjects
+    );
+    assert!(review.allows_integration_for_digest(Some("saved-digest")));
+    assert!(!review.allows_integration_for_digest(Some("changed-digest")));
+    review.ticket_content_digest.clear();
+    assert!(!review.allows_integration_for_digest(Some("")));
+
+    let moved = submit("unused", "request-subject", ReviewDecision::Approve);
+    let ReviewSubmissionEvent::Cancelled(cancelled) = moved.event(
+        "cancelled".into(),
+        3,
+        &request,
+        "grant-subject".into(),
+        reviewer,
+    ) else {
+        panic!("expected cancellation when the current source differs from the grant");
+    };
+    assert_eq!(cancelled.request_event_id, request.event_id);
+    assert_eq!(cancelled.subject_ref, "grant-subject");
+}

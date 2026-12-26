@@ -306,6 +306,52 @@ async fn test_callback_text_block_events() {
     assert_eq!(completes[0], "Hello, World!");
 }
 
+#[tokio::test]
+async fn text_deltas_without_block_start_reach_closure_callbacks() {
+    // OpenAI-compatible chat providers omit BlockStart; the closure setup
+    // that registers delta/stop callbacks must still run.
+    let events = vec![
+        Event::text_delta(0, "Hello, "),
+        Event::text_delta(0, "World!"),
+        Event::text_block_stop(0, None),
+        Event::Status(ClientStatusEvent {
+            status: ResponseStatus::Completed,
+        }),
+    ];
+
+    let client = MockLlmClient::new(events);
+    let mut engine = Engine::new(client);
+    let mut history = agen::History::new();
+
+    let text_deltas = Arc::new(Mutex::new(Vec::new()));
+    let text_completes = Arc::new(Mutex::new(Vec::new()));
+
+    let deltas = text_deltas.clone();
+    let completes = text_completes.clone();
+    engine.on_text_block(move |block| {
+        let d = deltas.clone();
+        block.on_delta(move |text| {
+            d.lock().unwrap().push(text.to_owned());
+        });
+        let c = completes.clone();
+        block.on_stop(move |text| {
+            c.lock().unwrap().push(text.to_owned());
+        });
+    });
+
+    let result = engine.run(&mut history, "Greet me").await;
+    assert!(
+        matches!(result.result, agen::EngineRunExit::Finished),
+        "Engine should complete"
+    );
+
+    assert_eq!(
+        text_deltas.lock().unwrap().as_slice(),
+        ["Hello, ", "World!"]
+    );
+    assert_eq!(text_completes.lock().unwrap().as_slice(), ["Hello, World!"]);
+}
+
 /// Verify that on_tool_use_block correctly receives start info and stop with ToolCall
 #[tokio::test]
 async fn test_callback_tool_call_complete() {

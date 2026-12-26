@@ -1,12 +1,17 @@
 //! Rich TicketQuery from the shared PostgreSQL catalog. Candidate selection and
 //! detail/evidence facts use one statement snapshot after authority is locked.
 
+use std::future::Future;
+
 use server_api::{RequestActor, TicketQueryRequest, TicketQueryResponse};
 use tokio_postgres::types::ToSql;
 
 use super::{
     RECORD_AUTHORITY,
-    read::{DETAIL_RELATED_WORKERS_LIMIT, TicketCore, candidate_core_sql},
+    read::{
+        DETAIL_RELATED_WORKERS_LIMIT, TicketCore, TicketSourceObservation, TicketSourceReads,
+        candidate_core_sql,
+    },
     require_workspace_access, resolve_parent_filter, unavailable,
 };
 use crate::{
@@ -15,16 +20,23 @@ use crate::{
         TicketQueryCandidate, TicketQueryDialect, TicketQueryPage, TicketQueryParam,
         ticket_query_candidate_sql,
     },
+    store::{RepositoryRecord, WorkspaceRuntimeBinding},
     worker_source::PostgresCatalog,
 };
 
 impl PostgresCatalog {
-    pub(crate) async fn query_tickets(
+    pub(crate) async fn query_tickets<F>(
         &self,
         workspace: &str,
         actor: &RequestActor,
         mut query: TicketQueryRequest,
-    ) -> Result<TicketQueryResponse> {
+        binding: Option<&WorkspaceRuntimeBinding>,
+        observe: impl Fn(RepositoryRecord, String, String) -> F + Sync,
+    ) -> Result<TicketQueryResponse>
+    where
+        F: Future<Output = TicketSourceObservation> + Send,
+    {
+        let mut sources = TicketSourceReads::new(binding, self.pool().budget);
         self.pool()
             .transact(async |tx| {
                 require_workspace_access(tx, workspace, actor).await?;
@@ -71,10 +83,13 @@ impl PostgresCatalog {
                     );
                     let fact: Option<&str> = row.try_get(3).map_err(unavailable)?;
                     let fact = fact.ok_or_else(|| Error::Store("missing Ticket query core".into()))?;
-                    let (detail, body, events) = TicketCore::decode(fact)?.into_query_detail()?;
+                    let (detail, body, events) = TicketCore::decode(fact)?
+                        .into_query_detail(tx, workspace, &mut sources, &observe)
+                        .await?;
                     page.source_truncated = row.try_get(4).map_err(unavailable)?;
                     page.scan(position, &query, &detail, &body, &events);
                 }
+                sources.flush(tx, workspace).await?;
                 Ok(page.finish(RECORD_AUTHORITY))
             })
             .await

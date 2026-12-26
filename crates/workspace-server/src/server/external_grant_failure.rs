@@ -377,13 +377,16 @@ pub(super) fn connection_observations_for(
     generation: u64,
 ) -> Vec<server_api::ExternalWorkdirConnectionObservation> {
     project_connection_observations(
-        api.store.external_workdir_connection_observations(workspace, grant),
+        api.store
+            .external_workdir_connection_observations(workspace, grant),
         generation,
     )
 }
 
 pub(super) fn project_connection_observations(
-    observations: Result<Vec<crate::external_workdir_connection_observations::ConnectionObservation>>,
+    observations: Result<
+        Vec<crate::external_workdir_connection_observations::ConnectionObservation>,
+    >,
     generation: u64,
 ) -> Vec<server_api::ExternalWorkdirConnectionObservation> {
     match observations {

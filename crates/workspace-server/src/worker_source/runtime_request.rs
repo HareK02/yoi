@@ -636,13 +636,13 @@ mod postgres;
 #[cfg(unix)]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
-pub(crate) use postgres::{
-    AccountWorkerFinalization, AccountWorkerLaunch, ExternalProviderOwnership,
-    SubjectBodyStartAdmission,
-};
+pub(crate) use postgres::classification_authorization_pair;
 #[cfg(unix)]
 pub(crate) use postgres::{
-    classification_authorization_pair, external_workdir::ExternalGrantInspection,
+    AccountWorkerFinalization, AccountWorkerLaunch, CatalogMrSnapshot, CatalogPublicationEvidence,
+    CatalogPublicationNoDispatch, CatalogPublicationObservation, CatalogPublicationPreparation,
+    ConfirmedCheckoutRejection, ExternalProviderOwnership, PublishedSourceCheck, SourceCheckout,
+    SourceWorkdirs, SubjectBodyStartAdmission, external_workdir::ExternalGrantInspection,
 };
 
 #[cfg(all(test, unix))]

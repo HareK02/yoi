@@ -10,7 +10,7 @@ import type {
 export type { ConfigDescriptor, ConfigResponse, ConfigState };
 export type ConfigMethod = Extract<
   Method,
-  { method: "config_list" | "config_get" | "config_set" }
+  { method: "config_list" | "config_get" | "config_set" | "model_list_refresh" }
 >;
 export type ConfigResultEvent = Extract<Event, { event: "config_result" }>;
 
@@ -87,7 +87,9 @@ export function asPair(value: ModelValue): ModelPair {
 export function modelChoices(descriptor: ConfigDescriptor | null) {
   return (descriptor?.choices ?? []).flatMap(({ value, label, metadata }) => {
     if (typeof value !== "string" || !value) return [];
-    const limits = metadata && typeof metadata === "object" ? metadata : {};
+    const limits = (
+      metadata && typeof metadata === "object" ? metadata : {}
+    ) as Record<string, unknown>;
     const levels: unknown = "efforts" in limits ? limits.efforts : null;
     const efforts: string[] = Array.isArray(levels) &&
         levels.every((level) =>
@@ -101,9 +103,65 @@ export function modelChoices(descriptor: ConfigDescriptor | null) {
       label,
       efforts,
       budget: "budget_tokens" in limits && limits.budget_tokens === true,
+      dynamic: limits.dynamic === true,
     }];
   });
 }
+type ModelListStateName = "idle" | "disabled" | "loading" | "empty" | "ok" | "error";
+
+export type ModelListProviderStatus = {
+  provider: string;
+  state: ModelListStateName;
+  count?: number;
+  message?: string;
+};
+
+/**
+ * Per-provider model-list refresh states published in the `core.model`
+ * descriptor metadata (`metadata.model_lists`). Unknown or malformed rows
+ * are dropped rather than guessed.
+ */
+export function modelListStatuses(
+  descriptor: ConfigDescriptor | null,
+): ModelListProviderStatus[] {
+  const metadata = descriptor?.metadata;
+  if (!metadata || typeof metadata !== "object") return [];
+  const lists = (metadata as { model_lists?: unknown }).model_lists;
+  if (!lists || typeof lists !== "object" || Array.isArray(lists)) return [];
+  const states: ModelListStateName[] = [
+    "idle", "disabled", "loading", "empty", "ok", "error",
+  ];
+  return Object.entries(lists as Record<string, unknown>).flatMap((
+    [provider, row],
+  ) => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+    const { state, count, message } = row as {
+      state?: unknown;
+      count?: unknown;
+      message?: unknown;
+    };
+    if (typeof state !== "string" || !states.includes(state as ModelListStateName)) {
+      return [];
+    }
+    return [{
+      provider,
+      state: state as ModelListStateName,
+      ...(state === "ok" && Number.isSafeInteger(count) && (count as number) >= 0
+        ? { count: count as number }
+        : {}),
+      ...(state === "error" && typeof message === "string" && message
+        ? { message }
+        : {}),
+    }];
+  });
+}
+
+export function modelListsRefreshing(
+  statuses: ModelListProviderStatus[],
+): boolean {
+  return statuses.some((status) => status.state === "loading");
+}
+
 type ModelState = ConfigState & {
   effective: ModelValue;
   pending: ModelValue | null;
@@ -145,6 +203,89 @@ export function selectedModel(
 
 export function configValueLabel(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value) ?? "Unknown";
+}
+
+export function formatConfigState(state: ConfigState): string {
+  let result = `${state.key}: ${configValueLabel(state.effective)}`;
+  if (state.pending !== null) {
+    result += `; pending: ${configValueLabel(state.pending)}`;
+  }
+  if (state.failure !== null) {
+    result += `; preparation failed: ${state.failure}`;
+  }
+  return result;
+}
+
+export function formatConfigListing(descriptors: ConfigDescriptor[]): string {
+  if (descriptors.length === 0) return "No config settings available.";
+  const lines = descriptors.map((descriptor) =>
+    `${descriptor.key} (${descriptor.owner}, ${
+      descriptor.writable ? "writable" : "read-only"
+    }, ${descriptor.apply_at})`
+  );
+  return `Config settings:\n${lines.join("\n")}`;
+}
+
+/** Shared correlated list/get/set flows used by both the model settings
+ *  and the generic keyed settings. `hint` names the settings in errors. */
+async function fetchListed(
+  client: WorkerConfigClient,
+  hint: string,
+): Promise<ConfigDescriptor[]> {
+  const result = await client.request({
+    method: "config_list",
+    params: { request_id: crypto.randomUUID() },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "listed") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.settings;
+}
+
+async function fetchValue(
+  client: WorkerConfigClient,
+  key: string,
+  hint: string,
+): Promise<ConfigState> {
+  const result = await client.request({
+    method: "config_get",
+    params: { request_id: crypto.randomUUID(), key },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "value") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.state;
+}
+
+async function writeValue(
+  client: WorkerConfigClient,
+  key: string,
+  value: unknown,
+  expectedStateSequence: number,
+  hint: string,
+): Promise<ConfigState> {
+  const result = await client.request({
+    method: "config_set",
+    params: {
+      request_id: crypto.randomUUID(),
+      key,
+      value,
+      expected_state_sequence: expectedStateSequence,
+    },
+  });
+  if (result.kind === "rejected") {
+    throw new Error(`${result.code}: ${result.message}`);
+  }
+  if (result.kind !== "value") {
+    throw new Error(`Unexpected configuration response. Refresh ${hint}.`);
+  }
+  return result.state;
 }
 
 /** Runtime owns effective/pending/state_sequence. Local state only records in-flight intent. */
@@ -200,36 +341,99 @@ export class WorkerModelSettings {
       return this.#operation;
     }
     return this.#run(async (isCurrent) => {
-      const [listed, value] = await Promise.all([
-        this.client.request({
-          method: "config_list",
-          params: { request_id: crypto.randomUUID() },
-        }),
-        this.client.request({
-          method: "config_get",
-          params: { request_id: crypto.randomUUID(), key: MODEL_CONFIG_KEY },
-        }),
-      ]);
+      await this.#loadSettings(isCurrent);
+    });
+  }
+
+  /**
+   * Ask the Runtime to fetch provider model lists in the background, then
+   * re-read settings until no provider reports `loading`. The reply to
+   * `model_list_refresh` is the snapshot taken when the refresh started;
+   * the descriptor's per-provider states own completion evidence.
+   */
+  refreshModelLists(): Promise<void> {
+    if (this.#operation) return this.#operation;
+    return this.#run(async (isCurrent) => {
+      const started = await this.client.request({
+        method: "model_list_refresh",
+        params: { request_id: crypto.randomUUID() },
+      });
       if (!isCurrent()) return;
-      if (listed.kind === "rejected") {
-        throw new Error(`${listed.code}: ${listed.message}`);
+      if (started.kind === "rejected") {
+        throw new Error(`${started.code}: ${started.message}`);
       }
-      if (value.kind === "rejected") {
-        throw new Error(`${value.code}: ${value.message}`);
-      }
-      if (listed.kind !== "listed" || value.kind !== "value") {
+      if (started.kind !== "listed") {
         throw new Error(
           "Unexpected configuration response. Refresh model settings.",
         );
       }
-      const descriptor = listed.settings.find((setting) =>
-        setting.key === MODEL_CONFIG_KEY
-      );
-      if (!descriptor) {
-        throw new Error("Model setting unavailable in this Runtime.");
+      let descriptor = await this.#loadSettings(isCurrent, started);
+      // Loading states are recorded before the background fetch starts, so
+      // the first snapshot already reports them. Poll until none remain;
+      // bounded to cover two sequential provider timeouts (30s each).
+      for (
+        let attempt = 0;
+        attempt < 75 &&
+        modelListsRefreshing(modelListStatuses(descriptor));
+        attempt++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!isCurrent()) return;
+        descriptor = await this.#loadSettings(isCurrent);
       }
-      this.#acceptState(value.state, descriptor);
+      // Report per-provider failures through the ordinary notification
+      // path (as application failures above do); successful and empty
+      // lists stay silent, and the settings read itself still succeeds.
+      for (const status of modelListStatuses(descriptor)) {
+        if (status.state === "error") {
+          this.notify(
+            `Model list update failed for ${status.provider}: ${
+              status.message ?? "unknown error"
+            }`,
+          );
+        }
+      }
     });
+  }
+
+  async #loadSettings(
+    isCurrent: () => boolean,
+    listedResponse?: ConfigResponse,
+  ): Promise<ConfigDescriptor> {
+    const [listed, value] = await Promise.all([
+      listedResponse
+        ? Promise.resolve(listedResponse)
+        : this.client.request({
+          method: "config_list",
+          params: { request_id: crypto.randomUUID() },
+        }),
+      this.client.request({
+        method: "config_get",
+        params: { request_id: crypto.randomUUID(), key: MODEL_CONFIG_KEY },
+      }),
+    ]);
+    if (!isCurrent()) {
+      throw new Error("Model settings operation superseded.");
+    }
+    if (listed.kind === "rejected") {
+      throw new Error(`${listed.code}: ${listed.message}`);
+    }
+    if (value.kind === "rejected") {
+      throw new Error(`${value.code}: ${value.message}`);
+    }
+    if (listed.kind !== "listed" || value.kind !== "value") {
+      throw new Error(
+        "Unexpected configuration response. Refresh model settings.",
+      );
+    }
+    const descriptor = listed.settings.find((setting) =>
+      setting.key === MODEL_CONFIG_KEY
+    );
+    if (!descriptor) {
+      throw new Error("Model setting unavailable in this Runtime.");
+    }
+    this.#acceptState(value.state, descriptor);
+    return descriptor;
   }
 
   select(ref: string, effort?: string | null): Promise<void> {
@@ -360,5 +564,66 @@ export class WorkerModelSettings {
     });
     this.#operation = running;
     return running;
+  }
+}
+
+export type GenericConfigCommand =
+  | { kind: "list" }
+  | { kind: "show"; key?: string }
+  | { kind: "set"; key: string; value: unknown };
+
+/** Key-generic settings operations behind the Console `:config` command.
+ *  Shares the model settings' correlated client and list/get/set flows;
+ *  `core.model` writes stay with the dedicated model picker flow. */
+export class WorkerGenericConfig {
+  constructor(readonly client: WorkerConfigClient) {}
+
+  async run(command: GenericConfigCommand): Promise<string> {
+    switch (command.kind) {
+      case "list": {
+        const settings = await fetchListed(this.client, "config settings");
+        return formatConfigListing(settings);
+      }
+      case "show": {
+        if (command.key) {
+          return formatConfigState(
+            await fetchValue(this.client, command.key, "config settings"),
+          );
+        }
+        const settings = await fetchListed(this.client, "config settings");
+        const lines: string[] = [];
+        for (const descriptor of settings) {
+          lines.push(
+            formatConfigState(
+              await fetchValue(this.client, descriptor.key, "config settings"),
+            ),
+          );
+        }
+        return lines.length > 0 ? lines.join("\n") : "No config settings available.";
+      }
+      case "set": {
+        if (command.key === MODEL_CONFIG_KEY) {
+          throw new Error("Use the model picker to change core.model.");
+        }
+        const current = await fetchValue(
+          this.client,
+          command.key,
+          "config settings",
+        );
+        await writeValue(
+          this.client,
+          command.key,
+          command.value,
+          current.state_sequence,
+          "config settings",
+        );
+        const fresh = await fetchValue(
+          this.client,
+          command.key,
+          "config settings",
+        );
+        return formatConfigState(fresh);
+      }
+    }
   }
 }

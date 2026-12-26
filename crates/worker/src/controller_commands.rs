@@ -160,7 +160,15 @@ impl ControllerReceiver {
                 .and_then(|handle| handle(&method))
             {
                 let _ = self.events.send(event);
-                continue;
+                if !matches!(method, Method::ConfigSet { .. }) {
+                    continue;
+                }
+                // A set may leave a selection pending for the next
+                // non-running boundary. Fall through and return it to the
+                // loop (ConfigSet has no command envelope) so idle/paused
+                // phases can apply immediately instead of waiting for
+                // further input; running phases ignore it and keep the
+                // pending selection for their boundary.
             }
             let Some((envelope, kind)) = command_identity(&method) else {
                 return Some(ControllerInput::protocol(method));

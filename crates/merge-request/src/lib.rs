@@ -20,6 +20,8 @@ const DOMAIN_TABLES: [&str; 5] = [
     "merge_request_reviewer_child_sessions",
 ];
 
+mod formal_review;
+pub use formal_review::*;
 mod review_attempt;
 pub use review_attempt::*;
 mod lifecycle;
@@ -83,6 +85,24 @@ impl MergeRequestAuth {
             runtime_id: self.runtime_id.clone(),
             worker_id: self.worker_id.clone(),
         }
+    }
+
+    /// Check repository identity only, not Workspace membership or access.
+    #[doc(hidden)]
+    pub fn require_repository_scope(&self, repository_id: &str) -> Result<(), MergeRequestError> {
+        if self.repository_id != repository_id {
+            return Err(MergeRequestError::Unauthorized(
+                "repository scope mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn validate_open_actor(&self, ticket_id: &str) -> Result<(), MergeRequestError> {
+        nonempty("ticket_id", ticket_id)?;
+        nonempty("runtime_id", &self.runtime_id)?;
+        nonempty("worker_id", &self.worker_id)
     }
 }
 
@@ -549,6 +569,60 @@ pub struct OpenMergeRequest {
     pub auth: MergeRequestAuth,
     pub now: DateTime<Utc>,
 }
+impl OpenMergeRequest {
+    #[doc(hidden)]
+    pub fn validate(&self) -> Result<(), MergeRequestError> {
+        bounded_body("summary", &self.summary)?;
+        for (n, v) in [
+            ("merge_request_id", self.merge_request_id.as_str()),
+            ("ticket_id", &self.ticket_id),
+            ("repository_id", &self.repository_id),
+            ("selector_from", &self.selector_from),
+            ("selector_to", &self.selector_to),
+        ] {
+            nonempty(n, v)?
+        }
+        if self.selector_from == self.selector_to {
+            return Err(MergeRequestError::Validation(
+                "selectors must differ".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn open_conflict() -> MergeRequestError {
+        MergeRequestError::Conflict(
+                "Ticket already has an open Merge Request for this repository; advance that Merge Request's existing selector_from with a normal non-force push instead of opening a replacement".into(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn initial_worker_event(&self) -> WorkerAssignedEvent {
+        WorkerAssignedEvent {
+            event_id: Uuid::now_v7().to_string(),
+            sequence: 1,
+            operation_id: Uuid::now_v7().to_string(),
+            previous_operation_id: None,
+            worker: Some(self.auth.actor()),
+            assigned_by: self.auth.actor(),
+            created_at: self.now,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn summary_event(&self) -> Option<CommentEvent> {
+        (!self.summary.trim().is_empty()).then(|| CommentEvent {
+            operation_id: None,
+            owner_operation_id: None,
+            event_id: Uuid::now_v7().to_string(),
+            sequence: 2,
+            body: self.summary.clone(),
+            author: Some(self.auth.actor()),
+            created_at: self.now,
+        })
+    }
+}
 #[derive(Debug, Clone)]
 pub struct RequestMergeRequestReview {
     pub merge_request_id: String,
@@ -613,6 +687,70 @@ pub struct RepairSelectorFrom {
     pub reason: String,
     pub now: DateTime<Utc>,
 }
+impl MergeRequest {
+    /// Shared read projection. The caller supplies a fresh provider observation
+    /// and a digest of the current linked Ticket, not a stored approval claim.
+    pub fn readiness_for_observation(
+        &self,
+        current_subject_ref: Option<String>,
+        ticket_digest: Option<&str>,
+    ) -> ReadinessReport {
+        let mr = self;
+        let review = current_subject_ref
+            .as_deref()
+            .and_then(|s| mr.effective_review(s))
+            .cloned();
+        let mut b = vec![];
+        if !mr.state.is_open() {
+            b.push("Merge Request is not open".into())
+        }
+        if mr.phase() == MergeRequestPhase::Implementation {
+            b.push("integration entry is unconfirmed; a fresh valid review is required".into());
+        }
+        if mr.selector_from.is_none() {
+            b.push("selector_from requires repair".into())
+        }
+        if review
+            .as_ref()
+            .is_some_and(|r| ticket_digest != Some(r.ticket_content_digest.as_str()))
+        {
+            b.push("approval predates the current Ticket digest; fresh review is required".into());
+        }
+        match (&current_subject_ref, &review) {
+            (None, _) => b.push("selector_from could not be resolved".into()),
+            (Some(subject_ref), None) => {
+                let previous_review_subject = mr.thread.iter().rev().find_map(|event| match event {
+                    MergeRequestThreadEvent::ReviewRequested(value) => {
+                        Some(value.subject_ref.as_str())
+                    }
+                    MergeRequestThreadEvent::Review(value) => Some(value.subject_ref.as_str()),
+                    _ => None,
+                });
+                match previous_review_subject.filter(|previous| *previous != subject_ref) {
+                    Some(previous) => b.push(format!(
+                        "selector_from moved from reviewed/requested subject {previous} to current subject {subject_ref}; request a fresh review for this exact source ref (selector_to movement alone does not invalidate source approval)"
+                    )),
+                    None => b.push(format!(
+                        "current source ref {subject_ref} has no valid review; request a fresh review for this exact source ref"
+                    )),
+                }
+            }
+            (Some(subject_ref), Some(r)) if r.decision == ReviewDecision::RequestChanges => {
+                b.push(format!(
+                    "current source ref {subject_ref} requests changes; advance the existing selector_from with a normal non-force push, then request a fresh review for the exact new source ref"
+                ))
+            }
+            _ => {}
+        }
+        ReadinessReport {
+            ready: b.is_empty(),
+            blockers: b,
+            subject_ref: current_subject_ref,
+            review,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReadinessCheck {
     pub merge_request_id: String,
@@ -744,21 +882,7 @@ impl MergeRequestStore {
         i: OpenMergeRequest,
         retain_evidence: impl FnOnce(&Transaction<'_>) -> Result<(), MergeRequestError>,
     ) -> Result<MergeRequest, MergeRequestError> {
-        bounded_body("summary", &i.summary)?;
-        for (n, v) in [
-            ("merge_request_id", i.merge_request_id.as_str()),
-            ("ticket_id", &i.ticket_id),
-            ("repository_id", &i.repository_id),
-            ("selector_from", &i.selector_from),
-            ("selector_to", &i.selector_to),
-        ] {
-            nonempty(n, v)?
-        }
-        if i.selector_from == i.selector_to {
-            return Err(MergeRequestError::Validation(
-                "selectors must differ".into(),
-            ));
-        }
+        i.validate()?;
         let merge_request_id = i.merge_request_id.clone();
         self.authorize_open(&i.auth, &i.ticket_id, &i.repository_id)?;
         let mut c = self.lock()?;
@@ -768,9 +892,7 @@ impl MergeRequestStore {
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let conflict:bool=t.query_row("SELECT EXISTS(SELECT 1 FROM merge_request_ticket_relations rel JOIN merge_requests mr ON mr.workspace_id=rel.workspace_id AND mr.merge_request_id=rel.merge_request_id WHERE rel.workspace_id=?1 AND rel.ticket_id=?2 AND mr.repository_id=?3 AND json_extract(mr.state,'$.kind') IN ('implementation','integration'))",params![i.auth.workspace_id,i.ticket_id,i.repository_id],|r|r.get(0))?;
         if conflict {
-            return Err(MergeRequestError::Conflict(
-                "Ticket already has an open Merge Request for this repository; advance that Merge Request's existing selector_from with a normal non-force push instead of opening a replacement".into(),
-            ));
+            return Err(OpenMergeRequest::open_conflict());
         }
         let now = i.now.to_rfc3339();
         t.execute(
@@ -788,15 +910,7 @@ impl MergeRequestStore {
             "INSERT INTO merge_request_ticket_relations VALUES(?1,?2,?3,'implements',?4)",
             params![i.auth.workspace_id, i.merge_request_id, i.ticket_id, now],
         )?;
-        let owner = WorkerAssignedEvent {
-            event_id: Uuid::now_v7().to_string(),
-            sequence: next_seq(&t, &i.auth.workspace_id, &i.merge_request_id)?,
-            operation_id: Uuid::now_v7().to_string(),
-            previous_operation_id: None,
-            worker: Some(i.auth.actor()),
-            assigned_by: i.auth.actor(),
-            created_at: i.now,
-        };
+        let owner = i.initial_worker_event();
         insert_event(
             &t,
             &i.auth.workspace_id,
@@ -806,19 +920,7 @@ impl MergeRequestStore {
             i.now,
             Some(&owner.operation_id),
         )?;
-        if !i.summary.trim().is_empty() {
-            let e = CommentEvent {
-                operation_id: None,
-                owner_operation_id: None,
-                event_id: Uuid::now_v7().to_string(),
-                sequence: next_seq(&t, &i.auth.workspace_id, &i.merge_request_id)?,
-                body: i.summary,
-                author: Some(WorkerIdentity {
-                    runtime_id: i.auth.runtime_id,
-                    worker_id: i.auth.worker_id,
-                }),
-                created_at: i.now,
-            };
+        if let Some(e) = i.summary_event() {
             insert_event(
                 &t,
                 &i.auth.workspace_id,
@@ -860,71 +962,21 @@ impl MergeRequestStore {
         &self,
         mut i: RequestMergeRequestReview,
     ) -> Result<RequestedMergeRequestReview, MergeRequestError> {
-        nonempty("subject_ref", &i.subject_ref)?;
-        if i.ticket_merge_request_subjects.is_empty() {
-            return Err(MergeRequestError::Validation(
-                "review must bind the linked Merge Request subject set".into(),
-            ));
-        }
-        for subject in &i.ticket_merge_request_subjects {
-            nonempty("merge_request_id", &subject.merge_request_id)?;
-            nonempty("subject_ref", &subject.subject_ref)?;
-        }
-        i.ticket_merge_request_subjects
-            .sort_by(|left, right| left.merge_request_id.cmp(&right.merge_request_id));
-        if i.ticket_merge_request_subjects
-            .windows(2)
-            .any(|subjects| subjects[0].merge_request_id == subjects[1].merge_request_id)
-        {
-            return Err(MergeRequestError::Validation(
-                "review Merge Request subject set must not contain duplicates".into(),
-            ));
-        }
-        if !i.ticket_merge_request_subjects.iter().any(|subject| {
-            subject.merge_request_id == i.merge_request_id && subject.subject_ref == i.subject_ref
-        }) {
-            return Err(MergeRequestError::Validation(
-                "review subject set does not contain the addressed Merge Request subject".into(),
-            ));
-        }
+        i.validate()?;
         let mr = self.get_for_operation(&i.auth.workspace_id, &i.merge_request_id, &i.ticket_id)?;
         self.current_worker_auth(&i.auth, &mr)?;
-        if mr.state.is_canceled() || (mr.state.is_open() && mr.selector_from.is_none()) {
-            return Err(MergeRequestError::Conflict(
-                "Merge Request is not reviewable".into(),
-            ));
-        }
+        i.require_reviewable(&mr, ReviewRequestStage::Preflight)?;
         let mut c = self.lock()?;
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current_digest = current_ticket_content_digest(&t, &i.auth.workspace_id, &i.ticket_id)?
-            .ok_or(MergeRequestError::NotFound)?;
-        if current_digest != i.ticket_content_digest {
-            return Err(MergeRequestError::Conflict(
-                "Ticket item digest changed before review request".into(),
-            ));
-        }
+        let current_digest = current_ticket_content_digest(&t, &i.auth.workspace_id, &i.ticket_id)?;
+        i.validate_ticket_digest(current_digest.as_deref())?;
         let current_mr = load_mr(&t, &i.auth.workspace_id, &i.merge_request_id)?
             .filter(|request| request.ticket_ids.iter().any(|id| id == &i.ticket_id))
             .ok_or(MergeRequestError::NotFound)?;
         self.current_worker_auth(&i.auth, &current_mr)?;
-        if current_mr.state.is_canceled()
-            || (current_mr.state.is_open() && current_mr.selector_from.is_none())
-        {
-            return Err(MergeRequestError::Conflict(
-                "Merge Request changed before review request".into(),
-            ));
-        }
+        i.require_reviewable(&current_mr, ReviewRequestStage::InTransaction)?;
         let linked_ids = linked_merge_request_ids(&t, &i.auth.workspace_id, &i.ticket_id)?;
-        let subject_ids = i
-            .ticket_merge_request_subjects
-            .iter()
-            .map(|subject| subject.merge_request_id.clone())
-            .collect::<Vec<_>>();
-        if linked_ids != subject_ids {
-            return Err(MergeRequestError::Conflict(
-                "linked Merge Request set changed before review request".into(),
-            ));
-        }
+        i.validate_linked_ids(&linked_ids)?;
         let child:Option<(String,String,String)>=t.query_row("SELECT parent_runtime_id,child_session_id,reviewer_profile FROM merge_request_reviewer_child_sessions WHERE workspace_id=?1 AND child_session_id=?2 AND parent_runtime_id=?3 AND parent_worker_id=?4 AND status='active'",params![i.auth.workspace_id,i.child_session_id,i.auth.runtime_id,i.auth.worker_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((rr, rw, p)) = child else {
             return Err(MergeRequestError::Unauthorized(
@@ -936,22 +988,14 @@ impl MergeRequestStore {
                 "reviewer profile mismatch".into(),
             ));
         }
-        let e = ReviewRequestedEvent {
-            event_id: Uuid::now_v7().to_string(),
-            sequence: next_seq(&t, &mr.workspace_id, &mr.merge_request_id)?,
-            subject_ref: i.subject_ref,
-            ticket_content_digest: i.ticket_content_digest,
-            ticket_merge_request_subjects: i.ticket_merge_request_subjects,
-            requested_by: WorkerIdentity {
-                runtime_id: i.auth.runtime_id,
-                worker_id: i.auth.worker_id,
-            },
-            reviewer: WorkerIdentity {
+        let e = i.event(
+            Uuid::now_v7().to_string(),
+            next_seq(&t, &mr.workspace_id, &mr.merge_request_id)?,
+            WorkerIdentity {
                 runtime_id: rr.clone(),
                 worker_id: rw.clone(),
             },
-            created_at: i.now,
-        };
+        );
         insert_event(
             &t,
             &mr.workspace_id,
@@ -1047,70 +1091,45 @@ impl MergeRequestStore {
                 "review grant invalid".into(),
             ));
         };
-        let (ticket_content_digest, ticket_merge_request_subjects) = load_mr(&t, &ws, &mr)?
-            .and_then(|request| {
-                request.thread.into_iter().find_map(|event| match event {
-                    MergeRequestThreadEvent::ReviewRequested(event) if event.event_id == req => {
-                        Some((
-                            event.ticket_content_digest,
-                            event.ticket_merge_request_subjects,
-                        ))
-                    }
-                    _ => None,
-                })
-            })
-            .ok_or_else(|| MergeRequestError::Corrupt("review request event missing".into()))?;
-        if subject != i.current_subject_ref {
-            let reason = format!(
-                "selector_from moved from requested subject {subject} to current subject {}; fresh review of the exact current source ref is required",
-                i.current_subject_ref
-            );
-            let e = ReviewCancelledEvent {
-                event_id: Uuid::now_v7().to_string(),
-                sequence: next_seq(&t, &ws, &mr)?,
-                request_event_id: req,
-                subject_ref: subject,
-                reason,
-                created_at: i.now,
-            };
-            insert_event(&t, &ws, &mr, "review_cancelled", &e, i.now, None)?;
-            t.execute("UPDATE merge_request_review_grants SET status='revoked',revoked_at=?2 WHERE capability_token=?1",params![i.capability_token,i.now.to_rfc3339()])?;
-            let status =
-                review_attempt::capability_status(&t, &ws, &mr, &i.capability_token, None)?
-                    .ok_or_else(|| {
-                        MergeRequestError::Corrupt("cancelled review grant missing".into())
-                    })?;
-            t.commit()?;
-            return Err(MergeRequestError::ReviewAttemptRejected(Box::new(status)));
-        }
-        let e = ReviewEvent {
-            event_id: Uuid::now_v7().to_string(),
-            sequence: next_seq(&t, &ws, &mr)?,
-            request_event_id: req,
-            subject_ref: subject,
-            ticket_content_digest,
-            ticket_merge_request_subjects,
-            decision: i.decision,
-            body: i.body,
-            findings: i.findings,
-            reviewer: WorkerIdentity {
-                runtime_id: rr,
-                worker_id: rw,
-            },
-            created_at: i.now,
+        let event = {
+            let request_mr = load_mr(&t, &ws, &mr)?;
+            let request = request_mr
+                .as_ref()
+                .and_then(|request_mr| request_mr.review_request_event(&req))
+                .ok_or_else(|| MergeRequestError::Corrupt("review request event missing".into()))?;
+            i.event(
+                Uuid::now_v7().to_string(),
+                next_seq(&t, &ws, &mr)?,
+                request,
+                subject,
+                WorkerIdentity {
+                    runtime_id: rr,
+                    worker_id: rw,
+                },
+            )
+        };
+        let e = match event {
+            ReviewSubmissionEvent::Review(e) => e,
+            ReviewSubmissionEvent::Cancelled(e) => {
+                insert_event(&t, &ws, &mr, "review_cancelled", &e, i.now, None)?;
+                t.execute("UPDATE merge_request_review_grants SET status='revoked',revoked_at=?2 WHERE capability_token=?1",params![i.capability_token,i.now.to_rfc3339()])?;
+                let status =
+                    review_attempt::capability_status(&t, &ws, &mr, &i.capability_token, None)?
+                        .ok_or_else(|| {
+                            MergeRequestError::Corrupt("cancelled review grant missing".into())
+                        })?;
+                t.commit()?;
+                return Err(MergeRequestError::ReviewAttemptRejected(Box::new(status)));
+            }
         };
         insert_event(&t, &ws, &mr, "review", &e, i.now, None)?;
         t.execute("UPDATE merge_request_review_grants SET status='consumed',consumed_at=?2 WHERE capability_token=?1",params![i.capability_token,i.now.to_rfc3339()])?;
         // Enter once with a valid approval; later revocation retains this history.
         if e.decision == ReviewDecision::Approve
-            && current_ticket_content_digest(&t, &ws, &i.ticket_id)?.as_deref()
-                == Some(e.ticket_content_digest.as_str())
-            && !e.ticket_content_digest.is_empty()
-            && linked_merge_request_ids(&t, &ws, &i.ticket_id)?
-                == e.ticket_merge_request_subjects
-                    .iter()
-                    .map(|s| s.merge_request_id.clone())
-                    .collect::<Vec<_>>()
+            && e.allows_integration_for_digest(
+                current_ticket_content_digest(&t, &ws, &i.ticket_id)?.as_deref(),
+            )
+            && e.matches_linked_ids(&linked_merge_request_ids(&t, &ws, &i.ticket_id)?)
         {
             t.execute("UPDATE merge_requests SET state=json_object('kind','integration','started_by',?3),updated_at=?4 WHERE workspace_id=?1 AND merge_request_id=?2 AND json_extract(state,'$.kind')='implementation'",
                 params![ws, mr, e.event_id, i.now.to_rfc3339()])?;
@@ -1122,34 +1141,19 @@ impl MergeRequestStore {
         &self,
         i: RevokeMergeRequestReview,
     ) -> Result<ReviewRevokedEvent, MergeRequestError> {
-        bounded_body("revocation reason", &i.reason)?;
+        i.validate()?;
         let mut c = self.lock()?;
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mr = load_mr(&t, &i.auth.workspace_id, &i.merge_request_id)?
             .filter(|mr| mr.ticket_ids.iter().any(|id| id == &i.ticket_id))
             .ok_or(MergeRequestError::NotFound)?;
         self.current_worker_auth(&i.auth, &mr)?;
-        let r = mr
-            .thread
-            .iter()
-            .find_map(|x| match x {
-                MergeRequestThreadEvent::Review(v) if v.event_id == i.review_event_id => Some(v),
-                _ => None,
-            })
-            .ok_or(MergeRequestError::NotFound)?;
-        if mr.thread.iter().any(|x|matches!(x,MergeRequestThreadEvent::ReviewRevoked(v)if v.review_event_id==r.event_id)){return Err(MergeRequestError::Conflict("already revoked".into()))}
-        let e = ReviewRevokedEvent {
-            event_id: Uuid::now_v7().to_string(),
-            sequence: next_seq(&t, &mr.workspace_id, &mr.merge_request_id)?,
-            review_event_id: r.event_id.clone(),
-            subject_ref: r.subject_ref.clone(),
-            reason: i.reason,
-            revoked_by: WorkerIdentity {
-                runtime_id: i.auth.runtime_id,
-                worker_id: i.auth.worker_id,
-            },
-            created_at: i.now,
-        };
+        let review = i.review_to_revoke(&mr)?;
+        let e = i.event(
+            Uuid::now_v7().to_string(),
+            next_seq(&t, &mr.workspace_id, &mr.merge_request_id)?,
+            review,
+        );
         insert_event(
             &t,
             &mr.workspace_id,
@@ -1164,64 +1168,21 @@ impl MergeRequestStore {
     }
     pub fn readiness(&self, i: ReadinessCheck) -> Result<ReadinessReport, MergeRequestError> {
         let mr = self.get_for_operation(&i.auth.workspace_id, &i.merge_request_id, &i.ticket_id)?;
-        let review = i
+        let digest = if i
             .current_subject_ref
             .as_deref()
             .and_then(|s| mr.effective_review(s))
-            .cloned();
-        let mut b = vec![];
-        if !mr.state.is_open() {
-            b.push("Merge Request is not open".into())
-        }
-        if mr.phase() == MergeRequestPhase::Implementation {
-            b.push("integration entry is unconfirmed; a fresh valid review is required".into());
-        }
-        if mr.selector_from.is_none() {
-            b.push("selector_from requires repair".into())
-        }
-        if let Some(review) = &review {
+            .is_some()
+        {
             let connection = self.lock()?;
-            let current_digest =
+            Some(
                 current_ticket_content_digest(&connection, &i.auth.workspace_id, &i.ticket_id)?
-                    .ok_or(MergeRequestError::NotFound)?;
-            if review.ticket_content_digest != current_digest {
-                b.push(
-                    "approval predates the current Ticket digest; fresh review is required".into(),
-                );
-            }
-        }
-        match (&i.current_subject_ref, &review) {
-            (None, _) => b.push("selector_from could not be resolved".into()),
-            (Some(subject_ref), None) => {
-                let previous_review_subject = mr.thread.iter().rev().find_map(|event| match event {
-                    MergeRequestThreadEvent::ReviewRequested(value) => {
-                        Some(value.subject_ref.as_str())
-                    }
-                    MergeRequestThreadEvent::Review(value) => Some(value.subject_ref.as_str()),
-                    _ => None,
-                });
-                match previous_review_subject.filter(|previous| *previous != subject_ref) {
-                    Some(previous) => b.push(format!(
-                        "selector_from moved from reviewed/requested subject {previous} to current subject {subject_ref}; request a fresh review for this exact source ref (selector_to movement alone does not invalidate source approval)"
-                    )),
-                    None => b.push(format!(
-                        "current source ref {subject_ref} has no valid review; request a fresh review for this exact source ref"
-                    )),
-                }
-            }
-            (Some(subject_ref), Some(r)) if r.decision == ReviewDecision::RequestChanges => {
-                b.push(format!(
-                    "current source ref {subject_ref} requests changes; advance the existing selector_from with a normal non-force push, then request a fresh review for the exact new source ref"
-                ))
-            }
-            _ => {}
-        }
-        Ok(ReadinessReport {
-            ready: b.is_empty(),
-            blockers: b,
-            subject_ref: i.current_subject_ref,
-            review,
-        })
+                    .ok_or(MergeRequestError::NotFound)?,
+            )
+        } else {
+            None
+        };
+        Ok(mr.readiness_for_observation(i.current_subject_ref, digest.as_deref()))
     }
     pub fn validate_completion(&self, i: &CompleteMergeRequest) -> Result<(), MergeRequestError> {
         let mr = self.get_for_operation(&i.auth.workspace_id, &i.merge_request_id, &i.ticket_id)?;
@@ -1712,9 +1673,7 @@ impl MergeRequestStore {
         repository_id: &str,
     ) -> Result<(), MergeRequestError> {
         self.repo(a, repository_id)?;
-        nonempty("ticket_id", ticket_id)?;
-        nonempty("runtime_id", &a.runtime_id)?;
-        nonempty("worker_id", &a.worker_id)?;
+        a.validate_open_actor(ticket_id)?;
         if !self
             .open_admission
             .authorize_open(&a.workspace_id, ticket_id, repository_id, &a.actor())
@@ -1727,11 +1686,11 @@ impl MergeRequestStore {
         Ok(())
     }
     fn repo(&self, a: &MergeRequestAuth, r: &str) -> Result<(), MergeRequestError> {
-        if a.repository_id != r
-            || !self
-                .repositories
-                .repository_belongs_to_workspace(&a.workspace_id, r)
-                .map_err(MergeRequestError::Operation)?
+        a.require_repository_scope(r)?;
+        if !self
+            .repositories
+            .repository_belongs_to_workspace(&a.workspace_id, r)
+            .map_err(MergeRequestError::Operation)?
         {
             return Err(MergeRequestError::Unauthorized(
                 "repository scope mismatch".into(),

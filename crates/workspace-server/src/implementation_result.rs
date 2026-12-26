@@ -2,8 +2,28 @@
 //! to publish a report and replays never create a second source.
 use super::*;
 
-fn decode_result_request(raw: &str) -> Result<server_api::TicketImplementationResultRequest> {
+pub(crate) fn decode_result_request(
+    raw: &str,
+) -> Result<server_api::TicketImplementationResultRequest> {
     serde_json::from_str(raw).map_err(|e| Error::Store(e.to_string()))
+}
+
+pub(crate) fn encode_result_request(
+    request: &server_api::TicketImplementationResultRequest,
+) -> Result<String> {
+    for (name, value) in [("operation_key", &request.operation_key)] {
+        if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "{name} must be nonempty, control-free and at most 1024 bytes"
+            )));
+        }
+    }
+    if request.body.trim().is_empty() || request.body.len() > 16384 || request.body.contains('\0') {
+        return Err(Error::InvalidInput(
+            "Result body must be nonblank, NUL-free and at most 16384 bytes".into(),
+        ));
+    }
+    serde_json::to_string(request).map_err(|e| Error::Store(e.to_string()))
 }
 
 impl SqliteWorkspaceStore {
@@ -27,23 +47,7 @@ impl SqliteWorkspaceStore {
         worker: &RuntimeWorkerRef,
         binding: &str,
     ) -> Result<server_api::TicketImplementationResultReceipt> {
-        for (name, value) in [("operation_key", &request.operation_key)] {
-            if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control)
-            {
-                return Err(Error::InvalidInput(format!(
-                    "{name} must be nonempty, control-free and at most 1024 bytes"
-                )));
-            }
-        }
-        if request.body.trim().is_empty()
-            || request.body.len() > 16384
-            || request.body.contains('\0')
-        {
-            return Err(Error::InvalidInput(
-                "Result body must be nonblank, NUL-free and at most 16384 bytes".into(),
-            ));
-        }
-        let encoded = serde_json::to_string(request).map_err(|e| Error::Store(e.to_string()))?;
+        let encoded = encode_result_request(request)?;
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let authenticated: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspace_runtime_bindings b JOIN worker_registry w ON w.workspace_id=b.workspace_id AND w.runtime_id=b.runtime_id WHERE b.workspace_id=?1 AND b.runtime_id=?2 AND b.binding_id=?3 AND b.revoked_at IS NULL AND w.worker_id=?4)", params![workspace,worker.runtime_id,binding,worker.worker_id], |r| r.get(0))?;
