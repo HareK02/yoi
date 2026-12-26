@@ -847,8 +847,17 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
             StatusCode::FORBIDDEN,
             "create receipt is not Host admission: {denial}"
         );
+        // The original Server stopped its native executor with the listener.
+        // Reopen the same physical fixture instead of reading a closed handle.
+        let observed_catalog = open_catalog().await;
+        let reopened_native = observed_catalog
+            .native_subjects
+            .as_ref()
+            .unwrap()
+            .open(&workspace)
+            .unwrap();
         assert_eq!(
-            native
+            reopened_native
                 .active_journal_generation(&host, &grant.journal_id)
                 .unwrap(),
             Some(generation)
@@ -989,6 +998,12 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
                 .unwrap()
                 .is_none()
         );
+        let native = restarted
+            .native_subjects
+            .as_ref()
+            .unwrap()
+            .open(&workspace)
+            .unwrap();
         let generation = native
             .active_journal_generation(&host, &grant.journal_id)
             .unwrap()
@@ -1007,8 +1022,14 @@ async fn run_finite_journal_recording(result_path: ResultPath) {
         native
             .close_journal_generation(&host, &generation.id, &generation.job)
             .unwrap();
-        reopen().await;
+        let restarted = reopen().await;
         assert_eq!(current().await, before_restart);
+        let native = restarted
+            .native_subjects
+            .as_ref()
+            .unwrap()
+            .open(&workspace)
+            .unwrap();
         assert!(
             native
                 .active_journal_generation(&host, &grant.journal_id)
