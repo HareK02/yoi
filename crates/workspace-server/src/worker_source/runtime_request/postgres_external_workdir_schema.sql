@@ -191,3 +191,14 @@ $$;
 CREATE TRIGGER external_workdir_attach_fence_and_owner
     AFTER INSERT OR UPDATE ON worker_workdir_links
     FOR EACH ROW WHEN (NEW.unlinked_at IS NULL) EXECUTE FUNCTION retain_external_workdir_link_owner();
+
+-- Exact ledger lifetimes admitted with an account launch; logical Runtime
+-- observations never reconstruct a replacement connection after restart.
+CREATE TABLE external_workdir_worker_launch_links (
+    workspace_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    links_json TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, operation_id),
+    FOREIGN KEY (workspace_id, operation_id)
+        REFERENCES core_worker_launch_bindings(workspace_id, operation_id) ON DELETE CASCADE
+);

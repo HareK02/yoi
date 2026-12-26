@@ -1,4 +1,4 @@
-//! Existing repository Workdirs in an isolated account Worker launch.
+//! Existing repository and external Workdirs in an isolated account Worker launch.
 //!
 //! SQLite commits the Worker registration and attachment links before Runtime
 //! startup. The PG caller must do the same for these claims in the transaction
@@ -13,7 +13,14 @@ use workdir::WorkdirSessionCapabilities;
 #[derive(Debug)]
 pub(crate) struct PreparedWorkerWorkdir {
     claim: WorkingDirectoryAttachmentClaim,
-    repository: RepositoryRecord,
+    source: PreparedSource,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum PreparedSource {
+    Repository(RepositoryRecord),
+    External(ExternalWorkdirGrantRecord),
 }
 
 impl PreparedWorkerWorkdir {
@@ -21,8 +28,18 @@ impl PreparedWorkerWorkdir {
         &self.claim.working_directory_id
     }
 
-    pub(crate) fn repository_key(&self) -> &str {
-        &self.repository.repository_key
+    pub(crate) fn repository_key(&self) -> Option<&str> {
+        match &self.source {
+            PreparedSource::Repository(repository) => Some(&repository.repository_key),
+            PreparedSource::External(_) => None,
+        }
+    }
+
+    pub(crate) fn external_grant(&self) -> Option<&ExternalWorkdirGrantRecord> {
+        match &self.source {
+            PreparedSource::External(grant) => Some(grant),
+            PreparedSource::Repository(_) => None,
+        }
     }
 
     /// Recheck under the Workdir lock in the transaction admitting the launch.
@@ -33,7 +50,11 @@ impl PreparedWorkerWorkdir {
         workdir: &WorkdirRegistryRecord,
         repository: &RepositoryRecord,
     ) -> Result<()> {
-        let expected = &self.repository;
+        let PreparedSource::Repository(expected) = &self.source else {
+            return Err(Error::RegistryInconsistency(
+                "Repository launch source missing".into(),
+            ));
+        };
         if workdir.workspace_id != worker.workspace_id
             || workdir.workdir_id != self.workdir_id()
             || !matches!(&workdir.source, WorkdirRegistrySource::Repository { runtime_id, repository_id }
@@ -75,13 +96,14 @@ pub(super) async fn prepare_worker_workdirs(
     binding: &WorkspaceRuntimeBinding,
     runtime: &RemoteWorkerRuntime,
     account: &str,
+    external: Option<&external_sharing::PostgresExternalSharing>,
     spawn: &WorkerSpawnRequest,
 ) -> ApiResult<Vec<PreparedWorkerWorkdir>> {
     if !spawn.workdir_attachment_requests.is_empty()
         || !spawn.resolved_workdir_attachment_requests.is_empty()
     {
         return Err(Error::InvalidInput(
-            "Worker launch supports only existing repository Workdirs on this catalog".into(),
+            "Worker launch supports only existing Workdirs on this catalog".into(),
         )
         .into());
     }
@@ -112,6 +134,35 @@ pub(super) async fn prepare_worker_workdirs(
             runtime_id: runtime_id.to_owned(),
             cause: protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing,
         };
+        if let Some(record) = store
+            .external_workdir_launch_registry(workspace, account, id)
+            .await?
+        {
+            let grant_id = record.source.external_grant_id().ok_or_else(missing)?;
+            if claim
+                .relative_cwd
+                .as_deref()
+                .is_some_and(|cwd| !matches!(cwd.trim(), "" | "."))
+            {
+                return Err(Error::InvalidInput(
+                    "External Workdir attachments use the provider session cwd".into(),
+                )
+                .into());
+            }
+            let (grant, live) = external
+                .ok_or_else(missing)?
+                .connected(workspace, grant_id, id)
+                .await?;
+            let mut claim = claim.clone();
+            claim.provider = runtime_api::WorkdirAttachmentProvider::Workspace;
+            claim.capabilities =
+                external_workdir_capabilities(&grant.permissions)?.intersection(live.capabilities);
+            prepared.push(PreparedWorkerWorkdir {
+                claim,
+                source: PreparedSource::External(grant),
+            });
+            continue;
+        }
         let entry = store
             .repository_workdir_projection(workspace, account, id)
             .await?
@@ -180,7 +231,10 @@ pub(super) async fn prepare_worker_workdirs(
         let mut claim = claim.clone();
         claim.provider = runtime_api::WorkdirAttachmentProvider::Runtime;
         claim.capabilities = WorkdirSessionCapabilities::ALL;
-        prepared.push(PreparedWorkerWorkdir { claim, repository });
+        prepared.push(PreparedWorkerWorkdir {
+            claim,
+            source: PreparedSource::Repository(repository),
+        });
     }
     Ok(prepared)
 }
@@ -250,8 +304,20 @@ pub(crate) fn verify_worker_workdir_startup_links(
     record: &WorkerRegistryRecord,
     observed: &[ObservedWorkerWorkdir],
     active: &[WorkerWorkdirLinkRecord],
+    external: &[WorkerWorkdirLinkRecord],
 ) -> Result<()> {
-    if observed.len() != active.len()
+    if observed.len() + external.len() != active.len()
+        || external.iter().any(|preimage| {
+            !active.iter().any(|link| {
+                link.worker == preimage.worker
+                    && link.workspace_id == preimage.workspace_id
+                    && link.workdir_id == preimage.workdir_id
+                    && link.alias == preimage.alias
+                    && link.connection_id == preimage.connection_id
+                    && link.capabilities == preimage.capabilities
+                    && link.unlinked_at.is_none()
+            })
+        })
         || observed.iter().any(|item| {
             !active.iter().any(|link| {
                 link.workspace_id == record.workspace_id
@@ -279,6 +345,7 @@ pub(super) fn finalize_worker_workdirs(
     record: &WorkerRegistryRecord,
     requested: &[WorkingDirectoryAttachmentClaim],
     worker: &InternalWorkerSummary,
+    external: &[WorkerWorkdirLinkRecord],
 ) -> Result<Vec<ObservedWorkerWorkdir>> {
     let mismatch = || {
         Error::WorkdirAttachmentConflict(
@@ -287,12 +354,25 @@ pub(super) fn finalize_worker_workdirs(
     };
     if worker.worker != record.worker
         || worker.workspace.workspace_id.as_deref() != Some(record.workspace_id.as_str())
-        || worker.workdir_attachments.len() != requested.len()
+        || worker.workdir_attachments.len() != requested.len() - external.len().min(requested.len())
     {
         return Err(mismatch());
     }
     let mut expected = BTreeMap::new();
+    for link in external {
+        if !requested.iter().any(|claim| {
+            claim.alias.as_str() == link.alias && claim.working_directory_id == link.workdir_id
+        }) {
+            return Err(mismatch());
+        }
+    }
     for claim in requested {
+        if external
+            .iter()
+            .any(|link| link.alias == claim.alias.as_str())
+        {
+            continue;
+        }
         if expected
             .insert(claim.alias.as_str(), claim.working_directory_id.as_str())
             .is_some()

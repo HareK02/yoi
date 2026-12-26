@@ -49,6 +49,7 @@ pub(crate) use ticket_store::classification_authorization_pair;
 mod external_grant_cleanup;
 #[path = "postgres_external_grant_write.rs"]
 mod external_grant_write;
+pub(crate) use external_grant_write::ExternalProviderOwnership;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]
@@ -59,6 +60,8 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_restore.rs"]
+mod worker_restore;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
 #[path = "postgres_user_notifications.rs"]
 mod user_notifications;

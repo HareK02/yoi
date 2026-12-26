@@ -664,7 +664,7 @@ fn external_binding_unavailable() -> Error {
 
 // Take membership authority before Workdir/grant locks. The provider registry
 // check is deliberately outside this transaction; it is not proof of DB authority.
-async fn require_external_creator_on(
+pub(super) async fn require_external_creator_on(
     tx: &Transaction<'_>,
     workspace: &str,
     expected: Option<&ExternalWorkdirGrantRecord>,
@@ -683,7 +683,7 @@ async fn require_external_creator_on(
     Ok(())
 }
 
-async fn require_live_external_binding_on(
+pub(super) async fn require_live_external_binding_on(
     tx: &Transaction<'_>,
     record: &WorkdirRegistryRecord,
     grant_id: &str,

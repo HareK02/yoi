@@ -264,6 +264,22 @@ impl PostgresCatalog {
             .await
     }
 
+    pub(crate) async fn external_workdir_launch_registry(
+        &self,
+        workspace: &str,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<WorkdirRegistryRecord>> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                Ok(load_registry(tx, workspace, id)
+                    .await?
+                    .filter(|record| record.source.external_grant_id().is_some()))
+            })
+            .await
+    }
+
     pub(crate) async fn repository_workdir_projection(
         &self,
         workspace: &str,

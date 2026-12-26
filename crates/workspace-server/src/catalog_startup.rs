@@ -368,7 +368,8 @@ impl CatalogLaunch {
                 let mut create = catalog_worker_create::PostgresWorkerCreate::new(
                     postgres.clone(),
                     creation.clone(),
-                );
+                )
+                .with_external_sharing(external.clone());
                 create.recover_workdir_removals().await?;
                 if product {
                     // Common recovery is bounded and best-effort. Unresolved,
@@ -379,7 +380,10 @@ impl CatalogLaunch {
                     .map(|source| create.start_worker_observations(source))
                     .transpose()?;
                 let create = Arc::new(create);
-                let mut create_router = create.clone().router(workspace_routes.clone());
+                let mut create_router = create
+                    .clone()
+                    .router(workspace_routes.clone())
+                    .merge(create.clone().restore_router(workspace_routes.clone()));
                 if let Some(attachments) = &attachments {
                     external.bind_attachments(attachments);
                 }

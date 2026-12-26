@@ -9,11 +9,10 @@ type Activated = (
     tokio::sync::mpsc::Receiver<ExternalProviderCommand>,
 );
 
-#[derive(Clone)]
 pub(super) enum ExternalSharingHost {
     Sqlite(WorkspaceApi),
     #[cfg(unix)]
-    Postgres(Arc<PostgresExternalSharing>),
+    Postgres(pg::PostgresProviderPump),
 }
 
 async fn activate_sqlite(

@@ -1,7 +1,7 @@
 //! The PostgreSQL account and durable-state adapter for the shared provider pump.
 use super::*;
 use crate::server::catalog_hosting_routes::WorkspaceCatalogRoutes;
-use crate::worker_source::PostgresCatalog;
+use crate::worker_source::{ExternalProviderOwnership, PostgresCatalog};
 use server_api::WebSocketOperation;
 use server_api::server_api_operations::{
     ExternalWorkdirGrantCreate, ExternalWorkdirGrantRevoke, ExternalWorkdirProviderWebSocket,
@@ -12,6 +12,32 @@ pub(in crate::server) struct PostgresExternalSharing {
     pub(super) store: Arc<PostgresCatalog>,
     pub(super) providers: Mutex<ExternalProviderRegistry>,
     attachments: std::sync::OnceLock<std::sync::Weak<postgres_attachment::PostgresAttachmentHost>>,
+}
+
+/// Owns the database session for exactly the lifetime of the shared pump.
+/// This is not the process-wide host used by the other HTTP routes.
+pub(in crate::server) struct PostgresProviderPump {
+    host: Arc<PostgresExternalSharing>,
+    owner: std::sync::OnceLock<ExternalProviderOwnership>,
+    connected: std::sync::OnceLock<Arc<ExternalProviderConnection>>,
+}
+
+impl std::ops::Deref for PostgresProviderPump {
+    type Target = Arc<PostgresExternalSharing>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
+}
+
+impl Drop for PostgresProviderPump {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connected.get() {
+            self.disconnect_exact(connection);
+        }
+        // After the local fence, the session is dropped and PostgreSQL can
+        // grant ownership to a reconciler or successor.
+    }
 }
 
 fn now() -> String {
@@ -92,19 +118,84 @@ impl PostgresExternalSharing {
                 .list_external_workdir_grants(&workspace.workspace_id)
                 .await?
             {
-                let result = if matches!(grant.status.as_str(), "revoked" | "expired") {
-                    self.cleanup(&grant).await
-                } else if external_workdir_grant_is_expired(&grant)? {
-                    self.expire(&grant).await
-                } else {
-                    self.schedule(&grant).map_err(Into::into)
-                };
+                let result = self.recover_grant(&grant).await;
                 if let Err(error) = result {
                     external_grant_failure::cleanup_telemetry(&error);
                 }
             }
         }
         Ok(())
+    }
+
+    async fn recover_grant(self: &Arc<Self>, grant: &ExternalWorkdirGrantRecord) -> ApiResult<()> {
+        if matches!(grant.status.as_str(), "revoked" | "expired") {
+            return self.cleanup(grant).await;
+        }
+        if external_workdir_grant_is_expired(grant)? {
+            return self.expire(grant).await;
+        }
+        self.schedule(grant)?;
+        if grant.status == "online" {
+            let resolution = self
+                .store
+                .reconcile_external_workdir_provider(grant, &now())
+                .await?;
+            if resolution.recovered() {
+                self.refresh_timer(grant).await?;
+            } else if resolution.owner_present() {
+                self.watch_previous_owner(grant.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn watch_previous_owner(self: &Arc<Self>, observed: ExternalWorkdirGrantRecord) {
+        let host = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                let result: ApiResult<bool> = async {
+                    let Some(current) = host
+                        .store
+                        .get_external_workdir_grant(&observed.workspace_id, &observed.grant_id)
+                        .await?
+                    else {
+                        return Ok(false);
+                    };
+                    if current.status != "online"
+                        || current.generation != observed.generation
+                        || current.updated_at != observed.updated_at
+                        || current.workdir_id != observed.workdir_id
+                        || current.provider_instance_id != observed.provider_instance_id
+                        || current.created_by != observed.created_by
+                        || external_workdir_grant_is_expired(&current)?
+                    {
+                        return Ok(false);
+                    }
+                    let resolution = host
+                        .store
+                        .reconcile_external_workdir_provider(&observed, &now())
+                        .await?;
+                    if resolution.recovered() {
+                        host.refresh_timer(&observed).await?;
+                    }
+                    Ok(resolution.owner_present())
+                }
+                .await;
+                match result {
+                    Ok(true) => (),
+                    Ok(false) => return,
+                    Err(error) => {
+                        // An uncertain write outcome never causes another dispatch.
+                        external_grant_failure::cleanup_telemetry(&error);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     pub(super) async fn require_membership(
@@ -197,121 +288,121 @@ impl PostgresExternalSharing {
         }
         primary
     }
+}
+
+impl PostgresProviderPump {
+    fn disconnect_exact(&self, connection: &Arc<ExternalProviderConnection>) {
+        let mut providers = self
+            .providers
+            .lock()
+            .expect("external provider registry poisoned");
+        if providers
+            .connection(&connection.grant_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, connection))
+        {
+            providers.disconnect(&connection.grant_id, connection.generation);
+        }
+    }
+
+    pub(super) async fn require_membership(
+        &self,
+        grant: &ExternalWorkdirGrantRecord,
+    ) -> Result<()> {
+        match self.owner.get() {
+            Some(owner) => owner.require_membership(grant).await,
+            None => self.host.require_membership(grant).await,
+        }
+    }
 
     pub(super) async fn activate(
-        self: &Arc<Self>,
+        &self,
         grant: &ExternalWorkdirGrantRecord,
         generation: u64,
         capabilities: WorkdirSessionCapabilities,
     ) -> Result<Option<Activated>> {
-        self.require_membership(grant).await?;
-        let expires_at = external_workdir_expires_at(grant)?;
-        match self
-            .store
-            .activate_external_workdir_grant(
-                &grant.workspace_id,
-                &grant.grant_id,
-                &grant.created_by,
-                &grant.provider_instance_id,
-                generation,
-                &now(),
-            )
-            .await
-        {
-            Ok(false) => return Ok(None),
-            Err(error) => {
-                self.save_connection(
-                    grant,
-                    generation,
-                    Closed::ActivationFailed,
-                    Some(external_grant_failure::connection_error(
-                        error,
-                        Reason::GrantActivationFailed,
-                    )),
-                )
-                .await;
+        let activation = async {
+            let expires_at = external_workdir_expires_at(grant)?;
+            let Some(owner) = self.store.try_external_provider_ownership(grant).await? else {
+                return Ok(None);
+            };
+            let owner = self.owner.get_or_init(|| owner);
+            if !self
+                .store
+                .activate_external_workdir_grant(owner, grant, generation, &now())
+                .await?
+            {
                 return Ok(None);
             }
-            Ok(true) => (),
-        }
-        if let Err(error) = self
-            .audit(
-                grant,
+            let (sender, commands) = tokio::sync::mpsc::channel(32);
+            let connection = Arc::new(ExternalProviderConnection {
+                grant_id: grant.grant_id.clone(),
+                workdir_id: grant.workdir_id.clone(),
+                provider_instance_id: grant.provider_instance_id.clone(),
                 generation,
-                "external_workdir_provider_connected",
-                "online",
-                "account",
-                &grant.created_by,
-            )
-            .await
-        {
-            let mut failure =
-                external_grant_failure::connection_error(error, Reason::GrantAuditFailed);
-            if let Err(error) = self
-                .store
-                .update_external_workdir_grant_state(
-                    &grant.workspace_id,
-                    &grant.grant_id,
-                    &grant.provider_instance_id,
-                    generation,
-                    "offline",
-                    &now(),
-                )
-                .await
+                expires_at,
+                capabilities,
+                access_fenced: false.into(),
+                admission: Arc::new(tokio::sync::Semaphore::new(16)),
+                shutdown_confirmed: Arc::new(false.into()),
+                sender,
+            });
+            let mut providers = self
+                .providers
+                .lock()
+                .expect("external provider registry poisoned");
+            if let Some(stale) = providers.connection(&grant.grant_id)
+                && stale.generation < generation
+                && stale.workdir_id == grant.workdir_id
+                && stale.provider_instance_id == grant.provider_instance_id
             {
-                failure = external_grant_failure::combine(
-                    failure,
-                    external_grant_failure::connection_error(
-                        error,
-                        Reason::GrantConnectionStateFailed,
-                    ),
-                );
-            } else {
-                self.refresh_timer(grant).await?;
+                // A backend/session failure may leave a previous socket in
+                // memory; it can no longer own this grant in PostgreSQL.
+                providers.disconnect(&grant.grant_id, stale.generation);
             }
-            self.save_connection(grant, generation, Closed::ActivationFailed, Some(failure))
-                .await;
-            return Ok(None);
+            if providers.connected(connection.clone()).is_some() {
+                return Err(Error::WorkdirAttachmentConflict(
+                    "External provider registry already has a connection".into(),
+                ));
+            }
+            assert!(
+                self.connected.set(connection.clone()).is_ok(),
+                "provider activated twice"
+            );
+            Ok(Some((connection, commands)))
         }
-        let (sender, commands) = tokio::sync::mpsc::channel(32);
-        let connection = Arc::new(ExternalProviderConnection {
-            grant_id: grant.grant_id.clone(),
-            workdir_id: grant.workdir_id.clone(),
-            provider_instance_id: grant.provider_instance_id.clone(),
-            generation,
-            expires_at,
-            capabilities,
-            access_fenced: false.into(),
-            admission: Arc::new(tokio::sync::Semaphore::new(16)),
-            shutdown_confirmed: Arc::new(false.into()),
-            sender,
-        });
-        let duplicate = self
-            .providers
-            .lock()
-            .expect("external provider registry poisoned")
-            .connected(connection.clone());
-        if duplicate.is_some() {
-            return Err(Error::WorkdirAttachmentConflict(
-                "External provider registry already has a connection".into(),
-            ));
+        .await;
+        match activation {
+            Ok(activated) => Ok(activated),
+            Err(error) => {
+                // Do not let the shared pump disconnect a proposed generation:
+                // on an uncertain activation another session may now own it.
+                let failure =
+                    external_grant_failure::connection_error(error, Reason::GrantActivationFailed);
+                if self.owner.get().is_some() && self.require_membership(grant).await.is_ok() {
+                    self.save_connection(
+                        grant,
+                        generation,
+                        Closed::ActivationFailed,
+                        Some(failure),
+                    )
+                    .await;
+                } else {
+                    external_grant_failure::telemetry(&failure);
+                }
+                Ok(None)
+            }
         }
-        self.refresh_timer(grant).await?;
-        Ok(Some((connection, commands)))
     }
 
     pub(super) async fn closed(
-        self: &Arc<Self>,
+        &self,
         grant: &ExternalWorkdirGrantRecord,
         connection: &Arc<ExternalProviderConnection>,
         status: &'static str,
         reason: Closed,
         error: Option<Arc<Error>>,
     ) -> Result<(bool, Option<ApiError>)> {
-        self.providers
-            .lock()
-            .expect("external provider registry poisoned")
-            .disconnect(&connection.grant_id, connection.generation);
+        self.disconnect_exact(connection);
         let mut primary = error.map(|source| {
             external_grant_failure::connection_error(
                 Error::ExternalWorkdirConnectionSource(source),
@@ -322,16 +413,10 @@ impl PostgresExternalSharing {
                 },
             )
         });
+        let owner = self.owner.get().expect("activated provider has ownership");
         let changed = match self
             .store
-            .update_external_workdir_grant_state(
-                &grant.workspace_id,
-                &grant.grant_id,
-                &connection.provider_instance_id,
-                connection.generation,
-                status,
-                &now(),
-            )
+            .close_external_workdir_provider(owner, grant, connection.generation, status, &now())
             .await
         {
             Ok(value) => value,
@@ -346,6 +431,7 @@ impl PostgresExternalSharing {
                 false
             }
         };
+        owner.release().await;
         if changed {
             if let Err(error) = self.refresh_timer(grant).await {
                 primary = Some(append(
@@ -378,7 +464,9 @@ impl PostgresExternalSharing {
             .await;
         Ok((changed, primary))
     }
+}
 
+impl PostgresExternalSharing {
     async fn audit(
         &self,
         grant: &ExternalWorkdirGrantRecord,
@@ -623,6 +711,44 @@ async fn create(
     }
 }
 
+async fn begin_provider_pump(
+    host: &Arc<PostgresExternalSharing>,
+    observed: ExternalWorkdirGrantRecord,
+    creator: &str,
+    digest: &str,
+) -> ApiResult<ExternalWorkdirGrantRecord> {
+    if observed.status == "online"
+        && host
+            .store
+            .reconcile_external_workdir_provider(&observed, &now())
+            .await?
+            .recovered()
+    {
+        host.refresh_timer(&observed).await?;
+    }
+    let busy = || {
+        Error::WorkdirAttachmentConflict(
+            "External Workdir provider still has an owner or its absence is unproven".into(),
+        )
+    };
+    let current = host
+        .store
+        .get_external_workdir_grant(&observed.workspace_id, &observed.grant_id)
+        .await?
+        .ok_or_else(|| grant_missing(Op::GrantConnect))?;
+    if current.created_by != creator || current.session_credential_digest.as_deref() != Some(digest)
+    {
+        return Err(creator_required(Op::GrantConnect));
+    }
+    if !matches!(current.status.as_str(), "pending" | "offline")
+        || external_workdir_grant_is_expired(&current)?
+    {
+        return Err(busy().into());
+    }
+    host.require_membership(&current).await?;
+    Ok(current)
+}
+
 async fn connect(
     State(routes): State<Routes>,
     AxumPath((workspace, grant)): AxumPath<(String, String)>,
@@ -663,12 +789,17 @@ async fn connect(
                 },
             ));
         }
+        let row = begin_provider_pump(&routes.host, row, &actor.account_id, &digest).await?;
         Ok(ws
             .max_message_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
             .max_frame_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
             .on_upgrade(move |socket| {
                 serve_external_workdir_provider(
-                    ExternalSharingHost::Postgres(routes.host),
+                    ExternalSharingHost::Postgres(PostgresProviderPump {
+                        host: routes.host,
+                        owner: Default::default(),
+                        connected: Default::default(),
+                    }),
                     row,
                     socket,
                 )

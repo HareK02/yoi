@@ -30,6 +30,9 @@ pub(crate) mod catalog_workdir_worker;
 #[cfg(unix)]
 #[path = "catalog_worker_create.rs"]
 mod catalog_worker_create;
+#[cfg(unix)]
+#[path = "catalog_worker_restore.rs"]
+mod catalog_worker_restore;
 #[path = "workdir_creation_backend.rs"]
 mod workdir_creation_backend;
 #[path = "workdir_removal_backend.rs"]
@@ -13254,6 +13257,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(context, None, &runtime_id, &worker_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         restore_runtime_worker_with_context(api, runtime_id, worker_id, operation_context, request)
@@ -13271,6 +13281,19 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(
+                    context,
+                    Some(&workspace_id),
+                    &runtime_id,
+                    &worker_id,
+                    request,
+                )
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         validate_workspace_scope(&api, &workspace_id)

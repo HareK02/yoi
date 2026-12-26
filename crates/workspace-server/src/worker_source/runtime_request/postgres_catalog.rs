@@ -495,6 +495,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 )) AND ($1 < 15 OR (
                     to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
                     AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
                     AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
                 ))",

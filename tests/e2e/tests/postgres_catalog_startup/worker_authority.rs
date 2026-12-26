@@ -1149,6 +1149,10 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
 mod workdir_operations;
 
 #[cfg(not(feature = "postgres-catalog-validation"))]
+#[path = "worker_authority/external_launch.rs"]
+mod external_launch;
+
+#[cfg(not(feature = "postgres-catalog-validation"))]
 fn private_repository(root: &Path) -> PathBuf {
     let repo = root.join("repository");
     fs::create_dir(&repo).unwrap();
@@ -1256,6 +1260,8 @@ async fn runtime_worker_workdir_scenario() {
     let workdirs = product.fixture.root().join("workdirs");
     let deletes = Arc::new(AtomicUsize::new(0));
     let probe = deletes.clone();
+    let external_probe = Arc::new(external_launch::ReleaseProbe::default());
+    let probe_release = external_probe.clone();
     let runtime = IsolatedWorkerRuntime::launch(
         &db,
         workspace,
@@ -1266,7 +1272,11 @@ async fn runtime_worker_workdir_scenario() {
             app.layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let probe = probe.clone();
+                    let probe_release = probe_release.clone();
                     async move {
+                        if let Some(status) = probe_release.intercept(&request) {
+                            return axum::response::IntoResponse::into_response(status);
+                        }
                         if request.method() == axum::http::Method::DELETE
                             && request.uri().path().starts_with("/v1/working-directories/")
                         {
@@ -1538,6 +1548,24 @@ async fn runtime_worker_workdir_scenario() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, &str>(0), binding);
+
+    let restarted = external_launch::scenario(external_launch::Scenario {
+        db: &db,
+        http: &http,
+        backend: &backend,
+        workspace,
+        token,
+        runtime: &runtime,
+        probe: &external_probe,
+        serve: &serve,
+        server: restarted,
+    })
+    .await;
+    assert_eq!(
+        workspace_json(read(&issue()), StatusCode::OK).await["items"],
+        attachments["items"],
+        "external recovery and release did not change the repository Worker link",
+    );
 
     let revoked = workspace_json(
         http.delete(format!("{base}/runtimes/{RUNTIME_ID}/trust-key"))
