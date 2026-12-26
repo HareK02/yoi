@@ -474,7 +474,7 @@ pub(super) fn postgres_routes(
         .merge(generated::configuration_publication(service.clone()))
         .merge(permissions::permission_catalog(service.clone()))
         .merge(permissions::validate_permissions(service))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             routes,
             admit_postgres_configuration,
         ))
