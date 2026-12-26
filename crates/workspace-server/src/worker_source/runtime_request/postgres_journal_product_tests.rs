@@ -2,9 +2,20 @@
 //! Runtime transport and canonical capture are real. Only Worker execution is doubled:
 //! the test supplies the child callbacks itself, with no controller, model, or Stop receipt.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use axum::http::StatusCode;
+use axum::{
+    http::{Method, StatusCode},
+    response::IntoResponse,
+};
 use feature_permissions::{
     NamespaceId, NamespacePermissions, PermissionAssignment, PermissionKey, PermissionReference,
     WorkspaceId,
@@ -58,7 +69,9 @@ use super::{
     },
 };
 use crate::{
-    backend_job::{BackendJobState, JobResultApplicationDisposition, result_digest},
+    backend_job::{
+        BackendJobAttemptState, BackendJobState, JobResultApplicationDisposition, result_digest,
+    },
     server::{CatalogLaunch, postgres_test_router_at},
     store::BackendJobRecordingScope,
     worker_source::runtime_request::postgres_tests::pg_fixture::PgFixture,
@@ -264,9 +277,118 @@ async fn execute(
     receipt
 }
 
+#[derive(Default)]
+struct LostCreateTraffic {
+    creates: AtomicUsize,
+    accepted_create_replies_lost: AtomicUsize,
+    submits: AtomicUsize,
+    stops: AtomicUsize,
+    wrong_workspace_receipt: AtomicBool,
+    looked_up_workers: Mutex<Vec<String>>,
+}
+
+impl LostCreateTraffic {
+    async fn intercept(
+        &self,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        if request.method() != Method::POST {
+            return next.run(request).await;
+        }
+        let path = request.uri().path();
+        if path == "/v1/workers" {
+            self.creates.fetch_add(1, Ordering::Relaxed);
+            let response = next.run(request).await;
+            if response.status().is_success() {
+                // The actual Runtime saved the Worker and its receipt. Only
+                // the successful HTTP reply is lost at this boundary.
+                self.accepted_create_replies_lost
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "fixture lost accepted create reply",
+                )
+                    .into_response();
+            }
+            return response;
+        }
+        if let Some(operation) = path.strip_prefix("/v1/workers/") {
+            if operation.ends_with("/input") {
+                self.submits.fetch_add(1, Ordering::Relaxed);
+            } else if operation.ends_with("/stop") || operation.ends_with("/stop/admit") {
+                self.stops.fetch_add(1, Ordering::Relaxed);
+            } else if operation.ends_with("/creation/lookup") {
+                let (parts, body) = next.run(request).await.into_parts();
+                assert_eq!(
+                    parts.status,
+                    StatusCode::OK,
+                    "real Runtime create receipt lookup"
+                );
+                let bytes = axum::body::to_bytes(body, 256 * 1024).await.unwrap();
+                let mut receipt: runtime_api::BackendJobWorkerCreationLookupResponse =
+                    serde_json::from_slice(&bytes).unwrap();
+                let worker = receipt
+                    .worker
+                    .as_mut()
+                    .expect("original accepted Worker receipt");
+                self.looked_up_workers
+                    .lock()
+                    .unwrap()
+                    .push(worker.worker_id.to_string());
+                if self.wrong_workspace_receipt.load(Ordering::Relaxed) {
+                    worker.workspace_id = Some("foreign-journal-fixture-workspace".into());
+                    return axum::Json(receipt).into_response();
+                }
+                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+        }
+        next.run(request).await
+    }
+
+    fn assert_one_create_only(&self) {
+        assert_eq!(self.creates.load(Ordering::Relaxed), 1, "create POSTs");
+        assert_eq!(self.accepted_create_replies_lost.load(Ordering::Relaxed), 1);
+        assert_eq!(self.submits.load(Ordering::Relaxed), 0, "Submit POSTs");
+        assert_eq!(self.stops.load(Ordering::Relaxed), 0, "Stop POSTs");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultPath {
+    LivePost,
+    RestartBeforePost,
+    RestartBeforeCheckpoint,
+    RestartAfterLostCreate,
+}
+
 #[tokio::test]
 #[ignore = "requires the private PostgreSQL 17 fixture"]
 async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_checkpoint() {
+    run_finite_journal_recording(ResultPath::LivePost).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_restart_recovers_saved_completion_before_result_post() {
+    run_finite_journal_recording(ResultPath::RestartBeforePost).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_restart_preserves_incomplete_checkpoint_without_replay() {
+    run_finite_journal_recording(ResultPath::RestartBeforeCheckpoint).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn journal_restart_binds_only_original_worker_when_accepted_create_reply_is_lost() {
+    run_finite_journal_recording(ResultPath::RestartAfterLostCreate).await;
+}
+
+async fn run_finite_journal_recording(result_path: ResultPath) {
+    let lose_create = result_path == ResultPath::RestartAfterLostCreate;
+    let traffic = Arc::new(LostCreateTraffic::default());
     let mut pg = PgFixture::start().await;
     let config = pg.config();
     let data = tempfile::tempdir().unwrap();
@@ -299,6 +421,10 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     let runtime_address = runtime_listener.local_addr().unwrap();
     let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_address = backend_listener.local_addr().unwrap();
+    // Keep the same backend endpoint for the attached restart and its signed callbacks.
+    let backend_socket = backend_listener.into_std().unwrap();
+    let backend_listener =
+        tokio::net::TcpListener::from_std(backend_socket.try_clone().unwrap()).unwrap();
     let backend = format!("http://{backend_address}");
     db.execute(
         "UPDATE workspace_runtime_bindings SET base_url=$3,public_key=$4,public_key_fingerprint=$5
@@ -408,8 +534,21 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
             runtime_id: RUNTIME.into(),
         },
     );
+    let runtime_router = if lose_create {
+        runtime_router.layer(axum::middleware::from_fn({
+            let traffic = traffic.clone();
+            move |request, next| {
+                let traffic = traffic.clone();
+                async move { traffic.intercept(request, next).await }
+            }
+        }))
+    } else {
+        runtime_router
+    };
+    let mut runtime_servers = tokio::task::JoinSet::new();
+    runtime_servers
+        .spawn(async move { axum::serve(runtime_listener, runtime_router).await.unwrap() });
     let mut listeners = tokio::task::JoinSet::new();
-    listeners.spawn(async move { axum::serve(runtime_listener, runtime_router).await.unwrap() });
     let app = postgres_test_router_at(
         CatalogLaunch::postgres(catalog, signing_root.clone(), Some(runtime_address)),
         backend_address,
@@ -521,8 +660,8 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     assert!(capture.entries().any(|entry| matches!(&entry.body,
         CaptureBody::CanonicalPublic { text, .. } if text.contains(SOURCE_TEXT))));
 
-    // Admission schedules the finite Host owner. Wait for durable membership and
-    // confirmed dispatch, not just the execution double's in-memory counters.
+    // Wait for durable finite-child membership plus either confirmed dispatch
+    // or the fault boundary after the original Runtime accepted create.
     let (job, attempt) = timeout(WAIT, async {
         loop {
             let row = db.query_one(
@@ -533,16 +672,17 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
                 if let Some((job, attempt)) = catalog_observer.pool().transact(async |tx| {
                     read_current_job_attempt(tx, &workspace, &child_job).await
                 }).await.unwrap() {
-                    if attempt.dispatched_at.is_some() { break (job, attempt); }
+                    if attempt.dispatched_at.is_some()
+                        || (lose_create && traffic.accepted_create_replies_lost.load(Ordering::Relaxed) > 0)
+                    {
+                        break (job, attempt);
+                    }
                 }
             }
             sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("finite Journal child not dispatched");
+    }).await.expect("finite Journal child did not reach the selected fixture boundary");
     let child_job = &job.request.job_id;
-    let worker = attempt.worker.as_ref().unwrap();
-    assert_ne!(worker, &body.worker);
-    assert_eq!(worker.runtime_id, RUNTIME);
     assert_eq!(job.request.source_worker.as_ref(), Some(&body.worker));
     let grant = job.request.grants.subjektiv_journal.as_ref().unwrap();
     assert_eq!(
@@ -558,7 +698,39 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     assert_eq!(grant.selected_ranges, capture_ranges(&capture).unwrap());
     assert!(!grant.selected_ranges.is_empty());
     assert_eq!(input.selected_ranges, grant.selected_ranges);
-    let assert_one_child = async || {
+    let open_catalog = async || {
+        let mut restarted = super::catalog::PostgresCatalog::open(
+            endpoint(&config),
+            super::catalog::OpenCatalog::Existing,
+        )
+        .await
+        .unwrap();
+        restarted
+            .bind_drive_storage(Some(native_root.clone()), false)
+            .await
+            .unwrap();
+        restarted
+    };
+    // Run ordinary startup, without a live Runtime or a process-local Job owner.
+    let reopen = async || {
+        drop(
+            postgres_test_router_at(
+                CatalogLaunch::postgres(open_catalog().await, signing_root.clone(), None),
+                backend_address,
+            )
+            .await,
+        );
+        Arc::new(open_catalog().await)
+    };
+    let current = async || {
+        catalog_observer
+            .pool()
+            .transact(async |tx| read_current_job_attempt(tx, &workspace, child_job).await)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let assert_finite_child = async || {
         let membership = db.query_one(
             "SELECT host_job_id,child_job_id FROM backend_job_recording_children WHERE workspace_id=$1",
             &[&workspace],
@@ -581,6 +753,127 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
             row.get::<_, Option<String>>(2).as_deref(),
             Some(child_job.as_str())
         );
+    };
+    if lose_create {
+        assert_eq!(job.state, BackendJobState::Pending);
+        assert_eq!(attempt.state, BackendJobAttemptState::Dispatching);
+        assert!(attempt.worker.is_none());
+        assert!(attempt.runtime_run_id.is_none());
+        assert!(attempt.dispatched_at.is_none());
+        traffic.assert_one_create_only();
+        assert!(traffic.looked_up_workers.lock().unwrap().is_empty());
+        let allocations = execution.allocations.lock().unwrap().clone();
+        assert_eq!(allocations.len(), 1);
+        let worker_id = allocations[0].worker_id.to_string();
+        let key = crate::backend_job::allocation_key(&attempt.attempt_id);
+        let create_state = async || {
+            let row = db
+                .query_one(
+                    "SELECT runtime_id,worker_id,state FROM worker_create_reservations
+                 WHERE workspace_id=$1 AND allocation_key=$2",
+                    &[&workspace, &key],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, &str>(0), RUNTIME);
+            assert_eq!(row.get::<_, &str>(1), worker_id);
+            row.get::<_, String>(2)
+        };
+        let generation = native
+            .active_journal_generation(&host, &grant.journal_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation.job.attempt_id, attempt.attempt_id);
+        assert_eq!(generation.selected_ranges, grant.selected_ranges);
+        assert_eq!(create_state().await, "reserved");
+        assert_finite_child().await;
+
+        // Shut down the original Server listener, not the Runtime which owns
+        // the accepted create. Fresh startup must use the saved PG preimage.
+        listeners.shutdown().await;
+        let reopen_attached = async || {
+            postgres_test_router_at(
+                CatalogLaunch::postgres(
+                    open_catalog().await,
+                    signing_root.clone(),
+                    Some(runtime_address),
+                ),
+                backend_address,
+            )
+            .await
+        };
+        traffic
+            .wrong_workspace_receipt
+            .store(true, Ordering::Relaxed);
+        drop(reopen_attached().await);
+        assert_eq!(
+            traffic.looked_up_workers.lock().unwrap().as_slice(),
+            &[worker_id.clone()]
+        );
+        assert_eq!(current().await, (job.clone(), attempt.clone()));
+        assert_eq!(create_state().await, "reserved");
+        traffic.assert_one_create_only();
+
+        // Pass through the same real lookup unaltered. This proves the original
+        // Worker identity, not a Submit receipt or a live Host admission.
+        traffic
+            .wrong_workspace_receipt
+            .store(false, Ordering::Relaxed);
+        let app = reopen_attached().await;
+        assert_eq!(
+            traffic.looked_up_workers.lock().unwrap().as_slice(),
+            &[worker_id.clone(), worker_id.clone()]
+        );
+        let (saved, recovered) = current().await;
+        let mut expected = attempt.clone();
+        expected.worker = Some(worker_runtime::identity::RuntimeWorkerRef::new(
+            RUNTIME, &worker_id,
+        ));
+        expected.updated_at.clone_from(&recovered.updated_at);
+        assert_eq!((saved, recovered), (job.clone(), expected.clone()));
+        assert_eq!(create_state().await, "created");
+
+        let backend_listener = tokio::net::TcpListener::from_std(backend_socket).unwrap();
+        listeners.spawn(async move { axum::serve(backend_listener, app).await.unwrap() });
+        let (status, denial) = http
+            .post(
+                "/subjektiv/journal/job",
+                &worker_id,
+                &JournalJobRequest::ReadState,
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "create receipt is not Host admission: {denial}"
+        );
+        assert_eq!(
+            native
+                .active_journal_generation(&host, &grant.journal_id)
+                .unwrap(),
+            Some(generation)
+        );
+        assert_eq!(finite_input().await, before_replay);
+        assert_finite_child().await;
+        assert_eq!(current().await, (job.clone(), expected));
+        assert_eq!(
+            execution.allocations.lock().unwrap().as_slice(),
+            allocations.as_slice()
+        );
+        assert!(execution.submits.lock().unwrap().is_empty());
+        assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
+        traffic.assert_one_create_only();
+        listeners.shutdown().await;
+        runtime_servers.shutdown().await;
+        pg.stop();
+        return;
+    }
+
+    let worker = attempt.worker.as_ref().unwrap();
+    assert_ne!(worker, &body.worker);
+    assert_eq!(worker.runtime_id, RUNTIME);
+    let assert_one_child = async || {
+        assert_finite_child().await;
         let allocations = execution.allocations.lock().unwrap();
         let submits = execution.submits.lock().unwrap();
         assert_eq!(allocations.len(), 1);
@@ -605,6 +898,17 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     );
     assert_eq!(finite_input().await, before_replay);
     assert_one_child().await;
+
+    let assert_no_settlement = async || {
+        let row = db.query_one(
+            "SELECT (SELECT count(*) FROM backend_job_execution_fences WHERE workspace_id=$1 AND job_id=$2),
+                    (SELECT count(*) FROM notification_sources WHERE workspace_id=$1 AND role='backend_job')",
+            &[&workspace, child_job],
+        ).await.unwrap();
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (0, 0));
+        assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
+        assert_one_child().await;
+    };
 
     let worker_id = &worker.worker_id;
     let (denied, denial) = http
@@ -661,6 +965,66 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
         },
     )
     .await;
+    if result_path == ResultPath::RestartBeforeCheckpoint {
+        // A saved record and position do not attest reflection or completion.
+        let before_restart = current().await;
+        let before_native = native
+            .journal_resume_state(&host, &grant.journal_id)
+            .unwrap();
+        assert_eq!(before_restart.0.state, BackendJobState::Pending);
+        assert_eq!(before_restart.1.state, BackendJobAttemptState::Dispatched);
+        assert!(before_restart.1.result.is_none());
+        assert_ne!(
+            (before_native.0.process_order, before_native.0.process_byte),
+            (scope.end.canonical_order, scope.end.byte_offset),
+        );
+        listeners.shutdown().await;
+        runtime_servers.shutdown().await;
+        let restarted = reopen().await;
+        assert_eq!(current().await, before_restart);
+        assert!(
+            restarted
+                .advance_recording_parent(workspace.clone(), host_job.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let generation = native
+            .active_journal_generation(&host, &grant.journal_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation.id, state.generation_id);
+        assert_eq!(
+            native
+                .journal_resume_state(&host, &grant.journal_id)
+                .unwrap(),
+            before_native
+        );
+        assert_no_settlement().await;
+
+        // Closing that generation does not supply a completion receipt either.
+        // This explicitly cancels the fixture generation, not its PG attempt.
+        native
+            .close_journal_generation(&host, &generation.id, &generation.job)
+            .unwrap();
+        reopen().await;
+        assert_eq!(current().await, before_restart);
+        assert!(
+            native
+                .active_journal_generation(&host, &grant.journal_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            native
+                .journal_resume_state(&host, &grant.journal_id)
+                .unwrap(),
+            before_native
+        );
+        assert_no_settlement().await;
+        pg.stop();
+        return;
+    }
     let checkpoint = JournalOperation {
         request_id: "checkpoint-handoff".into(),
         expected_state: position.state_token.clone(),
@@ -720,6 +1084,25 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
         process_order: saved.process_order,
         process_byte: saved.process_byte,
     };
+    if result_path == ResultPath::RestartBeforePost {
+        // Even a fully reflected selection is not yet a saved completion.
+        let before_finish = current().await;
+        Arc::new(open_catalog().await)
+            .recover_unsent_journal_job_results(&workspace)
+            .await
+            .unwrap();
+        assert_eq!(current().await, before_finish);
+        assert_eq!(before_finish.0.state, BackendJobState::Pending);
+        assert_eq!(
+            native
+                .active_journal_generation(&host, &grant.journal_id)
+                .unwrap()
+                .unwrap()
+                .id,
+            completion.generation_id,
+        );
+        assert_no_settlement().await;
+    }
     assert_eq!(
         http.ok::<JournalJobCompletion>("/subjektiv/journal/finish", worker_id, &json!({}))
             .await,
@@ -727,40 +1110,86 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     );
 
     let result = serde_json::to_value(&completion).unwrap();
-    let expected = job::receipt::ResultIdentity {
-        workspace_id: workspace.clone(),
-        job_id: child_job.clone(),
-        attempt_id: attempt.attempt_id.clone(),
-        input_digest: attempt.input_digest.clone(),
-        submission_digest: result_digest(&result, job.request.limits.max_result_bytes)
-            .unwrap()
-            .0,
-    };
-    let receipt = http
-        .ok::<job::receipt::ResultReceipt>(
-            "/workers/self/backend-job-result",
-            worker_id,
-            &job::receipt::SubmitResult {
-                dispatch_id: "journal-result-fixture".into(),
-                expected: expected.clone(),
-                result: result.clone(),
-            },
-        )
-        .await;
-    assert_eq!(
-        receipt,
-        job::receipt::ResultReceipt::Accepted { identity: expected }
-    );
-    let (finalizing, applied) = catalog_observer
-        .pool()
-        .transact(async |tx| read_current_job_attempt(tx, &workspace, child_job).await)
-        .await
+    let digest = result_digest(&result, job.request.limits.max_result_bytes)
         .unwrap()
-        .unwrap();
+        .0;
+    if result_path == ResultPath::LivePost {
+        let expected = job::receipt::ResultIdentity {
+            workspace_id: workspace.clone(),
+            job_id: child_job.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            input_digest: attempt.input_digest.clone(),
+            submission_digest: digest.clone(),
+        };
+        let receipt = http
+            .ok::<job::receipt::ResultReceipt>(
+                "/workers/self/backend-job-result",
+                worker_id,
+                &job::receipt::SubmitResult {
+                    dispatch_id: "journal-result-fixture".into(),
+                    expected: expected.clone(),
+                    result: result.clone(),
+                },
+            )
+            .await;
+        assert_eq!(
+            receipt,
+            job::receipt::ResultReceipt::Accepted { identity: expected }
+        );
+        assert_eq!(current().await.0.state, BackendJobState::Finalizing);
+    } else {
+        let (before_restart, unsent) = current().await;
+        assert_eq!(before_restart.state, BackendJobState::Pending);
+        assert_eq!(unsent.state, BackendJobAttemptState::Dispatched);
+        assert!(unsent.result.is_none());
+        assert!(
+            native
+                .active_journal_generation(&host, &grant.journal_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_no_settlement().await;
+    }
+
+    listeners.shutdown().await;
+    runtime_servers.shutdown().await;
+    if result_path == ResultPath::RestartBeforePost {
+        // Historical membership alone does not authorize even a real completion.
+        let before = current().await;
+        assert_eq!(
+            db.execute(
+                "UPDATE backend_job_recording_inputs SET current_child_job_id=NULL
+             WHERE workspace_id=$1 AND job_id=$2 AND current_child_job_id=$3",
+                &[&workspace, host_job, child_job],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        reopen().await;
+        assert_eq!(current().await, before);
+        assert_eq!(
+            db.execute(
+                "UPDATE backend_job_recording_inputs SET current_child_job_id=$3
+             WHERE workspace_id=$1 AND job_id=$2 AND current_child_job_id IS NULL",
+                &[&workspace, host_job, child_job],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_no_settlement().await;
+    }
+    let restarted = reopen().await;
+    let (finalizing, applied) = current().await;
     assert_eq!(finalizing.state, BackendJobState::Finalizing);
+    assert_eq!(applied.state, BackendJobAttemptState::Completed);
     assert_eq!(applied.attempt_id, attempt.attempt_id);
+    assert_eq!(applied.worker, attempt.worker);
+    assert_eq!(applied.runtime_run_id, attempt.runtime_run_id);
+    assert_eq!(applied.input_digest, attempt.input_digest);
     assert_eq!(applied.result, Some(result));
-    assert!(applied.result_digest.is_some());
+    assert_eq!(applied.result_digest, Some(digest));
     assert_eq!(finalizing.result_digest, applied.result_digest);
     assert_eq!(
         applied.result_application_disposition,
@@ -768,47 +1197,13 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
     );
     assert!(applied.result_application_recorded_at.is_some());
     assert!(applied.worker_cleanup_completed_at.is_none());
-    assert_eq!(
-        db.query_one(
-            "SELECT count(*) FROM backend_job_execution_fences WHERE workspace_id=$1 AND job_id=$2",
-            &[&workspace, child_job],
-        )
-        .await
-        .unwrap()
-        .get::<_, i64>(0),
-        0,
-        "Applied is not independent execution-release evidence"
-    );
-    assert_one_child().await;
-    assert_eq!(execution.stops.load(Ordering::Relaxed), 0);
-
-    listeners.abort_all();
-    while listeners.join_next().await.is_some() {}
-    // Reopen via ordinary startup, without a live Runtime owner. A saved
-    // result does not allow the finite parent to select another prefix.
-    let open = async || {
-        let mut restarted = super::catalog::PostgresCatalog::open(
-            endpoint(&config),
-            super::catalog::OpenCatalog::Existing,
-        )
-        .await
-        .unwrap();
-        restarted
-            .bind_drive_storage(Some(native_root.clone()), false)
-            .await
-            .unwrap();
-        restarted
-    };
-    let reopen = async || {
-        drop(
-            postgres_test_router_at(
-                CatalogLaunch::postgres(open().await, signing_root.clone(), None),
-                backend_address,
-            )
-            .await,
-        );
-        Arc::new(open().await)
-    };
+    assert_no_settlement().await;
+    assert_eq!(finite_input().await, before_replay);
+    if result_path == ResultPath::RestartBeforePost {
+        reopen().await;
+        assert_eq!(current().await, (finalizing, applied.clone()));
+        assert_no_settlement().await;
+    }
     let state = async |id: &str| {
         db.query_one(
             "SELECT state FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2",
@@ -818,7 +1213,6 @@ async fn signed_finite_journal_recording_dispatches_one_child_and_applies_saved_
         .unwrap()
         .get::<_, String>(0)
     };
-    let restarted = reopen().await;
     assert_eq!(state(child_job).await, "finalizing");
     assert!(
         restarted

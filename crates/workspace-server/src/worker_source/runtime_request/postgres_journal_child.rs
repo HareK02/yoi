@@ -177,13 +177,24 @@ impl Scope {
         host: &JournalHostContext,
         input: &JournalInput,
     ) -> Result<JournalGeneration> {
-        let generation = store
-            .retained_journal_generation(host, &self.grant().journal_id, &self.binding())
-            .map_err(domain)?
+        self.retained_generation(store, host, input)?
             .ok_or_else(|| {
                 Error::RepositoryConflict("Journal attempt has no prepared generation".into())
-            })?;
-        input.validate_generation(&generation).map_err(domain)?;
+            })
+    }
+
+    fn retained_generation(
+        &self,
+        store: &SubjektivStore,
+        host: &JournalHostContext,
+        input: &JournalInput,
+    ) -> Result<Option<JournalGeneration>> {
+        let generation = store
+            .retained_journal_generation(host, &self.grant().journal_id, &self.binding())
+            .map_err(domain)?;
+        if let Some(generation) = &generation {
+            input.validate_generation(generation).map_err(domain)?;
+        }
         Ok(generation)
     }
 
@@ -232,17 +243,31 @@ async fn signed_scope(
 ) -> Result<Scope> {
     let id = source.worker_id.as_deref().ok_or_else(denied)?;
     let worker = RuntimeWorkerRef::new(&source.runtime_id, id);
-    lock_worker_authority(tx, workspace, id).await?;
-    let origin = current_worker_origin(
+    let scope = worker_scope(
         tx,
         workspace,
-        &source.runtime_id,
-        id,
+        &worker,
         &source.authentication_binding_id,
-        true,
+        receipts,
     )
     .await?;
-    let binding = backend_jobs::read_worker_job_binding(tx, workspace, &worker)
+    scope.require_time()?;
+    Ok(scope)
+}
+
+/// Validate durable ownership without authorizing any new Worker callback.
+async fn worker_scope(
+    tx: &impl GenericClient,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+    runtime_binding: &str,
+    receipts: bool,
+) -> Result<Scope> {
+    let id = &worker.worker_id;
+    lock_worker_authority(tx, workspace, id).await?;
+    let origin =
+        current_worker_origin(tx, workspace, &worker.runtime_id, id, runtime_binding, true).await?;
+    let binding = backend_jobs::read_worker_job_binding(tx, workspace, worker)
         .await?
         .ok_or_else(denied)?;
     let scope = locked_scope(tx, workspace, &binding.job_id).await?;
@@ -256,13 +281,12 @@ async fn signed_scope(
         || origin.singleton.is_some()
         || origin.allocation != allocation_key(&binding.attempt_id)
         || scope.attempt.attempt_id != binding.attempt_id
-        || scope.attempt.worker.as_ref() != Some(&worker)
+        || scope.attempt.worker.as_ref() != Some(worker)
         || scope.attempt.runtime_run_id.as_deref()
             != Some(runtime_run_id(&binding.attempt_id).as_str())
     {
         return Err(denied());
     }
-    scope.require_time()?;
     Ok(scope)
 }
 
@@ -542,6 +566,77 @@ impl PostgresCatalog {
         .await
     }
 
+    /// Recover a result already committed by native Journal `finish` without
+    /// reopening admission or contacting Runtime. Settlement remains separate.
+    pub(crate) async fn recover_unsent_journal_job_results(
+        self: &Arc<Self>,
+        workspace: &str,
+    ) -> Result<()> {
+        const PAGE: i64 = 100;
+        let Some(native) = self.native_subjects.as_ref() else {
+            return Ok(());
+        };
+        let mut after: Option<String> = None;
+        loop {
+            let ids: Vec<String> = self.pool().transact(async |tx| {
+                tx.query(
+                    "SELECT a.job_id FROM backend_job_attempts a JOIN backend_jobs j USING (workspace_id,job_id)
+                     WHERE a.workspace_id=$1 AND a.attempt=j.current_attempt AND j.state='pending'
+                       AND a.state='dispatched' AND a.worker_id IS NOT NULL AND a.runtime_run_id IS NOT NULL
+                       AND j.input_disposition='available'
+                       AND jsonb_typeof(j.request_json::jsonb #> '{grants,subjektiv_journal}')='object'
+                       AND ($2::text IS NULL OR a.job_id COLLATE \"C\" > $2)
+                     ORDER BY a.job_id COLLATE \"C\" LIMIT $3",
+                    &[&workspace, &after, &PAGE],
+                ).await.map_err(unavailable)?.iter().map(|row| row.try_get(0).map_err(unavailable)).collect()
+            }).await?;
+            for id in &ids {
+                let catalog = self.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let (workspace_id, job_id) = (workspace.to_owned(), id.clone());
+                let recovered = native
+                    .executor()?
+                    .run(move || {
+                        let placement = catalog
+                            .native_subjects
+                            .as_ref()
+                            .ok_or(Error::DbExecutorUnavailable)?;
+                        placement.with_writer_fence(&workspace_id, |reader| {
+                            runtime.block_on(catalog.pool().transact(async |tx| {
+                                reconcile_saved_completion(
+                                    tx,
+                                    &catalog,
+                                    reader,
+                                    &workspace_id,
+                                    &job_id,
+                                )
+                                .await
+                            }))
+                        })
+                    })
+                    .await;
+                match recovered {
+                    Ok(true) => {
+                        tracing::info!(workspace, job_id=%id, "Reconciled saved Journal completion without result replay")
+                    }
+                    Ok(false) => {}
+                    Err(
+                        Error::WorkspacePermissionDenied(_)
+                        | Error::InvalidInput(_)
+                        | Error::RepositoryConflict(_),
+                    ) => {
+                        tracing::warn!(workspace, job_id=%id, "Saved Journal authority or completion could not be reconciled; preserving attempt")
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if ids.len() < PAGE as usize {
+                return Ok(());
+            }
+            after = ids.into_iter().last();
+        }
+    }
+
     pub(crate) async fn accept_journal_child_result(
         self: &Arc<Self>,
         owner: JobHostOwner,
@@ -601,6 +696,87 @@ impl PostgresCatalog {
     }
 }
 
+async fn reconcile_saved_completion(
+    tx: &tokio_postgres::Transaction<'_>,
+    catalog: &PostgresCatalog,
+    reader: &SubjektivStore,
+    workspace: &str,
+    job_id: &str,
+) -> Result<bool> {
+    let Some((job, attempt)) =
+        backend_jobs::read_current_job_attempt(tx, workspace, job_id).await?
+    else {
+        return Ok(false);
+    };
+    if job.state != BackendJobState::Pending || attempt.state != BackendJobAttemptState::Dispatched
+    {
+        return Ok(false);
+    }
+    // Follow the producer's native writer -> finite parent -> Worker -> child
+    // order. The parent row protects its current-child link through the CAS.
+    let input =
+        super::journal_producer::require_linked_child(tx, catalog, workspace, &job.request).await?;
+    let database = reader.database_identity().map_err(subjektiv_store_error)?;
+    if database != subjektiv::DatabaseIdentity::from(&input.scope.database) {
+        return Err(denied());
+    }
+    let owner = JobHostOwner::try_from(&attempt)?;
+    let runtime_binding: String = tx
+        .query_opt(
+            "SELECT binding_id FROM workspace_runtime_bindings
+         WHERE workspace_id=$1 AND runtime_id=$2 AND revoked_at IS NULL",
+            &[&workspace, &owner.worker.runtime_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(denied)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    // Take Worker and Job locks in the live acceptance order, then verify the
+    // exact preimage. The writer fence is held through the PG commit.
+    let scope = worker_scope(tx, workspace, &owner.worker, &runtime_binding, false).await?;
+    if scope.job != job || scope.attempt != attempt {
+        return Ok(false);
+    }
+    scope.require_policy(tx, catalog, INPUT_OPERATIONS).await?;
+    scope.require_policy(tx, catalog, &[FINISH]).await?;
+    let Some(completion) = lookup_saved_completion(reader, &scope)? else {
+        return Ok(false);
+    };
+    // No live deadline or Host admission is renewed: the native writer already
+    // committed this completion under the original exact attempt authority.
+    let submission = BackendJobResultSubmission {
+        job_id: owner.job_id,
+        attempt_id: owner.attempt_id,
+        input_digest: owner.input_digest,
+        result: serde_json::to_value(completion)
+            .map_err(|error| Error::Store(error.to_string()))?,
+    };
+    backend_job_result::accept(
+        tx,
+        workspace,
+        &owner.worker,
+        &submission,
+        &chrono::Utc::now().to_rfc3339(),
+        Some(&scope.job.intent_fingerprint),
+    )
+    .await?;
+    Ok(true)
+}
+
+fn lookup_saved_completion(
+    reader: &SubjektivStore,
+    scope: &Scope,
+) -> Result<Option<JournalJobCompletion>> {
+    let host = scope.host(reader)?;
+    let Some(generation) = scope.retained_generation(reader, &host, &scope.input()?)? else {
+        return Ok(None);
+    };
+    let ctx = JournalJobContext::validated_recovery(reader, &host, &generation.id, scope.binding())
+        .map_err(domain)?;
+    service::lookup_saved_completion(reader, &ctx).map_err(domain)
+}
+
 fn verify_saved_completion(
     reader: &SubjektivStore,
     scope: &Scope,
@@ -610,23 +786,7 @@ fn verify_saved_completion(
         || Error::InvalidInput("Journal result differs from saved checkpoint completion".into());
     let claimed: JournalJobCompletion = serde_json::from_value(value.clone())
         .map_err(|error| Error::InvalidInput(error.to_string()))?;
-    let host = scope.host(reader)?;
-    let g = scope.generation(reader, &host, &scope.input()?)?;
-    if claimed.generation_id != g.id {
-        return Err(mismatch());
-    }
-    // An active generation has no saved completion; do not call its finishing
-    // path. The query-only reader also makes writes impossible if a closed
-    // generation was cancelled instead of completed.
-    if reader
-        .active_journal_generation(&host, &g.journal_id)
-        .map_err(domain)?
-        .is_some_and(|active| active.id == g.id)
-    {
-        return Err(mismatch());
-    }
-    let ctx = JournalJobContext::validated_recovery(reader, &host, &g.id, g.job).map_err(domain)?;
-    let saved = service::finish(reader, &ctx).map_err(domain)?;
+    let saved = lookup_saved_completion(reader, scope)?.ok_or_else(mismatch)?;
     if claimed != saved
         || *value != serde_json::to_value(saved).map_err(|error| Error::Store(error.to_string()))?
     {

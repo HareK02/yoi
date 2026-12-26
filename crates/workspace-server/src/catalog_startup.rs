@@ -70,6 +70,9 @@ async fn recover_fenced_jobs(
             .recover_unsent_memory_job_results(&workspace.workspace_id)
             .await?;
         catalog
+            .recover_unsent_journal_job_results(&workspace.workspace_id)
+            .await?;
+        catalog
             .recover_settleable_backend_jobs(&workspace.workspace_id)
             .await?;
     }
