@@ -45,7 +45,7 @@ pub(in crate::server) fn postgres_worker_read_router(
         )
         .route(
             SubjektivMemoryBackend::METADATA.path,
-            axum::routing::post(read_subject_resident),
+            axum::routing::post(execute_subject_memory_operation),
         )
         .route(
             "/api/w/{workspace_id}/subjektiv/journal/startup",
@@ -348,7 +348,7 @@ async fn authorize_bound(
         BoundAuthorizationTarget::Subject {} => {
             route
                 .store
-                .authorize_subject_startup_operation(workspace_id, source, request.operation)
+                .authorize_subject_bound_operation(workspace_id, source, request.operation)
                 .await
         }
         _ => Err(Error::WorkspacePermissionDenied(
@@ -367,7 +367,7 @@ async fn authorize_bound(
     }
 }
 
-async fn read_subject_resident(
+async fn execute_subject_memory_operation(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
@@ -391,7 +391,7 @@ async fn read_subject_resident(
     };
     match route
         .store
-        .read_subject_resident(workspace_id, source, request.operation)
+        .execute_subject_memory_operation(workspace_id, source, request.operation)
         .await
     {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),

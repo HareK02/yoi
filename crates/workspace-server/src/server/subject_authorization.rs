@@ -657,6 +657,24 @@ fn live_child_grant(
     WorkerAuthorityView::from(api).live_child_grant(worker)
 }
 
+pub(crate) const CONSOLIDATION_OPERATIONS: &[&str] = &[
+    "memory.consolidation.supply",
+    "memory.staging.list",
+    "memory.staging.read",
+    "memory.read",
+    "memory.query",
+    "memory.resident.read",
+    "memory.resident.supply",
+    "memory.candidate.decide",
+    "memory.proposal.validate",
+    "memory.changes.list",
+    "memory.receipt.read",
+    "memory.surface.prepare",
+    "memory.surface.supply",
+    "memory.surface.publish",
+    "memory.surface.fail",
+];
+
 /// Job domain capabilities attenuate this policy; they are never non-Subject
 /// compatibility. A missing frozen origin cannot mint new operation permissions.
 fn job_permissions(
@@ -721,23 +739,7 @@ fn job_permissions_with_policy(
     // Domain grants are immutable capabilities, not policy snapshots. Resolve
     // only this Job kind's operations against current policy, never a whole Set.
     let operations: &[&str] = if job.request.grants.subjektiv_consolidation.is_some() {
-        &[
-            "memory.consolidation.supply",
-            "memory.staging.list",
-            "memory.staging.read",
-            "memory.read",
-            "memory.query",
-            "memory.resident.read",
-            "memory.resident.supply",
-            "memory.candidate.decide",
-            "memory.proposal.validate",
-            "memory.changes.list",
-            "memory.receipt.read",
-            "memory.surface.prepare",
-            "memory.surface.supply",
-            "memory.surface.publish",
-            "memory.surface.fail",
-        ]
+        CONSOLIDATION_OPERATIONS
     } else {
         &[
             "journal.job.input.read",

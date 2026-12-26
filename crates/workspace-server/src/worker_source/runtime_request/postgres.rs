@@ -56,6 +56,8 @@ mod subject_policy;
 pub(crate) use subject_body::SubjectBodyStartAdmission;
 #[path = "postgres_subject_lifecycle.rs"]
 mod subject_lifecycle;
+#[path = "postgres_subject_memory_job.rs"]
+mod subject_memory_job;
 #[path = "postgres_subject_plugin_read.rs"]
 mod subject_plugin_read;
 #[path = "postgres_subject_resident.rs"]

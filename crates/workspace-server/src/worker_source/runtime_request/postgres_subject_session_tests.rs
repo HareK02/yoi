@@ -830,3 +830,184 @@ async fn saved_scoped_child_drive_uses_current_policy_and_frozen_scope() {
     drop(observer);
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the private PostgreSQL 17 fixture"]
+async fn memory_job_callbacks_require_live_attempt_origin_and_current_policy() {
+    use crate::backend_job::{
+        BackendJobRequest, SubjektivConsolidationGrant, allocation_key, attempt_id, runtime_run_id,
+    };
+    use server_api::{
+        SubjektivMemoryBackendOperation as Op, SubjektivMemoryBackendResponse,
+        SubjektivMemoryCandidateListRequest, SubjektivMemoryCandidateReadRequest,
+        SubjektivSurfacePrepareRequest,
+    };
+
+    let mut pg = PgFixture::start().await;
+    let (mut catalog, workspace, observer) = catalog(&pg.config()).await;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("server/feature-storage")).unwrap();
+    catalog.bind_drive_storage(Some(root), true).await.unwrap();
+    let native = catalog
+        .native_subjects
+        .as_ref()
+        .unwrap()
+        .open(&workspace)
+        .unwrap();
+    let subject = native
+        .create_subject(SubjectRole::new("Memory Job fixture").unwrap())
+        .unwrap()
+        .id;
+    let db = &observer.client;
+    let body = seed_body(db, &workspace, &subject, "memory-body", "created").await;
+    let worker = "memory-job-worker";
+    for id in [body.worker.worker_id.as_str(), worker] {
+        db.execute(
+            "INSERT INTO worker_registry
+           (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+           VALUES ($1,$2,$3,'Memory fixture','normal','1','1')",
+            &[&workspace, &RUNTIME, &id],
+        )
+        .await
+        .unwrap();
+    }
+    let request = BackendJobRequest {
+        job_id: "memory-job-fixture".into(),
+        purpose: "subjektiv_consolidation".into(),
+        input_ref: format!("subjektiv://{subject}/consolidation"),
+        input: serde_json::json!({"subject_id": &subject, "candidate_ids": []}),
+        instruction: "Fixture for an already saved exact consolidation attempt".into(),
+        profile: "builtin:subjektiv-memory-consolidation".into(),
+        grants: crate::backend_job::BackendJobGrants {
+            subjektiv_consolidation: Some(SubjektivConsolidationGrant {
+                subject_id: subject.clone(),
+                candidate_ids: Vec::new(),
+            }),
+            ..Default::default()
+        },
+        source_worker: Some(body.worker.clone()),
+        notification_target: None,
+        serialization_key: None,
+        limits: Default::default(),
+    };
+    let attempt = attempt_id(&request.job_id, 1);
+    let now = chrono::Utc::now().to_rfc3339();
+    let deadline = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let digest = request.input_digest().unwrap();
+    db.batch_execute("BEGIN").await.unwrap();
+    db.execute("INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,
+                   state,current_attempt,created_at,updated_at,resource_key)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',1,$8,$8,$9)",
+               &[&workspace,&request.job_id,&request.purpose,&digest,&request.input_ref,&serde_json::to_string(&request).unwrap(),&request.fingerprint().unwrap(),&now,&request.resource_key()]).await.unwrap();
+    db.execute("INSERT INTO worker_create_reservations
+                     (workspace_id,allocation_key,runtime_id,worker_id,create_fingerprint,state,created_at,updated_at)
+                     VALUES ($1,$2,$3,$4,'fixture-create','created',$5,$5)",
+                &[&workspace,&allocation_key(&attempt),&RUNTIME,&worker,&now]).await.unwrap();
+    db.execute("INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+                     runtime_id,worker_id,runtime_run_id,deadline_at,created_at,updated_at,dispatched_at)
+                     VALUES ($1,$2,$3,1,$4,'dispatched',$5,$6,$7,$8,$9,$9,$9)",
+                &[&workspace,&request.job_id,&attempt,&digest,&RUNTIME,&worker,&runtime_run_id(&attempt),&deadline,&now]).await.unwrap();
+    db.batch_execute("COMMIT").await.unwrap();
+    let source = VerifiedRuntimeRequestSource {
+        runtime_id: RUNTIME.into(),
+        worker_id: Some(worker.into()),
+        authentication_binding_id: BINDING.into(),
+        token_id_hash: None,
+    };
+    let catalog = Arc::new(catalog);
+    let list = || Op::ListCandidates(SubjektivMemoryCandidateListRequest { limit: None });
+    assert!(matches!(
+        catalog
+            .execute_subject_memory_operation(workspace.clone(), source.clone(), list())
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    let registry = worker::feature::permissions::builtin_permission_registry(
+        WorkspaceId::parse(&workspace).unwrap(),
+    )
+    .unwrap();
+    let request = SubjectPermissionPolicyMutation {
+        operation_id: "allow-memory-job-fixture".into(),
+        expected_change_id: None,
+        action: SubjectPermissionPolicyAction::Replace {
+            execution: PermissionAssignment {
+                grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                    namespace: NamespaceId::parse("memory").unwrap(),
+                    keys: [
+                        "memory.staging.list",
+                        "memory.staging.read",
+                        "memory.surface.prepare",
+                        "memory.consolidation.supply",
+                    ]
+                    .into_iter()
+                    .map(|op| PermissionKey::parse(op).unwrap())
+                    .collect(),
+                })],
+                ..Default::default()
+            },
+            delegation: PermissionAssignment::default(),
+        },
+    };
+    catalog
+        .pool()
+        .transact(async |tx| {
+            mutate(tx, &workspace, OWNER, &subject, &request, registry.host()).await
+        })
+        .await
+        .unwrap();
+    let bound = catalog
+        .authorize_subject_bound_operation(
+            workspace.clone(),
+            source.clone(),
+            "memory.consolidation.supply".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bound,
+        server_api::authorization::PermissionResource::Subject {
+            workspace_id: workspace.clone(),
+            subject_id: subject.clone()
+        }
+    );
+    assert!(
+        matches!(catalog.execute_subject_memory_operation(workspace.clone(), source.clone(), list()).await.unwrap(), SubjektivMemoryBackendResponse::Candidates(c) if c.items.is_empty() && !c.has_more)
+    );
+    assert!(matches!(
+        catalog
+            .execute_subject_memory_operation(
+                workspace.clone(),
+                source.clone(),
+                Op::ReadCandidate(SubjektivMemoryCandidateReadRequest {
+                    candidate_id: "not-in-batch".into()
+                })
+            )
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        catalog
+            .execute_subject_memory_operation(
+                workspace.clone(),
+                source.clone(),
+                Op::PrepareSurface(SubjektivSurfacePrepareRequest {})
+            )
+            .await
+            .unwrap(),
+        SubjektivMemoryBackendResponse::SurfacePrepared(_)
+    ));
+    db.execute(
+        "DELETE FROM worker_singleton_owners WHERE workspace_id=$1 AND singleton_key=$2",
+        &[&workspace, &body.key],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        catalog
+            .execute_subject_memory_operation(workspace, source, list())
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    pg.stop();
+}

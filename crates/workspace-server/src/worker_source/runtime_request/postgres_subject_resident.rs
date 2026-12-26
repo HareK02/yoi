@@ -26,12 +26,18 @@ fn deny() -> Error {
 
 impl PostgresCatalog {
     // Never convert other bound targets or operations into this Subject scope.
-    pub(crate) async fn authorize_subject_startup_operation(
+    pub(crate) async fn authorize_subject_bound_operation(
         self: &Arc<Self>,
         workspace: String,
         source: VerifiedRuntimeRequestSource,
         operation: String,
     ) -> Result<PermissionResource> {
+        if let Some(resource) = self
+            .authorize_memory_job_operation(&workspace, &source, &operation)
+            .await?
+        {
+            return Ok(resource);
+        }
         if !matches!(
             operation.as_str(),
             "memory.resident.read"
@@ -47,7 +53,7 @@ impl PostgresCatalog {
         .await
     }
 
-    pub(crate) async fn read_subject_resident(
+    pub(crate) async fn execute_subject_memory_operation(
         self: &Arc<Self>,
         workspace: String,
         source: VerifiedRuntimeRequestSource,
@@ -57,7 +63,9 @@ impl PostgresCatalog {
             &operation,
             SubjektivMemoryBackendOperation::ResidentContext(_)
         ) {
-            return Err(deny());
+            return self
+                .run_memory_job_operation(workspace, source, operation)
+                .await;
         }
         self.with_current_body_startup_access(
             workspace,

@@ -59,7 +59,7 @@ mod provider_source_policy;
 mod review_status;
 mod service_authority;
 pub(crate) mod session_registration;
-mod subject_authorization;
+pub(crate) mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
 pub(crate) mod ticket_conversation;

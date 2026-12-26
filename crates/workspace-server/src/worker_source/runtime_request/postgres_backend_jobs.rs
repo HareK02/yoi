@@ -1,7 +1,7 @@
 //! Native catalog Job records. Callers own authorization and the transaction.
 //! These storage helpers do not allocate Workers, start Jobs, or recover effects.
 
-use tokio_postgres::{Row, Transaction};
+use tokio_postgres::{GenericClient, Row, Transaction};
 use worker_runtime::identity::RuntimeWorkerRef;
 
 use super::{backend_job_settlement::execution_finished, unavailable};
@@ -109,7 +109,7 @@ fn job_and_attempt(
 }
 
 pub(super) async fn read_job_inner(
-    tx: &Transaction<'_>,
+    tx: &impl GenericClient,
     workspace: &str,
     job_id: &str,
     lock: bool,
@@ -161,7 +161,7 @@ pub(super) async fn read_attempt(
 }
 
 pub(super) async fn read_current_job_attempt(
-    tx: &Transaction<'_>,
+    tx: &impl GenericClient,
     workspace: &str,
     job_id: &str,
 ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>> {
@@ -208,7 +208,7 @@ pub(super) async fn read_owned_job_attempt(
 
 /// Historical association for registry projection only, not current ownership.
 pub(super) async fn read_worker_job_binding(
-    tx: &Transaction<'_>,
+    tx: &impl GenericClient,
     workspace: &str,
     worker: &RuntimeWorkerRef,
 ) -> Result<Option<BackendJobWorkerBinding>> {
