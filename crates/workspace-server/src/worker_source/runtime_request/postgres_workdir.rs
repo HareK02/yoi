@@ -217,23 +217,105 @@ impl PostgresCatalog {
         account: &str,
         limit: i64,
     ) -> Result<Vec<crate::store::WorkdirCatalogEntry>> {
-        self.pool().transact(async |tx| {
-            require_access(tx, workspace, account).await?;
-            let rows = tx.query(&format!("SELECT {COLUMNS},p.repository_key,l.runtime_id,l.worker_id,w.display_name,l.linked_at
-                FROM workdir_registry r
-                JOIN repositories p ON (p.workspace_id,p.repository_id)=(r.workspace_id,r.repository_id)
-                LEFT JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(r.workspace_id,r.workdir_id) AND l.unlinked_at IS NULL
-                LEFT JOIN worker_registry w ON (w.workspace_id,w.runtime_id,w.worker_id)=(l.workspace_id,l.runtime_id,l.worker_id)
-                WHERE r.workspace_id=$1 AND r.source_kind='repository'
-                ORDER BY r.updated_at COLLATE \"C\" DESC LIMIT $2"), &[&workspace, &limit]).await.map_err(unavailable)?;
-            rows.into_iter().map(read_projection).collect()
-        }).await
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                query_workdir_entries(tx, workspace, limit, false).await
+            })
+            .await
+    }
+
+    /// Workspace-facing inventory: Repository entries plus non-terminal
+    /// External grants (pending/online/offline) with their permission ceiling
+    /// and current occupancy. Revoked/expired grants are excluded. Runtime
+    /// observation paths stay on `list_repository_workdirs`.
+    pub(crate) async fn list_workspace_workdirs(
+        &self,
+        workspace: &str,
+        account: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::store::WorkdirCatalogEntry>> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                query_workdir_entries(tx, workspace, limit, true).await
+            })
+            .await
     }
 }
 
+async fn query_workdir_entries(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    limit: i64,
+    include_external: bool,
+) -> Result<Vec<crate::store::WorkdirCatalogEntry>> {
+    let repository_join = if include_external {
+        "LEFT JOIN"
+    } else {
+        "JOIN"
+    };
+    let source_filter = if include_external {
+        "AND (r.source_kind = 'repository' OR (r.source_kind = 'external_grant' \
+         AND g.status NOT IN ('revoked', 'expired')))"
+    } else {
+        "AND r.source_kind = 'repository'"
+    };
+    let rows = tx.query(&format!("SELECT {COLUMNS},p.repository_key,l.runtime_id,l.worker_id,w.display_name,l.linked_at,g.permissions
+        FROM workdir_registry r
+        {repository_join} repositories p ON (p.workspace_id,p.repository_id)=(r.workspace_id,r.repository_id)
+        LEFT JOIN external_workdir_grants g ON (g.workspace_id,g.workdir_id,g.grant_id)=(r.workspace_id,r.workdir_id,r.external_grant_id)
+        LEFT JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(r.workspace_id,r.workdir_id) AND l.unlinked_at IS NULL
+        LEFT JOIN worker_registry w ON (w.workspace_id,w.runtime_id,w.worker_id)=(l.workspace_id,l.runtime_id,l.worker_id)
+        WHERE r.workspace_id=$1 {source_filter}
+        ORDER BY r.updated_at COLLATE \"C\" DESC LIMIT $2"), &[&workspace, &limit]).await.map_err(unavailable)?;
+    rows.into_iter().map(read_projection).collect()
+}
+
 fn read_projection(row: Row) -> Result<crate::store::WorkdirCatalogEntry> {
-    use ::workdir::workspace::WorkingDirectoryOccupancy;
+    use ::workdir::workspace::{WorkdirPermissionSummary, WorkingDirectoryOccupancy};
     let record = read_registry(&row)?;
+    let repository_key: Option<String> = row.try_get(19).map_err(unavailable)?;
+    // Mirror the SQLite catalog projection: hierarchical grant levels map to a
+    // summary, legacy non-hierarchical combinations stay unprojectable (None),
+    // and a missing/unknown persisted level is an inconsistency, not a guess.
+    let external_grant_permissions = match &record.source {
+        WorkdirRegistrySource::Repository { .. } => {
+            if repository_key.is_none() {
+                return Err(Error::RegistryInconsistency(
+                    "Workdir catalog Repository is unavailable".into(),
+                ));
+            }
+            None
+        }
+        WorkdirRegistrySource::WorkspaceConfig { .. } => None,
+        WorkdirRegistrySource::ExternalGrant { .. } => {
+            let permissions: Option<String> = row.try_get(24).map_err(unavailable)?;
+            match permissions.as_deref() {
+                Some("read_only") => Some(WorkdirPermissionSummary {
+                    read: true,
+                    write: false,
+                    command: false,
+                }),
+                Some("read_write") => Some(WorkdirPermissionSummary {
+                    read: true,
+                    write: true,
+                    command: false,
+                }),
+                Some("read_write_command") => Some(WorkdirPermissionSummary {
+                    read: true,
+                    write: true,
+                    command: true,
+                }),
+                Some("command_only" | "read_command") => None,
+                _ => {
+                    return Err(Error::RegistryInconsistency(
+                        "Workdir catalog External grant permissions are unavailable".into(),
+                    ));
+                }
+            }
+        }
+    };
     let occupied_by =
         if let Some(runtime_id) = row.try_get::<_, Option<String>>(20).map_err(unavailable)? {
             Some(WorkingDirectoryOccupancy {
@@ -247,8 +329,8 @@ fn read_projection(row: Row) -> Result<crate::store::WorkdirCatalogEntry> {
         };
     Ok(crate::store::WorkdirCatalogEntry {
         record,
-        repository_key: row.try_get(19).map_err(unavailable)?,
-        external_grant_permissions: None,
+        repository_key,
+        external_grant_permissions,
         occupied_by,
     })
 }
@@ -288,9 +370,10 @@ impl PostgresCatalog {
     ) -> Result<Option<crate::store::WorkdirCatalogEntry>> {
         self.pool().transact(async |tx| {
             require_access(tx, workspace, account).await?;
-            tx.query_opt(&format!("SELECT {COLUMNS},p.repository_key,l.runtime_id,l.worker_id,w.display_name,l.linked_at
+            tx.query_opt(&format!("SELECT {COLUMNS},p.repository_key,l.runtime_id,l.worker_id,w.display_name,l.linked_at,g.permissions
                 FROM workdir_registry r
                 JOIN repositories p ON (p.workspace_id,p.repository_id)=(r.workspace_id,r.repository_id)
+                LEFT JOIN external_workdir_grants g ON (g.workspace_id,g.workdir_id,g.grant_id)=(r.workspace_id,r.workdir_id,r.external_grant_id)
                 LEFT JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(r.workspace_id,r.workdir_id) AND l.unlinked_at IS NULL
                 LEFT JOIN worker_registry w ON (w.workspace_id,w.runtime_id,w.worker_id)=(l.workspace_id,l.runtime_id,l.worker_id)
                 WHERE r.workspace_id=$1 AND r.workdir_id=$2 AND r.source_kind='repository'"), &[&workspace, &id])

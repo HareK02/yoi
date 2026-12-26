@@ -576,11 +576,11 @@ impl PgWorkdirs {
         }
         let items = self
             .store
-            .list_repository_workdirs(workspace, &self.account, 200)
+            .list_workspace_workdirs(workspace, &self.account, 200)
             .await?
             .iter()
             .filter(|e| expected_runtime.is_none_or(|r| e.record.source.runtime_id() == Some(r)))
-            .map(|e| project_entry(e).into())
+            .filter_map(|e| project_workspace_entry(e).map(Into::into))
             .collect();
         let diagnostics = workdir_inventory_diagnostics(
             result
@@ -611,6 +611,23 @@ pub(super) fn project_entry(entry: &crate::store::WorkdirCatalogEntry) -> Workin
     );
     summary.occupied_by = entry.occupied_by.clone();
     summary
+}
+
+/// Project one Workspace-inventory entry, or skip a legacy External grant whose
+/// non-hierarchical permissions have no summary (mirrors the SQLite worker
+/// catalog filter). Repository entries are always projected.
+#[cfg(unix)]
+pub(super) fn project_workspace_entry(
+    entry: &crate::store::WorkdirCatalogEntry,
+) -> Option<WorkingDirectorySummary> {
+    if matches!(
+        entry.record.source,
+        crate::store::WorkdirRegistrySource::ExternalGrant { .. }
+    ) && entry.external_grant_permissions.is_none()
+    {
+        return None;
+    }
+    Some(project_entry(entry))
 }
 
 #[cfg(unix)]

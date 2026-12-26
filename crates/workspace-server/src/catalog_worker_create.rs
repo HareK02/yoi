@@ -208,10 +208,12 @@ impl PostgresWorkerCreate {
         // use this path for a Runtime-scoped read, a session or a mutation.
         let items = self
             .store
-            .list_repository_workdirs(workspace, &actor.account_id, 200)
+            .list_workspace_workdirs(workspace, &actor.account_id, 200)
             .await?
             .iter()
-            .map(|entry| workdir_creation_backend::project_entry(entry).into())
+            .filter_map(|entry| {
+                workdir_creation_backend::project_workspace_entry(entry).map(Into::into)
+            })
             .collect();
         Ok(BrowserWorkingDirectoryListResponse {
             workspace_id: workspace.to_owned(),

@@ -99,9 +99,42 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
         )
         .unwrap()
     };
+    // The ordinary Workspace inventory must project this grant (with its
+    // permission ceiling and occupancy), not only the grant endpoint itself.
+    let workspace_directory = |id: &str| {
+        let base = base.clone();
+        let backend = backend;
+        let http = http;
+        let token = token;
+        let id = id.to_owned();
+        async move {
+            let listed = workspace_json(
+                http.get(format!("{backend}{base}/working-directories"))
+                    .bearer_auth(token),
+                StatusCode::OK,
+            )
+            .await;
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["working_directory_id"] == id)
+                .cloned()
+        }
+    };
     let mut provider =
         Provider::connect(&endpoint, token, &key, &pending, pending.generation).await;
     assert_eq!(get().await.status, "online");
+    let listed = workspace_directory(&pending.working_directory_id)
+        .await
+        .expect("online External grant must appear in the Workspace inventory");
+    assert_eq!(listed["source"]["kind"], "external_grant");
+    assert_eq!(listed["source"]["grant_id"], pending.grant_id);
+    assert_eq!(
+        listed["source"]["grant_permissions"],
+        json!({"read": true, "write": false, "command": false})
+    );
+    assert!(listed["occupied_by"].is_null(), "{listed}");
 
     let mut payload = account_create_payload("product-external-worker");
     payload["workdir_attachments"] = json!([
@@ -168,6 +201,12 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
     };
     assert_eq!(link["alias"], "external");
     assert_eq!(link["working_directory_id"], pending.working_directory_id);
+    let listed = workspace_directory(&pending.working_directory_id)
+        .await
+        .expect("linked External grant must stay in the Workspace inventory");
+    assert_eq!(listed["occupied_by"]["runtime_id"], RUNTIME_ID);
+    assert_eq!(listed["occupied_by"]["worker_id"], worker);
+    assert!(listed["occupied_by"]["display_name"].is_string());
     let connection_id = link["connection_id"].as_str().unwrap();
     assert!(!connection_id.is_empty());
     let path = WorkdirPath::new("external-marker.txt").unwrap();
@@ -401,6 +440,12 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
     assert_eq!(retired.status, "revoked");
     assert_eq!(retired.cleanup_state, "completed");
     assert_eq!(retired.generation, next_generation);
+    assert!(
+        workspace_directory(&pending.working_directory_id)
+            .await
+            .is_none(),
+        "revoked/retired External grant must leave the Workspace inventory"
+    );
     let settled = cleanup(true).await;
     assert_eq!(settled["request"], unsettled["request"]);
     assert_eq!(settled["settled"], true);

@@ -16,6 +16,10 @@ mod drive_audit;
 
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
+#[path = "postgres_catalog_startup/external_workdir_inspection.rs"]
+mod external_workdir_inspection;
+#[path = "postgres_catalog_startup/external_workdir_lifecycle.rs"]
+mod external_workdir_lifecycle;
 #[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_catalog_startup/subject_body_start.rs"]
 mod subject_body_start;
