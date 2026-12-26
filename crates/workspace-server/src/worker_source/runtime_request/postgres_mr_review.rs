@@ -91,11 +91,20 @@ pub(super) async fn require_active_reviewer_child(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn request_review(
     tx: &Transaction<'_>,
-    mut i: RequestMergeRequestReview,
+    i: RequestMergeRequestReview,
 ) -> Result<RequestedMergeRequestReview> {
-    i.validate()?;
+    try_request_review(tx, i).await?
+}
+
+/// The outer result must propagate unavailable evidence, authority or storage.
+/// Only pure pre-write validation can keep already-confirmed observations.
+pub(super) async fn try_request_review(
+    tx: &Transaction<'_>,
+    mut i: RequestMergeRequestReview,
+) -> Result<Result<RequestedMergeRequestReview>> {
     let ws = i.auth.workspace_id.as_str();
     let id = i.merge_request_id.as_str();
     mr_write::lock_open_ticket(tx, ws, &i.ticket_id)
@@ -110,9 +119,11 @@ pub(super) async fn request_review(
     let mr = mr_read::get(tx, ws, id).await?;
     require_linked_owner(&mr, &i.ticket_id, &i.auth)?;
     i.require_reviewable(&mr, ReviewRequestStage::InTransaction)?;
-    i.validate_linked_ids(&linked_ids(tx, ws, &i.ticket_id).await?)?;
-
     require_active_reviewer_child(tx, ws, &i.auth, &i.child_session_id).await?;
+    if let Err(rejection) = i.validate() {
+        return Ok(Err(rejection.into()));
+    }
+    i.validate_linked_ids(&linked_ids(tx, ws, &i.ticket_id).await?)?;
     let event = i.event(
         Uuid::now_v7().to_string(),
         mr_write::next_sequence(tx, ws, id).await?,
@@ -149,9 +160,9 @@ pub(super) async fn request_review(
         .await
         .map_err(unavailable)?;
     require_one(changed)?;
-    Ok(RequestedMergeRequestReview {
+    Ok(Ok(RequestedMergeRequestReview {
         request_event: event,
-    })
+    }))
 }
 
 /// Read-only bearer routing preflight for the addressed Workspace/MR. Caller

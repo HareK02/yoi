@@ -36,15 +36,15 @@ pub(crate) async fn lock_open_ticket(
 
 pub(super) enum OpenOutcome {
     Opened(MergeRequest),
-    /// Only the explicit duplicate check before any new MR writes.
-    AlreadyOpen,
+    /// Request validation or a business conflict, before any new MR writes.
+    Rejected(MergeRequestError),
 }
 
 impl OpenOutcome {
     pub(super) fn into_result(self) -> Result<MergeRequest> {
         match self {
             Self::Opened(mr) => Ok(mr),
-            Self::AlreadyOpen => Err(OpenMergeRequest::open_conflict().into()),
+            Self::Rejected(error) => Err(error.into()),
         }
     }
 }
@@ -63,19 +63,21 @@ pub(crate) async fn open(
 /// `initial_subject_ref` is the caller's verified published source, not a claim
 /// taken from user input. OPEN does not use a Ticket assignment or replay key.
 /// Ticket targets read by the caller must be checked after `lock_open_ticket`.
-/// Only `AlreadyOpen` may preserve the caller's earlier source observations;
-/// every actual error still requires rollback.
+/// Only an explicit pre-write `Rejected` outcome may preserve the caller's
+/// earlier source observations; authorization and storage errors roll back.
 pub(super) async fn try_open(
     tx: &Transaction<'_>,
     i: OpenMergeRequest,
     initial_subject_ref: &str,
 ) -> Result<OpenOutcome> {
-    i.validate()?;
     i.auth.require_repository_scope(&i.repository_id)?;
     i.auth.validate_open_actor(&i.ticket_id)?;
     let ws = i.auth.workspace_id.as_str();
     let id = i.merge_request_id.as_str();
     lock_open_ticket(tx, ws, &i.ticket_id).await?;
+    if let Err(rejection) = i.validate() {
+        return Ok(OpenOutcome::Rejected(rejection));
+    }
     // Separate statement: after waiting, READ COMMITTED sees the previous OPEN.
     let conflict: bool = tx
         .query_one(
@@ -92,7 +94,7 @@ pub(super) async fn try_open(
         .try_get(0)
         .map_err(unavailable)?;
     if conflict {
-        return Ok(OpenOutcome::AlreadyOpen);
+        return Ok(OpenOutcome::Rejected(OpenMergeRequest::open_conflict()));
     }
     let now = i.now.to_rfc3339();
     tx.execute(

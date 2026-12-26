@@ -98,25 +98,22 @@ where
     }
     let mut subjects = Vec::with_capacity(records.len());
     for linked in records {
-        let subject_ref =
-            if let Some(subject) = addressed_subject.take_if(|_| linked.merge_request_id == id) {
-                subject
-            } else {
-                read_review_subject(tx, ws, linked, &digest, None, observe)
-                    .await?
-                    .map_err(ConfirmedCheckoutRejection::into_error)?
-            };
+        // The checkout matched the first addressed ref. The source group
+        // lock protects SQL, not Git, so the linked snapshot must observe it
+        // again independently after the checkout inspection.
+        let subject_ref = read_review_subject(tx, ws, linked, &digest, None, observe)
+            .await?
+            .map_err(ConfirmedCheckoutRejection::into_error)?;
         subjects.push(MergeRequestReviewSubject {
             merge_request_id: linked.merge_request_id.clone(),
             subject_ref,
         });
     }
-    let subject_ref = subjects
+    let linked_subject = subjects
         .iter()
         .find(|r| r.merge_request_id == id)
-        .ok_or_else(|| not_ready("Review Ticket does not match the addressed Merge Request"))?
-        .subject_ref
-        .clone();
+        .ok_or_else(|| not_ready("Review Ticket does not match the addressed Merge Request"))?;
+    let subject_ref = addressed_subject.unwrap_or_else(|| linked_subject.subject_ref.clone());
     Ok(Ok(CurrentReviewSnapshot {
         subject_ref,
         ticket_content_digest: ticket_store::mr_ticket_digest(tx, ws, ticket).await?,
@@ -368,17 +365,13 @@ impl PostgresCatalog {
                 let auth = owner_auth(current, worker)?;
                 let snapshot = match current_review_snapshot(tx, ws, id, ticket, &records, links, &observe).await? {
                     Ok(snapshot) => snapshot,
-                    // Keep the verified source observations, but never admit a
-                    // handoff or consume the registered child on a refusal.
                     Err(rejection) => {
-                        // The provider and checkout are proven, but an unbound
-                        // child is still not a valid handoff actor. The read
-                        // neither consumes the child nor issues a grant.
+                        // No new effect may outlive a missing child binding.
                         mr_review::require_active_reviewer_child(tx, ws, &auth, &input.child_session_id).await?;
-                        return Ok(Err(rejection));
+                        return Ok(Err(rejection.into_error()));
                     }
                 };
-                mr_review::request_review(
+                mr_review::try_request_review(
                     tx,
                     RequestMergeRequestReview {
                         merge_request_id: id.into(),
@@ -393,10 +386,8 @@ impl PostgresCatalog {
                     },
                 )
                 .await
-                .map(Ok)
             }))
             .await?
-            .map_err(ConfirmedCheckoutRejection::into_error)
     }
 
     pub(crate) async fn submit_catalog_mr_review<F>(

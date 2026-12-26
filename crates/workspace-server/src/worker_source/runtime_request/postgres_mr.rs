@@ -185,7 +185,7 @@ impl PostgresCatalog {
             }, &observed).await?;
             Ok(Ok((outcome, key)))
         })).await?;
-        // A checked refusal or a duplicate creates nothing. Return its error
+        // A confirmed pre-write rejection creates nothing. Return its error
         // only after the authorized group movement and notification commit.
         let (outcome, key) = outcome.map_err(ConfirmedCheckoutRejection::into_error)?;
         outcome.into_result().map(|mr| (mr, key))
