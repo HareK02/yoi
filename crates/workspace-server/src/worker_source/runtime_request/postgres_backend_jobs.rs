@@ -315,52 +315,123 @@ pub(super) fn reserved_deadline_elapsed(
 ) -> Result<bool> {
     let timestamp = |value| {
         chrono::DateTime::parse_from_rfc3339(value)
-            .map_err(|_| Error::Store("Invalid Memory Job deadline or clock".into()))
+            .map_err(|_| Error::Store("Invalid Backend Job deadline or clock".into()))
     };
     Ok(timestamp(&attempt.deadline_at)? <= timestamp(now)?)
 }
 
-/// Reserved is the only state that proves no caller ever acquired dispatch.
-/// Lock the Job just as claim does, and record the exact preclusion atomically.
+/// The caller holds the child Job row lock, which also guards the claim and
+/// creation of its Runtime allocation reservation.
+pub(super) async fn journal_attempt_unclaimed(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    attempt: &BackendJobAttemptRecord,
+) -> Result<bool> {
+    if attempt.attempt != 1
+        || attempt.state != BackendJobAttemptState::Reserved
+        || attempt.worker.is_some()
+        || attempt.runtime_run_id.is_some()
+        || attempt.dispatched_at.is_some()
+        || attempt.allocation_precluded_at.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$2 LIMIT 1",
+            &[&workspace, &crate::backend_job::allocation_key(&attempt.attempt_id)],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_none())
+}
+
 pub(super) async fn expire_unsent_memory_job(
     tx: &Transaction<'_>,
     workspace: &str,
     id: &str,
     now: &str,
 ) -> Result<()> {
-    let Some(job) = read_job_inner(tx, workspace, id, true).await? else {
+    // Lock the Job just as claim does before reading the current attempt.
+    if read_job_inner(tx, workspace, id, true).await?.is_none() {
+        return Ok(());
+    }
+    let Some((job, attempt)) = read_current_job_attempt(tx, workspace, id).await? else {
         return Ok(());
     };
     let Some(grant) = job.request.grants.subjektiv_consolidation.as_ref() else {
         return Ok(());
     };
-    require_domain(&job.request, JobDomain::Memory(&grant.subject_id))?;
-    let Some((_, attempt)) = read_current_job_attempt(tx, workspace, id).await? else {
-        return Ok(());
-    };
+    expire_unsent_job(
+        tx,
+        workspace,
+        &job,
+        &attempt,
+        now,
+        JobDomain::Memory(&grant.subject_id),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Record pre-allocation expiry for the exact current Reserved attempt. The
+/// caller holds the Job row lock and proves any domain-specific parent link.
+pub(super) async fn expire_unsent_job(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+    now: &str,
+    domain: JobDomain<'_>,
+) -> Result<bool> {
+    require_domain(&job.request, domain)?;
+    let id = job.request.job_id.as_str();
     if job.state != BackendJobState::Pending
         || attempt.state != BackendJobAttemptState::Reserved
-        || !reserved_deadline_elapsed(&attempt, now)?
+        || attempt.job_id != id
+        || attempt.attempt != job.current_attempt
+        || attempt.attempt_id != attempt_id(id, job.current_attempt)
+        || attempt.input_digest != job.input_digest
+        || !reserved_deadline_elapsed(attempt, now)?
     {
-        return Ok(());
+        return Ok(false);
     }
+    let detail = match domain {
+        JobDomain::Memory(_) => "Memory Job expired before dispatch",
+        JobDomain::Journal => "Journal child expired before dispatch",
+        JobDomain::Generic => return Ok(false),
+    };
     let changed = tx.execute("UPDATE backend_job_attempts SET state='failed', allocation_precluded_at=$4,
-           failure_category='deadline_exceeded',failure_detail='Memory Job expired before dispatch',completed_at=$4,updated_at=$4
+           failure_category='deadline_exceeded',failure_detail=$6,completed_at=$4,updated_at=$4
          WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='reserved'
-           AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL
+           AND runtime_id IS NULL AND worker_id IS NULL AND runtime_run_id IS NULL AND dispatched_at IS NULL
+           AND allocation_precluded_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM worker_create_reservations WHERE workspace_id=$1 AND allocation_key=$5)",
-        &[&workspace,&id,&attempt.attempt_id,&now,&crate::backend_job::allocation_key(&attempt.attempt_id)]).await.map_err(unavailable)?;
-    if changed == 1 {
-        tx.execute(
+        &[&workspace,&id,&attempt.attempt_id,&now,&crate::backend_job::allocation_key(&attempt.attempt_id),&detail]).await.map_err(unavailable)?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    let changed = tx
+        .execute(
             "UPDATE backend_jobs SET state='failed', failure_category='deadline_exceeded',
-            failure_detail='Memory Job expired before dispatch', completed_at=$3,updated_at=$3
-            WHERE workspace_id=$1 AND job_id=$2",
-            &[&workspace, &id, &now],
+            failure_detail=$4, completed_at=$3,updated_at=$3
+          WHERE workspace_id=$1 AND job_id=$2 AND state='pending' AND current_attempt=$5",
+            &[
+                &workspace,
+                &id,
+                &now,
+                &detail,
+                &i64::from(job.current_attempt),
+            ],
         )
         .await
         .map_err(unavailable)?;
+    if changed != 1 {
+        return Err(Error::Store(
+            "Backend Job expiry compare-and-set failed".into(),
+        ));
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn lock_namespace(
@@ -641,7 +712,13 @@ pub(super) async fn claim_for_domain(
         "SELECT count(*) FROM backend_job_attempts WHERE workspace_id=$1 AND state IN ('dispatching','dispatched')",
         &[&workspace],
     ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
-    if active >= i64::from(request.limits.max_concurrent_jobs) {
+    // Journal may have reached its deadline while waiting for the parent or
+    // Workspace slot lock. Recheck the saved attempt before claiming it.
+    if active >= i64::from(request.limits.max_concurrent_jobs)
+        || (matches!(domain, JobDomain::Journal)
+            && (!journal_attempt_unclaimed(tx, workspace, &attempt).await?
+                || reserved_deadline_elapsed(&attempt, &chrono::Utc::now().to_rfc3339())?))
+    {
         return Ok((
             BackendJobReservation {
                 job,

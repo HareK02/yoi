@@ -376,6 +376,62 @@ impl PostgresCatalog {
             .await
     }
 
+    /// Unlike startup/recording continuation, the periodic queue never selects
+    /// a new prefix. These IDs are hints; the parent link and attempt are
+    /// checked again under the canonical locks before use.
+    pub(crate) async fn next_unsent_journal_children(
+        &self,
+        workspace: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>> {
+        self.pool().transact(async |tx| {
+            tx.query(
+                "SELECT p.job_id,c.job_id,a.attempt_id FROM backend_job_recording_inputs i
+                  JOIN backend_jobs p USING (workspace_id,job_id)
+                  JOIN backend_jobs c ON (c.workspace_id,c.job_id)=(i.workspace_id,i.current_child_job_id)
+                  JOIN backend_job_attempts a ON (a.workspace_id,a.job_id,a.attempt)=(c.workspace_id,c.job_id,c.current_attempt)
+                 WHERE i.workspace_id=$1 AND p.state='pending' AND c.state='pending'
+                   AND c.input_disposition='available' AND a.attempt=1 AND a.state='reserved'
+                   AND a.runtime_id IS NULL AND a.worker_id IS NULL AND a.runtime_run_id IS NULL
+                   AND a.dispatched_at IS NULL AND a.allocation_precluded_at IS NULL
+                   AND ($2::text IS NULL OR p.job_id COLLATE \"C\">$2)
+                 ORDER BY p.job_id COLLATE \"C\" LIMIT 100",
+                &[&workspace,&after],
+            ).await.map_err(unavailable)?.iter().map(|row| Ok((
+                row.try_get(0).map_err(unavailable)?,
+                row.try_get(1).map_err(unavailable)?,
+                row.try_get(2).map_err(unavailable)?,
+            ))).collect()
+        }).await
+    }
+
+    pub(crate) async fn read_unsent_journal_child(
+        &self,
+        workspace: &str,
+        parent: &str,
+        child: &str,
+        attempt_id: &str,
+    ) -> Result<Option<BackendJobReservation>> {
+        self.pool()
+            .transact(async |tx| {
+                let Some(job) = backend_jobs::read_job_inner(tx, workspace, parent, true).await?
+                else {
+                    return Ok(None);
+                };
+                if job.state != BackendJobState::Pending || job.current_attempt != 0 {
+                    return Ok(None);
+                }
+                let input = recording_input::read(tx, workspace, parent)
+                    .await?
+                    .ok_or_else(denied)?;
+                if input.current_child_job_id.as_deref() != Some(child) {
+                    return Ok(None);
+                }
+                inspect_reserved_child(tx, workspace, parent, child, attempt_id).await
+            })
+            .await
+    }
+
     pub(crate) async fn pending_journal_parents(
         &self,
         workspace: &str,
@@ -450,17 +506,9 @@ async fn inspect_parent(
         if job.state == BackendJobState::Pending
             && attempt.state == BackendJobAttemptState::Reserved
         {
-            return Ok(Some((
-                input,
-                Some(BackendJobReservation {
-                    job,
-                    attempt,
-                    replayed: true,
-                    resource_reused: false,
-                }),
-                0,
-                vec![],
-            )));
+            let child =
+                inspect_reserved_child(tx, workspace, parent, id, &attempt.attempt_id).await?;
+            return Ok(child.map(|child| (input, Some(child), 0, vec![])));
         }
         // A child must have a closed generation and domain receiver receipt
         // before another bounded prefix is selected. No stop claim is made here.
@@ -472,6 +520,73 @@ async fn inspect_parent(
         &[&workspace,&parent]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
     let chunks = recording_input::read_chunks(tx, workspace, &input).await?;
     Ok(Some((input, None, count, chunks)))
+}
+
+/// The caller holds the finite parent's Job lock and has checked its current
+/// link. Take the child Job lock next, as allocation and binding do.
+async fn inspect_reserved_child(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    parent: &str,
+    child: &str,
+    expected_attempt_id: &str,
+) -> Result<Option<BackendJobReservation>> {
+    if backend_jobs::read_job_inner(tx, workspace, child, true)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some((job, attempt)) = backend_jobs::read_current_job_attempt(tx, workspace, child).await?
+    else {
+        return Ok(None);
+    };
+    if attempt.attempt_id != expected_attempt_id
+        || job.state != BackendJobState::Pending
+        || job.request.grants.subjektiv_journal.is_none()
+        || job.request.grants.subjektiv_consolidation.is_some()
+        || !backend_jobs::journal_attempt_unclaimed(tx, workspace, &attempt).await?
+    {
+        return Ok(None);
+    }
+    let at = now();
+    if backend_jobs::reserved_deadline_elapsed(&attempt, &at)? {
+        if backend_jobs::expire_unsent_job(
+            tx,
+            workspace,
+            &job,
+            &attempt,
+            &at,
+            backend_jobs::JobDomain::Journal,
+        )
+        .await?
+        {
+            // End the finite parent in the same transaction as the proof. Keep
+            // the link and captured interval intact; expiry is not application
+            // and does not authorize a successor prefix, Submit, or Stop.
+            let changed = tx.execute(
+                "UPDATE backend_jobs SET state='failed',failure_category='deadline_exceeded',
+                    failure_detail='Journal recording expired before child dispatch',completed_at=$4,updated_at=$4
+                  WHERE workspace_id=$1 AND job_id=$2 AND state='pending' AND current_attempt=0
+                    AND EXISTS (SELECT 1 FROM backend_job_recording_inputs i
+                            WHERE i.workspace_id=$1 AND i.job_id=$2 AND i.current_child_job_id=$3)",
+                &[&workspace, &parent, &child, &at],
+            ).await.map_err(unavailable)?;
+            if changed != 1 {
+                return Err(Error::Store(
+                    "Journal parent expiry compare-and-set failed".into(),
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    job.load_executable_request()?;
+    Ok(Some(BackendJobReservation {
+        job,
+        attempt,
+        replayed: true,
+        resource_reused: false,
+    }))
 }
 
 async fn receiver_finished(tx: &Transaction<'_>, workspace: &str, child: &str) -> Result<bool> {

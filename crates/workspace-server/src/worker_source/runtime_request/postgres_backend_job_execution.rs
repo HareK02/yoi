@@ -230,6 +230,9 @@ impl PostgresCatalog {
         reserved: BackendJobReservation,
         now: &str,
     ) -> Result<(BackendJobReservation, bool)> {
+        if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
+            return Ok((reserved, false));
+        }
         self.pool()
             .transact(async |tx| {
                 super::journal_producer::require_linked_child(
@@ -239,14 +242,6 @@ impl PostgresCatalog {
                     &reserved.job.request,
                 )
                 .await?;
-                if chrono::DateTime::parse_from_rfc3339(&reserved.attempt.deadline_at)
-                    .map_err(|_| Error::Store("Invalid Journal Job deadline".into()))?
-                    <= chrono::Utc::now()
-                {
-                    return Err(Error::RepositoryConflict(
-                        "Reserved Journal child deadline elapsed".into(),
-                    ));
-                }
                 backend_jobs::claim_for_domain(
                     tx,
                     workspace,

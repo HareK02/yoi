@@ -79,6 +79,60 @@ async fn recover_fenced_jobs(
     Ok(())
 }
 
+#[cfg(unix)]
+async fn advance_unsent_journal_jobs(
+    catalog: &Arc<crate::worker_source::PostgresCatalog>,
+    native: &catalog_worker_create::VerifiedWorkerRuntime,
+    owners: &super::catalog_backend_job::JobOwners,
+    cache: &crate::prompt_settings::WorkspacePromptProjectionCache,
+) -> Result<()> {
+    use super::catalog_backend_job::{JobDispatch, dispatch_native};
+
+    if !catalog.job_host_storage_available() {
+        return Ok(());
+    }
+    let workspace = native.binding.workspace_id.as_str();
+    let mut after = None;
+    loop {
+        let children = catalog
+            .next_unsent_journal_children(workspace, after.as_deref())
+            .await?;
+        for (parent, child, attempt) in &children {
+            let advanced = async {
+                if let Some(reserved) = catalog
+                    .read_unsent_journal_child(workspace, parent, child, attempt)
+                    .await?
+                {
+                    let path = catalog.job_host_storage(workspace)?;
+                    dispatch_native(
+                        catalog,
+                        native,
+                        owners,
+                        &path,
+                        cache,
+                        JobDispatch::Journal(catalog, reserved),
+                    )
+                    .await?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if advanced.is_err() {
+                tracing::debug!(
+                    workspace,
+                    parent,
+                    child,
+                    "Journal reservation could not advance"
+                );
+            }
+        }
+        if children.len() < 100 {
+            return Ok(());
+        }
+        after = children.into_iter().last().map(|(parent, _, _)| parent);
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) async fn postgres_runtime_sources(
     catalog: Arc<crate::worker_source::PostgresCatalog>,
@@ -482,22 +536,40 @@ impl CatalogLaunch {
                 if let Some(native) = &creation {
                     let workspace = native.binding.workspace_id.clone();
                     let producer = Arc::downgrade(&create);
-                    let memory_workspace = workspace.clone();
+                    let catalog = postgres.clone();
+                    let native = native.clone();
+                    let scan_workspace = workspace.clone();
                     tokio::spawn(async move {
-                        // No external operation is eligible once a claim is stored.
-                        // Periodically recheck unsent reservations for newly freed slots.
+                        let cache =
+                            crate::prompt_settings::WorkspacePromptProjectionCache::default();
+                        // Recheck both unsent queues for newly freed slots.
+                        // A stored claim is never eligible for another dispatch.
                         loop {
                             let Some(create) = producer.upgrade() else {
                                 break;
                             };
                             if create
-                                .advance_unsent_memory_jobs(&memory_workspace)
+                                .advance_unsent_memory_jobs(&scan_workspace)
                                 .await
                                 .is_err()
                             {
                                 tracing::warn!(
-                                    workspace = memory_workspace,
+                                    workspace = scan_workspace,
                                     "Memory reservation scan unavailable"
+                                );
+                            }
+                            if advance_unsent_journal_jobs(
+                                &catalog,
+                                &native,
+                                &create.job_owners,
+                                &cache,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    workspace = scan_workspace,
+                                    "Journal reservation scan unavailable"
                                 );
                             }
                             drop(create);
