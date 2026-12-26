@@ -60,6 +60,9 @@ async fn recover_fenced_jobs(
 ) -> Result<()> {
     for workspace in workspaces {
         catalog
+            .observe_unconfirmed_job_allocations(&workspace.workspace_id)
+            .await?;
+        catalog
             .recover_settleable_backend_jobs(&workspace.workspace_id)
             .await?;
     }

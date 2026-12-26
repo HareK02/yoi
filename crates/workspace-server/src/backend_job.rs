@@ -1146,6 +1146,29 @@ pub struct BackendJobWorkerBinding {
     pub purpose: String,
 }
 
+/// Validate the current Job intent before reading its original creation reservation.
+pub(crate) fn validate_current_allocation_intent(
+    workspace: &str,
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+) -> crate::Result<()> {
+    if job.workspace_id != workspace
+        || attempt.workspace_id != workspace
+        || job.request.job_id != attempt.job_id
+        || job.current_attempt != attempt.attempt
+        || job.input_digest != attempt.input_digest
+        || attempt.attempt_id != attempt_id(&job.request.job_id, attempt.attempt)
+    {
+        return Err(crate::Error::InvalidInput(
+            "allocation lookup requires the exact current Job intent".into(),
+        ));
+    }
+    if job.input_disposition == JobInputDisposition::Available {
+        job.load_executable_request()?;
+    }
+    Ok(())
+}
+
 pub fn allocation_key(attempt_id: &str) -> String {
     format!("backend-job:{attempt_id}")
 }

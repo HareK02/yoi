@@ -11,6 +11,7 @@ use crate::{
         execution_evidence::{allocation_precluded, retained_fence_matches},
         job_notification_facts,
     },
+    store::no_recipient_decision,
 };
 
 pub(super) async fn execution_finished(
@@ -120,8 +121,36 @@ pub(super) async fn settle_fenced_backend_job(
              ON CONFLICT (workspace_id,input_event_id) WHERE role='backend_job' DO NOTHING",
             &[&workspace,&id,&facts],
         ).await.map_err(unavailable)?;
+        if job.request.notification_target.is_none() {
+            suppress_unaddressed_result(tx, workspace, &id, &facts).await?;
+        }
     }
     Ok(true)
+}
+
+/// Preserve the existing NoRecipient decision even on a Runtime-detached
+/// restart. A Job with a fixed recipient needs the full delivery owner; it is
+/// never treated as unaddressed. Match the entire immutable source preimage.
+async fn suppress_unaddressed_result(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+    facts: &str,
+) -> Result<()> {
+    let (disposition, reason) = no_recipient_decision();
+    let code = serde_json::to_value(reason).map_err(|e| Error::Store(e.to_string()))?;
+    let code = code
+        .as_str()
+        .ok_or_else(|| Error::Store("Invalid Job routing reason".into()))?;
+    tx.execute(
+        "INSERT INTO notification_decisions(source_sequence,workspace_id,delivery_id,disposition,reason,purpose)
+         SELECT sequence,workspace_id,input_event_id,$3,$4,'result'
+         FROM notification_sources WHERE workspace_id=$1 AND input_event_id=$2
+           AND role='backend_job' AND kind='backend_job_result' AND facts_json::jsonb=$5::text::jsonb
+         ON CONFLICT (source_sequence) DO NOTHING",
+        &[&workspace,&id,&disposition,&code,&facts],
+    ).await.map_err(unavailable)?;
+    Ok(())
 }
 
 impl PostgresCatalog {

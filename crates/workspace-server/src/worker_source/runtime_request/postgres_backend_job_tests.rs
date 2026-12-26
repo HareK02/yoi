@@ -399,6 +399,23 @@ async fn product_restart_settles_only_fenced_history_and_captures_ledger_atomica
     assert_eq!(row.get::<_, i64>(2), 1);
     assert_eq!(row.get::<_, &str>(3), "finalizing");
     assert_eq!(row.get::<_, i64>(4), 2);
+    let decisions = db
+        .client
+        .query(
+            "SELECT d.delivery_id,d.disposition,d.reason,d.purpose FROM notification_decisions d
+          JOIN notification_sources s ON s.sequence=d.source_sequence
+         WHERE d.workspace_id=$1 AND s.role='backend_job'",
+            &[&WS],
+        )
+        .await
+        .unwrap();
+    let [decision] = decisions.as_slice() else {
+        panic!("expected exactly one result decision");
+    };
+    assert_eq!(decision.get::<_, &str>(0), id);
+    assert_eq!(decision.get::<_, &str>(1), "suppress");
+    assert_eq!(decision.get::<_, &str>(2), "no_recipient");
+    assert_eq!(decision.get::<_, &str>(3), "result");
     fixture.stop();
 }
 
@@ -507,5 +524,111 @@ async fn v17_upgrade_preserves_job_preimage_and_rolls_back_ledger_ddl_on_conflic
         .unwrap();
     assert_eq!(retained.0, before.job);
     assert_eq!(retained.1, before.attempt);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn product_restart_preserves_claims_with_original_missing_or_invalid_allocation() {
+    use super::backend_job_allocation::read_original_job_allocation;
+    use crate::backend_job::allocation_key;
+    use crate::server::{CatalogLaunch, postgres_flow_test_router};
+    use crate::store::feature_initialization::{CreateEvidence, decode_saved};
+    use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
+
+    let mut fixture = PgFixture::start().await;
+    let (catalog, db) = seeded(&fixture).await;
+    let config = fixture.config();
+    let dir = tempfile::tempdir().unwrap();
+    let reserve = async |id: &str| {
+        let mut request = intent(id, Some(id));
+        request.limits.max_concurrent_jobs = 3;
+        let pending = catalog
+            .reserve_generic_job(WS, &request, NOW)
+            .await
+            .unwrap();
+        let (claimed, first) = catalog.claim_generic_job(WS, pending, NOW).await.unwrap();
+        assert!(first);
+        claimed
+    };
+    let missing = reserve("missing").await;
+    let retained = reserve("retained").await;
+    let corrupted = reserve("corrupted").await;
+    let make_receipt = async |attempt: &crate::backend_job::BackendJobAttemptRecord,
+                              valid: bool| {
+        let worker = RuntimeWorkerRef::new("original-runtime", WorkerId::now_v7().to_string());
+        let key = allocation_key(&attempt.attempt_id);
+        let request = "synthetic-frozen-create-request";
+        let create = "synthetic-original-create";
+        let (_, canonical) = decode_saved(Some("[]")).unwrap();
+        let binding = CreateEvidence {
+            workspace: WS,
+            worker: &worker,
+            request,
+            create,
+            initialization: &canonical,
+            memory_language: None,
+            plugin_plan: None,
+        }
+        .fingerprint();
+        db.client.execute(
+            "INSERT INTO worker_create_reservations (workspace_id,allocation_key,worker_id,runtime_id,
+                create_fingerprint,state,created_at,updated_at,request_fingerprint,initialization_binding,
+                feature_initialization_json)
+             VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,'[]')",
+            &[&WS,&key,&worker.worker_id,&worker.runtime_id,&create,&NOW,&request,
+                &(if valid { binding.as_str() } else { "different-binding" })],
+        ).await.unwrap();
+        worker
+    };
+    let original = make_receipt(&retained.attempt, true).await;
+    make_receipt(&corrupted.attempt, false).await;
+    drop(catalog);
+
+    // Product catalog startup, no Runtime sender, helper double, or receipt resend.
+    let open = async || {
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let app = postgres_flow_test_router(CatalogLaunch::postgres(
+            open().await,
+            dir.path().join("signers"),
+            None,
+        ))
+        .await;
+        drop(app);
+    }
+    let catalog = open().await;
+    let lookup = async |id: &str| {
+        catalog
+            .pool()
+            .transact(async |tx| read_original_job_allocation(tx, WS, id).await)
+            .await
+    };
+    assert!(lookup("missing").await.unwrap().is_none());
+    assert!(lookup("corrupted").await.is_err());
+    let evidence = lookup("retained").await.unwrap().unwrap();
+    assert_eq!(evidence.worker, original);
+    assert_eq!(evidence.create_fingerprint, "synthetic-original-create");
+    for saved in [missing, retained, corrupted] {
+        let observed = catalog
+            .pool()
+            .transact(async |tx| {
+                backend_jobs::read_current_job_attempt(tx, WS, &saved.job.request.job_id).await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, (saved.job, saved.attempt));
+    }
+    let row = db.client.query_one(
+        "SELECT (SELECT count(*) FROM worker_create_reservations WHERE state='reserved'),
+                (SELECT count(*) FROM worker_registry), (SELECT count(*) FROM notification_sources)", &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert_eq!(row.get::<_, i64>(1), 0);
+    assert_eq!(row.get::<_, i64>(2), 0);
     fixture.stop();
 }

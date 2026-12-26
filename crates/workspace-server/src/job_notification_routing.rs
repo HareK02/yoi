@@ -156,9 +156,13 @@ pub(in crate::store) fn pending(
     })
 }
 
+pub(crate) fn no_recipient_decision() -> (&'static str, NotificationReason) {
+    ("suppress", NotificationReason::NoRecipient)
+}
+
 fn policy(target: bool, facts: &JobNotificationFacts) -> (&'static str, NotificationReason) {
     if !target {
-        return ("suppress", NotificationReason::NoRecipient);
+        return no_recipient_decision();
     }
     match facts {
         JobNotificationFacts::Result(_) => ("deliver", NotificationReason::Result),

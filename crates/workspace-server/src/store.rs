@@ -111,6 +111,8 @@ mod notification_routing;
 mod notification_scan;
 #[path = "worker_lifecycle_notifications.rs"]
 mod worker_lifecycle_notifications;
+#[cfg(unix)]
+pub(crate) use notification_routing::jobs::no_recipient_decision;
 pub use notification_routing::{
     JobNotificationFacts, JobNotificationSource, NotificationDeliveryKey, NotificationEventKind,
     NotificationFailureCode, NotificationPurpose, NotificationReason, TicketWorkerNotification,
@@ -3916,21 +3918,7 @@ impl SqliteWorkspaceStore {
         job: &BackendJobRecord,
         attempt: &BackendJobAttemptRecord,
     ) -> Result<Option<(WorkerCreateReservation, String)>> {
-        if job.workspace_id != workspace_id
-            || attempt.workspace_id != workspace_id
-            || job.request.job_id != attempt.job_id
-            || job.current_attempt != attempt.attempt
-            || job.input_digest != attempt.input_digest
-            || attempt.attempt_id
-                != crate::backend_job::attempt_id(&job.request.job_id, attempt.attempt)
-        {
-            return Err(Error::InvalidInput(
-                "allocation lookup requires the exact current Job intent".into(),
-            ));
-        }
-        if job.input_disposition == crate::backend_job::JobInputDisposition::Available {
-            job.load_executable_request()?;
-        }
+        crate::backend_job::validate_current_allocation_intent(workspace_id, job, attempt)?;
         let key = crate::backend_job::allocation_key(&attempt.attempt_id);
         self.with_conn(|conn| {
             let saved_job = read_backend_job(conn, workspace_id, &attempt.job_id)?
