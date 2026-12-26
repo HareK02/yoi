@@ -1974,8 +1974,12 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
             "postgres-publication-fixture"
         }
 
-        fn spawn_worker(&self, _: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
-            panic!("publication must not spawn a Worker")
+        fn spawn_worker(&self, request: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
+            assert_eq!(
+                request.request.backend_job.as_ref().unwrap().job_id,
+                "synthetic-original-allocation"
+            );
+            WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), Vec::new())
         }
 
         fn dispatch_input(&self, _: &WorkerRef, _: WorkerInput) -> WorkerExecutionResult {
@@ -2059,7 +2063,7 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
     // real Runtime HTTP Workspace capability middleware.
     let worker_id = Uuid::now_v7().to_string();
     let runtime_app = runtime_http_router_with_workspace_auth(
-        runtime,
+        runtime.clone(),
         None,
         WorkspaceRuntimeHttpAuth {
             verifier,
@@ -2119,10 +2123,38 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         )
         .await
         .unwrap();
+    // The Runtime already accepted this synthetic Worker and PG saved its
+    // original registration, but the attempt binding was lost. The normal
+    // startup path must use the signed original receipt, not ordinary GET.
+    let original = seed_unbound_job_creation(
+        &catalog,
+        &config,
+        &workspace,
+        &identity.backend_url,
+        &runtime_identity.identity_id,
+        &runtime,
+    )
+    .await;
     let launch = CatalogLaunch::postgres(catalog, dir.path().join("signers"), Some(address));
     let owners = launch.postgres_job_test_owners(&workspace);
     let app = postgres_flow_test_router(launch).await;
 
+    let db = PgSession::connect(&config).await.unwrap();
+    let row = db
+        .client
+        .query_one(
+            "SELECT state,worker_id,runtime_run_id FROM yoi_catalog.backend_job_attempts
+         WHERE workspace_id=$1 AND job_id='synthetic-original-allocation'",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "dispatched");
+    assert_eq!(row.get::<_, &str>(1), original.0.worker_id);
+    assert_eq!(
+        row.get::<_, &str>(2),
+        crate::backend_job::runtime_run_id(&original.1)
+    );
     flow_source_route_contract(app.clone(), &workspace, owner).await;
     let flows = format!("/api/w/{workspace}/flows");
     let resolve = format!("{flows}/resolve");
@@ -2292,7 +2324,10 @@ async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
         serialization_key: None,
         source_worker: None,
         notification_target: None,
-        limits: Default::default(),
+        limits: crate::backend_job::BackendJobLimits {
+            max_concurrent_jobs: 2,
+            ..Default::default()
+        },
     };
     use crate::backend_job::BackendJobState;
     use crate::hosts::{InternalWorkerOperationState, WorkerInputDisposition, WorkerInputResult};
@@ -2587,4 +2622,170 @@ async fn shared_store_repository_ssh_setup_and_adoption_http() {
     assert!(sealed);
     drop(app);
     fixture.stop();
+}
+
+/// Manufacture only the fixture's earlier create receipt. Normal product
+/// startup then exercises the actual Remote Runtime and PG binding path.
+async fn seed_unbound_job_creation(
+    catalog: &PostgresCatalog,
+    config: &Config,
+    workspace: &str,
+    backend_url: &str,
+    runtime_id: &str,
+    runtime: &worker_runtime::Runtime,
+) -> (worker_runtime::identity::RuntimeWorkerRef, String) {
+    use crate::backend_job::{BackendJobRequest, allocation_key};
+    use crate::store::feature_initialization::{CreateEvidence, decode_saved};
+    use worker_runtime::catalog::{
+        BackendJobExecutionBinding, CreateWorkerRequest, ProfileSourceArchiveSource,
+        WorkspaceApiRef,
+    };
+    use worker_runtime::config_bundle::{
+        ConfigBundle, ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
+    };
+    use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
+    use worker_runtime::profile_archive::{ProfileSourceArchive, ProfileSourceArchiveInput};
+    let now = chrono::Utc::now().to_rfc3339();
+    let job = BackendJobRequest {
+        job_id: "synthetic-original-allocation".into(),
+        purpose: "synthetic_job".into(),
+        input_ref: "synthetic-fixture".into(),
+        input: serde_json::json!({}),
+        instruction: "Synthetic receipt fixture; not submitted".into(),
+        profile: "builtin:coder".into(),
+        grants: Default::default(),
+        serialization_key: None,
+        source_worker: None,
+        notification_target: None,
+        limits: crate::backend_job::BackendJobLimits {
+            max_concurrent_jobs: 2,
+            ..Default::default()
+        },
+    };
+    let reserved = catalog
+        .reserve_generic_job(workspace, &job, &now)
+        .await
+        .unwrap();
+    let (claimed, first) = catalog
+        .claim_generic_job(workspace, reserved, &now)
+        .await
+        .unwrap();
+    assert!(first);
+    let attempt = claimed.attempt;
+    let worker_id = WorkerId::now_v7();
+    let worker = RuntimeWorkerRef::new(runtime_id, worker_id.to_string());
+    let key = allocation_key(&attempt.attempt_id);
+    let request = "frozen-synthetic-create";
+    let create = "original-synthetic-create";
+    let (_, canonical) = decode_saved(Some("[]")).unwrap();
+    let evidence = CreateEvidence {
+        workspace,
+        worker: &worker,
+        request,
+        create,
+        initialization: &canonical,
+        memory_language: None,
+        plugin_plan: None,
+    }
+    .fingerprint();
+    let db = PgSession::connect(config).await.unwrap();
+    db.client.execute(
+        "INSERT INTO yoi_catalog.worker_create_reservations (workspace_id,allocation_key,worker_id,runtime_id,
+        create_fingerprint,state,created_at,updated_at,request_fingerprint,initialization_binding,feature_initialization_json)
+        VALUES ($1,$2,$3,$4,$5,'reserved',$6,$6,$7,$8,'[]')",
+        &[&workspace,&key,&worker.worker_id,&worker.runtime_id,&create,&now,&request,&evidence],
+    ).await.unwrap();
+    let profile = worker_runtime::catalog::ProfileSelector::Builtin(job.profile.clone());
+    let bundle = ConfigBundle {
+        metadata: ConfigBundleMetadata {
+            id: "receipt-test-bundle".into(),
+            digest: String::new(),
+            workspace_id: workspace.into(),
+            created_at: now.clone(),
+            provenance: ConfigBundleProvenance {
+                source: "fixture".into(),
+                detail: None,
+            },
+        },
+        profiles: vec![ConfigProfileDescriptor {
+            selector: profile.clone(),
+            label: None,
+        }],
+        declarations: Vec::new(),
+        prompt_catalog: None,
+        profile_source_archive: None,
+        profile_source_archive_handle: None,
+    }
+    .with_computed_digest();
+    let config_bundle = worker_runtime::catalog::ConfigBundleRef {
+        id: bundle.metadata.id.clone(),
+        digest: bundle.metadata.digest.clone(),
+    };
+    runtime.store_config_bundle(bundle).unwrap();
+    let source = ProfileSourceArchive::build(ProfileSourceArchiveInput {
+        id: "receipt-test-profile".into(),
+        entrypoints: std::collections::BTreeMap::from([(
+            job.profile.clone(),
+            "profiles/coder.dcdl".into(),
+        )]),
+        imports: Default::default(),
+        sources: std::collections::BTreeMap::from([("profiles/coder.dcdl".into(), "{}".into())]),
+    })
+    .unwrap();
+    runtime
+        .create_worker_scoped(
+            &worker_runtime::RuntimeWorkspaceScope::new(workspace, backend_url),
+            CreateWorkerRequest {
+                worker_id,
+                create_fingerprint: create.into(),
+                profile,
+                display_name: None,
+                profile_source: ProfileSourceArchiveSource::Embedded { archive: source },
+                config_bundle: Some(config_bundle),
+                initial_input: None,
+                workdir_attachment_requests: Vec::new(),
+                workdir_attachments: Vec::new(),
+                worker_observation_enabled: false,
+                worker_observation_grants: Vec::new(),
+                workspace_api: Some(WorkspaceApiRef {
+                    workspace_id: workspace.into(),
+                    base_url: backend_url.into(),
+                }),
+                memory_settings: None,
+                feature_initialization: Default::default(),
+                plugin_execution: None,
+                backend_job: Some(BackendJobExecutionBinding {
+                    job_id: job.job_id,
+                    attempt_id: attempt.attempt_id.clone(),
+                    input_digest: Some(attempt.input_digest),
+                    subjektiv_consolidation: false,
+                    subjektiv_journal: false,
+                }),
+            },
+        )
+        .unwrap();
+    catalog
+        .register_worker(
+            &crate::store::WorkerRegistryRecord {
+                workspace_id: workspace.into(),
+                worker: worker.clone(),
+                display_name: "Synthetic original Worker".into(),
+                profile: Some("builtin:coder".into()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            create,
+        )
+        .await
+        .unwrap();
+    catalog
+        .complete_worker_create(workspace, &worker, create)
+        .await
+        .unwrap();
+    (worker, attempt.attempt_id)
 }

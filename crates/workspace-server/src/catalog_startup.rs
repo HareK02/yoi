@@ -57,10 +57,14 @@ impl CatalogStore {
 async fn recover_fenced_jobs(
     catalog: &crate::worker_source::PostgresCatalog,
     workspaces: &[WorkspaceRecord],
+    runtime: Option<&catalog_worker_create::VerifiedWorkerRuntime>,
 ) -> Result<()> {
     for workspace in workspaces {
         catalog
-            .observe_unconfirmed_job_allocations(&workspace.workspace_id)
+            .observe_unconfirmed_job_allocations(
+                &workspace.workspace_id,
+                runtime.map(|native| (&native.binding, &native.runtime)),
+            )
             .await?;
         catalog
             .recover_settleable_backend_jobs(&workspace.workspace_id)
@@ -362,7 +366,7 @@ impl CatalogLaunch {
                         .require_no_unsettled_runtime_recovery(endpoint.is_none())
                         .await?;
                     if endpoint.is_none() {
-                        recover_fenced_jobs(&postgres, &workspaces).await?;
+                        recover_fenced_jobs(&postgres, &workspaces, None).await?;
                         // A saved signer is not an outbound Runtime selection.
                         // Browser Drive does not require a connected Runtime.
                         let mut router = router
@@ -431,7 +435,7 @@ impl CatalogLaunch {
                     // foreign, or excess pending removals prevent readiness.
                     postgres.require_no_unsettled_runtime_recovery(true).await?;
                 }
-                recover_fenced_jobs(&postgres, &workspaces).await?;
+                recover_fenced_jobs(&postgres, &workspaces, creation.as_ref()).await?;
                 let observation_task = observation_source
                     .map(|source| create.start_worker_observations(source))
                     .transpose()?;

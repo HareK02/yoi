@@ -8,7 +8,49 @@ use crate::backend_job::{
 };
 use crate::backend_job_host_effects::{JobHostDrain, JobHostOwner};
 use crate::{Error, Result};
+use tokio_postgres::Transaction;
 use worker_runtime::identity::RuntimeWorkerRef;
+
+/// Both initial dispatch and receipt reconciliation bind only a Worker whose
+/// registration has already committed. Neither operation publishes input here.
+pub(super) async fn bind_registered_worker(
+    tx: &Transaction<'_>,
+    owner: &JobHostOwner,
+    now: &str,
+) -> Result<()> {
+    let JobHostOwner {
+        workspace_id,
+        job_id,
+        attempt_id,
+        worker,
+        runtime_run_id,
+        ..
+    } = owner;
+    let registered = tx
+        .query_opt(
+            "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3
+         AND retention_state='normal' FOR SHARE",
+            &[workspace_id, &worker.runtime_id, &worker.worker_id],
+        )
+        .await
+        .map_err(unavailable)?;
+    if registered.is_none() {
+        return Err(Error::WorkspacePermissionDenied(
+            "Backend Job Worker not registered".into(),
+        ));
+    }
+    let changed = tx.execute(
+        "UPDATE backend_job_attempts SET state='dispatched',runtime_id=$4,worker_id=$5,runtime_run_id=$6,dispatched_at=$7,updated_at=$7
+         WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='dispatching' AND worker_id IS NULL AND runtime_run_id IS NULL",
+        &[workspace_id,job_id,attempt_id,&worker.runtime_id,&worker.worker_id,runtime_run_id,&now],
+    ).await.map_err(unavailable)?;
+    if changed != 1 {
+        return Err(Error::RepositoryConflict(
+            "Backend Job binding changed".into(),
+        ));
+    }
+    Ok(())
+}
 
 impl PostgresCatalog {
     pub(crate) async fn reserve_generic_job(
@@ -64,37 +106,36 @@ impl PostgresCatalog {
             worker,
             runtime_run_id,
         } = owner;
-        self.pool().transact(async |tx| {
-            let job = backend_jobs::read_job_inner(tx, workspace_id, job_id, true).await?
-                .ok_or_else(|| Error::Store("Allocated Backend Job is missing".into()))?;
-            let attempt = backend_jobs::read_attempt(tx, workspace_id, job_id, attempt_id).await?
-                .ok_or_else(|| Error::Store("Allocated Backend Job attempt is missing".into()))?;
-            if !job.request.grants.is_empty() || job.state != BackendJobState::Pending
-                || attempt.state != BackendJobAttemptState::Dispatching || attempt.worker.is_some()
-                || attempt.attempt != job.current_attempt || job.input_digest != *input_digest
-                || attempt.input_digest != *input_digest
-                || *runtime_run_id != crate::backend_job::runtime_run_id(attempt_id)
-            {
-                return Err(Error::RepositoryConflict("Backend Job allocation owner changed".into()));
-            }
-            job.load_executable_request()?;
-            let registered = tx.query_opt(
-                "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3
-                 AND retention_state='normal' FOR SHARE",
-                &[workspace_id,&worker.runtime_id,&worker.worker_id],
-            ).await.map_err(unavailable)?;
-            if registered.is_none() {
-                return Err(Error::WorkspacePermissionDenied("Backend Job Worker not registered".into()));
-            }
-            let changed = tx.execute(
-                "UPDATE backend_job_attempts SET state='dispatched',runtime_id=$4,worker_id=$5,runtime_run_id=$6,dispatched_at=$7,updated_at=$7
-                 WHERE workspace_id=$1 AND job_id=$2 AND attempt_id=$3 AND state='dispatching' AND worker_id IS NULL AND runtime_run_id IS NULL",
-                &[workspace_id,job_id,attempt_id,&worker.runtime_id,&worker.worker_id,runtime_run_id,&now],
-            ).await.map_err(unavailable)?;
-            if changed != 1 { return Err(Error::RepositoryConflict("Backend Job binding changed".into())); }
-            backend_jobs::read_attempt(tx, workspace_id, job_id, attempt_id).await?
-                .ok_or_else(|| Error::Store("Bound Backend Job attempt disappeared".into()))
-        }).await
+        self.pool()
+            .transact(async |tx| {
+                let job = backend_jobs::read_job_inner(tx, workspace_id, job_id, true)
+                    .await?
+                    .ok_or_else(|| Error::Store("Allocated Backend Job is missing".into()))?;
+                let attempt = backend_jobs::read_attempt(tx, workspace_id, job_id, attempt_id)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Store("Allocated Backend Job attempt is missing".into())
+                    })?;
+                if !job.request.grants.is_empty()
+                    || job.state != BackendJobState::Pending
+                    || attempt.state != BackendJobAttemptState::Dispatching
+                    || attempt.worker.is_some()
+                    || attempt.attempt != job.current_attempt
+                    || job.input_digest != *input_digest
+                    || attempt.input_digest != *input_digest
+                    || *runtime_run_id != crate::backend_job::runtime_run_id(attempt_id)
+                {
+                    return Err(Error::RepositoryConflict(
+                        "Backend Job allocation owner changed".into(),
+                    ));
+                }
+                job.load_executable_request()?;
+                bind_registered_worker(tx, owner, now).await?;
+                backend_jobs::read_attempt(tx, workspace_id, job_id, attempt_id)
+                    .await?
+                    .ok_or_else(|| Error::Store("Bound Backend Job attempt disappeared".into()))
+            })
+            .await
     }
 
     /// Only a retained Host drain and independently observed controller evidence

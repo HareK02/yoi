@@ -6299,7 +6299,10 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         if path.ends_with("/cancel/operations") {
             return "workers:stop";
         }
-        if path.ends_with("/cancel/outcome") {
+        if path.ends_with("/cancel/outcome")
+            || path.ends_with("/creation/lookup")
+            || path.ends_with("/termination/lookup")
+        {
             return "workers:read";
         }
     }
@@ -7194,6 +7197,22 @@ impl RemoteWorkerRuntime {
                 Err(remote_http_status_diagnostic(&runtime_id, status, response))
             }
         })
+    }
+
+    fn job_receipt_registry_error(&self, error: RuntimeDiagnostic) -> RuntimeRegistryError {
+        if let Some(cause) = error.control {
+            RuntimeRegistryError::RuntimeControlFailed {
+                runtime_id: self.runtime_id.clone(),
+                cause,
+                diagnostics: vec![error],
+            }
+        } else {
+            RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: self.runtime_id.clone(),
+                code: error.code,
+                message: error.message,
+            }
+        }
     }
 
     fn map_worker_summary(
@@ -8477,6 +8496,85 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.coordinate_worker_stop(worker_id, request).await },
         )
+    }
+
+    fn lookup_job_worker_creation(
+        &self,
+        worker_id: &str,
+        create_fingerprint: &str,
+        binding: &worker_runtime::catalog::BackendJobExecutionBinding,
+    ) -> Result<Option<InternalWorkerSummary>, RuntimeRegistryError> {
+        let target = worker_id.to_owned();
+        let result = (|| {
+            let request = runtime_api::BackendJobWorkerCreationLookupRequest {
+                workspace_id: self.workspace_id.clone(),
+                create_fingerprint: create_fingerprint.to_owned(),
+                backend_job: runtime_contract_convert(binding)?,
+            };
+            let value = self.run_runtime_api(
+                self.request_timeout,
+                MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+                move |client| async move {
+                    client
+                        .lookup_backend_job_worker_creation(target, request)
+                        .await
+                },
+            )?;
+            let Some(worker) = value.worker else {
+                return Ok(None);
+            };
+            if worker.worker_id.to_string() != worker_id
+                || worker.worker_ref.worker_id != worker.worker_id
+                || worker.workspace_id.as_deref() != Some(self.workspace_id.as_str())
+                || !worker.execution_metadata_available
+            {
+                return Err(diagnostic(
+                    "job_creation_receipt_mismatch",
+                    HostDiagnosticSeverity::Error,
+                    "Runtime Job creation receipt does not match the requested Worker",
+                ));
+            }
+            let mut worker: EmbeddedWorkerDetail = runtime_contract_convert(worker)?;
+            worker.execution_reconstructed = value.execution_reconstructed;
+            Ok(Some(self.map_worker_detail(worker)))
+        })();
+        result.map_err(|error| self.job_receipt_registry_error(error))
+    }
+
+    fn backend_job_termination(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<worker_runtime::execution::WorkerExecutionTermination>, RuntimeRegistryError>
+    {
+        let target = worker_id.to_owned();
+        let request = runtime_api::BackendJobWorkerTerminationLookupRequest {
+            workspace_id: self.workspace_id.clone(),
+        };
+        let result = self
+            .run_runtime_api(
+                self.request_timeout,
+                MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+                move |client| async move {
+                    client
+                        .lookup_backend_job_worker_termination(target, request)
+                        .await
+                },
+            )
+            .and_then(|value| {
+                if value
+                    .termination
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.worker_ref.worker_id.to_string() != worker_id)
+                {
+                    return Err(diagnostic(
+                        "job_termination_receipt_mismatch",
+                        HostDiagnosticSeverity::Error,
+                        "Runtime Job termination receipt does not match the requested Worker",
+                    ));
+                }
+                runtime_contract_convert(value.termination)
+            });
+        result.map_err(|error| self.job_receipt_registry_error(error))
     }
 
     fn worker_stop_outcome(

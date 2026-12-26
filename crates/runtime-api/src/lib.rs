@@ -1202,6 +1202,79 @@ pub enum WorkerStopOutcome {
     },
 }
 
+/// Exact read-only lookup of the originally reserved Backend Job Worker.
+/// The Runtime confirms identity only; it never creates/activates a Controller
+/// or proves Submit acceptance, execution termination, or Host drain.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerCreationLookupRequest {
+    pub workspace_id: String,
+    pub create_fingerprint: String,
+    pub backend_job: BackendJobExecutionBinding,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerCreationLookupResponse {
+    /// `None` is an authorized miss: no Worker with that identity exists.
+    pub worker: Option<WorkerDetail>,
+    pub execution_reconstructed: bool,
+}
+
+/// Read-only lookup of the actual execution-owner termination receipt for a
+/// Worker. Absence is not proof that the execution is still running.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerTerminationLookupRequest {
+    pub workspace_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerTerminationLookupResponse {
+    pub termination: Option<BackendJobWorkerTermination>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackendJobWorkerTerminationScope {
+    Controller,
+    UnpublishedStartupCandidate,
+}
+
+/// Wire projection of actual execution-owner termination. It is not Backend
+/// Host drain, writer revocation, or completion of the owning domain operation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerTermination {
+    pub scope: BackendJobWorkerTerminationScope,
+    pub worker_ref: WorkerRef,
+    pub stop_operation_id: String,
+    pub execution_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_command_id: Option<u64>,
+    pub submissions: Vec<BackendJobWorkerSubmissionAck>,
+    pub feature_failures: Vec<BackendJobWorkerFeatureShutdownFailure>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerSubmissionAck {
+    pub submission_request_id: String,
+    pub submission_id: String,
+    pub disposition: protocol::SubmissionDisposition,
+    #[serde(default)]
+    pub outcome: protocol::SubmissionOutcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendJobWorkerFeatureShutdownFailure {
+    /// Closed snake_case category, mirroring the Runtime hook failure category.
+    pub category: String,
+    pub diagnostic: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EmptyObjectRequest {}
 
@@ -2186,6 +2259,22 @@ pub trait RuntimeApi {
         #[body] request: WorkerLifecycleRequest,
     ) -> Result<WorkerStopOutcome, RuntimeApiError>;
 
+    /// Read-only exact Job creation receipt lookup; never creates or activates.
+    #[post("/v1/workers/{worker_id}/creation/lookup", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn lookup_backend_job_worker_creation(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: BackendJobWorkerCreationLookupRequest,
+    ) -> Result<BackendJobWorkerCreationLookupResponse, RuntimeApiError>;
+
+    /// Read-only actual execution termination receipt lookup; never stops.
+    #[post("/v1/workers/{worker_id}/termination/lookup", status = 200, error_status = 400, additional_error_statuses = [409])]
+    async fn lookup_backend_job_worker_termination(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: BackendJobWorkerTerminationLookupRequest,
+    ) -> Result<BackendJobWorkerTerminationLookupResponse, RuntimeApiError>;
+
     #[post("/v1/workers/{worker_id}/cancel/operations", status = 200, error_status = 400, additional_error_statuses = [409])]
     async fn cancel_worker_operation(
         &self,
@@ -2700,6 +2789,71 @@ mod tests {
     }
 
     #[test]
+    fn backend_job_receipt_lookup_dtos_are_exact_and_roundtrip() {
+        let request = BackendJobWorkerCreationLookupRequest {
+            workspace_id: "workspace-a".into(),
+            create_fingerprint: "sha256:create".into(),
+            backend_job: BackendJobExecutionBinding {
+                job_id: "job".into(),
+                attempt_id: "attempt".into(),
+                input_digest: Some("digest".into()),
+                subjektiv_consolidation: false,
+                subjektiv_journal: true,
+            },
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<BackendJobWorkerCreationLookupRequest>(value.clone()).unwrap(),
+            request
+        );
+        let mut unknown = value.as_object().unwrap().clone();
+        unknown.insert("extra".into(), serde_json::json!(true));
+        assert!(
+            serde_json::from_value::<BackendJobWorkerCreationLookupRequest>(
+                serde_json::Value::Object(unknown)
+            )
+            .is_err()
+        );
+        let miss = BackendJobWorkerCreationLookupResponse {
+            worker: None,
+            execution_reconstructed: false,
+        };
+        assert_eq!(
+            serde_json::from_value::<BackendJobWorkerCreationLookupResponse>(
+                serde_json::to_value(&miss).unwrap()
+            )
+            .unwrap(),
+            miss
+        );
+        let termination = BackendJobWorkerTermination {
+            scope: BackendJobWorkerTerminationScope::Controller,
+            worker_ref: WorkerRef {
+                worker_id: WorkerId::now_v7(),
+            },
+            stop_operation_id: "op".into(),
+            execution_id: "exec".into(),
+            shutdown_command_id: Some(7),
+            submissions: vec![BackendJobWorkerSubmissionAck {
+                submission_request_id: "run".into(),
+                submission_id: "sub".into(),
+                disposition: protocol::SubmissionDisposition::Started,
+                outcome: protocol::SubmissionOutcome::default(),
+            }],
+            feature_failures: vec![BackendJobWorkerFeatureShutdownFailure {
+                category: "timeout".into(),
+                diagnostic: "bounded".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_value::<BackendJobWorkerTermination>(
+                serde_json::to_value(&termination).unwrap()
+            )
+            .unwrap(),
+            termination
+        );
+    }
+
+    #[test]
     fn lifecycle_ack_requires_lifecycle_and_preserves_replay_marker() {
         let mut value = serde_json::json!({
             "worker_ref": {"worker_id": WorkerId::now_v7()}, "status": "stopped",
@@ -3163,6 +3317,20 @@ mod tests {
             _worker_id: String,
             _request: WorkerLifecycleRequest,
         ) -> Result<WorkerStopOutcome, RuntimeApiError> {
+            Err(test_error(501))
+        }
+        async fn lookup_backend_job_worker_creation(
+            &self,
+            _worker_id: String,
+            _request: BackendJobWorkerCreationLookupRequest,
+        ) -> Result<BackendJobWorkerCreationLookupResponse, RuntimeApiError> {
+            Err(test_error(501))
+        }
+        async fn lookup_backend_job_worker_termination(
+            &self,
+            _worker_id: String,
+            _request: BackendJobWorkerTerminationLookupRequest,
+        ) -> Result<BackendJobWorkerTerminationLookupResponse, RuntimeApiError> {
             Err(test_error(501))
         }
         async fn cancel_worker_operation(

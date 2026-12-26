@@ -1,18 +1,27 @@
 //! Catalog half of original Job allocation recovery. A reservation is evidence
 //! of the original intent, not proof that the Runtime accepted or stopped it.
 
-use super::{backend_jobs, catalog::PostgresCatalog, feature_worker_launch, unavailable};
+use super::{
+    backend_job_execution::bind_registered_worker, backend_jobs, catalog::PostgresCatalog,
+    feature_worker_launch, unavailable,
+};
 use crate::backend_job::{
     BackendJobAttemptState, BackendJobState, allocation_key, validate_current_allocation_intent,
 };
+use crate::backend_job_host_effects::JobHostOwner;
+use crate::hosts::{RemoteWorkerRuntime, WorkspaceWorkerRuntime};
+use crate::store::WorkspaceRuntimeBinding;
 use crate::{Error, Result};
+use chrono::{SecondsFormat, Utc};
 use tokio_postgres::Transaction;
+use worker_runtime::catalog::BackendJobExecutionBinding;
 use worker_runtime::identity::{RuntimeWorkerRef, WorkerId};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OriginalJobAllocation {
     pub(super) worker: RuntimeWorkerRef,
     pub(super) create_fingerprint: String,
+    binding: BackendJobExecutionBinding,
 }
 
 pub(super) async fn read_original_job_allocation(
@@ -77,14 +86,25 @@ pub(super) async fn read_original_job_allocation(
     Ok(Some(OriginalJobAllocation {
         worker: RuntimeWorkerRef::new(row.try_get::<_, &str>(0).map_err(unavailable)?, worker_id),
         create_fingerprint: create,
+        binding: BackendJobExecutionBinding {
+            job_id: attempt.job_id,
+            attempt_id: attempt.attempt_id,
+            input_digest: Some(attempt.input_digest),
+            subjektiv_consolidation: job.request.grants.subjektiv_consolidation.is_some(),
+            subjektiv_journal: job.request.grants.subjektiv_journal.is_some(),
+        },
     }))
 }
 
 impl PostgresCatalog {
-    /// Reopen the original catalog allocation for each current unknown attempt.
-    /// No create, submit, stop, Host admission or attempt mutation occurs here.
-    /// The normal Remote Runtime does not yet expose the exact Job receipt read.
-    pub(crate) async fn observe_unconfirmed_job_allocations(&self, workspace: &str) -> Result<()> {
+    /// Look up original allocation receipts before binding a recovered Worker.
+    /// Runtime operations are read-only and always outside the PG transaction.
+    /// The original submit remains unknown: never reopen Host admission or send it.
+    pub(crate) async fn observe_unconfirmed_job_allocations(
+        &self,
+        workspace: &str,
+        runtime: Option<(&WorkspaceRuntimeBinding, &RemoteWorkerRuntime)>,
+    ) -> Result<()> {
         const PAGE: i64 = 100;
         let mut after: Option<String> = None;
         loop {
@@ -104,8 +124,50 @@ impl PostgresCatalog {
                     .transact(async |tx| read_original_job_allocation(tx, workspace, id).await)
                     .await;
                 match observed {
-                    Ok(Some(_)) => tracing::warn!(workspace, job_id=%id,
-                        "Retained original Job allocation; exact Runtime receipt still required"),
+                    Ok(Some(allocation)) => {
+                        let Some((selected, runtime)) = runtime.filter(|(selected, _)| {
+                            selected.workspace_id == workspace
+                                && selected.runtime_id == allocation.worker.runtime_id
+                        }) else {
+                            tracing::warn!(workspace, job_id=%id, "Original Job Runtime not selected; preserving attempt");
+                            continue;
+                        };
+                        let client = runtime.clone();
+                        let request_worker = allocation.worker.worker_id.clone();
+                        let fingerprint = allocation.create_fingerprint.clone();
+                        let binding = allocation.binding.clone();
+                        let receipt = tokio::task::spawn_blocking(move || {
+                            client.lookup_job_worker_creation(
+                                &request_worker,
+                                &fingerprint,
+                                &binding,
+                            )
+                        })
+                        .await;
+                        if !matches!(receipt, Ok(Ok(Some(ref worker))) if worker.worker == allocation.worker)
+                        {
+                            tracing::warn!(workspace, job_id=%id, "Exact original Job Worker receipt unconfirmed; preserving attempt");
+                            continue;
+                        }
+                        match self
+                            .bind_recovered_generic_job(workspace, selected, id, &allocation)
+                            .await
+                        {
+                            Ok(true) => {
+                                tracing::info!(workspace, job_id=%id, "Bound original Job allocation without replaying input")
+                            }
+                            Ok(false)
+                            | Err(
+                                Error::Store(_)
+                                | Error::RepositoryConflict(_)
+                                | Error::WorkspacePermissionDenied(_)
+                                | Error::InvalidInput(_),
+                            ) => {
+                                tracing::warn!(workspace, job_id=%id, "Original Job receipt no longer matches an admitted catalog allocation; preserving attempt");
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                     Ok(None) => tracing::warn!(workspace, job_id=%id,
                         "No current Job allocation reservation observed; no replacement admitted"),
                     Err(
@@ -122,5 +184,59 @@ impl PostgresCatalog {
             }
             after = ids.into_iter().last();
         }
+    }
+
+    async fn bind_recovered_generic_job(
+        &self,
+        workspace: &str,
+        selected: &WorkspaceRuntimeBinding,
+        job_id: &str,
+        allocation: &OriginalJobAllocation,
+    ) -> Result<bool> {
+        self.pool()
+            .transact(async |tx| {
+                let Some(job) = backend_jobs::read_job_inner(tx, workspace, job_id, true).await?
+                else {
+                    return Ok(false);
+                };
+                // Admission and policy for Subject-specific grants stay with the
+                // producer owner; this continuation only binds generic Jobs.
+                if !job.request.grants.is_empty() || job.load_executable_request().is_err() {
+                    return Ok(false);
+                }
+                if selected.workspace_id != workspace
+                    || selected.runtime_id != allocation.worker.runtime_id
+                    || read_original_job_allocation(tx, workspace, job_id)
+                        .await?
+                        .as_ref()
+                        != Some(allocation)
+                {
+                    return Ok(false);
+                }
+                super::worker_lifecycle::require_launch_binding(
+                    tx,
+                    workspace,
+                    &selected.runtime_id,
+                    &selected.binding_id,
+                )
+                .await?;
+                let attempt_id = &allocation.binding.attempt_id;
+                let owner = JobHostOwner {
+                    workspace_id: workspace.into(),
+                    job_id: job_id.into(),
+                    attempt_id: attempt_id.clone(),
+                    input_digest: job.input_digest,
+                    worker: allocation.worker.clone(),
+                    runtime_run_id: crate::backend_job::runtime_run_id(attempt_id),
+                };
+                bind_registered_worker(
+                    tx,
+                    &owner,
+                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+                )
+                .await?;
+                Ok(true)
+            })
+            .await
     }
 }

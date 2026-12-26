@@ -105,6 +105,34 @@ fn material_scope(
     Ok(scope)
 }
 
+fn job_receipt_scope(
+    state: &RuntimeHttpState,
+    workspace_id: &str,
+) -> Result<RuntimeWorkspaceScope, runtime_api::RuntimeApiError> {
+    let Extension(auth) = required_auth()?;
+    if !auth
+        .permissions
+        .iter()
+        .any(|permission| permission == "workers:read")
+    {
+        return Err(runtime_api::RuntimeApiError::new(
+            403,
+            "workspace_scope_required",
+            "Job receipt lookup requires a Workspace read capability",
+        ));
+    }
+    auth_workspace_scope(state, auth_extension().as_ref())
+        .map_err(api_error)?
+        .filter(|scope| scope.workspace_id == workspace_id)
+        .ok_or_else(|| {
+            runtime_api::RuntimeApiError::new(
+                403,
+                "job_receipt_workspace_mismatch",
+                "Job receipt Workspace must match the authenticated capability",
+            )
+        })
+}
+
 fn material_pin(
     state: &RuntimeHttpState,
     request: runtime_api::SessionMaterialPinRequest,
@@ -839,6 +867,60 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         .map_err(RuntimeHttpRestError::runtime)
         .map_err(api_error)?;
         response(outcome)
+    }
+
+    async fn lookup_backend_job_worker_creation(
+        &self,
+        worker_id: String,
+        value: runtime_api::BackendJobWorkerCreationLookupRequest,
+    ) -> Result<runtime_api::BackendJobWorkerCreationLookupResponse, runtime_api::RuntimeApiError>
+    {
+        let scope = job_receipt_scope(&self.state, &value.workspace_id)?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let worker = self
+            .state
+            .runtime
+            .lookup_job_worker_creation_scoped(
+                &scope,
+                &worker_ref,
+                &value.create_fingerprint,
+                &request(value.backend_job)?,
+            )
+            .map_err(RuntimeHttpRestError::runtime_control)
+            .map_err(api_error)?;
+        Ok(runtime_api::BackendJobWorkerCreationLookupResponse {
+            execution_reconstructed: worker
+                .as_ref()
+                .is_some_and(|worker| worker.execution_reconstructed),
+            worker: response(worker)?,
+        })
+    }
+
+    async fn lookup_backend_job_worker_termination(
+        &self,
+        worker_id: String,
+        value: runtime_api::BackendJobWorkerTerminationLookupRequest,
+    ) -> Result<runtime_api::BackendJobWorkerTerminationLookupResponse, runtime_api::RuntimeApiError>
+    {
+        let scope = job_receipt_scope(&self.state, &value.workspace_id)?;
+        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        let runtime = self.state.runtime.clone();
+        let termination = tokio::task::spawn_blocking(move || {
+            runtime.execution_termination_scoped(&scope, &worker_ref)
+        })
+        .await
+        .map_err(|_| {
+            runtime_api::RuntimeApiError::new(
+                503,
+                "job_receipt_unavailable",
+                "Job termination receipt unavailable",
+            )
+        })?
+        .map_err(RuntimeHttpRestError::runtime_control)
+        .map_err(api_error)?;
+        Ok(runtime_api::BackendJobWorkerTerminationLookupResponse {
+            termination: response(termination)?,
+        })
     }
 
     async fn cancel_worker_operation(

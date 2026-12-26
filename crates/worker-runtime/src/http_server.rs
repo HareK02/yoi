@@ -2662,7 +2662,10 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
         if path.ends_with("/cancel/operations") {
             return Some("workers:stop");
         }
-        if path.ends_with("/cancel/outcome") {
+        if path.ends_with("/cancel/outcome")
+            || path.ends_with("/creation/lookup")
+            || path.ends_with("/termination/lookup")
+        {
             return Some("workers:read");
         }
     }
@@ -4235,6 +4238,140 @@ mod tests {
             feature_initialization: Default::default(),
             backend_job: None,
         }
+    }
+
+    #[tokio::test]
+    async fn signed_job_receipt_reads_check_original_binding_without_stopping() {
+        let identity = RuntimeIdentityMaterial::generate("workspace-key").unwrap();
+        let trust = workspace_trust(&identity);
+        let runtime =
+            Runtime::with_execution_backend(RuntimeOptions::default(), Arc::new(AcceptingBackend))
+                .unwrap();
+        runtime
+            .store_config_bundle(test_bundle(ProfileSelector::Builtin(
+                "builtin:coder".into(),
+            )))
+            .unwrap();
+        let mut create = task_request("synthetic receipt");
+        let binding = crate::catalog::BackendJobExecutionBinding {
+            job_id: "synthetic-job".into(),
+            attempt_id: "original-attempt".into(),
+            input_digest: Some(format!("sha256:{}", "a".repeat(64))),
+            subjektiv_consolidation: false,
+            subjektiv_journal: false,
+        };
+        create.backend_job = Some(binding.clone());
+        create.workspace_api = Some(crate::catalog::WorkspaceApiRef {
+            workspace_id: "workspace-a".into(),
+            base_url: trust.backend_url.clone(),
+        });
+        let scope = RuntimeWorkspaceScope::new("workspace-a", &trust.backend_url);
+        let worker = runtime
+            .create_worker_scoped(&scope, create.clone())
+            .unwrap();
+        let app = runtime_http_router_with_workspace_auth(
+            runtime.clone(),
+            None,
+            workspace_test_auth(vec![trust.clone()]),
+        );
+        let creation = format!("/v1/workers/{}/creation/lookup", worker.worker_id);
+        let termination = format!("/v1/workers/{}/termination/lookup", worker.worker_id);
+        let original = serde_json::json!({ "workspace_id": "workspace-a", "create_fingerprint": create.create_fingerprint,
+            "backend_job": binding });
+        let send = async |path: &str, request: &serde_json::Value, permission: &str| {
+            let body = serde_json::to_vec(request).unwrap();
+            let mut claims = signed_claims(&trust, "POST", path, &body);
+            assert_eq!(claims.operation, "workers:read");
+            claims.operation = permission.into();
+            signed_request(app.clone(), &identity, &claims, body, "workspace-a").await
+        };
+        let mut case = original.clone();
+        case["workspace_id"] = serde_json::json!("wrong-workspace");
+        assert_eq!(
+            send(&creation, &case, "workers:read").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&creation, &original, "workers:stop").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for key in ["attempt_id", "input_digest"] {
+            let mut case = original.clone();
+            case["backend_job"][key] = serde_json::json!("foreign");
+            assert_eq!(
+                send(&creation, &case, "workers:read").await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let mut case = original.clone();
+        case["create_fingerprint"] = serde_json::json!("foreign");
+        assert_eq!(
+            send(&creation, &case, "workers:read").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let missing = format!("/v1/workers/{}/creation/lookup", WorkerId::now_v7());
+        let response = send(&missing, &original, "workers:read").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            read_json::<runtime_api::BackendJobWorkerCreationLookupResponse>(response)
+                .await
+                .worker
+                .is_none()
+        );
+        let response = send(&creation, &original, "workers:read").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let observed = read_json::<runtime_api::BackendJobWorkerCreationLookupResponse>(response)
+            .await
+            .worker
+            .unwrap();
+        assert_eq!(observed.worker_id, worker.worker_id);
+        assert_eq!(
+            observed.restore_observation_token,
+            worker.restore_observation_token
+        );
+        let body = serde_json::json!({"workspace_id":"workspace-a"});
+        let response = send(&termination, &body, "workers:read").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            read_json::<runtime_api::BackendJobWorkerTerminationLookupResponse>(response)
+                .await
+                .termination
+                .is_none()
+        );
+        let after_reads = runtime.worker_detail(&worker.worker_ref).unwrap();
+        assert_eq!(after_reads.lifecycle, worker.lifecycle);
+        assert_eq!(
+            after_reads.restore_observation_token,
+            worker.restore_observation_token
+        );
+
+        // Execute a single synthetic Stop deliberately, not by observation.
+        runtime
+            .stop_worker_request_scoped(
+                &scope,
+                &worker.worker_ref,
+                runtime_api::WorkerLifecycleRequest {
+                    reason: None,
+                    stop_intent: Some(runtime_api::WorkerStopIntent {
+                        request_id: "original-stop".into(),
+                        expected_observation_token: worker.restore_observation_token.unwrap(),
+                    }),
+                },
+            )
+            .unwrap();
+        let expected = runtime
+            .execution_termination(&worker.worker_ref)
+            .unwrap()
+            .unwrap();
+        let response = send(&termination, &body, "workers:read").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let actual = read_json::<runtime_api::BackendJobWorkerTerminationLookupResponse>(response)
+            .await
+            .termination
+            .unwrap();
+        let actual: crate::execution::WorkerExecutionTermination =
+            serde_json::from_value(serde_json::to_value(actual).unwrap()).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]
