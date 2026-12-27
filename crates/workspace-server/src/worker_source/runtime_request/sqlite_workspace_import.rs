@@ -218,6 +218,8 @@ mod job_recovery_history;
 mod notification_history;
 #[path = "sqlite_plugin_data_import.rs"]
 mod plugin_data;
+#[path = "sqlite_repository_access_import.rs"]
+mod repository_access;
 #[path = "sqlite_runtime_enrollment_import.rs"]
 mod runtime_enrollment;
 
@@ -361,6 +363,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(notification_history::TABLES)
         .chain(runtime_enrollment::TABLES)
         .chain(plugin_data::TABLES)
+        .chain(repository_access::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -1063,6 +1066,7 @@ impl Snapshot {
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;
         runtime_enrollment::validate(&conn)?;
+        crate::repository_access::sqlite_archive::validate(&conn, data_root)?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
