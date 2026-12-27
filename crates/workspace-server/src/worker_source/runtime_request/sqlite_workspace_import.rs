@@ -216,6 +216,8 @@ mod flow_sources;
 mod job_recovery_history;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
+#[path = "sqlite_plugin_data_import.rs"]
+mod plugin_data;
 #[path = "sqlite_runtime_enrollment_import.rs"]
 mod runtime_enrollment;
 
@@ -358,6 +360,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(job_recovery_history::TABLES)
         .chain(notification_history::TABLES)
         .chain(runtime_enrollment::TABLES)
+        .chain(plugin_data::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -1042,7 +1045,7 @@ impl Snapshot {
                 Source::WorkspaceIdentityBindings | Source::LegacyJobKeys | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        mapped.push(device_login::SOURCE);
+        mapped.extend([device_login::SOURCE, plugin_data::SQLITE_HOLDERS]);
         require_supported_inventory(
             &conn,
             &mapped,
@@ -1058,6 +1061,7 @@ impl Snapshot {
             ],
         )?;
         flow_sources::validate(&conn)?;
+        plugin_data::validate(&conn)?;
         runtime_enrollment::validate(&conn)?;
         for (sql, reason) in [
             (

@@ -341,7 +341,7 @@ impl PostgresCatalog {
     }
 }
 
-async fn authorize(
+pub(super) async fn authorize(
     tx: &Transaction<'_>,
     workspace: &str,
     actor: &RequestActor,
@@ -374,7 +374,7 @@ fn denied() -> Error {
     Error::WorkspacePermissionDenied("Plugin catalog requires current Workspace access".into())
 }
 
-fn actor_key(actor: &RequestActor) -> Result<String> {
+pub(super) fn actor_key(actor: &RequestActor) -> Result<String> {
     let key = encode(&(&actor.account_id, &actor.user_id))?;
     if !bounded(&key, 512) {
         return fail(PluginCatalogError::Invalid);

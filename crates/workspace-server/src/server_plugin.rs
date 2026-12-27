@@ -96,8 +96,6 @@ pub(super) fn router(service: Arc<ServerApiContractService>) -> Router {
         .merge(server_api_axum::plugin_worker_diagnostics(service.clone()))
         .merge(server_api_axum::plugin_service_diagnostics(service.clone()))
         .merge(server_api_axum::plugin_service_recover(service.clone()))
-        .merge(server_api_axum::plugin_data_observe(service.clone()))
-        .merge(server_api_axum::plugin_data_purge(service))
         .layer(middleware::from_fn(normalize_rejections))
 }
 
@@ -114,7 +112,9 @@ fn management_routes(service: Arc<ServerApiContractService>) -> Router {
         .merge(server_api_axum::plugin_artifact_add(service.clone()))
         .merge(server_api_axum::plugin_revoke(service.clone()))
         .merge(server_api_axum::plugin_uninstall(service.clone()))
-        .merge(server_api_axum::plugin_operation(service))
+        .merge(server_api_axum::plugin_operation(service.clone()))
+        .merge(server_api_axum::plugin_data_observe(service.clone()))
+        .merge(server_api_axum::plugin_data_purge(service))
 }
 
 #[cfg(unix)]
@@ -472,6 +472,48 @@ pub(super) async fn data_purge(
                 )
             })
         })
+        .await
+        .map(|receipt| PluginDataPurgeResponse {
+            purge_id: receipt.purge_id,
+            observed: purge_state(receipt.observed),
+        })
+        .map_err(data_failure)
+}
+
+#[cfg(unix)]
+pub(super) async fn postgres_data_observe(
+    catalog: &crate::worker_source::PostgresCatalog,
+    actor: RequestActor,
+    workspace: String,
+    installation: String,
+) -> CatalogResult<PluginDataPurgeState> {
+    catalog
+        .plugin_data_observe(&workspace, &installation, &actor)
+        .await
+        .map(purge_state)
+        .map_err(data_failure)
+}
+
+#[cfg(unix)]
+pub(super) async fn postgres_data_purge(
+    catalog: &crate::worker_source::PostgresCatalog,
+    actor: RequestActor,
+    workspace: String,
+    installation: String,
+    request: PluginDataPurgeRequest,
+) -> CatalogResult<PluginDataPurgeResponse> {
+    catalog
+        .plugin_data_purge(
+            &workspace,
+            &installation,
+            &actor,
+            &request.operation_key,
+            &crate::plugin_data::PurgeSnapshot {
+                installation_last_operation: request.expected.installation_last_operation,
+                cells_digest: request.expected.cells_digest,
+                cell_count: request.expected.cell_count,
+            },
+        )
         .await
         .map(|receipt| PluginDataPurgeResponse {
             purge_id: receipt.purge_id,

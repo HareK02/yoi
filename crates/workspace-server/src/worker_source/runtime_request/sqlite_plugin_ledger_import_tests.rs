@@ -96,7 +96,7 @@ fn archive_rejects_ledger_cross_row_mismatch() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_namespace_absence() {
+async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_pending_redispatch() {
     let (_dir, file) = archive_with(seed);
     let original = std::fs::read(&file).unwrap();
     let sqlite = Connection::open(&file).unwrap();
@@ -161,7 +161,7 @@ async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_namespace_
     let owner = InvocationLedger::new(&tx).await.unwrap();
     assert!(matches!(
         owner.effect_admit(&invocation, "unused", FP, || NOW).await,
-        Err(Error::DbExecutorUnavailable)
+        Ok(ledger::EffectAdmission::Dispatch)
     ));
     tx.rollback().await.unwrap();
     PostgresCatalog::verify_synthetic_sqlite_workspace(&file, endpoint(&config))

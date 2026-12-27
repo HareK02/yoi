@@ -31,6 +31,7 @@ use crate::{
 
 // v23 retains the Plugin invocation ledger and HTTPS effect receipts.
 pub(in crate::worker_source::runtime_request) const VERSION: i32 = 23;
+const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
 const PLUGIN_LEDGER_SCHEMA: &str = crate::plugin_receipt::postgres::SCHEMA_SQL;
 const PLUGIN_CATALOG_SCHEMA: &str = include_str!("postgres_plugin_catalog.sql");
 const REMOVE_WORKER_DELETION_FINGERPRINTS: &str =
@@ -600,7 +601,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 to_regclass('yoi_catalog.plugin_uploads') IS NOT NULL,
                 to_regclass('yoi_catalog.plugin_operations') IS NOT NULL,
                 to_regclass('yoi_catalog.plugin_invocations') IS NOT NULL,
-                to_regclass('yoi_catalog.plugin_effect_receipts') IS NOT NULL",
+                to_regclass('yoi_catalog.plugin_effect_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_cells') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_cursors') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_purges') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_reference_installation') IS NOT NULL",
             &[],
         )
         .await
@@ -628,8 +634,24 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if !baseline || history != [true; 4] || device_login != [true; 2] || deletion_columns != 0 {
         return Err(unsupported_version());
     }
+    let plugin_data: [bool; 5] = [
+        shape.try_get(12).map_err(unavailable)?,
+        shape.try_get(13).map_err(unavailable)?,
+        shape.try_get(14).map_err(unavailable)?,
+        shape.try_get(15).map_err(unavailable)?,
+        shape.try_get(16).map_err(unavailable)?,
+    ];
+    if version == VERSION
+        && plugin_management == [true; 2]
+        && plugin_ledger == [true; 2]
+        && plugin_data == [true; 5]
+    {
+        return Ok(());
+    }
+    if plugin_data != [false; 5] {
+        return Err(unsupported_version());
+    }
     match (version, plugin_management, plugin_ledger) {
-        (VERSION, [true, true], [true, true]) => return Ok(()),
         (22, [true, true], [false, false]) => (),
         (21, [false, false], [false, false]) => {
             tx.batch_execute(PLUGIN_CATALOG_SCHEMA)
@@ -639,6 +661,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         _ => return Err(unsupported_version()),
     }
     tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_DATA_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -803,6 +828,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_DATA_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

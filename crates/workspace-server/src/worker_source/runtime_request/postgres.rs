@@ -47,6 +47,8 @@ mod hosting_access;
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_plugin_data.rs"]
+pub(crate) mod plugin_data;
 #[path = "postgres_mr.rs"]
 mod mr;
 pub(crate) use mr::CatalogMrSnapshot;

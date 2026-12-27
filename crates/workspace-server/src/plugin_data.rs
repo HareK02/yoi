@@ -27,8 +27,8 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_SQL: &str = include_str!("plugin_data/schema.sql");
 /// Apply exactly once in a new ordered migration, before `SCHEMA_SQL`.
 pub const REFERENCE_MIGRATION_SQL: &str = include_str!("plugin_data/reference_migration.sql");
-const CURSOR_LIFETIME_MS: i64 = 10 * 60 * 1000;
-const MAX_CURSORS_PER_WORKSPACE: i64 = 4096;
+pub(crate) const CURSOR_LIFETIME_MS: i64 = 10 * 60 * 1000;
+pub(crate) const MAX_CURSORS_PER_WORKSPACE: i64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +38,7 @@ pub struct Namespace {
     pub ticket_id: String,
     pub collection: PluginDataCollection,
 }
-fn fail<T>(code: PluginHostErrorCode) -> Result<T> {
+pub(crate) fn fail<T>(code: PluginHostErrorCode) -> Result<T> {
     // Key/identity conflicts and expired/cancelled invocations can have an older
     // committed mutation. Match the shared receipt owner's conservative signal.
     let effect = match code {
@@ -54,16 +54,16 @@ fn fail<T>(code: PluginHostErrorCode) -> Result<T> {
     }
     .into())
 }
-fn valid(value: &str, max: usize) -> bool {
+pub(crate) fn valid(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
-fn encode(value: &impl Serialize) -> Result<String> {
+pub(crate) fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|_| Error::Store("invalid Plugin data encoding".into()))
 }
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|_| Error::Store("invalid persisted Plugin data".into()))
 }
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn hash(bytes: &[u8]) -> String {
@@ -86,7 +86,7 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
         other => other,
     }
 }
-fn canonical_json(value: &str) -> Result<String> {
+pub(crate) fn canonical_json(value: &str) -> Result<String> {
     if value.len() > server_api::PLUGIN_DATA_VALUE_LIMIT {
         return fail(PluginHostErrorCode::QuotaExceeded);
     }
@@ -103,12 +103,12 @@ fn canonical_json(value: &str) -> Result<String> {
     }
     Ok(encoded)
 }
-fn digest(value: &impl Serialize) -> Result<String> {
+pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
     let value =
         serde_json::to_value(value).map_err(|_| Error::Store("invalid Plugin data".into()))?;
     Ok(hash(encode(&canonical(value))?.as_bytes()))
 }
-fn validate_namespace(ns: &Namespace) -> Result<()> {
+pub(crate) fn validate_namespace(ns: &Namespace) -> Result<()> {
     if !valid(&ns.workspace_id, 512)
         || !valid(&ns.installation_id, 512)
         || !valid(&ns.ticket_id, 512)
@@ -143,10 +143,10 @@ fn invocation(
     }
     Ok(record)
 }
-fn expired(record: &InvocationRecord, now_ms: i64) -> bool {
+pub(crate) fn expired(record: &InvocationRecord, now_ms: i64) -> bool {
     record.expired || now_ms >= record.expires_at_ms
 }
-fn active(record: &InvocationRecord, now_ms: i64) -> Result<()> {
+pub(crate) fn active(record: &InvocationRecord, now_ms: i64) -> Result<()> {
     if expired(record, now_ms) {
         return fail(PluginHostErrorCode::ReceiptExpired);
     }
@@ -155,7 +155,7 @@ fn active(record: &InvocationRecord, now_ms: i64) -> Result<()> {
     }
     Ok(())
 }
-fn validate_key(key: &str) -> Result<()> {
+pub(crate) fn validate_key(key: &str) -> Result<()> {
     if !valid(key, 256) {
         return fail(PluginHostErrorCode::InvalidInput);
     }
@@ -316,7 +316,7 @@ fn saved(
 fn http_key(conn: &Connection, record: &InvocationRecord, key: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM plugin_effect_receipts WHERE workspace_id=?1 AND invocation_id=?2 AND effect_key=?3)",params![record.workspace_id,record.invocation_id,key],|r|r.get(0))?)
 }
-fn address_json(ns: &Namespace, key: &str) -> Result<String> {
+pub(crate) fn address_json(ns: &Namespace, key: &str) -> Result<String> {
     encode(&(ns, key))
 }
 /// Lookup is scoped to one exact address; transport/DB errors are not NotRecorded.
