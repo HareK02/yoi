@@ -1729,3 +1729,6 @@ mod plugin_ledger;
 
 #[path = "sqlite_plugin_service_aggregate_tests.rs"]
 mod plugin_service_aggregate;
+
+#[path = "sqlite_configuration_import_tests.rs"]
+mod configuration;

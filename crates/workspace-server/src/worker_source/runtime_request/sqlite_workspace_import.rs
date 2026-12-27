@@ -179,6 +179,7 @@ enum Kind {
     NullableBytes,
     Utf8Bytes,
     Int,
+    Int16,
     Int32,
     NullableInt32,
     Flag,
@@ -210,6 +211,8 @@ macro_rules! table {
     };
 }
 
+#[path = "sqlite_configuration_import.rs"]
+mod configuration;
 #[path = "sqlite_flow_source_import.rs"]
 mod flow_sources;
 #[path = "sqlite_legacy_job_recovery.rs"]
@@ -366,6 +369,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(runtime_enrollment::TABLES)
         .chain(plugin_data::TABLES)
         .chain(repository_access::TABLES)
+        .chain(configuration::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -382,6 +386,7 @@ enum Cell {
     Bytes(Vec<u8>),
     NullableBytes(Option<Vec<u8>>),
     Int(Option<i64>),
+    Int16(i16),
     Int32(i32),
     NullableInt32(Option<i32>),
     Flag(i32),
@@ -395,6 +400,7 @@ impl Cell {
             Self::Bytes(v) => v,
             Self::NullableBytes(v) => v,
             Self::Int(v) => v,
+            Self::Int16(v) => v,
             Self::Int32(v) => v,
             Self::NullableInt32(v) => v,
             Self::Flag(v) => v,
@@ -495,6 +501,9 @@ impl Table {
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
+                        (Kind::Int16, ValueRef::Integer(n)) => {
+                            Cell::Int16(i16::try_from(n).map_err(|_| invalid())?)
+                        }
                         (Kind::Int32, ValueRef::Integer(n)) => {
                             Cell::Int32(i32::try_from(n).map_err(|_| invalid())?)
                         }
@@ -577,6 +586,7 @@ impl Table {
                         Kind::Bytes | Kind::Utf8Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::NullableBytes => Cell::NullableBytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
+                        Kind::Int16 => Cell::Int16(row.try_get(i)?),
                         Kind::Int32 => Cell::Int32(row.try_get(i)?),
                         Kind::NullableInt32 => Cell::NullableInt32(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
@@ -1068,6 +1078,7 @@ impl Snapshot {
                 mr_import::SOURCE_OBSERVATIONS,
             ],
         )?;
+        configuration::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;
         runtime_enrollment::validate(&conn)?;
