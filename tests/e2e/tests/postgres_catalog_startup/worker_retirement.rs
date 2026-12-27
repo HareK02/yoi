@@ -751,7 +751,7 @@ async fn retirement_freeze_transport_failure_preserves_pre_claim_removal_across_
 
     let assert_preserved = async |f: &WorkerProduct| {
         let saved = f.db.query_one(
-            "SELECT o.operation_id, o.state, o.dispatch_phase, o.completion_fingerprint,
+            "SELECT o.operation_id, o.state, o.dispatch_phase,
                     o.blockers_json, NOT EXISTS (
                       SELECT 1 FROM yoi_catalog.worker_session_archives WHERE operation_id=o.operation_id
                       UNION ALL
@@ -767,9 +767,8 @@ async fn retirement_freeze_transport_failure_preserves_pre_claim_removal_across_
         ).await.unwrap();
         assert_eq!(saved.get::<_, &str>(1), "executing");
         assert_eq!(saved.get::<_, &str>(2), "initial_freeze");
-        assert!(saved.get::<_, Option<String>>(3).is_none());
-        assert_eq!(saved.get::<_, &str>(4), "[]");
-        assert!(saved.get::<_, bool>(5), "unexpected retention or audit row");
+        assert_eq!(saved.get::<_, &str>(3), "[]");
+        assert!(saved.get::<_, bool>(4), "unexpected retention or audit row");
         assert_eq!(
             f.observe_launch(&f.db, LAUNCH).await.as_ref(),
             Some(&launch)
@@ -878,7 +877,7 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
     assert!(f.runtime.list_workers().unwrap().is_empty());
     let pending =
         f.db.query_one(
-            "SELECT operation_id,state,completion_fingerprint,
+            "SELECT operation_id,state,
         (SELECT count(*) FROM yoi_catalog.worker_session_archives WHERE worker_id=$1),
         (SELECT count(*) FROM yoi_catalog.worker_tombstones WHERE worker_id=$1)
         FROM yoi_catalog.worker_removal_operations WHERE worker_id=$1",
@@ -888,8 +887,7 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
         .unwrap();
     let operation: String = pending.get(0);
     assert_eq!(pending.get::<_, String>(1), "executing");
-    assert!(pending.get::<_, Option<String>>(2).is_none());
-    assert_eq!((pending.get::<_, i64>(3), pending.get::<_, i64>(4)), (0, 0));
+    assert_eq!((pending.get::<_, i64>(2), pending.get::<_, i64>(3)), (0, 0));
     assert_eq!(
         f.observe_launch(&f.db, FIRST).await.unwrap()["state"],
         "created"
@@ -902,7 +900,7 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
 
     // Restart the Server; recover the saved operation via a newly verified plan.
     // Do not replay the unknown destructive request. With an operation ID the
-    // existing cleanup route performs Runtime receipt reconciliation only.
+    // existing cleanup route reconciles against the Runtime source only.
     server.shutdown().unwrap();
     f.db.batch_execute(
         "DROP TRIGGER fixture_decline_removal_commit ON yoi_catalog.worker_removal_operations;
@@ -933,7 +931,7 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
     body_at(reply(f.parent_request(old_id)).await, StatusCode::FORBIDDEN);
     let committed =
         f.db.query_one(
-            "SELECT o.state,o.completion_fingerprint,a.archive_id,t.archive_id,e.event_kind
+            "SELECT o.state,a.archive_id,t.archive_id,e.event_kind
          FROM yoi_catalog.worker_removal_operations o
          JOIN yoi_catalog.worker_session_archives a USING (operation_id)
          JOIN yoi_catalog.worker_tombstones t USING (operation_id)
@@ -944,9 +942,8 @@ async fn runtime_retirement_without_catalog_commit_does_not_release_singleton() 
         .await
         .unwrap();
     assert_eq!(committed.get::<_, String>(0), "succeeded");
-    assert!(committed.get::<_, Option<String>>(1).is_some());
-    assert_eq!(committed.get::<_, String>(2), committed.get::<_, String>(3));
-    assert_eq!(committed.get::<_, String>(4), "worker_removed");
+    assert_eq!(committed.get::<_, String>(1), committed.get::<_, String>(2));
+    assert_eq!(committed.get::<_, String>(3), "worker_removed");
     assert_eq!(
         f.observe_launch(&f.db, FIRST).await.unwrap()["state"],
         "removed"

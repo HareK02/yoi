@@ -25,7 +25,7 @@ fn pending(root: &Path, workspace: Option<&str>) -> (PathBuf, session_store::Ses
     (aggregate, session)
 }
 
-fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     collect_files(root, "test snapshot")
         .unwrap()
         .into_iter()

@@ -3789,7 +3789,7 @@ mod tests {
             if case == "exact" {
                 assert_eq!(
                     read_json::<WorkerRetentionReconciliationResponse>(response).await,
-                    WorkerRetentionReconciliationResponse::NotCompleted
+                    WorkerRetentionReconciliationResponse::Present
                 );
             }
         }
@@ -3805,6 +3805,19 @@ mod tests {
                 .join("archives/workers/unexecuted-archive")
                 .exists()
         );
+        std::fs::remove_dir_all(&source).unwrap();
+        let claims = signed_claims(&trust, "POST", &path, &body);
+        let response = signed_request(app, &identity, &claims, body, "workspace-a").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let WorkerRetentionReconciliationResponse::Absent { result } =
+            read_json::<WorkerRetentionReconciliationResponse>(response).await
+        else {
+            panic!("Runtime did not confirm absence")
+        };
+        assert_eq!(result.worker_id, worker_id);
+        assert!(result.source_removed);
+        assert!(result.archive.is_none());
+        assert!(!temp.path().join("retention/operations").exists());
     }
 
     #[tokio::test]

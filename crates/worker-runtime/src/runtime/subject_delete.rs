@@ -1,25 +1,43 @@
 use super::*;
 
-#[cfg(feature = "fs-store")]
-use crate::retention::{SubjectRemovalArchiveValidation, SubjectRemovalReceipt};
-
-#[derive(PartialEq, Eq)]
-enum SubjectOriginals {
-    Present,
-    Absent,
-    #[cfg(feature = "fs-store")]
-    PendingRemoval(WorkerRetentionExecutionRequest),
-}
-
 impl RuntimeState {
-    // Canonical removal owns completion. A new missing catalog ID is not a
-    // completed removal, and cannot be upgraded by an empty backend registry.
+    // Only a Subject fence needs to retain the exact child request for erasing
+    // its copies. Completion is always observed from the Worker originals.
+    #[cfg(feature = "fs-store")]
+    pub(super) fn bind_subject_removal(
+        &mut self,
+        request: &WorkerRetentionExecutionRequest,
+    ) -> Result<(), RuntimeError> {
+        if let Some(fence) = self
+            .subject_delete_worker_fences
+            .get_mut(&request.worker_id)
+        {
+            if fence.request.workspace_id != request.workspace_id
+                || fence
+                    .canonical_removal
+                    .as_ref()
+                    .is_some_and(|child| child.request != *request)
+            {
+                return Err(RuntimeError::InvalidRequest(
+                    "Subject removal child mismatch".into(),
+                ));
+            }
+            if fence.canonical_removal.is_none() {
+                fence.canonical_removal = Some(SubjectCanonicalRemoval {
+                    request: request.clone(),
+                });
+            }
+            self.persist_runtime_snapshot()?;
+        }
+        Ok(())
+    }
+
     fn confirmed_subject_delete_originals_absent(
         &mut self,
         request: &runtime_api::SubjectDeleteWorkerRequest,
-    ) -> Result<SubjectOriginals, RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if self.workers.contains_key(&request.worker_id) {
-            return Ok(SubjectOriginals::Present);
+            return Ok(false);
         }
         if self.unreconciled_worker_writes.contains(&request.worker_id) {
             return Err(RuntimeError::InvalidRequest(
@@ -43,68 +61,16 @@ impl RuntimeState {
                     "Subject Worker original material remains".into(),
                 ));
             }
-            // Preserve confirmation-before-removal replay. A fence confirmed
-            // through retention history must instead reread its original child
-            // every time; its response is not a substitute for that receipt.
-            let confirmed_before_removal = fence.canonical_removal.is_none()
-                && fence.response.as_ref().is_some_and(|saved| {
-                    saved.workspace_id == request.workspace_id
-                        && saved.worker_id == request.worker_id
-                        && saved.create_fingerprint == request.create_fingerprint
-                        && saved.operation_id == request.operation_id
-                        && saved.completed_removal.is_none()
-                });
-            let pending: Option<WorkerRetentionExecutionRequest> = fence
-                .response
-                .as_ref()
-                .and_then(|response| response.pending_removal.as_ref())
-                .map(|request| {
-                    serde_json::from_value(
-                        serde_json::to_value(request)
-                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
-                    )
-                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))
-                })
-                .transpose()?;
-            let observed = FsWorkerRetentionProvider::new(store.runtime_dir())
-                .subject_removal_if_present(
+            if fence.canonical_removal.is_none()
+                && let Some(frozen) = removal::frozen_subject_removal(
+                    store.runtime_dir(),
                     request,
                     self.runtime_identity.as_deref(),
-                    fence
-                        .canonical_removal
-                        .as_ref()
-                        .map(|child| (&child.request, child.receipt_sha256.as_str())),
-                    pending.as_ref(),
-                    SubjectRemovalArchiveValidation::RetainedMaterial,
-                )?;
-            let (removal, receipt_sha256) = match observed {
-                Some(SubjectRemovalReceipt::Completed {
-                    request,
-                    receipt_sha256,
-                }) => (request, receipt_sha256),
-                Some(SubjectRemovalReceipt::Pending(request)) if confirmed_before_removal => {
-                    return Ok(SubjectOriginals::PendingRemoval(request));
-                }
-                // Confirmed direct deletion needs no Runtime retention identity
-                // when discovery proves that no child exists. Never skip discovery.
-                None if confirmed_before_removal => return Ok(SubjectOriginals::Absent),
-                _ => {
-                    return Err(RuntimeError::InvalidRequest(
-                        "Missing or mismatched completed canonical removal receipt".into(),
-                    ));
-                }
-            };
-            self.subject_delete_worker_fences
-                .get_mut(&request.worker_id)
-                .expect("exact Subject fence held under Worker lock")
-                .canonical_removal = Some(SubjectCanonicalRemoval {
-                request: removal,
-                receipt_sha256,
-            });
-            // Bind the original child before external resource cleanup. Retry
-            // also synchronizes a prior uncertain snapshot acknowledgement.
-            self.persist_runtime_snapshot()?;
-            return Ok(SubjectOriginals::Absent);
+                )?
+            {
+                self.bind_subject_removal(&frozen)?;
+            }
+            return Ok(true);
         }
         #[cfg(not(feature = "fs-store"))]
         Err(RuntimeError::InvalidRequest(
@@ -115,10 +81,8 @@ impl RuntimeState {
 
 #[cfg(feature = "fs-store")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SubjectCanonicalRemoval {
     request: WorkerRetentionExecutionRequest,
-    receipt_sha256: String,
 }
 
 /// Permanent exclusion survives WorkerRemoval. Exact retry checks the original
@@ -128,7 +92,7 @@ pub(crate) struct SubjectCanonicalRemoval {
 pub(crate) struct SubjectDeleteWorkerFence {
     pub(crate) request: runtime_api::SubjectDeleteWorkerRequest,
     pub(crate) response: Option<runtime_api::SubjectDeleteWorkerResponse>,
-    // Child identity only; completion remains owned by the removal receipt.
+    // Bind the child identity across cleanup of the last retained copy.
     #[cfg(feature = "fs-store")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) canonical_removal: Option<SubjectCanonicalRemoval>,
@@ -201,45 +165,34 @@ impl Runtime {
                     .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?,
             )
             .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?;
-            // Recheck generation and the parent-bound receipt digest immediately
-            // before erasure; a past fence response is not canonical success.
             let provider = FsWorkerRetentionProvider::new(store.runtime_dir());
-            let child = state
-                .subject_delete_worker_fences
-                .get(&deletion.worker_id)
-                .and_then(|fence| fence.canonical_removal.as_ref());
-            let observed = provider.subject_removal_if_present(
-                deletion,
-                Some(&removal.source_runtime_id),
-                child.map(|child| (&child.request, child.receipt_sha256.as_str())),
-                None,
-                SubjectRemovalArchiveValidation::ExplicitPurgeIdentity,
-            )?;
-            let Some(SubjectRemovalReceipt::Completed {
-                request: completed,
-                receipt_sha256,
-            }) = observed
-            else {
+            if fence
+                .canonical_removal
+                .as_ref()
+                .is_some_and(|child| child.request != removal)
+            {
                 return Err(RuntimeError::InvalidRequest(
-                    "Subject Job purge requires completed child".into(),
-                ));
-            };
-            if completed != removal {
-                return Err(RuntimeError::InvalidRequest(
-                    "Subject Job purge canonical child mismatch".into(),
+                    "Subject Job purge child mismatch".into(),
                 ));
             }
-            state
-                .subject_delete_worker_fences
-                .get_mut(&deletion.worker_id)
-                .expect("confirmed Subject fence held under Worker lock")
-                .canonical_removal = Some(SubjectCanonicalRemoval {
-                request: completed,
-                receipt_sha256,
-            });
-            state.persist_runtime_snapshot()?;
-            // Worker -> Runtime -> retention -> Session is the canonical removal
-            // lock order. The provider validates the receipt under its disk lock.
+            if !store.worker_originals_absent(removal.worker_id)? {
+                return Err(RuntimeError::InvalidRequest(
+                    "Subject Job originals remain".into(),
+                ));
+            }
+            if fence.canonical_removal.is_none() {
+                if let Some(frozen) = removal::frozen_subject_removal(
+                    store.runtime_dir(),
+                    deletion,
+                    state.runtime_identity.as_deref(),
+                )? && frozen != removal
+                {
+                    return Err(RuntimeError::InvalidRequest(
+                        "Subject Job freeze mismatch".into(),
+                    ));
+                }
+                state.bind_subject_removal(&removal)?;
+            }
             provider.purge_subject_job_removal_with_cleanup(&removal, |path| {
                 self.remove_erased_directory(path)
             })?;
@@ -371,10 +324,8 @@ impl Runtime {
             let mut state = self.lock()?;
             state.confirmed_subject_delete_originals_absent(&request)?
         };
-        if absent != SubjectOriginals::Present {
-            // Historical shutdown comes from completed removal or the previously
-            // confirmed fence, never from a pending receipt. Check only current
-            // resource owners and remaining factory cleanup here.
+        if absent {
+            // Check current resource owners before acknowledging absence.
             backend
                 .confirm_subject_delete_worker_absent(&request)
                 .map_err(RuntimeError::InvalidRequest)?;
@@ -399,27 +350,14 @@ impl Runtime {
                 .transpose()?;
             #[cfg(not(feature = "fs-store"))]
             let completed_removal = None;
-            #[cfg(feature = "fs-store")]
-            let pending_removal = match &absent {
-                SubjectOriginals::PendingRemoval(request) => Some(
-                    serde_json::from_value(
-                        serde_json::to_value(request)
-                            .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
-                    )
-                    .map_err(|e| RuntimeError::InvalidRequest(e.to_string()))?,
-                ),
-                _ => None,
-            };
-            #[cfg(not(feature = "fs-store"))]
-            let pending_removal = None;
             let response = runtime_api::SubjectDeleteWorkerResponse {
                 workspace_id: request.workspace_id.clone(),
                 worker_id: request.worker_id,
                 create_fingerprint: request.create_fingerprint.clone(),
                 operation_id: request.operation_id.clone(),
-                originals_absent: absent == SubjectOriginals::Absent,
+                originals_absent: true,
                 completed_removal,
-                pending_removal,
+                pending_removal: None,
             };
             state
                 .subject_delete_worker_fences

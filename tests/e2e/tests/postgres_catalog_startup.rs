@@ -61,7 +61,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 20;
+const CURRENT_CATALOG_VERSION: i32 = 21;
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const STAGED_UPGRADE_REQUIRED: &str = "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version";
 const PENDING_REMOVAL: &str =
@@ -946,15 +946,15 @@ async fn postgres_selection_rejects_v16_without_modification() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV18).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV19).await;
 }
 
 #[cfg(feature = "postgres-catalog-validation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn validation_upgrades_v18_without_inventing_a_drive_watermark() {
+async fn validation_upgrades_v19_without_inventing_a_drive_watermark() {
     product_opens_prior_catalog(
         CatalogSelector::Validation,
-        PriorCatalog::UpgradeV18WithoutWatermark,
+        PriorCatalog::UpgradeV19WithoutWatermark,
     )
     .await;
 }
@@ -965,25 +965,25 @@ async fn postgres_selection_refuses_v17_without_staged_upgrade() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v18_preserving_history_without_inventing_a_drive_watermark() {
+async fn postgres_selection_upgrades_v19_preserving_history_without_inventing_a_drive_watermark() {
     product_opens_prior_catalog(
         CatalogSelector::Product,
-        PriorCatalog::UpgradeV18WithoutWatermark,
+        PriorCatalog::UpgradeV19WithoutWatermark,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rolls_back_v18_upgrade_on_late_device_schema_failure() {
+async fn postgres_selection_rolls_back_v20_upgrade_on_removal_schema_failure() {
     product_opens_prior_catalog(
         CatalogSelector::Product,
-        PriorCatalog::LateDeviceSchemaConflictV18,
+        PriorCatalog::LateRemovalSchemaFailureV20,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rejects_v18_marker_without_external_workdir_schema() {
+async fn postgres_selection_rejects_v19_marker_without_external_workdir_schema() {
     product_opens_prior_catalog(
         CatalogSelector::Product,
         PriorCatalog::MissingExternalWorkdirSchema,
@@ -996,9 +996,9 @@ enum PriorCatalog {
     RetiredV15Marker,
     RejectV16,
     RejectV17,
-    UpgradeV18WithoutWatermark,
-    ExecutingRemovalV18,
-    LateDeviceSchemaConflictV18,
+    UpgradeV19WithoutWatermark,
+    ExecutingRemovalV19,
+    LateRemovalSchemaFailureV20,
     MissingExternalWorkdirSchema,
 }
 
@@ -1008,10 +1008,9 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         PriorCatalog::RetiredV15Marker => (15, 17),
         PriorCatalog::RejectV16 => (16, 16),
         PriorCatalog::RejectV17 => (17, 17),
-        PriorCatalog::MissingExternalWorkdirSchema => (18, 16),
-        PriorCatalog::ExecutingRemovalV18
-        | PriorCatalog::LateDeviceSchemaConflictV18
-        | PriorCatalog::UpgradeV18WithoutWatermark => (18, 18),
+        PriorCatalog::MissingExternalWorkdirSchema => (19, 16),
+        PriorCatalog::ExecutingRemovalV19 | PriorCatalog::UpgradeV19WithoutWatermark => (19, 19),
+        PriorCatalog::LateRemovalSchemaFailureV20 => (20, 20),
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1167,7 +1166,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .await
         .unwrap();
     let expected_watermark = match scenario {
-        PriorCatalog::UpgradeV18WithoutWatermark => None,
+        PriorCatalog::UpgradeV19WithoutWatermark => None,
         _ => Some(42_i64),
     };
     if let Some(watermark) = expected_watermark {
@@ -1242,9 +1241,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     } else {
         None
     };
-    if layout == 18 {
-        // The v18 layout includes the native Job, settlement and recording DDL,
-        // but not the v19 imported-history boundary.
+    if layout >= 19 {
         db.batch_execute(concat!(
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_flow_sources.sql"), "\n",
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_runtime_enrollment.sql"), "\n",
@@ -1252,10 +1249,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_repository_access.sql"), "\n",
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_backend_jobs.sql"), "\n",
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_backend_job_settlement.sql"), "\n",
-            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_recording_input.sql"),
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_recording_input.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_job_history.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_job_recovery.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_notification_history.sql"),
         )).await.unwrap();
     }
-    if matches!(scenario, PriorCatalog::ExecutingRemovalV18) {
+    if layout == 20 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_device_login.sql")).await.unwrap();
+    }
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV19) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1281,7 +1284,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     let snapshot_removal = async || {
         let row = db
             .query_one(
-                "SELECT (to_jsonb(o) - 'dispatch_phase')::text, to_jsonb(o)->>'dispatch_phase'
+                "SELECT (to_jsonb(o) - ARRAY['dispatch_phase','worker_observation_fingerprint','completion_fingerprint'])::text, to_jsonb(o)->>'dispatch_phase'
                  FROM worker_removal_operations o WHERE operation_id='retained-removal'",
                 &[],
             )
@@ -1289,7 +1292,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .unwrap();
         (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV18) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV19) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1371,11 +1374,11 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         shape
     };
     let external = layout >= 17;
-    let jobs = layout >= 18;
+    let jobs = layout >= 19;
     assert_eq!(
         rollout_shape().await,
         [
-            external, external, external, jobs, jobs, jobs, jobs, jobs, !jobs, false, false,
+            external, external, external, jobs, jobs, jobs, jobs, jobs, !jobs, jobs, jobs,
         ],
     );
     let installed_rollout = [
@@ -1387,20 +1390,18 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             (Some("unsupported PostgreSQL catalog schema version"), None)
         }
         PriorCatalog::RejectV16 | PriorCatalog::RejectV17 => (Some(STAGED_UPGRADE_REQUIRED), None),
-        // A collision during the final DDL must also roll back the adopted
-        // v19 history DDL that was just installed in the same transaction.
-        PriorCatalog::LateDeviceSchemaConflictV18 => (
-            Some("DB executor unavailable"),
-            Some("device_authorizations"),
-        ),
+        // A dependency blocks the v21 ALTER; both old columns and marker must remain.
+        PriorCatalog::LateRemovalSchemaFailureV20 => {
+            (Some("DB executor unavailable"), Some("removal_dependency"))
+        }
         _ => (None, None),
     };
     if let Some(reason) = refusal {
         if let Some(table) = conflict_table {
             // The table name comes from fixed fixture DDL, not test inputs.
             db.batch_execute(&format!(
-                "CREATE TABLE yoi_catalog.{table} (injected_fault TEXT NOT NULL);
-                 INSERT INTO yoi_catalog.{table} VALUES ('retained fault sentinel');"
+                "CREATE VIEW yoi_catalog.{table} AS
+                 SELECT worker_observation_fingerprint FROM yoi_catalog.worker_removal_operations;"
             ))
             .await
             .unwrap();
@@ -1442,14 +1443,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert_eq!(snapshot_ticket().await, retained_ticket);
         assert!(last_used(&db, &hash).await.is_none());
         if let Some(table) = conflict_table {
-            let sentinel = db
-                .query_one(
-                    &format!("SELECT injected_fault FROM yoi_catalog.{table}"),
-                    &[],
-                )
-                .await
-                .unwrap();
-            assert_eq!(sentinel.get::<_, &str>(0), "retained fault sentinel");
+            db.query_one(
+                &format!("SELECT count(worker_observation_fingerprint) FROM yoi_catalog.{table}"),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.query_one("SELECT count(*) FROM pg_attribute
+                WHERE attrelid='yoi_catalog.worker_removal_operations'::regclass
+                AND attname IN ('worker_observation_fingerprint','completion_fingerprint') AND NOT attisdropped", &[])
+                .await.unwrap().get::<_, i64>(0), 2);
         }
         drop(db);
         driver.abort();
@@ -1458,7 +1461,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         return;
     }
     if let Some((expected, prior_phase)) = retained_removal {
-        // The v18 fixture retains an executing removal without dispatch evidence.
+        // The v19 fixture retains an executing removal without dispatch evidence.
         // The schema upgrade commits, but it must not turn that evidence into
         // authority to resume the removal.
         assert_eq!(prior_phase.as_deref(), Some("legacy_completed_only"));

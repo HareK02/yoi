@@ -29,8 +29,11 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v20 adds one-time device authorizations to the shared account catalog.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 20;
+// v21 replaces Worker deletion fingerprints with source-absence reconciliation.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 21;
+const REMOVE_WORKER_DELETION_FINGERPRINTS: &str =
+    "ALTER TABLE yoi_catalog.worker_removal_operations
+    DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint";
 const DEVICE_LOGIN_SCHEMA: &str = include_str!("postgres_device_login.sql");
 const SQLITE_HISTORY_SCHEMA: &str = concat!(
     include_str!("postgres_legacy_job_history.sql"),
@@ -544,16 +547,19 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        18 | 19 | VERSION => (),
+        19 | 20 | VERSION => (),
         // Do not adopt an out-of-window catalog by rewriting its marker. The
         // v18 release owns the legacy transition and its checks.
         16 | 17 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
         )),
+        18 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v18 must be upgraded with a v20 Server before starting this version".into(),
+        )),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
-    let baseline_present: bool = tx
+    let shape = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
                 AND to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
@@ -570,41 +576,60 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
                 AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
                 AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
-                AND ($1 < 18 OR (
-                    to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
-                    AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
-                    AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL
-                ))
-                AND ($1 < 19 OR (
-                    to_regclass('yoi_catalog.legacy_backend_job_history') IS NOT NULL
-                    AND to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL
-                    AND to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL
-                    AND to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL
-                ))
-                AND ($1 < 20 OR (
-                    to_regclass('yoi_catalog.device_authorizations') IS NOT NULL
-                    AND to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL
-                ))",
-            &[&version],
+                AND to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
+                AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
+                AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL,
+                (SELECT count(*) FROM pg_attribute
+                 WHERE attrelid=to_regclass('yoi_catalog.worker_removal_operations')
+                   AND attname IN ('worker_observation_fingerprint','completion_fingerprint')
+                   AND NOT attisdropped),
+                to_regclass('yoi_catalog.legacy_backend_job_history') IS NOT NULL,
+                to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL,
+                to_regclass('yoi_catalog.device_authorizations') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL",
+            &[],
         )
         .await
-        .map_err(unavailable)?
-        .try_get(0)
         .map_err(unavailable)?;
-    if !baseline_present {
+    let baseline: bool = shape.try_get(0).map_err(unavailable)?;
+    let deletion_columns: i64 = shape.try_get(1).map_err(unavailable)?;
+    let history: [bool; 4] = [
+        shape.try_get(2).map_err(unavailable)?,
+        shape.try_get(3).map_err(unavailable)?,
+        shape.try_get(4).map_err(unavailable)?,
+        shape.try_get(5).map_err(unavailable)?,
+    ];
+    let device_login: [bool; 2] = [
+        shape.try_get(6).map_err(unavailable)?,
+        shape.try_get(7).map_err(unavailable)?,
+    ];
+    if !baseline {
         return Err(unsupported_version());
     }
-    if version == VERSION {
-        return Ok(());
+    match (version, deletion_columns, history, device_login) {
+        (VERSION, 0, [true, true, true, true], [true, true]) => return Ok(()),
+        (20, 2, [true, true, true, true], [true, true])
+        | (19, 2, [true, true, true, true], [false, false]) => (),
+        // Operational dogfooding used v19 for deletion, not retained Job history.
+        (19, 0, [false, false, false, false], [false, false]) => {
+            tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+                .await
+                .map_err(unavailable)?;
+        }
+        _ => return Err(unsupported_version()),
     }
-    if version == 18 {
-        tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+    if version == 19 {
+        tx.batch_execute(DEVICE_LOGIN_SCHEMA)
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(DEVICE_LOGIN_SCHEMA)
-        .await
-        .map_err(unavailable)?;
+    if deletion_columns == 2 {
+        tx.batch_execute(REMOVE_WORKER_DELETION_FINGERPRINTS)
+            .await
+            .map_err(unavailable)?;
+    }
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -758,6 +783,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(DEVICE_LOGIN_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(REMOVE_WORKER_DELETION_FINGERPRINTS)
         .await
         .map_err(unavailable)?;
     tx.execute(

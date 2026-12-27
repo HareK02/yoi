@@ -226,14 +226,14 @@ async fn raw_sqlite_retirement_continuation(expected: RemovalOutcome) {
         // Observe the newly admitted operation before restart. No POST is
         // allowed after an unknown result, even to check whether it committed.
         let read_removal = || async {
-            db.query_one("SELECT operation_id,state,completion_fingerprint IS NOT NULL
+            db.query_one("SELECT operation_id,state
                  FROM yoi_catalog.worker_removal_operations
                  WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3", &[&workspace,&runtime,&w4]).await.unwrap()
         };
         let admitted = read_removal().await;
         let operation: String = admitted.get(0);
         let state = if deleted { "succeeded" } else { "executing" };
-        assert_eq!((admitted.get::<_, &str>(1), admitted.get::<_, bool>(2)), (state, deleted));
+        assert_eq!(admitted.get::<_, &str>(1), state);
         started.fence(false).await;
         let restarted = Listener::ready(serve(), &http).await;
         let after = plan().await;
@@ -245,8 +245,8 @@ async fn raw_sqlite_retirement_continuation(expected: RemovalOutcome) {
             assert_eq!(target.unwrap().removal_operation_id.as_deref(), Some(operation.as_str()));
         }
         let retained = read_removal().await;
-        assert_eq!((retained.get::<_, &str>(0), retained.get::<_, &str>(1), retained.get::<_, bool>(2)),
-            (operation.as_str(), state, deleted));
+        assert_eq!((retained.get::<_, &str>(0), retained.get::<_, &str>(1)),
+            (operation.as_str(), state));
         let saved = db.query_one("SELECT r.legacy_launch,r.runtime_binding_id,g.revoked,s.state,
              NOT EXISTS(SELECT 1 FROM yoi_catalog.worker_registry w WHERE (w.workspace_id,w.runtime_id,w.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id)),
              (SELECT count(*) FROM yoi_catalog.legacy_worker_removal_operations),

@@ -1631,7 +1631,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
             "Erased removal reconciliation authority is unavailable".into(),
         ))
     }
-    fn audit_erased_worker_removal_receipt(
+    fn audit_erased_worker_removal(
         &self,
         prepared: &crate::retention::PreparedWorkerRemoval,
         proof: &crate::retention::RuntimeJournalErasureAck,
@@ -1654,7 +1654,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
             "Erased removal reconciliation authority is unavailable".into(),
         ))
     }
-    fn commit_retired_archive_receipt(
+    fn commit_retired_archive_removal(
         &self,
         workspace_id: &str,
         prepared: &crate::retention::PreparedWorkerRemoval,
@@ -6911,13 +6911,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     ) -> std::result::Result<(), crate::retention::WorkerRetentionError> {
         SqliteWorkspaceStore::supersede_erased_worker_removal(self, prepared, proof, inventory)
     }
-    fn audit_erased_worker_removal_receipt(
+    fn audit_erased_worker_removal(
         &self,
         prepared: &crate::retention::PreparedWorkerRemoval,
         proof: &crate::retention::RuntimeJournalErasureAck,
         result: &worker_runtime::retention::WorkerRetentionExecutionResult,
     ) -> std::result::Result<(), crate::retention::WorkerRetentionError> {
-        SqliteWorkspaceStore::audit_erased_worker_removal_receipt(self, prepared, proof, result)
+        SqliteWorkspaceStore::audit_erased_worker_removal(self, prepared, proof, result)
     }
     fn commit_erased_worker_removal(
         &self,
@@ -6934,13 +6934,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             proof,
         )
     }
-    fn commit_retired_archive_receipt(
+    fn commit_retired_archive_removal(
         &self,
         workspace_id: &str,
         prepared: &crate::retention::PreparedWorkerRemoval,
         result: &worker_runtime::retention::WorkerRetentionExecutionResult,
     ) -> std::result::Result<WorkerRemovalCommit, crate::retention::WorkerRetentionError> {
-        SqliteWorkspaceStore::commit_retired_archive_receipt(self, workspace_id, prepared, result)
+        SqliteWorkspaceStore::commit_retired_archive_removal(self, workspace_id, prepared, result)
     }
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
         self.with_conn(|conn| {

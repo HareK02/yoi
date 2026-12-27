@@ -95,7 +95,7 @@ pub(crate) use workdir_attachments::WorkdirAttachmentsGuard;
 #[derive(Clone, Copy)]
 enum WorkerRetentionMode<'a> {
     Execute,
-    CompletedOnly(&'a RuntimeWorkspaceScope),
+    Observe(&'a RuntimeWorkspaceScope),
 }
 
 #[derive(Debug)]
@@ -7327,8 +7327,7 @@ impl Runtime {
     }
 
     /// Execute a Backend-resolved retention plan. Only stopped Workers are
-    /// eligible. Provider receipt lookup happens before live lookup so exact
-    /// retries converge after aggregate removal.
+    /// eligible. A retry observes the original directory under the Worker lock.
     #[cfg(feature = "fs-store")]
     pub fn execute_worker_retention(
         &self,
@@ -7338,8 +7337,7 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::InvalidRequest("Worker retention result is absent".into()))
     }
 
-    /// Verify a completed receipt and reconcile the Runtime projection only. A
-    /// missing or pending receipt never authorizes new retention effects.
+    /// Observe source absence and published archive metadata without dispatching deletion.
     #[cfg(feature = "fs-store")]
     pub fn reconcile_completed_worker_retention_scoped(
         &self,
@@ -7351,7 +7349,7 @@ impl Runtime {
                 worker_id: request.worker_id,
             });
         }
-        self.worker_retention(request, WorkerRetentionMode::CompletedOnly(scope))
+        self.worker_retention(request, WorkerRetentionMode::Observe(scope))
     }
 
     #[cfg(feature = "fs-store")]
@@ -7380,7 +7378,7 @@ impl Runtime {
                 "Worker retention Runtime identity mismatch".to_string(),
             ));
         }
-        if let WorkerRetentionMode::CompletedOnly(scope) = mode {
+        if let WorkerRetentionMode::Observe(scope) = mode {
             state.ensure_running()?;
             state.ensure_workspace_owner(scope, false)?;
             if let Some(worker) = state.workers.get(&request.worker_id)
@@ -7400,7 +7398,7 @@ impl Runtime {
         }
         let mut state = self.lock()?;
         state.ensure_running()?;
-        if let WorkerRetentionMode::CompletedOnly(scope) = mode {
+        if let WorkerRetentionMode::Observe(scope) = mode {
             state.ensure_workspace_owner(scope, false)?;
         }
         let store = state.fs_store().ok_or_else(|| {
@@ -7417,39 +7415,37 @@ impl Runtime {
                 "Worker canonical write outcome must be reconciled before retention effects".into(),
             ));
         }
-        removal::check_retention_freeze(
-            store.runtime_dir(),
-            request,
-            state
-                .workers
-                .get(&request.worker_id)
-                .and_then(|worker| worker.request.as_ref())
-                .map(|request| request.create_fingerprint.as_str()),
-        )?;
+        if matches!(mode, WorkerRetentionMode::Execute) {
+            removal::check_retention_freeze(
+                store.runtime_dir(),
+                request,
+                state
+                    .workers
+                    .get(&request.worker_id)
+                    .and_then(|worker| worker.request.as_ref())
+                    .map(|request| request.create_fingerprint.as_str()),
+            )?;
+        }
         if let Some(completed) = provider.completed_for(request)? {
-            if matches!(mode, WorkerRetentionMode::CompletedOnly(_))
-                && state.workers.get(&request.worker_id).is_some_and(|worker| {
-                    !worker.is_settled_inactive() || worker.has_pending_lifecycle_operation()
-                })
-            {
-                return Err(RuntimeError::InvalidRequest(
-                    "Completed retention conflicts with current Worker execution".into(),
-                ));
+            if let Some(worker) = state.workers.get(&request.worker_id) {
+                if worker.workspace_id.as_deref() != Some(request.workspace_id.as_str())
+                    || !worker.is_settled_inactive()
+                    || worker.has_pending_lifecycle_operation()
+                {
+                    return Err(RuntimeError::InvalidRequest(
+                        "Removed source conflicts with current Worker execution".into(),
+                    ));
+                }
+                state.workers.remove(&request.worker_id);
+                state.persist_runtime_snapshot()?;
+                state.publish_worker_removed(request.worker_id, Some(&request.workspace_id))?;
             }
-            state.workers.remove(&request.worker_id);
-            state.persist_runtime_snapshot()?;
             return Ok(Some(completed));
         }
-        // Receipt-only recovery must not promote a pending receipt, finish
-        // physical cleanup, or start a retention operation against live sources.
-        if matches!(mode, WorkerRetentionMode::CompletedOnly(_)) {
+        if matches!(mode, WorkerRetentionMode::Observe(_)) {
             return Ok(None);
         }
-        let Some(worker) = state.workers.get(&request.worker_id) else {
-            // Recover a pending receipt after a crash between aggregate removal
-            // and final receipt/Runtime catalog commit.
-            return provider.recover_after_source_removal(request).map(Some);
-        };
+        let worker = state.worker(&WorkerRef::new(request.worker_id))?;
         if worker.workspace_id.as_deref() != Some(request.workspace_id.as_str()) {
             return Err(RuntimeError::WorkerNotFound {
                 worker_id: request.worker_id,
@@ -7470,43 +7466,20 @@ impl Runtime {
                         .into(),
             });
         }
-        // Keep accepted submissions and diagnostics as history, not as a second
-        // eligibility check. Cold settled Workers need no execution owner.
-        let shutdown = worker.request.as_ref().and_then(|create| {
-            worker
-                .restore_guard
-                .execution_termination
-                .as_ref()
-                .map(|termination| crate::retention::RetainedWorkerShutdown {
-                    create_fingerprint: create.create_fingerprint.clone(),
-                    stop_operation_id: termination.stop_operation_id,
-                    termination: termination.clone(),
-                })
-        });
         let expected = worker.persisted_record();
-        let (_, matches) = match store.reconcile_worker_record(&expected) {
-            Ok(observation) => observation,
-            Err(error) => {
-                // Only the exact retention receipt may finish the source-removed
-                // window while this catalog still holds the original record.
-                let Ok(result) = provider.recover_after_source_removal(request) else {
-                    return Err(error);
-                };
-                state.workers.remove(&request.worker_id);
-                state.persist_runtime_snapshot()?;
-                return Ok(Some(result));
-            }
-        };
+        let (_, matches) = store.reconcile_worker_record(&expected)?;
         if !matches {
             return Err(RuntimeError::InvalidRequest(
                 "Worker retention canonical source changed".into(),
             ));
         }
         drop(preflight);
-        let result = provider.execute_with_shutdown(request, shutdown)?;
+        state.bind_subject_removal(request)?;
+        let result = provider.execute(request)?;
         let _commit = crate::retention::RemovalTiming::start(request, "runtime_catalog_commit");
         state.workers.remove(&request.worker_id);
         state.persist_runtime_snapshot()?;
+        state.publish_worker_removed(request.worker_id, Some(&request.workspace_id))?;
         Ok(Some(result))
     }
 

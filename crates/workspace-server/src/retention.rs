@@ -402,7 +402,7 @@ pub struct PreparedWorkerRemoval {
 enum WorkerRemovalCommitMode<'a> {
     Active,
     Erased(&'a RuntimeJournalErasureAck, &'a WorkerRemovalPlan),
-    RetiredArchiveReceipt(&'a WorkerRemovalPlan),
+    RetiredArchiveRemoval(&'a WorkerRemovalPlan),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,7 +631,7 @@ impl SqliteWorkspaceStore {
             if !plan.blockers.is_empty(){return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&plan.blockers).unwrap())));}
             let reconciliation=crate::store::subject_deletion_removal_matches(&tx,workspace_id,&plan.worker,&plan.operation_id,&plan.input_fingerprint)?;
             if plan.is_retired_subject_archive() {
-                return Err(stale_error(&plan,"retired Subject archive policy; reconcile the original Runtime receipt before removal"));
+                return Err(stale_error(&plan,"retired Subject archive policy; confirm original Worker absence before removal"));
             }
             if !reconciliation {
                 let policy=load_removal_policy(&tx,workspace_id,&plan.worker,plan.policy_id==ERASED_JOURNAL_POLICY_ID)?.ok_or_else(||StoreError::InvalidInput(format!("policy-missing:{workspace_id}")))?;
@@ -688,6 +688,29 @@ impl SqliteWorkspaceStore {
             runtime_request,
             plan,
             prior_failure_category,
+        })
+    }
+
+    pub(crate) fn unconfirmed_worker_removals(
+        &self,
+        workspace_id: &str,
+    ) -> crate::Result<Vec<RuntimeWorkerRef>> {
+        self.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT DISTINCT r.runtime_id, r.worker_id
+                 FROM worker_removal_operations r JOIN worker_registry w
+                   USING (workspace_id, runtime_id, worker_id)
+                 WHERE r.workspace_id=?1 AND (r.state='executing' OR
+                    (r.state='failed' AND r.failure_category IN ('runtime_retention_failed','metadata_commit_failed')))
+                   AND r.worker_updated_at=w.updated_at AND w.retention_state='normal'
+                   AND r.journal_removal_json IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM subject_deletion_workers d
+                     WHERE d.workspace_id=r.workspace_id AND d.runtime_id=r.runtime_id AND d.worker_id=r.worker_id)"
+            )?;
+            let rows = query.query_map([workspace_id], |row| Ok(RuntimeWorkerRef {
+                runtime_id: row.get(0)?, worker_id: row.get(1)?,
+            }))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -852,7 +875,7 @@ impl SqliteWorkspaceStore {
         Ok(())
     }
 
-    pub(crate) fn audit_erased_worker_removal_receipt(
+    pub(crate) fn audit_erased_worker_removal(
         &self,
         prepared: &PreparedWorkerRemoval,
         ack: &RuntimeJournalErasureAck,
@@ -906,9 +929,8 @@ impl SqliteWorkspaceStore {
         )
     }
 
-    /// Reconcile an old archive only after Runtime confirmed the exact completed
-    /// receipt. This commit does not reactivate the retired policy or plan.
-    pub(crate) fn commit_retired_archive_receipt(
+    /// Commit a retired archive after Runtime confirms absence and archive ownership.
+    pub(crate) fn commit_retired_archive_removal(
         &self,
         workspace_id: &str,
         prepared: &PreparedWorkerRemoval,
@@ -919,7 +941,7 @@ impl SqliteWorkspaceStore {
             &prepared.plan.operation_id,
             &prepared.plan.input_fingerprint,
             result,
-            WorkerRemovalCommitMode::RetiredArchiveReceipt(&prepared.plan),
+            WorkerRemovalCommitMode::RetiredArchiveRemoval(&prepared.plan),
         )
     }
 
@@ -965,7 +987,7 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(WorkerRemovalCommit { plan, catalog });
             }
-            let retired_receipt_committable = |expected: &WorkerRemovalPlan| {
+            let retired_removal_committable = |expected: &WorkerRemovalPlan| {
                 &plan == expected
                     && plan.is_retired_subject_archive()
                     && matches!(plan.state, WorkerRemovalPlanState::Executing | WorkerRemovalPlanState::Failed)
@@ -974,8 +996,8 @@ impl SqliteWorkspaceStore {
                     && plan.blockers.is_empty()
             };
             let committable = match mode {
-                WorkerRemovalCommitMode::RetiredArchiveReceipt(expected) => retired_receipt_committable(expected),
-                WorkerRemovalCommitMode::Erased(_, expected) if plan.is_retired_subject_archive() => retired_receipt_committable(expected),
+                WorkerRemovalCommitMode::RetiredArchiveRemoval(expected) => retired_removal_committable(expected),
+                WorkerRemovalCommitMode::Erased(_, expected) if plan.is_retired_subject_archive() => retired_removal_committable(expected),
                 WorkerRemovalCommitMode::Erased(_, _) => plan.state == WorkerRemovalPlanState::Executing,
                 WorkerRemovalCommitMode::Active => plan.state == WorkerRemovalPlanState::Executing && !plan.is_retired_subject_archive(),
             };
@@ -1050,11 +1072,10 @@ impl SqliteWorkspaceStore {
                     }
                 }
                 }
-            }else if plan.session_disposition==SessionDisposition::Archive{return Err(StoreError::InvalidInput("archive manifest missing".into()));}
+            }
             match plan.diagnostics_disposition {
                 DiagnosticsDisposition::Purge if result.diagnostics_retained => return Err(StoreError::InvalidInput("Runtime retained diagnostics for purge disposition".into())),
-                DiagnosticsDisposition::Retain if !result.diagnostics_retained => return Err(StoreError::InvalidInput("Runtime did not retain diagnostics".into())),
-                DiagnosticsDisposition::Retain if erasure.is_none() => {
+                DiagnosticsDisposition::Retain if result.diagnostics_retained && erasure.is_none() => {
                     let seconds=plan.diagnostics_retention_seconds.ok_or_else(||StoreError::InvalidInput("diagnostics retention deadline missing".into()))?;
                     let seconds=i64::try_from(seconds).map_err(|_|StoreError::InvalidInput("diagnostics retention deadline overflow".into()))?;
                     let expires_at=(Utc::now()+chrono::Duration::seconds(seconds)).to_rfc3339();
@@ -1063,7 +1084,7 @@ impl SqliteWorkspaceStore {
                 DiagnosticsDisposition::Purge | DiagnosticsDisposition::Retain => {}
             }
             if plan.metadata_disposition==MetadataDisposition::Tombstone{
-                tx.execute("INSERT OR IGNORE INTO worker_tombstones(workspace_id,runtime_id,worker_id,display_name,profile,worker_created_at,removed_at,archive_id,policy_id,policy_digest,operation_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id,worker.display_name,worker.profile,worker.created_at,now,if erasure.is_some() { None } else { plan.archive_id.clone() },plan.policy_id,plan.policy_digest,operation_id])?;
+                tx.execute("INSERT OR IGNORE INTO worker_tombstones(workspace_id,runtime_id,worker_id,display_name,profile,worker_created_at,removed_at,archive_id,policy_id,policy_digest,operation_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id,worker.display_name,worker.profile,worker.created_at,now,if erasure.is_some() { None } else { result.archive.as_ref().map(|a| &a.archive_id) },plan.policy_id,plan.policy_digest,operation_id])?;
             }
             tx.execute("UPDATE worker_workdir_links SET unlinked_at=?4 WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND unlinked_at IS NULL",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id,now])?;
             let deleted=tx.execute("DELETE FROM worker_registry WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND (updated_at=?4 OR ?5)",params![workspace_id,plan.worker.runtime_id,plan.worker.worker_id,plan.worker_updated_at,reconciliation || journal_pinned])?;
@@ -1077,7 +1098,7 @@ impl SqliteWorkspaceStore {
             if let Some(ack) = erasure {
                 insert_erasure_reconciliation_audit(&tx, &plan, ack, Some(result))?;
             }
-            tx.execute("INSERT OR IGNORE INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at) VALUES(?1,?2,?3,'worker_removed',?4,?5)",params![stable("wre",operation_id),operation_id,workspace_id,format!("runtime_id={} worker_id={} session={} metadata={} diagnostics={}",plan.worker.runtime_id,plan.worker.worker_id,sess(plan.session_disposition),meta(plan.metadata_disposition),diag(plan.diagnostics_disposition)),now])?;
+            tx.execute("INSERT OR IGNORE INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at) VALUES(?1,?2,?3,'worker_removed',?4,?5)",params![format!("wre_{operation_id}"),operation_id,workspace_id,format!("runtime_id={} worker_id={} session={} metadata={} diagnostics={}",plan.worker.runtime_id,plan.worker.worker_id,sess(plan.session_disposition),meta(plan.metadata_disposition),diag(plan.diagnostics_disposition)),now])?;
             tx.commit()?;plan.state=WorkerRemovalPlanState::Succeeded;plan.updated_at=now;Ok(WorkerRemovalCommit { plan, catalog })
         }).map_err(map_error)
     }
@@ -1545,7 +1566,7 @@ fn insert_erasure_reconciliation_audit(
 ) -> crate::Result<()> {
     let proof = ack.domain_proof();
     let kind = if result.is_some() {
-        "erased_removal_receipt"
+        "erased_worker_absent"
     } else {
         "erased_archive_superseded"
     };
@@ -1554,12 +1575,12 @@ fn insert_erasure_reconciliation_audit(
         "session_id": proof.session_id,
         "archive_id": plan.archive_id,
         "source_removed": result.map(|r| r.source_removed),
-        "old_diagnostics_retained": result.map(|r| r.diagnostics_retained),
+        "diagnostics_retained": result.map(|r| r.diagnostics_retained),
         "runtime_erasure_ack": { "session_id": proof.session_id, "source": ack.source },
-        "old_acceptance": if result.is_some() { "receipt_confirmed" } else { "unknown_archive_fenced" },
+        "old_acceptance": if result.is_some() { "absence_confirmed" } else { "unknown_archive_fenced" },
     });
     tx.execute("INSERT OR IGNORE INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![stable("wre", &format!("{}:{kind}", plan.operation_id)), plan.operation_id, plan.workspace_id, kind, detail.to_string(), Utc::now().to_rfc3339()])?;
+        params![format!("wre_{}_{kind}", plan.operation_id), plan.operation_id, plan.workspace_id, kind, detail.to_string(), Utc::now().to_rfc3339()])?;
     Ok(())
 }
 
@@ -2257,7 +2278,16 @@ mod tests {
                 .unwrap(),
             next
         );
-        boundaries[0].recording_end.as_mut().unwrap().catalog_sha256 = "0".repeat(64);
+        boundaries[0]
+            .recording_end
+            .as_mut()
+            .unwrap()
+            .last
+            .as_mut()
+            .unwrap()
+            .identity
+            .entry_ref
+            .push_str("-changed");
         assert!(
             reopened
                 .freeze_worker_input_handoff(&prepared, &next, &boundaries)

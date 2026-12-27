@@ -1386,97 +1386,13 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
     let receipt_path = options
         .root
         .join("retention/operations/ordinary-removal.json");
-    let receipt_bytes = fs::read(&receipt_path).unwrap();
-    let receipt: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
-    assert_eq!(
-        receipt["shutdown"]["termination"],
-        serde_json::to_value(&original).unwrap()
-    );
+    assert!(!receipt_path.exists());
     let deletion = runtime_api::SubjectDeleteWorkerRequest {
         workspace_id: scope.workspace_id.clone(),
         worker_id: create.worker_id,
         create_fingerprint: create.create_fingerprint.clone(),
         operation_id: "first-Subject".into(),
     };
-    // Completed removal remains authoritative without optional Stop history.
-    // Contradictory identities below must still fail before Subject confirmation.
-    let mut without_shutdown = receipt.clone();
-    without_shutdown.as_object_mut().unwrap().remove("shutdown");
-    let receipt_bytes = serde_json::to_vec(&without_shutdown).unwrap();
-    fs::write(&receipt_path, &receipt_bytes).unwrap();
-    assert!(
-        runtime
-            .execute_worker_retention(&removal)
-            .unwrap()
-            .source_removed
-    );
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&fs::read(&receipt_path).unwrap())
-            .unwrap()
-            .get("shutdown")
-            .is_none(),
-        "legacy replay must not synthesize shutdown"
-    );
-    let mut bad = receipt.clone();
-    bad["shutdown"]["stop_operation_id"] =
-        serde_json::to_value(crate::execution::WorkerLifecycleOperationId::new()).unwrap();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["shutdown"]["termination"]["worker_ref"] =
-        serde_json::to_value(WorkerRef::new(WorkerId::now_v7())).unwrap();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["request"]["source_runtime_id"] = "other-runtime".into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["request"]["operation_id"] = "other-removal".into();
-    bad["result"]["operation_id"] = "other-removal".into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["request"]["workspace_id"] = "other-workspace".into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["shutdown"]["create_fingerprint"] = "other-create".into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["result"]["source_removed"] = false.into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    fs::write(&receipt_path, &receipt_bytes).unwrap();
     assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(false, Ordering::SeqCst);
     assert!(
@@ -1495,7 +1411,7 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
         backend.completed_stops.lock().unwrap()[&worker.worker_ref],
         original
     );
-    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
+    assert!(!receipt_path.exists());
     drop(execution);
     drop(runtime);
     drop(backend);
@@ -1505,34 +1421,6 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
         EmbeddedRuntime::with_fs_store_and_execution_backend(options.clone(), cold.clone())
             .unwrap();
     reopened.bind_runtime_identity("removal-first").unwrap();
-    // A saved Subject response cannot hide a lost or changed original child.
-    fs::remove_file(&receipt_path).unwrap();
-    assert!(
-        reopened
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    let mut bad = receipt.clone();
-    bad["request"]["input_fingerprint"] = "changed-input".into();
-    bad["result"]["input_fingerprint"] = "changed-input".into();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        reopened
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    fs::write(&receipt_path, &receipt_bytes).unwrap();
-    let mut bad = receipt.clone();
-    bad["shutdown"]["termination"]["execution_id"] =
-        serde_json::to_value(uuid::Uuid::now_v7()).unwrap();
-    fs::write(&receipt_path, serde_json::to_vec(&bad).unwrap()).unwrap();
-    assert!(
-        reopened
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err(),
-        "cold retry must reread the original whole child receipt, not just request fields"
-    );
-    fs::write(&receipt_path, &receipt_bytes).unwrap();
     // Later Stop history is not a current resource owner and must not replace
     // the exact completed removal or be adopted as another shutdown proof.
     let mut successor = original.clone();
@@ -1552,17 +1440,6 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
         successor
     );
     cold.completed_stops.lock().unwrap().clear();
-    let mut duplicate = receipt.clone();
-    duplicate["request"]["operation_id"] = "later-removal".into();
-    duplicate["result"]["operation_id"] = "later-removal".into();
-    let duplicate_path = options.root.join("retention/operations/later-removal.json");
-    fs::write(&duplicate_path, serde_json::to_vec(&duplicate).unwrap()).unwrap();
-    assert!(
-        reopened
-            .subject_delete_worker_scoped(&scope, deletion.clone())
-            .is_err()
-    );
-    fs::remove_file(duplicate_path).unwrap();
     assert_eq!(cleanup_calls.load(Ordering::SeqCst), removal_cleanup_calls);
     cleanup_allowed.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -1598,6 +1475,6 @@ fn subject_delete_removal_first_accepts_missing_shutdown_and_rechecks_cold_remov
     assert!(cold.workers.lock().unwrap().is_empty());
     assert!(cold.pending_spawns.lock().unwrap().is_empty());
     assert!(cold.pending_restores.lock().unwrap().is_empty());
-    assert_eq!(fs::read(receipt_path).unwrap(), receipt_bytes);
+    assert!(!receipt_path.exists());
     assert!(reopened.create_worker_scoped(&scope, create).is_err());
 }

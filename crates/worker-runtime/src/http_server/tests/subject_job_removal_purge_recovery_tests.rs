@@ -9,7 +9,7 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
     request.removal.diagnostics_disposition = runtime_api::DiagnosticsDisposition::Retain;
     f.complete_removal(&request);
     let receipt_path = f.receipt_path();
-    let receipt = std::fs::read(&receipt_path).unwrap();
+    assert!(!receipt_path.exists());
     let session_root = f
         .temp
         .path()
@@ -48,7 +48,7 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
             .join("archives/diagnostics/remove-source")
             .exists()
     );
-    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
+    assert!(!receipt_path.exists());
     let Fixture {
         temp,
         runtime,
@@ -76,7 +76,7 @@ fn subject_job_removal_purge_partial_physical_failure_keeps_fence_and_retry_eras
         runtime_session_retention(temp.path()).lock_live(session),
         Err(session_store::StoreError::SessionErased(id)) if id == session
     ));
-    assert_eq!(std::fs::read(receipt_path).unwrap(), receipt);
+    assert!(!receipt_path.exists());
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn subject_job_removal_purge_invalid_layout_is_rejected_before_session_fence() {
     let mut request = f.removal_purge_request(SessionDisposition::Archive);
     request.removal.diagnostics_disposition = runtime_api::DiagnosticsDisposition::Retain;
     f.complete_removal(&request);
-    let receipt = std::fs::read(f.receipt_path()).unwrap();
+    assert!(!f.receipt_path().exists());
     let session_root = f
         .temp
         .path()
@@ -111,7 +111,7 @@ fn subject_job_removal_purge_invalid_layout_is_rejected_before_session_fence() {
     runtime_session_retention(f.temp.path())
         .ensure_live(f.session)
         .expect("invalid layout must not admit a permanent Session fence");
-    assert_eq!(std::fs::read(f.receipt_path()).unwrap(), receipt);
+    assert!(!f.receipt_path().exists());
     assert_eq!(tree(&parked), original);
     assert_eq!(
         std::fs::read(&session_root).unwrap(),
@@ -126,16 +126,12 @@ fn subject_job_removal_purge_invalid_layout_is_rejected_before_session_fence() {
 }
 
 #[test]
-fn subject_delete_confirmed_fence_resumes_pending_child_after_source_removal_and_reopen() {
+fn subject_delete_confirmed_fence_observes_absence_after_source_removal_and_reopen() {
     let f = Fixture::new();
     let request = f.removal_purge_request(SessionDisposition::Archive);
     let completed = f.complete_removal(&request);
     let receipt_path = f.receipt_path();
-    let mut pending: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-    pending["result"]["source_removed"] = serde_json::json!(false);
-    let pending_bytes = serde_json::to_vec(&pending).unwrap();
-    std::fs::write(&receipt_path, &pending_bytes).unwrap();
+    assert!(!receipt_path.exists());
     let Fixture {
         temp,
         runtime,
@@ -157,35 +153,13 @@ fn subject_delete_confirmed_fence_resumes_pending_child_after_source_removal_and
         let observed = runtime
             .subject_delete_worker_scoped(&scope, request.deletion.clone())
             .unwrap();
-        assert!(!observed.originals_absent);
-        assert!(observed.completed_removal.is_none());
-        assert_eq!(observed.pending_removal.as_ref(), Some(&request.removal));
-        assert!(
-            runtime
-                .purge_subject_job_removal_scoped(&scope, request.clone())
-                .is_err()
-        );
+        assert!(observed.originals_absent);
+        assert_eq!(observed.completed_removal.as_ref(), Some(&request.removal));
+        assert!(observed.pending_removal.is_none());
+        assert!(!receipt_path.exists());
         runtime_session_retention(temp.path())
             .ensure_live(session)
             .unwrap();
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), pending_bytes);
-        // Once a pending child was observed, neither disappearance nor another
-        // generation can fall back to the confirmed direct-deletion case.
-        std::fs::remove_file(&receipt_path).unwrap();
-        assert!(
-            runtime
-                .subject_delete_worker_scoped(&scope, request.deletion.clone())
-                .is_err()
-        );
-        let mut changed = pending.clone();
-        changed["create_fingerprint"] = serde_json::json!("another-generation");
-        std::fs::write(&receipt_path, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(
-            runtime
-                .subject_delete_worker_scoped(&scope, request.deletion.clone())
-                .is_err()
-        );
-        std::fs::write(&receipt_path, &pending_bytes).unwrap();
     }
     let runtime =
         Runtime::with_fs_store_and_execution_backend(options, Arc::new(AcceptingBackend)).unwrap();
@@ -210,14 +184,12 @@ fn subject_delete_confirmed_fence_resumes_pending_child_after_source_removal_and
 }
 
 #[test]
-fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_shutdown() {
+fn subject_job_removal_purge_reconciles_fence_without_inventing_shutdown() {
     let f = Fixture::new();
     let request = f.removal_purge_request(SessionDisposition::Archive);
     let original_result = f.complete_removal(&request);
     let copies = f.copies();
     let receipt_path = f.receipt_path();
-    let mut legacy_receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
     let Fixture {
         temp,
         runtime,
@@ -228,30 +200,17 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
     } = f;
     drop(store);
     drop(runtime);
-    // Model a pre-shutdown-field success and a lost Subject response. The
-    // completed canonical removal remains authoritative; normalizing it must
-    // neither invent historical execution observations nor erase archive bytes.
-    legacy_receipt["schema_version"] = serde_json::json!(1);
-    legacy_receipt
-        .as_object_mut()
-        .unwrap()
-        .remove("create_fingerprint");
-    assert!(
-        legacy_receipt
-            .as_object_mut()
-            .unwrap()
-            .remove("shutdown")
-            .is_some_and(|shutdown| shutdown.is_object())
-    );
-    let receipt = serde_json::to_vec(&legacy_receipt).unwrap();
-    std::fs::write(&receipt_path, &receipt).unwrap();
+    // Lose the Subject response while its ownership fence survives.
     let snapshot_path = temp.path().join("runtime.json");
     let mut snapshot: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
     let fence =
         &mut snapshot["subject_delete_worker_fences"][request.deletion.worker_id.to_string()];
     assert!(fence["response"].is_object());
-    assert!(fence.get("canonical_removal").is_none());
+    assert_eq!(
+        fence["canonical_removal"]["request"],
+        serde_json::to_value(&request.removal).unwrap()
+    );
     fence["response"] = serde_json::Value::Null;
     let unconfirmed_fence = fence.clone();
     std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -267,7 +226,7 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
             .is_err()
     );
     assert_eq!(tree(&temp.path().join("archives")), copies);
-    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
+    assert!(!receipt_path.exists());
     let response = runtime
         .subject_delete_worker_scoped(&scope, request.deletion.clone())
         .unwrap();
@@ -281,20 +240,6 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
     runtime_session_retention(temp.path())
         .ensure_live(session)
         .unwrap();
-    let normalized_bytes = std::fs::read(&receipt_path).unwrap();
-    let normalized: serde_json::Value = serde_json::from_slice(&normalized_bytes).unwrap();
-    assert_eq!(normalized["request"], legacy_receipt["request"]);
-    assert_eq!(normalized["result"], legacy_receipt["result"]);
-    assert!(
-        normalized
-            .get("shutdown")
-            .is_none_or(serde_json::Value::is_null)
-    );
-    assert!(
-        normalized
-            .get("create_fingerprint")
-            .is_none_or(serde_json::Value::is_null)
-    );
     let snapshot: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
     let confirmed_fence =
@@ -306,7 +251,7 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
     );
     assert_eq!(
         confirmed_fence["canonical_removal"]["request"],
-        normalized["request"]
+        serde_json::to_value(&request.removal).unwrap()
     );
     assert!(
         confirmed_fence["canonical_removal"]
@@ -329,7 +274,7 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
         runtime
             .purge_subject_job_removal_scoped(&scope, request.clone())
             .unwrap();
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), normalized_bytes);
+        assert!(!receipt_path.exists());
     }
     assert!(
         !temp
@@ -356,88 +301,30 @@ fn subject_job_removal_purge_legacy_success_reconciles_fence_without_inventing_s
 }
 
 #[test]
-fn subject_job_removal_purge_unresolved_removal_never_confirms_absent_worker() {
-    for condition in ["missing", "pending", "foreign_workspace"] {
-        let f = Fixture::new();
-        let request = f.removal_purge_request(SessionDisposition::Archive);
-        f.complete_removal(&request);
-        let copies = f.copies();
-        let receipt_path = f.receipt_path();
-        let mut receipt: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-        let Fixture {
-            temp,
-            runtime,
-            scope,
-            store,
-            session,
-            ..
-        } = f;
-        drop(store);
-        drop(runtime);
-        receipt["schema_version"] = serde_json::json!(1);
-        receipt.as_object_mut().unwrap().remove("shutdown");
-        receipt
-            .as_object_mut()
-            .unwrap()
-            .remove("create_fingerprint");
-        match condition {
-            "missing" => std::fs::remove_file(&receipt_path).unwrap(),
-            "pending" => {
-                receipt["result"]["source_removed"] = serde_json::json!(false);
-                std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-            }
-            "foreign_workspace" => {
-                receipt["request"]["workspace_id"] = serde_json::json!("other-workspace");
-                std::fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        let retained_receipt = std::fs::read(&receipt_path).ok();
-        let snapshot_path = temp.path().join("runtime.json");
-        let mut snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
-        let fence =
-            &mut snapshot["subject_delete_worker_fences"][request.deletion.worker_id.to_string()];
-        fence["response"] = serde_json::Value::Null;
-        assert!(fence.get("canonical_removal").is_none());
-        let unconfirmed = fence.clone();
-        std::fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        let runtime = Runtime::with_fs_store_and_execution_backend(
-            crate::FsRuntimeStoreOptions::new(temp.path()).with_runtime_id("runtime-test"),
-            Arc::new(AcceptingBackend),
-        )
+fn subject_job_removal_purge_rechecks_originals_before_erasing_copies() {
+    let f = Fixture::new();
+    let request = f.removal_purge_request(SessionDisposition::Archive);
+    f.complete_removal(&request);
+    let copies = f.copies();
+    let worker = f
+        .temp
+        .path()
+        .join("workers")
+        .join(request.deletion.worker_id.to_string());
+    std::fs::create_dir_all(&worker).unwrap();
+    std::fs::write(worker.join("residual"), b"original").unwrap();
+    assert!(
+        f.runtime
+            .subject_delete_worker_scoped(&f.scope, request.deletion.clone())
+            .is_err()
+    );
+    assert!(
+        f.runtime
+            .purge_subject_job_removal_scoped(&f.scope, request)
+            .is_err()
+    );
+    assert_eq!(f.copies(), copies);
+    runtime_session_retention(f.temp.path())
+        .ensure_live(f.session)
         .unwrap();
-        runtime.bind_runtime_identity("runtime-test").unwrap();
-        for _ in 0..2 {
-            assert!(
-                runtime
-                    .subject_delete_worker_scoped(&scope, request.deletion.clone())
-                    .is_err(),
-                "{condition}"
-            );
-            assert!(
-                runtime
-                    .purge_subject_job_removal_scoped(&scope, request.clone())
-                    .is_err(),
-                "{condition}"
-            );
-        }
-        assert_eq!(tree(&temp.path().join("archives")), copies, "{condition}");
-        assert_eq!(
-            std::fs::read(&receipt_path).ok(),
-            retained_receipt,
-            "{condition}"
-        );
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
-        assert_eq!(
-            snapshot["subject_delete_worker_fences"][request.deletion.worker_id.to_string()],
-            unconfirmed,
-            "{condition}"
-        );
-        runtime_session_retention(temp.path())
-            .ensure_live(session)
-            .unwrap();
-    }
 }

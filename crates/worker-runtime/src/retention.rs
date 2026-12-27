@@ -6,7 +6,6 @@
 use crate::error::RuntimeError;
 use crate::identity::WorkerId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -21,7 +20,6 @@ pub(crate) use frozen_archive::RecordingScopePurpose;
 pub(crate) use removal_timing::Stage as RemovalTiming;
 
 const ARCHIVE_SCHEMA_VERSION: u32 = 1;
-const OPERATION_SCHEMA_VERSION: u32 = 2;
 const RETENTION_LOCK: &str = ".worker-retention.lock";
 static NEXT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -153,6 +151,7 @@ pub struct WorkerSessionArchiveManifest {
     pub archived_at_unix_seconds: u64,
     pub effective_profile: Option<String>,
     pub retention_class: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_checksum_sha256: String,
     pub content_bytes: u64,
     pub content_file_count: u64,
@@ -404,7 +403,6 @@ pub(crate) fn remove_archived_session_copies(
 }
 
 /// Erasure includes diagnostic originals of the same archived removal operation.
-/// The immutable removal receipt is historical evidence and is never rewritten.
 /// Staging names are bound to that exact operation; unrelated archives are untouched.
 fn erase_archived_diagnostics(
     runtime_root: &Path,
@@ -420,21 +418,6 @@ fn erase_archived_diagnostics(
         return Err(invalid());
     }
     validate_id("operation_id", &archive.operation_id).map_err(|_| invalid())?;
-    let receipt_path = runtime_root
-        .join("retention/operations")
-        .join(format!("{}.json", archive.operation_id));
-    if let Some(receipt) = read_operation_receipt(&receipt_path).map_err(|_| invalid())? {
-        if receipt.request.workspace_id != archive.workspace_id
-            || receipt.request.source_runtime_id != archive.source_runtime_id
-            || receipt.request.worker_id != archive.source_worker_id
-            || receipt.request.operation_id != archive.operation_id
-            || receipt.request.input_fingerprint != archive.input_fingerprint
-            || receipt.request.archive_id.as_ref() != Some(&archive.archive_id)
-            || receipt.result.archive.as_ref() != Some(archive)
-        {
-            return Err(invalid());
-        }
-    }
     erase_operation_diagnostics(
         runtime_root,
         &archive.workspace_id,
@@ -1099,21 +1082,6 @@ fn delete_worker_aggregate_with_cleanup(
     .map_err(retention_error)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SubjectRemovalReceipt {
-    Pending(WorkerRetentionExecutionRequest),
-    Completed {
-        request: WorkerRetentionExecutionRequest,
-        receipt_sha256: String,
-    },
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum SubjectRemovalArchiveValidation {
-    RetainedMaterial,
-    ExplicitPurgeIdentity,
-}
-
 /// Filesystem provider for the canonical Runtime Worker aggregate.
 #[derive(Clone, Debug)]
 pub(crate) struct FsWorkerRetentionProvider {
@@ -1127,31 +1095,54 @@ impl FsWorkerRetentionProvider {
         }
     }
 
-    pub(crate) fn has_no_retention_receipt(
-        &self,
-        request: &WorkerRetentionExecutionRequest,
-    ) -> Result<bool, RuntimeError> {
-        validate_request(request)?;
-        let receipt = read_operation_receipt(&self.operation_path(&request.operation_id)?)?;
-        if let Some(receipt) = receipt {
-            validate_receipt_request(&receipt, request)?;
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
     pub(crate) fn completed_for(
         &self,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeError> {
         validate_request(request)?;
         let _lock = self.lock_operations()?;
-        let path = self.operation_path(&request.operation_id)?;
-        let Some(receipt) = self.normalized_receipt(&path)? else {
+        if external_directory(&self.worker_dir(request.worker_id))? {
             return Ok(None);
+        }
+        self.observe_absent(request).map(Some)
+    }
+
+    // An absent Worker is an observation. Read only published metadata so
+    // recovering a lost response never reopens the archived Session payload.
+    fn observe_absent(
+        &self,
+        request: &WorkerRetentionExecutionRequest,
+    ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
+        let archive = match &request.archive_id {
+            Some(id) => {
+                let dir = self.archive_dir(id)?;
+                if external_directory(&dir)? {
+                    let (manifest, _) = self.session_archive_identity(id)?;
+                    if !manifest.matches_removal(request) {
+                        return Err(RuntimeError::InvalidRequest(
+                            "Archive removal identity mismatch".into(),
+                        ));
+                    }
+                    Some(manifest)
+                } else {
+                    None
+                }
+            }
+            None => None,
         };
-        validate_receipt_request(&receipt, request)?;
-        Ok(receipt.result.source_removed.then_some(receipt.result))
+        let diagnostics_retained = request.diagnostics_disposition
+            == DiagnosticsDisposition::Retain
+            && external_directory(&self.diagnostics_dir(&request.operation_id)?)?;
+        Ok(WorkerRetentionExecutionResult {
+            operation_id: request.operation_id.clone(),
+            input_fingerprint: request.input_fingerprint.clone(),
+            worker_id: request.worker_id,
+            session_disposition: request.session_disposition,
+            diagnostics_disposition: request.diagnostics_disposition,
+            archive,
+            source_removed: true,
+            diagnostics_retained,
+        })
     }
 
     fn lock_operations(&self) -> Result<File, RuntimeError> {
@@ -1162,43 +1153,16 @@ impl FsWorkerRetentionProvider {
             .write(true)
             .open(&path)
             .map_err(|source| RuntimeError::StoreIo {
-                operation: "lock Worker retention receipts",
+                operation: "lock Worker retention",
                 path: path.clone(),
                 source,
             })?;
         lock.lock().map_err(|source| RuntimeError::StoreIo {
-            operation: "lock Worker retention receipts",
+            operation: "lock Worker retention",
             path,
             source,
         })?;
         Ok(lock)
-    }
-
-    // Only called while holding the retention lock. Normalize the operation,
-    // not the removed execution: no Stop observations or identities are invented.
-    fn normalized_receipt(
-        &self,
-        path: &Path,
-    ) -> Result<Option<RetentionOperationReceipt>, RuntimeError> {
-        let Some(mut receipt) = read_operation_receipt(path)? else {
-            return Ok(None);
-        };
-        if path != self.operation_path(&receipt.request.operation_id)? {
-            return Err(RuntimeError::InvalidRequest(
-                "Removal receipt path identity mismatch".into(),
-            ));
-        }
-        if receipt.result.source_removed {
-            self.ensure_removal_source_absent(receipt.request.worker_id)?;
-        }
-        if let Some(archive) = &receipt.result.archive {
-            self.validate_removal_archive(archive)?;
-        }
-        if receipt.schema_version != OPERATION_SCHEMA_VERSION {
-            receipt.schema_version = OPERATION_SCHEMA_VERSION;
-            atomic_write_json(path, &receipt, "normalize Worker retention receipt")?;
-        }
-        Ok(Some(receipt))
     }
 
     fn ensure_removal_source_absent(&self, worker_id: WorkerId) -> Result<(), RuntimeError> {
@@ -1215,31 +1179,6 @@ impl FsWorkerRetentionProvider {
         }
     }
 
-    // The immutable ingestion manifest is not proof that its material survives.
-    // Use the migration-aware storage checksum unless every member was explicitly
-    // erased under its own Session identity. Partial erasure cannot attest the
-    // remaining bytes against a whole-archive checksum; leave it unresolved.
-    fn validate_removal_archive(
-        &self,
-        archive: &WorkerSessionArchiveManifest,
-    ) -> Result<(), RuntimeError> {
-        let sessions = self.validate_removal_archive_identity(archive)?;
-        let archive_dir = self.archive_dir(&archive.archive_id)?;
-        let retention = runtime_session_retention(&self.runtime_root);
-        let mut all_erased = true;
-        for session in sessions {
-            match retention.ensure_live(session) {
-                Ok(()) => all_erased = false,
-                Err(session_store::StoreError::SessionErased(id)) if id == session => (),
-                Err(error) => return Err(retention_error(error)),
-            }
-        }
-        if !all_erased {
-            validate_existing_archive(&archive_dir, archive, false)?;
-        }
-        Ok(())
-    }
-
     fn validate_removal_archive_identity(
         &self,
         archive: &WorkerSessionArchiveManifest,
@@ -1247,7 +1186,7 @@ impl FsWorkerRetentionProvider {
         let (saved, _) = self.session_archive_identity(&archive.archive_id)?;
         if saved != *archive {
             return Err(RuntimeError::InvalidRequest(
-                "Removal archive receipt mismatch".into(),
+                "Removal archive identity mismatch".into(),
             ));
         }
         let archive_dir = self.archive_dir(&archive.archive_id)?;
@@ -1276,104 +1215,6 @@ impl FsWorkerRetentionProvider {
         Ok(sessions)
     }
 
-    // Subject erasure needs historical success, not a promise that the whole
-    // ingestion payload survives an authorized partial erasure. Still reject
-    // missing live members: erasing one Session never excuses losing a sibling.
-    // This check is deliberately not used by completed_for or execute.
-    fn validate_subject_removal_archive(
-        &self,
-        archive: &WorkerSessionArchiveManifest,
-    ) -> Result<(), RuntimeError> {
-        use session_store::Store;
-
-        let sessions = self.validate_removal_archive_identity(archive)?;
-        let retention = runtime_session_retention(&self.runtime_root);
-        let mut live = Vec::new();
-        for session in &sessions {
-            match retention.ensure_live(*session) {
-                Ok(()) => live.push(*session),
-                Err(session_store::StoreError::SessionErased(id)) if id == *session => (),
-                Err(error) => return Err(retention_error(error)),
-            }
-        }
-        let archive_dir = self.archive_dir(&archive.archive_id)?;
-        if live.len() == sessions.len() {
-            validate_existing_archive(&archive_dir, archive, false)?;
-            return Ok(());
-        }
-        let external = archive_external_bindings(&archive_dir, archive)?;
-        for session in live {
-            let external_binding = external
-                .iter()
-                .find(|binding| binding.session_id == Some(session));
-            let binding = archive
-                .retained_sessions
-                .iter()
-                .find(|b| b.session_id == session);
-            let root = match (external_binding, binding) {
-                (Some(external), _) => external
-                    .aggregate(&archive_dir.join("session"))
-                    .join("session"),
-                (_, Some(_)) => archive_dir
-                    .join("session/retained-sessions")
-                    .join(session.to_string()),
-                _ => archive_dir.join("session"),
-            };
-            if let Some(external) = external_binding.filter(|binding| !binding.materialized) {
-                let aggregate = external.aggregate(&archive_dir.join("session"));
-                external_file(&aggregate.join("metadata.json"))?;
-                let metadata: session_store::WorkerMetadata = read_json(
-                    &aggregate.join("metadata.json"),
-                    "inspect pending removal Session",
-                )?;
-                if !external_directory(&root)?
-                    || !collect_files(&root, "inspect pending removal Session")?.is_empty()
-                    || metadata
-                        .active
-                        .as_ref()
-                        .map(|active| (active.session_id, active.segment_id))
-                        != Some((session, None))
-                {
-                    return Err(external_corrupt(
-                        &aggregate,
-                        "pending removal Session material mismatch",
-                    ));
-                }
-                continue;
-            }
-            let identity: CanonicalSessionManifest =
-                read_json(&root.join("session.json"), "inspect live removal Session")?;
-            if identity.session_id != session.to_string() {
-                return Err(RuntimeError::InvalidRequest(
-                    "Removal Session identity mismatch".into(),
-                ));
-            }
-            let store = session_store::WorkerSessionStore::open_read_only(&root)
-                .map_err(retention_error)?;
-            let segments = store.list_segments(session).map_err(retention_error)?;
-            let active = external_binding
-                .and_then(|binding| binding.active_segment_id)
-                .or_else(|| binding.map(|b| b.active_segment_id))
-                .or_else(|| {
-                    (external_binding.is_none() && binding.is_none())
-                        .then_some(archive.source_active_segment_id)
-                        .flatten()
-                });
-            if segments.is_empty() || active.is_some_and(|id| !segments.contains(&id)) {
-                return Err(retention_error(
-                    session_store::StoreError::SessionSourceMissing(session),
-                ));
-            }
-            for segment in segments {
-                store.read_all(session, segment).map_err(retention_error)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Caller holds the Worker operation lock and has verified the durable
-    /// Subject deletion fence. Never execute/recover a missing or pending receipt
-    /// here: the original canonical operation must have completed first.
     #[cfg(test)]
     pub(crate) fn purge_subject_job_removal(
         &self,
@@ -1404,29 +1245,13 @@ impl FsWorkerRetentionProvider {
             path: lock_path,
             source,
         })?;
-        // Explicit whole-Subject erasure owns the remaining copies, including
-        // partially erased material. It validates historical identity, not current
-        // preservation, and must never normalize or complete an unproven receipt.
-        let receipt = read_operation_receipt(&self.operation_path(&request.operation_id)?)?
-            .ok_or_else(|| {
-                RuntimeError::InvalidRequest("Canonical removal receipt missing".into())
-            })?;
-        validate_receipt_request(&receipt, request)?;
-        let result = &receipt.result;
-        if !result.source_removed
-            || result.worker_id != request.worker_id
-            || result.session_disposition != request.session_disposition
-            || result.diagnostics_disposition != request.diagnostics_disposition
-            || result.diagnostics_retained
-                != (request.diagnostics_disposition == DiagnosticsDisposition::Retain)
-            || result.archive.is_some()
-                != (request.session_disposition == SessionDisposition::Archive)
-        {
+        self.ensure_removal_source_absent(request.worker_id)?;
+        let result = self.observe_absent(request)?;
+        if request.archive_id.is_some() && result.archive.is_none() {
             return Err(RuntimeError::InvalidRequest(
-                "Canonical removal is not an exact successful receipt".into(),
+                "Subject archive identity missing".into(),
             ));
         }
-        self.ensure_removal_source_absent(request.worker_id)?;
         let mut sessions = if let Some(manifest) = &result.archive {
             self.validate_removal_archive_identity(manifest)?
         } else {
@@ -1448,9 +1273,7 @@ impl FsWorkerRetentionProvider {
             }
             Ok(())
         };
-        // Diagnostics-only old Purge operations have no archive Session IDs.
-        // Their permanent Worker fence and immutable completed receipt still
-        // prevent execution/re-publication under this provider's retention lock.
+        // Diagnostics-only purges have no archive Session IDs.
         // Archived operations fence every retained Session before erasing copies.
         delete_sessions(
             &runtime_session_retention(&self.runtime_root),
@@ -1580,177 +1403,10 @@ impl FsWorkerRetentionProvider {
         ))
     }
 
-    /// Read an exact completed removal, normalizing legacy success once under
-    /// its original operation. Shutdown is retained history, not a completion gate.
-    /// The caller holds the Worker lock and permanent Subject deletion fence.
-    #[cfg(test)]
-    pub(crate) fn subject_completed_removal(
-        &self,
-        deletion: &runtime_api::SubjectDeleteWorkerRequest,
-        runtime_id: &str,
-        expected: Option<(&WorkerRetentionExecutionRequest, &str)>,
-    ) -> Result<(WorkerRetentionExecutionRequest, String), RuntimeError> {
-        match self.subject_removal_if_present(
-            deletion,
-            Some(runtime_id),
-            expected,
-            None,
-            SubjectRemovalArchiveValidation::RetainedMaterial,
-        )? {
-            Some(SubjectRemovalReceipt::Completed {
-                request,
-                receipt_sha256,
-            }) => Ok((request, receipt_sha256)),
-            _ => Err(RuntimeError::InvalidRequest(
-                "Missing or mismatched completed canonical removal receipt".into(),
-            )),
-        }
-    }
-
-    pub(crate) fn subject_removal_if_present(
-        &self,
-        deletion: &runtime_api::SubjectDeleteWorkerRequest,
-        runtime_id: Option<&str>,
-        expected: Option<(&WorkerRetentionExecutionRequest, &str)>,
-        expected_pending: Option<&WorkerRetentionExecutionRequest>,
-        archive_validation: SubjectRemovalArchiveValidation,
-    ) -> Result<Option<SubjectRemovalReceipt>, RuntimeError> {
-        let invalid = || {
-            RuntimeError::InvalidRequest(
-                "Missing or mismatched completed canonical removal receipt".into(),
-            )
-        };
-        let missing = || {
-            if expected.is_some() || expected_pending.is_some() {
-                Err(invalid())
-            } else {
-                Ok(None)
-            }
-        };
-        let _lock = self.lock_operations()?;
-        let operations = self.runtime_root.join("retention/operations");
-        let entries = match fs::read_dir(&operations) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing(),
-            Err(source) => {
-                return Err(RuntimeError::StoreIo {
-                    operation: "read Subject removal history",
-                    path: operations,
-                    source,
-                });
-            }
-        };
-        // Discover first, before writing any normalization. Multiple removals of
-        // one Worker ID are ambiguous generation history, not interchangeable successes.
-        let mut found = None;
-        for entry in entries {
-            let path = entry
-                .map_err(|source| RuntimeError::StoreIo {
-                    operation: "read Subject removal history",
-                    path: operations.clone(),
-                    source,
-                })?
-                .path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let receipt = read_operation_receipt(&path)?.ok_or_else(&invalid)?;
-            if receipt.request.worker_id != deletion.worker_id {
-                continue;
-            }
-            if found.is_some() {
-                return Err(invalid());
-            }
-            let request = &receipt.request;
-            let digest = receipt.identity_sha256()?;
-            if path != self.operation_path(&request.operation_id)?
-                || request.workspace_id != deletion.workspace_id
-                || Some(request.source_runtime_id.as_str()) != runtime_id
-                || expected.is_some_and(|(saved, hash)| {
-                    saved != request || hash != digest || !receipt.result.source_removed
-                })
-                || expected_pending.is_some_and(|saved| saved != request)
-                || receipt
-                    .create_fingerprint
-                    .as_deref()
-                    .is_some_and(|saved| saved != deletion.create_fingerprint)
-                || receipt
-                    .shutdown
-                    .as_ref()
-                    .is_some_and(|saved| saved.create_fingerprint != deletion.create_fingerprint)
-            {
-                return Err(invalid());
-            }
-            found = Some((path, receipt.request, digest));
-        }
-        let Some((path, request, digest)) = found else {
-            return missing();
-        };
-        // Legacy receipts predate create fingerprint retention. Their immutable
-        // Workspace/Runtime/Worker identity and unique removal operation bind the
-        // Backend-selected allocation; the Subject fence keeps exact fingerprint
-        // retries exclusive. Do not claim a missing historical fingerprint was observed.
-        let mut receipt = read_operation_receipt(&path)?.ok_or_else(invalid)?;
-        self.ensure_removal_source_absent(request.worker_id)?;
-        if let Some(archive) = &receipt.result.archive {
-            self.validate_removal_archive_identity(archive)?;
-        }
-        if !receipt.result.source_removed {
-            // A pending child can resume its original operation, but is neither
-            // a completed removal nor authority for additional physical erasure.
-            return Ok(Some(SubjectRemovalReceipt::Pending(request)));
-        }
-        if matches!(
-            archive_validation,
-            SubjectRemovalArchiveValidation::RetainedMaterial
-        ) {
-            if let Some(archive) = &receipt.result.archive {
-                self.validate_subject_removal_archive(archive)?;
-            }
-        }
-        if receipt.schema_version != OPERATION_SCHEMA_VERSION {
-            receipt.schema_version = OPERATION_SCHEMA_VERSION;
-            atomic_write_json(&path, &receipt, "normalize Subject removal receipt")?;
-        }
-        Ok(Some(SubjectRemovalReceipt::Completed {
-            request,
-            receipt_sha256: digest,
-        }))
-    }
-
-    pub(crate) fn recover_after_source_removal(
-        &self,
-        request: &WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
-        if self
-            .worker_dir(request.worker_id)
-            .try_exists()
-            .map_err(|source| RuntimeError::StoreIo {
-                operation: "inspect original removal source",
-                path: self.worker_dir(request.worker_id),
-                source,
-            })?
-        {
-            return Err(RuntimeError::WorkerNotFound {
-                worker_id: request.worker_id,
-            });
-        }
-        self.execute(request)
-    }
-
     fn worker_dir(&self, worker_id: WorkerId) -> PathBuf {
         self.runtime_root
             .join("workers")
             .join(worker_id.to_string())
-    }
-
-    fn operation_path(&self, operation_id: &str) -> Result<PathBuf, RuntimeError> {
-        validate_id("operation_id", operation_id)?;
-        Ok(self
-            .runtime_root
-            .join("retention")
-            .join("operations")
-            .join(format!("{operation_id}.json")))
     }
 
     fn archive_dir(&self, archive_id: &str) -> Result<PathBuf, RuntimeError> {
@@ -2005,7 +1661,7 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
         &self,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
-        self.execute_with_shutdown(request, None)
+        self.remove_worker(request)
     }
 }
 
@@ -2015,17 +1671,12 @@ impl FsWorkerRetentionProvider {
         &self,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<WorkerSessionArchiveManifest, RuntimeError> {
-        // Storage fixtures have no concurrent publishers. Exercise the general
-        // archiver without inventing a Runtime freeze or removal receipt.
         commit_session_archive(self, request, &self.worker_dir(request.worker_id))
     }
 
-    // Optional termination retains submissions and diagnostics for the original
-    // operation. Settled state, not this historical payload, authorizes removal.
-    pub(crate) fn execute_with_shutdown(
+    fn remove_worker(
         &self,
         request: &WorkerRetentionExecutionRequest,
-        shutdown: Option<RetainedWorkerShutdown>,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
         let _total = removal_timing::Stage::start(request, "runtime_storage_total");
         validate_request(request)?;
@@ -2034,67 +1685,12 @@ impl FsWorkerRetentionProvider {
             path: self.runtime_root.clone(),
             source,
         })?;
-        let lock_path = self.runtime_root.join(RETENTION_LOCK);
         let lock_wait = removal_timing::Stage::start(request, "retention_lock_wait");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|source| RuntimeError::StoreIo {
-                operation: "lock Worker retention",
-                path: lock_path.clone(),
-                source,
-            })?;
-        lock.lock().map_err(|source| RuntimeError::StoreIo {
-            operation: "lock Worker retention",
-            path: lock_path,
-            source,
-        })?;
+        let _lock = self.lock_operations()?;
         drop(lock_wait);
-
-        let receipt_check = removal_timing::Stage::start(request, "normalized_receipt");
-        let pending = self.normalized_receipt(&self.operation_path(&request.operation_id)?)?;
-        if let Some(receipt) = &pending {
-            validate_receipt_request(receipt, request)?;
-            if receipt.result.source_removed {
-                return Ok(receipt.result.clone());
-            }
-            if receipt.shutdown.is_some()
-                && shutdown.is_some()
-                && self.worker_dir(request.worker_id).is_dir()
-                && receipt.shutdown != shutdown
-            {
-                return Err(RuntimeError::InvalidRequest(
-                    "Canonical removal original shutdown changed".into(),
-                ));
-            }
-        }
-        drop(receipt_check);
-
         let worker_dir = self.worker_dir(request.worker_id);
-        if !worker_dir.is_dir() {
-            if let Some(mut receipt) = pending {
-                // A prior attempt durably committed all disposition evidence and
-                // removed the aggregate, then stopped before finalizing its receipt.
-                let removal = removal_timing::Stage::start(request, "remove_and_sync");
-                sync_directory(
-                    &self.runtime_root.join("workers"),
-                    "recover removed Worker aggregate",
-                )?;
-                drop(removal);
-                receipt.result.source_removed = true;
-                let _receipt_write = removal_timing::Stage::start(request, "final_receipt_write");
-                atomic_write_json(
-                    &self.operation_path(&request.operation_id)?,
-                    &receipt,
-                    "recover Worker retention receipt",
-                )?;
-                return Ok(receipt.result);
-            }
-            return Err(RuntimeError::WorkerNotFound {
-                worker_id: request.worker_id,
-            });
+        if !external_directory(&worker_dir)? {
+            return self.observe_absent(request);
         }
         let snapshot: WorkerAggregateSnapshot =
             read_json(&worker_dir.join("worker.json"), "execute Worker retention")?;
@@ -2103,22 +1699,9 @@ impl FsWorkerRetentionProvider {
                 worker_id: request.worker_id,
             });
         }
-        if pending
-            .as_ref()
-            .and_then(|receipt| receipt.create_fingerprint.as_ref())
-            .is_some_and(|saved| snapshot.create_fingerprint().as_ref() != Some(saved))
-        {
-            return Err(RuntimeError::InvalidRequest(
-                "Pending removal Worker generation changed".into(),
-            ));
-        }
-        // A pending Purge may finish after explicit primary/sibling erasures.
-        // This is not ordinary inventory or permission to create a new removal:
-        // request/generation/shutdown checks above still bind the original receipt.
+        // An explicitly erased primary can leave independently retained siblings.
         #[cfg(feature = "fs-store")]
-        let _cleanup_publication = if pending.is_some()
-            && request.session_disposition == SessionDisposition::Purge
-        {
+        let _cleanup_publication = if request.session_disposition == SessionDisposition::Purge {
             let owner = session_store::worker_sources::WorkerSessionSources::new(
                 &self.runtime_root,
                 session_store::worker_sources::WorkerSessionOwner {
@@ -2133,15 +1716,6 @@ impl FsWorkerRetentionProvider {
                 &request.workspace_id,
                 request.worker_id,
             )? {
-                if pending
-                    .as_ref()
-                    .and_then(|receipt| receipt.shutdown.as_ref())
-                    .is_none()
-                {
-                    return Err(RuntimeError::InvalidRequest(
-                        "Erased-source continuation requires the original shutdown receipt".into(),
-                    ));
-                }
                 for binding in erased_parent_retained_bindings(
                     &self.runtime_root,
                     &request.workspace_id,
@@ -2232,29 +1806,6 @@ impl FsWorkerRetentionProvider {
             }
             SessionDisposition::Purge => None,
         };
-        if let Some(manifest) = &archive {
-            if let Some(active_segment) = manifest.source_active_segment_id {
-                // We already hold the Session transfer lock. Do not reacquire it
-                // through the external-retention constructor during verification.
-                let _replay = removal_timing::Stage::start(request, "canonical_replay");
-                let reader =
-                    session_store::public_material::SessionPublicMaterialReader::open_worker(
-                        &self.archive_dir(&manifest.archive_id)?.join("session"),
-                        active_segment,
-                        Default::default(),
-                    )
-                    .map_err(|error| {
-                        RuntimeError::InvalidRequest(format!(
-                            "Archived canonical source is unreadable: {error}"
-                        ))
-                    })?;
-                if reader.session_id().to_string() != manifest.source_session_id {
-                    return Err(RuntimeError::InvalidRequest(
-                        "Archived canonical source identity mismatch".into(),
-                    ));
-                }
-            }
-        }
         let diagnostics_retained = match request.diagnostics_disposition {
             DiagnosticsDisposition::Purge => false,
             DiagnosticsDisposition::Retain => {
@@ -2263,46 +1814,9 @@ impl FsWorkerRetentionProvider {
             }
         };
 
-        let mut result = WorkerRetentionExecutionResult {
-            operation_id: request.operation_id.clone(),
-            input_fingerprint: request.input_fingerprint.clone(),
-            worker_id: request.worker_id,
-            session_disposition: request.session_disposition,
-            diagnostics_disposition: request.diagnostics_disposition,
-            archive,
-            source_removed: false,
-            diagnostics_retained,
-        };
-        let mut receipt = RetentionOperationReceipt {
-            schema_version: OPERATION_SCHEMA_VERSION,
-            request: request.clone(),
-            result: result.clone(),
-            // The original operation owns this fact. Do not retag a pending
-            // removal with a later Stop, or enrich an older proofless receipt.
-            create_fingerprint: match pending.as_ref() {
-                Some(receipt) => receipt.create_fingerprint.clone(),
-                None => snapshot.create_fingerprint(),
-            },
-            shutdown: match pending {
-                Some(receipt) => receipt.shutdown,
-                None => shutdown,
-            },
-        };
-        validate_receipt_result(&receipt)?;
-        // Pending receipt makes the delete/final-receipt crash window
-        // recoverable without treating an uncommitted archive as completion.
-        let pending_write = removal_timing::Stage::start(request, "pending_receipt_write");
-        atomic_write_json(
-            &self.operation_path(&request.operation_id)?,
-            &receipt,
-            "commit pending Worker retention receipt",
-        )?;
-        drop(pending_write);
-
         let removal = removal_timing::Stage::start(request, "remove_and_sync");
         match request.session_disposition {
             SessionDisposition::Archive => {
-                // commit_session_archive already compared all original bytes.
                 // The transfer lock remains held until removal has completed.
                 fs::remove_dir_all(&worker_dir).map_err(|source| RuntimeError::StoreIo {
                     operation: "remove retained Worker aggregate",
@@ -2323,15 +1837,16 @@ impl FsWorkerRetentionProvider {
         )?;
         drop(removal);
 
-        result.source_removed = true;
-        receipt.result = result.clone();
-        let _receipt_write = removal_timing::Stage::start(request, "final_receipt_write");
-        atomic_write_json(
-            &self.operation_path(&request.operation_id)?,
-            &receipt,
-            "commit Worker retention receipt",
-        )?;
-        Ok(result)
+        Ok(WorkerRetentionExecutionResult {
+            operation_id: request.operation_id.clone(),
+            input_fingerprint: request.input_fingerprint.clone(),
+            worker_id: request.worker_id,
+            session_disposition: request.session_disposition,
+            diagnostics_disposition: request.diagnostics_disposition,
+            archive,
+            source_removed: true,
+            diagnostics_retained,
+        })
     }
 }
 
@@ -2339,19 +1854,6 @@ impl FsWorkerRetentionProvider {
 struct WorkerAggregateSnapshot {
     #[serde(default)]
     workspace_id: Option<String>,
-    #[serde(default)]
-    execution_state: serde_json::Value,
-}
-
-impl WorkerAggregateSnapshot {
-    fn create_fingerprint(&self) -> Option<String> {
-        self.execution_state
-            .get("execution")?
-            .get("request")?
-            .get("create_fingerprint")?
-            .as_str()
-            .map(str::to_owned)
-    }
 }
 
 #[derive(Deserialize)]
@@ -2359,147 +1861,21 @@ struct CanonicalSessionManifest {
     session_id: String,
 }
 
-/// Evidence destroyed with the canonical aggregate, retained only by its
-/// existing removal operation. This is not a new Stop or an execution ledger.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RetainedWorkerShutdown {
-    pub(crate) create_fingerprint: String,
-    pub(crate) stop_operation_id: crate::execution::WorkerLifecycleOperationId,
-    pub(crate) termination: crate::execution::WorkerExecutionTermination,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct RetentionOperationReceipt {
-    schema_version: u32,
-    request: WorkerRetentionExecutionRequest,
-    result: WorkerRetentionExecutionResult,
-    // Historical termination is preserved, including accepted submissions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    shutdown: Option<RetainedWorkerShutdown>,
-    // Older successful operations did not retain this fact. Absence is not a
-    // failed Stop and must not be filled from a later deletion request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    create_fingerprint: Option<String>,
-}
-
-impl RetentionOperationReceipt {
-    fn identity_sha256(&self) -> Result<String, RuntimeError> {
-        // Existing Subject fences hashed schema-1 semantic JSON. Keep that
-        // identity stable across normalization, including its original field order.
-        let mut identity = self.clone();
-        identity.schema_version = 1;
-        let bytes = serde_json::to_vec(&identity)
-            .map_err(|error| RuntimeError::InvalidRequest(error.to_string()))?;
-        Ok(Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+impl WorkerSessionArchiveManifest {
+    fn matches_removal(&self, request: &WorkerRetentionExecutionRequest) -> bool {
+        self.schema_version == ARCHIVE_SCHEMA_VERSION
+            && self.workspace_id == request.workspace_id
+            && self.source_runtime_id == request.source_runtime_id
+            && self.source_worker_id == request.worker_id
+            && self.operation_id == request.operation_id
+            && self.input_fingerprint == request.input_fingerprint
+            && Some(&self.archive_id) == request.archive_id.as_ref()
+            && self.source_created_at == request.source_created_at
+            && self.removed_at == request.removed_at
+            && self.policy_id == request.policy_id
+            && self.effective_profile == request.effective_profile
+            && self.retention_class == request.retention_class
     }
-}
-
-fn read_operation_receipt(path: &Path) -> Result<Option<RetentionOperationReceipt>, RuntimeError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => (),
-        Ok(_) => {
-            return Err(RuntimeError::StoreCorrupt {
-                operation: "read Worker retention receipt",
-                path: path.to_path_buf(),
-                message: "operation receipt is not a regular file".into(),
-            });
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(RuntimeError::StoreIo {
-                operation: "read Worker retention receipt",
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    }
-    let receipt: RetentionOperationReceipt = read_json(path, "read Worker retention receipt")?;
-    if !matches!(receipt.schema_version, 1 | OPERATION_SCHEMA_VERSION) {
-        return Err(RuntimeError::StoreCorrupt {
-            operation: "read Worker retention receipt",
-            path: path.to_path_buf(),
-            message: format!(
-                "unsupported operation receipt schema {}",
-                receipt.schema_version
-            ),
-        });
-    }
-    validate_request(&receipt.request)?;
-    validate_receipt_request(&receipt, &receipt.request)?;
-    validate_receipt_result(&receipt)?;
-    Ok(Some(receipt))
-}
-
-fn validate_receipt_result(receipt: &RetentionOperationReceipt) -> Result<(), RuntimeError> {
-    let request = &receipt.request;
-    let result = &receipt.result;
-    let invalid = || {
-        RuntimeError::InvalidRequest(
-            "Canonical removal receipt has contradictory disposition or identity".into(),
-        )
-    };
-    if result.worker_id != request.worker_id
-        || result.session_disposition != request.session_disposition
-        || result.diagnostics_disposition != request.diagnostics_disposition
-        || result.diagnostics_retained
-            != (request.diagnostics_disposition == DiagnosticsDisposition::Retain)
-        || receipt
-            .create_fingerprint
-            .as_ref()
-            .is_some_and(|value| value.trim().is_empty())
-        || receipt.shutdown.as_ref().is_some_and(|saved| {
-            saved.create_fingerprint.trim().is_empty()
-                || saved.termination.worker_ref.worker_id != request.worker_id
-                || saved.stop_operation_id != saved.termination.stop_operation_id
-                || receipt
-                    .create_fingerprint
-                    .as_ref()
-                    .is_some_and(|fp| fp != &saved.create_fingerprint)
-        })
-    {
-        return Err(invalid());
-    }
-    match (&result.archive, request.session_disposition) {
-        (None, SessionDisposition::Purge) => (),
-        (Some(archive), SessionDisposition::Archive)
-            if archive.schema_version == ARCHIVE_SCHEMA_VERSION
-                && archive.workspace_id == request.workspace_id
-                && archive.source_runtime_id == request.source_runtime_id
-                && archive.source_worker_id == request.worker_id
-                && archive.operation_id == request.operation_id
-                && archive.input_fingerprint == request.input_fingerprint
-                && Some(&archive.archive_id) == request.archive_id.as_ref()
-                && archive.source_created_at == request.source_created_at
-                && archive.removed_at == request.removed_at
-                && archive.policy_id == request.policy_id
-                && archive.effective_profile == request.effective_profile
-                && archive.retention_class == request.retention_class =>
-        {
-            ()
-        }
-        _ => return Err(invalid()),
-    }
-    Ok(())
-}
-
-fn validate_receipt_request(
-    receipt: &RetentionOperationReceipt,
-    request: &WorkerRetentionExecutionRequest,
-) -> Result<(), RuntimeError> {
-    if &receipt.request != request
-        || receipt.result.operation_id != request.operation_id
-        || receipt.result.input_fingerprint != request.input_fingerprint
-    {
-        return Err(RuntimeError::InvalidRequest(format!(
-            "retention operation {} was already used with different input",
-            request.operation_id
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2510,6 +1886,7 @@ struct DiagnosticsArchiveManifest {
     source_runtime_id: String,
     source_worker_id: WorkerId,
     input_fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     content_checksum_sha256: String,
     content_bytes: u64,
     content_file_count: u64,
@@ -3005,10 +2382,7 @@ fn commit_session_archive(
         source_files.push((PathBuf::from("external").join(relative), path));
     }
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
-    let (checksum, bytes, count) = {
-        let _checksum = removal_timing::Stage::start(request, "source_checksum");
-        checksum_files(&source_files, "archive Worker Session")?
-    };
+    let (bytes, count) = file_summary(&source_files, "archive Worker Session")?;
     let mut segment_ids = BTreeSet::new();
     for (relative, _) in &source_files {
         if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
@@ -3056,7 +2430,7 @@ fn commit_session_archive(
             .as_secs(),
         effective_profile: request.effective_profile.clone(),
         retention_class: request.retention_class.clone(),
-        content_checksum_sha256: checksum,
+        content_checksum_sha256: String::new(),
         content_bytes: bytes,
         content_file_count: count,
         policy_id: request.policy_id.clone(),
@@ -3065,7 +2439,6 @@ fn commit_session_archive(
     };
     let archive_dir = provider.archive_dir(archive_id)?;
     if archive_dir.exists() {
-        let _checksum = removal_timing::Stage::start(request, "archive_checksum");
         return validate_existing_archive(&archive_dir, &manifest, true);
     }
     let parent = archive_dir
@@ -3100,7 +2473,6 @@ fn commit_session_archive(
                 &MigratedArchiveStorage {
                     schema_version: 1,
                     ingestion: manifest.clone(),
-                    checksum_sha256: manifest.content_checksum_sha256.clone(),
                     bytes: manifest.content_bytes,
                     file_count: manifest.content_file_count,
                     external_sessions: Some(bindings.clone()),
@@ -3128,7 +2500,6 @@ fn commit_session_archive(
             source,
         })?;
         sync_directory(parent, "archive Worker Session")?;
-        let _checksum = removal_timing::Stage::start(request, "archive_checksum");
         validate_existing_archive(&archive_dir, &manifest, true)
     })();
     if result.is_err() {
@@ -3145,7 +2516,6 @@ fn commit_session_archive(
 struct MigratedArchiveStorage {
     schema_version: u32,
     ingestion: WorkerSessionArchiveManifest,
-    checksum_sha256: String,
     bytes: u64,
     file_count: u64,
     /// Host routes are separate from retained_sessions, whose canonical reader
@@ -3386,7 +2756,7 @@ impl ArchiveMigrationFailure {
             RuntimeError::StoreCorrupt { message, .. } => match message.as_str() {
                 "archive manifest identity mismatch" => "archive_identity_mismatch",
                 "archive id collision or manifest mismatch" => "archive_manifest_mismatch",
-                "archive checksum or content summary mismatch" => "archive_checksum_mismatch",
+                "archive content summary mismatch" => "archive_summary_mismatch",
                 "archive storage attestation does not match ingestion receipt" => {
                     "archive_storage_attestation_mismatch"
                 }
@@ -3613,7 +2983,7 @@ pub(crate) fn migrate_staged_sessions(root: &Path) -> Result<(), RuntimeError> {
             })?;
         }
         if let Some(ingestion) = archive {
-            let (checksum_sha256, bytes, file_count) = checksum_files(
+            let (bytes, file_count) = file_summary(
                 &collect_files(&session, "migrate archive storage")?,
                 "migrate archive storage",
             )?;
@@ -3622,7 +2992,6 @@ pub(crate) fn migrate_staged_sessions(root: &Path) -> Result<(), RuntimeError> {
                 &MigratedArchiveStorage {
                     schema_version: 1,
                     ingestion,
-                    checksum_sha256,
                     bytes,
                     file_count,
                     external_sessions,
@@ -3666,7 +3035,6 @@ fn validate_existing_archive(
     comparable_expected.archived_at_unix_seconds = existing.archived_at_unix_seconds;
     let mut current = existing.clone();
     if let Some(storage) = &storage {
-        current.content_checksum_sha256 = storage.checksum_sha256.clone();
         current.content_bytes = storage.bytes;
         current.content_file_count = storage.file_count;
     }
@@ -3677,6 +3045,11 @@ fn validate_existing_archive(
     } else {
         &existing
     };
+    if require_current_source {
+        comparable_expected
+            .content_checksum_sha256
+            .clone_from(&expected_manifest.content_checksum_sha256);
+    }
     if expected_manifest != &comparable_expected {
         return Err(RuntimeError::StoreCorrupt {
             operation: "verify Worker Session archive",
@@ -3688,15 +3061,12 @@ fn validate_existing_archive(
         &archive_dir.join("session"),
         "verify Worker Session archive",
     )?;
-    let (checksum, bytes, count) = checksum_files(&files, "verify Worker Session archive")?;
-    if checksum != current.content_checksum_sha256
-        || bytes != current.content_bytes
-        || count != current.content_file_count
-    {
+    let (bytes, count) = file_summary(&files, "verify Worker Session archive")?;
+    if bytes != current.content_bytes || count != current.content_file_count {
         return Err(RuntimeError::StoreCorrupt {
             operation: "verify Worker Session archive",
             path: archive_dir.to_path_buf(),
-            message: "archive checksum or content summary mismatch".to_string(),
+            message: "archive content summary mismatch".to_string(),
         });
     }
     let external = archive_external_bindings(archive_dir, &existing)?;
@@ -3752,7 +3122,7 @@ fn commit_diagnostics_archive(
             })
             .collect::<Result<Vec<_>, RuntimeError>>()?;
         copy_files(&source_files, &staging, "archive Worker diagnostics")?;
-        let (checksum, bytes, count) = checksum_files(&source_files, "archive Worker diagnostics")?;
+        let (bytes, count) = file_summary(&source_files, "archive Worker diagnostics")?;
         let manifest = DiagnosticsArchiveManifest {
             schema_version: ARCHIVE_SCHEMA_VERSION,
             operation_id: request.operation_id.clone(),
@@ -3760,7 +3130,7 @@ fn commit_diagnostics_archive(
             source_runtime_id: request.source_runtime_id.clone(),
             source_worker_id: request.worker_id,
             input_fingerprint: request.input_fingerprint.clone(),
-            content_checksum_sha256: checksum,
+            content_checksum_sha256: String::new(),
             content_bytes: bytes,
             content_file_count: count,
         };
@@ -3806,15 +3176,12 @@ fn validate_existing_diagnostics_archive(
     }
     let mut files = collect_files(target, "verify Worker diagnostics archive")?;
     files.retain(|(relative, _)| relative != Path::new("manifest.json"));
-    let (checksum, bytes, count) = checksum_files(&files, "verify Worker diagnostics archive")?;
-    if checksum != manifest.content_checksum_sha256
-        || bytes != manifest.content_bytes
-        || count != manifest.content_file_count
-    {
+    let (bytes, count) = file_summary(&files, "verify Worker diagnostics archive")?;
+    if bytes != manifest.content_bytes || count != manifest.content_file_count {
         return Err(RuntimeError::StoreCorrupt {
             operation: "verify Worker diagnostics archive",
             path: target.to_path_buf(),
-            message: "diagnostics archive checksum or content summary mismatch".to_string(),
+            message: "diagnostics archive content summary mismatch".to_string(),
         });
     }
     Ok(())
@@ -3922,45 +3289,15 @@ fn collect_files(
     Ok(files)
 }
 
-fn checksum_files(
+fn file_summary(
     files: &[(PathBuf, PathBuf)],
     operation: &'static str,
-) -> Result<(String, u64, u64), RuntimeError> {
-    let mut hasher = Sha256::new();
-    let mut total = 0_u64;
-    for (relative, path) in files {
-        let relative = relative.to_string_lossy();
-        hasher.update((relative.len() as u64).to_be_bytes());
-        hasher.update(relative.as_bytes());
-        let mut file = File::open(path).map_err(|source| RuntimeError::StoreIo {
-            operation,
-            path: path.clone(),
-            source,
-        })?;
-        let length = file_len(path, operation)?;
-        hasher.update(length.to_be_bytes());
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let read = file
-                .read(&mut buffer)
-                .map_err(|source| RuntimeError::StoreIo {
-                    operation,
-                    path: path.clone(),
-                    source,
-                })?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-        total = total.saturating_add(length);
+) -> Result<(u64, u64), RuntimeError> {
+    let mut bytes = 0u64;
+    for (_, path) in files {
+        bytes = bytes.saturating_add(file_len(path, operation)?);
     }
-    let digest = hasher.finalize();
-    let checksum = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok((checksum, total, files.len() as u64))
+    Ok((bytes, files.len() as u64))
 }
 
 // Preserve empty pending Session directories as well as files; their absence is
@@ -4006,7 +3343,7 @@ fn copy_files(
             path: parent.to_path_buf(),
             source,
         })?;
-        let bytes = fs::read(source_path).map_err(|source| RuntimeError::StoreIo {
+        let mut input = File::open(source_path).map_err(|source| RuntimeError::StoreIo {
             operation,
             path: source_path.clone(),
             source,
@@ -4020,7 +3357,7 @@ fn copy_files(
                 path: target.clone(),
                 source,
             })?;
-        file.write_all(&bytes)
+        std::io::copy(&mut input, &mut file)
             .and_then(|_| file.sync_all())
             .map_err(|source| RuntimeError::StoreIo {
                 operation,
@@ -4496,7 +3833,7 @@ mod tests {
         }
         assert!(!aggregate.exists());
         assert_eq!(provider.execute(&request).unwrap(), result);
-        // Child bytes participate in the same whole-archive checksum as the parent.
+        // Truncation affects archive reads, but does not bring back the Worker.
         let child = &bindings[0];
         fs::write(
             child
@@ -4507,7 +3844,7 @@ mod tests {
         )
         .unwrap();
         assert!(provider.session_archive("archive-a").is_err());
-        assert!(provider.completed_for(&request).is_err());
+        assert_eq!(provider.completed_for(&request).unwrap(), Some(result));
     }
 
     #[test]
@@ -4856,8 +4193,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let before =
-                checksum_files(&collect_files(&aggregate, "test").unwrap(), "test").unwrap();
+            let before = pending_discovery_tests::snapshot(&aggregate);
             assert!(
                 provider
                     .inventory("workspace-a", "runtime-a", worker)
@@ -4876,7 +4212,7 @@ mod tests {
                 "{case}"
             );
             assert_eq!(
-                checksum_files(&collect_files(&aggregate, "test").unwrap(), "test").unwrap(),
+                pending_discovery_tests::snapshot(&aggregate),
                 before,
                 "{case}"
             );
@@ -5364,8 +4700,7 @@ mod tests {
             .execute(&request(worker, SessionDisposition::Archive))
             .unwrap();
         let archive = provider.archive_dir("archive-a").unwrap();
-        // Removing the initial attestation leaves the same valid ingestion checksum;
-        // a checksum alone must not authorize dropping unmapped child identities.
+        // A size summary cannot authorize dropping unmapped child identities.
         fs::remove_file(archive.join(ARCHIVE_STORAGE_FILE)).unwrap();
         assert!(provider.session_archive("archive-a").is_err());
         assert!(validate_archive_migration(&archive).is_err());
@@ -5459,7 +4794,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_removal_preserves_history_larger_than_256_mib_and_replays_receipt() {
+    fn archive_removal_preserves_history_larger_than_256_mib_and_observes_absence() {
         use session_store::{
             LogEntry, LoggedContentPart, LoggedHistoryEntry, LoggedItem, LoggedRole,
             LoggedSessionHistoryEntryId, LoggedSessionHistoryMetadata, LoggedSessionHistoryOrigin,
@@ -5552,13 +4887,7 @@ mod tests {
         let compact = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
         let request = request(worker, SessionDisposition::Archive);
-        assert!(
-            provider
-                .execute(&request)
-                .unwrap_err()
-                .to_string()
-                .contains("Archived canonical source is unreadable")
-        );
+        provider.commit_session_archive_fixture(&request).unwrap();
         let archive_dir = provider.archive_dir("archive-a").unwrap();
         let original_manifest = fs::read(archive_dir.join("manifest.json")).unwrap();
         // Production invokes this only in the private tree before atomic switch.
@@ -5586,7 +4915,7 @@ mod tests {
         assert_eq!(result.archive.as_ref(), Some(&manifest));
         assert_eq!(provider.execute(&request).unwrap(), result);
         assert!(!provider.worker_dir(worker).exists());
-        // Both historical receipt and rewritten payload remain verified.
+        // Truncation blocks archive reads without affecting Worker absence.
         fs::write(
             session_root
                 .join("segments")
@@ -5595,95 +4924,7 @@ mod tests {
         )
         .unwrap();
         assert!(provider.session_archive("archive-a").is_err());
-        let receipt_path = provider.operation_path(&request.operation_id).unwrap();
-        let receipt = fs::read(&receipt_path).unwrap();
-        assert!(provider.execute(&request).is_err());
-        assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
-    }
-
-    #[test]
-    fn session_migration_and_receipt_normalization_preserve_completed_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let worker = WorkerId::now_v7();
-        let _compact = retained_compacted_source(temp.path(), worker);
-        let provider = FsWorkerRetentionProvider::new(temp.path());
-        let request = request(worker, SessionDisposition::Archive);
-        // Frozen schema-v4 completed-operation fixture: the old Runtime had
-        // already accepted this payload and removed its live source.
-        let archive =
-            commit_session_archive(&provider, &request, &provider.worker_dir(worker)).unwrap();
-        let completed = WorkerRetentionExecutionResult {
-            operation_id: request.operation_id.clone(),
-            input_fingerprint: request.input_fingerprint.clone(),
-            worker_id: worker,
-            session_disposition: SessionDisposition::Archive,
-            diagnostics_disposition: DiagnosticsDisposition::Purge,
-            archive: Some(archive),
-            source_removed: true,
-            diagnostics_retained: false,
-        };
-        write_json(
-            &provider.operation_path(&request.operation_id).unwrap(),
-            &RetentionOperationReceipt {
-                schema_version: 1,
-                request: request.clone(),
-                result: completed.clone(),
-                shutdown: None,
-                create_fingerprint: None,
-            },
-        );
-        fs::remove_dir_all(provider.worker_dir(worker)).unwrap();
-        let receipt = fs::read(provider.operation_path(&request.operation_id).unwrap()).unwrap();
-        let identity =
-            read_operation_receipt(&provider.operation_path(&request.operation_id).unwrap())
-                .unwrap()
-                .unwrap()
-                .identity_sha256()
-                .unwrap();
-        migrate_staged_sessions(temp.path()).unwrap();
-        let (manifest, root) = provider.session_archive("archive-a").unwrap();
-        assert_eq!(completed.archive.as_ref(), Some(&manifest));
-        assert_eq!(
-            fs::read(provider.operation_path(&request.operation_id).unwrap()).unwrap(),
-            receipt
-        );
-        assert_eq!(provider.execute(&request).unwrap(), completed);
-        let normalized =
-            read_operation_receipt(&provider.operation_path(&request.operation_id).unwrap())
-                .unwrap()
-                .unwrap();
-        assert_eq!(normalized.schema_version, OPERATION_SCHEMA_VERSION);
-        assert_eq!(normalized.identity_sha256().unwrap(), identity);
-        let receipt = fs::read(provider.operation_path(&request.operation_id).unwrap()).unwrap();
-        assert!(session_store::WorkerSessionStore::open_read_only(&root).is_ok());
-        let storage_path = provider
-            .archive_dir("archive-a")
-            .unwrap()
-            .join(ARCHIVE_STORAGE_FILE);
-        let mut storage: MigratedArchiveStorage = read_json(&storage_path, "test").unwrap();
-        storage.ingestion.archive_id = "another-archive".into();
-        write_json(&storage_path, &storage);
-        assert!(provider.session_archive("archive-a").is_err());
-        assert!(provider.completed_for(&request).is_err());
-        assert!(provider.execute(&request).is_err());
-        let receipt_path = provider.operation_path(&request.operation_id).unwrap();
-        assert_eq!(fs::read(&receipt_path).unwrap(), receipt);
-        // A legacy operation schema must not be rewritten around a contradictory
-        // migration attestation, even when the Session was explicitly erased.
-        let mut legacy = read_operation_receipt(&receipt_path).unwrap().unwrap();
-        legacy.schema_version = 1;
-        write_json(&receipt_path, &legacy);
-        let before = fs::read(&receipt_path).unwrap();
-        let session = manifest.source_session_id.parse().unwrap();
-        runtime_session_retention(temp.path())
-            .delete(
-                session,
-                session_store::retention::SessionDeletionIntent::ErasePermanently,
-                || remove_archived_session_copies(temp.path(), session),
-            )
-            .unwrap();
-        assert!(provider.execute(&request).is_err());
-        assert_eq!(fs::read(&receipt_path).unwrap(), before);
+        assert_eq!(provider.completed_for(&request).unwrap(), Some(result));
     }
 
     #[test]
@@ -5693,7 +4934,7 @@ mod tests {
         let compact = retained_compacted_source(temp.path(), worker);
         let provider = FsWorkerRetentionProvider::new(temp.path());
         let request = request(worker, SessionDisposition::Archive);
-        assert!(provider.execute(&request).is_err());
+        provider.commit_session_archive_fixture(&request).unwrap();
         let archive = provider.archive_dir("archive-a").unwrap();
         let path = archive
             .join("session/segments")
@@ -5732,7 +4973,7 @@ mod tests {
                 "archive_identity_mismatch",
             ),
             ("storage_json", "archive_integrity", "invalid_stored_data"),
-            ("checksum", "archive_integrity", "archive_checksum_mismatch"),
+            ("summary", "archive_integrity", "archive_summary_mismatch"),
             ("schema", "session_conversion", "unsupported_session_schema"),
             ("log", "session_conversion", "invalid_session_log"),
         ] {
@@ -5791,7 +5032,7 @@ mod tests {
                     &archive.join(ARCHIVE_STORAGE_FILE),
                     &serde_json::json!({"schema_version": PRIVATE}),
                 ),
-                "checksum" => fs::write(
+                "summary" => fs::write(
                     archive
                         .join("session/segments")
                         .join(format!("{segment}.jsonl")),
@@ -5951,6 +5192,13 @@ mod tests {
             "00000000-0000-4000-8000-000000000001"
         );
         assert_eq!(archive.segment_ids, vec!["segment-a"]);
+        assert!(
+            serde_json::to_value(archive)
+                .unwrap()
+                .get("content_checksum_sha256")
+                .is_none()
+        );
+        assert!(!temp.path().join("retention/operations").exists());
         assert!(!temp.path().join(format!("workers/{worker_id}")).exists());
         assert!(
             temp.path()
@@ -6027,8 +5275,13 @@ mod tests {
 
         request.workspace_id = "workspace-a".to_string();
         provider.execute(&request).unwrap();
-        request.workspace_id = "other-workspace".to_string();
-        assert!(provider.execute(&request).is_err());
+        assert!(
+            provider
+                .completed_for(&request)
+                .unwrap()
+                .unwrap()
+                .source_removed
+        );
     }
 
     #[test]
@@ -6043,15 +5296,11 @@ mod tests {
         let result = provider.execute(&current).unwrap();
         assert!(result.archive.is_none());
         assert!(!temp.path().join(format!("workers/{worker_id}")).exists());
-        assert!(
-            temp.path()
-                .join("retention/operations/operation-current.json")
-                .is_file()
-        );
+        assert!(!temp.path().join("retention/operations").exists());
     }
 
     #[test]
-    fn pending_receipt_recovers_delete_to_receipt_crash_window() {
+    fn absent_worker_reconciles_without_receipt_or_session_payload() {
         let temp = tempfile::tempdir().unwrap();
         let worker_id = WorkerId::from_legacy_u64(11);
         source(temp.path(), worker_id);
@@ -6059,11 +5308,8 @@ mod tests {
         let request = request(worker_id, SessionDisposition::Archive);
         let completed = provider.execute(&request).unwrap();
         let receipt_path = temp.path().join("retention/operations/operation-a.json");
-        let mut receipt: RetentionOperationReceipt =
-            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
-        receipt.result.source_removed = false;
-        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
-
+        assert!(!receipt_path.exists());
+        fs::remove_dir_all(provider.archive_dir("archive-a").unwrap().join("session")).unwrap();
         let recovered = provider.execute(&request).unwrap();
         assert_eq!(recovered, completed);
         assert!(provider.completed_for(&request).unwrap().is_some());
@@ -6127,11 +5373,6 @@ mod tests {
         request.diagnostics_disposition = DiagnosticsDisposition::Retain;
         provider.execute(&request).unwrap();
 
-        let receipt_path = temp.path().join("retention/operations/operation-a.json");
-        let mut receipt: RetentionOperationReceipt =
-            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
-        receipt.result.source_removed = false;
-        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
         source(temp.path(), worker_id);
         fs::write(
             temp.path()

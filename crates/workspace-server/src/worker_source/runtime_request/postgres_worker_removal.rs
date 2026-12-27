@@ -3,18 +3,14 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::TryStreamExt as _;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
-use sha2::{Digest, Sha256};
 use tokio_postgres::{Row, Transaction};
 use worker_runtime::{
     identity::{RuntimeWorkerRef, WorkerId},
-    retention::{
-        DiagnosticsDisposition, SessionDisposition, WorkerRetentionExecutionResult,
-        WorkerRetentionInventory,
-    },
+    retention::{DiagnosticsDisposition, WorkerRetentionExecutionResult, WorkerRetentionInventory},
 };
 
 use super::{
@@ -198,8 +194,6 @@ impl AccountRemovalAdmission {
 struct Removal {
     plan: WorkerRemovalPlan,
     binding: String,
-    observation_fingerprint: String,
-    completion_fingerprint: Option<String>,
     admission: AccountRemovalAdmission,
 }
 
@@ -243,8 +237,6 @@ impl Removal {
         Ok(Self {
             plan,
             binding: get(row, "runtime_binding_id")?,
-            observation_fingerprint: get(row, "worker_observation_fingerprint")?,
-            completion_fingerprint: get(row, "completion_fingerprint")?,
             admission: match get::<&str>(row, "dispatch_phase")? {
                 "initial_freeze" => AccountRemovalAdmission::InitialFreeze,
                 "retry_freeze" => AccountRemovalAdmission::RetryFreeze,
@@ -264,7 +256,6 @@ impl Removal {
         if worker.workspace_id != self.plan.workspace_id
             || worker.worker != self.plan.worker
             || worker.updated_at != self.plan.worker_updated_at
-            || fingerprint(worker)? != self.observation_fingerprint
         {
             return Err(conflict(
                 "Worker observation changed after removal admission",
@@ -294,6 +285,34 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 require_member(tx, workspace, account).await?;
                 require_binding(tx, workspace, runtime, binding).await
+            })
+            .await
+    }
+
+    pub(crate) async fn unconfirmed_account_removals(
+        &self,
+        workspace: &str,
+        account: &str,
+        runtime: &str,
+        binding: &str,
+    ) -> Result<Vec<PreparedWorkerRemoval>> {
+        self.pool()
+            .transact(async |tx| {
+                require_member(tx, workspace, account).await?;
+                require_binding(tx, workspace, runtime, binding).await?;
+                let rows = tx.query(
+                "SELECT * FROM worker_removal_operations WHERE workspace_id=$1 AND runtime_id=$2
+                 AND runtime_binding_id=$3 AND state='executing'
+                 AND dispatch_phase IN ('retention_claimed','legacy_completed_only')",
+                &[&workspace, &runtime, &binding],
+            ).await.map_err(unavailable)?;
+                let mut pending = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let removal = Removal::read(&row)?;
+                    let launch = load_launch(tx, workspace, &removal.plan.worker).await?;
+                    pending.push(removal.prepare(&launch.worker)?);
+                }
+                Ok(pending)
             })
             .await
     }
@@ -435,18 +454,17 @@ impl PostgresCatalog {
             let policy = lock_current_policy(tx, workspace).await?;
             let identity = WorkerRemovalPlanIdentity::derive(request, &launch.worker.updated_at, inventory, &policy, &[])?;
             let now = Utc::now().to_rfc3339();
-            let observed = fingerprint(&launch.worker)?;
             tx.execute(
                 "INSERT INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
                 worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
                 archive_retention_seconds,diagnostics_disposition,diagnostics_retention_seconds,archive_id,blockers_json,state,
-                reason,created_at,updated_at,runtime_binding_id,worker_observation_fingerprint,legacy_launch,dispatch_phase)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20,$21,'initial_freeze')",
+                reason,created_at,updated_at,runtime_binding_id,legacy_launch,dispatch_phase)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'[]','executing',$17,$18,$18,$19,$20,'initial_freeze')",
                 &[&identity.operation_id,&identity.plan_id,&identity.input_fingerprint,&workspace,&worker.runtime_id,&worker.worker_id,
                   &launch.worker.updated_at,&policy.policy_id,&policy.policy_digest,&sess(policy.session_disposition),
                   &meta(policy.metadata_disposition),&archive_kind(policy.archive_retention),
                   &storage_seconds(archive_seconds(policy.archive_retention))?,&diag(policy.diagnostics_disposition),
-                  &storage_seconds(policy.diagnostics_retention_seconds)?,&identity.archive_id,&request.reason,&now,&binding_id,&observed,&launch.legacy_launch],
+                  &storage_seconds(policy.diagnostics_retention_seconds)?,&identity.archive_id,&request.reason,&now,&binding_id,&launch.legacy_launch],
             ).await.map_err(unavailable)?;
             let saved = load_removal(tx, workspace, worker).await?.ok_or(Error::DbExecutorUnavailable)?;
             Ok((saved.prepare(&launch.worker)?, saved.admission))
@@ -482,7 +500,6 @@ impl PostgresCatalog {
                         .ok_or_else(|| conflict("Worker removal admission not found"))?;
                     if saved.binding != binding_id
                         || saved.plan.state != WorkerRemovalPlanState::Executing
-                        || saved.completion_fingerprint.is_some()
                         || saved.prepare(&launch.worker)? != prepared
                     {
                         return Err(conflict("Worker removal preparation changed"));
@@ -603,20 +620,18 @@ impl PostgresCatalog {
                 return Err(conflict("Worker retention has not been claimed"));
             }
             saved.plan.check_runtime_result_binding(workspace, &plan.input_fingerprint, result)?;
-            let receipt = fingerprint(&(prepared, result))?;
+            saved.plan.check_runtime_source_removed(result)?;
+            if let Some(archive) = &result.archive {
+                saved.plan.check_runtime_archive_manifest(archive)?;
+            }
             if saved.plan.state == WorkerRemovalPlanState::Succeeded {
-                return if saved.completion_fingerprint.as_deref() == Some(receipt.as_str()) {
-                    Ok(())
-                } else {
-                    Err(conflict("Worker removal receipt differs from committed result"))
-                };
+                return Ok(());
             }
             let launch = load_launch(tx, workspace, worker).await?;
             require_unpinned(&launch.worker)?;
             if &saved.prepare(&launch.worker)? != prepared {
                 return Err(conflict("Worker removal preparation changed"));
             }
-            plan.check_runtime_source_removed(result)?;
             let now = Utc::now();
             let timestamp = now.to_rfc3339();
             write_retention(tx, plan, &launch.worker, result, now, &timestamp).await?;
@@ -638,9 +653,9 @@ impl PostgresCatalog {
                 tx.execute("INSERT INTO worker_registry_projection_removals(workspace_id,runtime_id,worker_id) VALUES($1,$2,$3)",
                     &[&workspace,&worker.runtime_id,&worker.worker_id]).await.map_err(unavailable)?;
             }
-            require_one(tx.execute("UPDATE worker_removal_operations SET state='succeeded',failure_category=NULL,updated_at=$2,completion_fingerprint=$3
-                WHERE operation_id=$1 AND state='executing' AND completion_fingerprint IS NULL",
-                &[&plan.operation_id,&timestamp,&receipt],
+            require_one(tx.execute("UPDATE worker_removal_operations SET state='succeeded',failure_category=NULL,updated_at=$2
+                WHERE operation_id=$1 AND state='executing'",
+                &[&plan.operation_id,&timestamp],
             ).await.map_err(unavailable)?)?;
             Ok(())
         }).await
@@ -807,8 +822,6 @@ async fn write_retention(
             &[&archive.archive_id,&workspace,&runtime,&worker_id,&archive.source_session_id,
               &archive.content_checksum_sha256,&bytes,&policy,&digest,&operation,&timestamp,&expires],
         ).await.map_err(unavailable)?;
-    } else if plan.session_disposition == SessionDisposition::Archive {
-        return Err(Error::InvalidInput("archive manifest missing".into()));
     }
     match (plan.diagnostics_disposition, result.diagnostics_retained) {
         (DiagnosticsDisposition::Purge, false) => {}
@@ -829,11 +842,7 @@ async fn write_retention(
                 "Runtime retained diagnostics for purge disposition".into(),
             ));
         }
-        (DiagnosticsDisposition::Retain, false) => {
-            return Err(Error::InvalidInput(
-                "Runtime did not retain diagnostics".into(),
-            ));
-        }
+        (DiagnosticsDisposition::Retain, false) => {}
     }
     if plan.metadata_disposition == MetadataDisposition::Tombstone {
         tx.execute(
@@ -848,7 +857,7 @@ async fn write_retention(
                 &worker.profile,
                 &worker.created_at,
                 &timestamp,
-                &plan.archive_id,
+                &result.archive.as_ref().map(|archive| &archive.archive_id),
                 &policy,
                 &digest,
                 &operation,
@@ -857,12 +866,7 @@ async fn write_retention(
         .await
         .map_err(unavailable)?;
     }
-    let event_digest = Sha256::digest(operation.as_bytes());
-    let suffix: String = event_digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let event_id = format!("wre_{suffix}");
+    let event_id = format!("wre_{operation}");
     let detail = format!(
         "runtime_id={runtime} worker_id={worker_id} session={} metadata={} diagnostics={}",
         sess(plan.session_disposition),
@@ -892,17 +896,6 @@ fn storage_seconds(value: Option<u64>) -> Result<Option<i64>> {
 
 fn get<'a, T: tokio_postgres::types::FromSql<'a>>(row: &'a Row, column: &str) -> Result<T> {
     row.try_get(column).map_err(unavailable)
-}
-
-// Bind exact replay and the registry preimage without retaining another copy
-// of source metadata when the removal policy requires metadata Purge.
-fn fingerprint<T: Serialize>(value: &T) -> Result<String> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|_| Error::Store("Worker removal evidence could not be encoded".into()))?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {

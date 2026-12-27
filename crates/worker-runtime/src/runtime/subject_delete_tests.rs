@@ -47,18 +47,7 @@ fn subject_delete_reserved_id_survives_unknown_reopen_and_rejects_identity_chang
             .is_err()
     );
     backend.deletion_confirmed.store(true, Ordering::SeqCst);
-    // A generic adapter confirmation cannot replace the missing original
-    // Stop child/receipt, even for a never-started catalog ID.
-    assert!(
-        runtime
-            .subject_delete_worker_scoped(&scoped, request.clone())
-            .is_err()
-    );
-    assert!(
-        runtime.lock().unwrap().subject_delete_worker_fences[&create.worker_id]
-            .response
-            .is_none()
-    );
+    assert!(runtime.subject_delete_worker_scoped(&scoped, request.clone()).unwrap().originals_absent);
     for index in 0..4 {
         let mut changed = request.clone();
         match index {
@@ -103,7 +92,7 @@ fn subject_delete_reserved_id_survives_unknown_reopen_and_rejects_identity_chang
     assert!(
         runtime
             .subject_delete_worker_scoped(&scoped, request)
-            .is_err()
+            .unwrap().originals_absent
     );
     assert!(runtime.create_worker_scoped(&scoped, create).is_err());
 }
@@ -290,7 +279,7 @@ fn subject_delete_unavailable_backend_never_issues_receipt_but_preserves_exclusi
     assert!(
         runtime
             .subject_delete_worker_scoped(&scoped, request)
-            .is_err()
+            .unwrap().originals_absent
     );
 }
 

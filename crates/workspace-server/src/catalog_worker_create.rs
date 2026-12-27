@@ -352,6 +352,13 @@ impl PostgresWorkerCreate {
         workspace: &str,
     ) -> ApiResult<server_api::WorkerListResponse> {
         const LIMIT: usize = 200;
+        if let Some(native) = &self.native
+            && let Ok(cleanup) =
+                self.account_cleanup(&context, workspace, &native.binding.runtime_id)
+            && let Err(error) = cleanup.reconcile_absent_workers().await
+        {
+            tracing::warn!(%workspace, ?error, "Worker removal refresh unavailable");
+        }
         let actor = context
             .actor
             .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
@@ -1621,9 +1628,44 @@ impl AccountCleanup<'_> {
         } else {
             false
         };
+        self.finish_removal(&prepared, dispatch).await?;
+        runtime_cleanup::worker_result(item, None);
+        Ok(())
+    }
+
+    async fn reconcile_absent_workers(&self) -> ApiResult<()> {
+        let binding = &self.native.binding;
+        let pending = self
+            .lifecycle
+            .store
+            .unconfirmed_account_removals(
+                &binding.workspace_id,
+                self.account,
+                &binding.runtime_id,
+                &binding.binding_id,
+            )
+            .await?;
+        if !pending.is_empty() {
+            self.authorize().await?;
+            for prepared in pending {
+                if self.finish_removal(&prepared, false).await.is_err() {
+                    tracing::warn!(operation_id=%prepared.plan.operation_id, "Worker removal remains unconfirmed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_removal(
+        &self,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        dispatch: bool,
+    ) -> ApiResult<()> {
+        let binding = &self.native.binding;
+        let worker = &prepared.plan.worker;
         let runtime = self.native.runtime.clone();
         let input = prepared.runtime_request.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             if dispatch {
                 runtime.execute_worker_retention(input).ok()
             } else {
@@ -1637,34 +1679,26 @@ impl AccountCleanup<'_> {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            // Failed transport or a missing receipt proves neither rejection nor success.
             cleanup_api_error(
-                &candidate.runtime_id,
+                &worker.runtime_id,
                 runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
                 "Runtime retention outcome unconfirmed. Reconcile the existing operation; do not repeat deletion.",
             )
         })?;
-        // Never close by Worker ID on an unconfirmed retention outcome. A close
-        // failure here can be retried through the same exact receipt, not Execute.
         let plan = &prepared.plan;
         if plan
-            .check_runtime_result_binding(&binding.workspace_id, &plan.input_fingerprint, &receipt)
+            .check_runtime_result_binding(&binding.workspace_id, &plan.input_fingerprint, &result)
             .is_err()
-            || plan.check_runtime_source_removed(&receipt).is_err()
-            || receipt
-                .archive
-                .as_ref()
-                .map(|archive| archive.archive_id.as_str())
-                != plan.archive_id.as_deref()
-            || receipt
+            || plan.check_runtime_source_removed(&result).is_err()
+            || result
                 .archive
                 .as_ref()
                 .is_some_and(|archive| plan.check_runtime_archive_manifest(archive).is_err())
         {
             return Err(cleanup_api_error(
-                &candidate.runtime_id,
+                &worker.runtime_id,
                 runtime_cleanup::WORKER_REMOVAL_UNCONFIRMED,
-                "Runtime did not return a matching terminal retention receipt.",
+                "Runtime did not return a matching terminal retention result.",
             ));
         }
         self.authorize().await?;
@@ -1674,19 +1708,18 @@ impl AccountCleanup<'_> {
                 .await
                 .map_err(|_| {
                     cleanup_api_error(
-                        &candidate.runtime_id,
+                        &worker.runtime_id,
                         runtime_cleanup::WORKER_COMMIT_UNCONFIRMED,
                         runtime_cleanup::WORKER_COMMIT_MESSAGE,
                     )
                 })?;
         }
-        self.lifecycle.store.complete_account_worker_removal(self.account, &binding.binding_id, &prepared, &receipt)
+        self.lifecycle.store.complete_account_worker_removal(self.account, &binding.binding_id, prepared, &result)
             .await.map_err(|error| {
                 tracing::warn!(operation_id=%prepared.plan.operation_id, %error, "Worker retention completion unconfirmed");
-                cleanup_api_error(&candidate.runtime_id, runtime_cleanup::WORKER_COMMIT_UNCONFIRMED,
+                cleanup_api_error(&worker.runtime_id, runtime_cleanup::WORKER_COMMIT_UNCONFIRMED,
                     runtime_cleanup::WORKER_COMMIT_MESSAGE)
             })?;
-        runtime_cleanup::worker_result(item, None);
         Ok(())
     }
 }

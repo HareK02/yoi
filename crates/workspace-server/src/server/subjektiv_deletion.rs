@@ -211,10 +211,8 @@ async fn remove_worker(
         .config_store
         .subject_deletion_removal(api.workspace_id(), worker)?
     {
-        // Runtime-only success (including a lost response) is observed from the
-        // original child, never inferred from Backend state or originals_absent.
-        // An exact Job child may erase authorized partial copies before generic
-        // retention replay, whose preservation check must remain strict.
+        // The Subject fence identifies the Worker. A bound child must agree
+        // with the operation selected by the Server before any copy is erased.
         let decode = |request: &runtime_api::WorkerRetentionExecutionRequest| {
             serde_json::from_value::<worker_runtime::retention::WorkerRetentionExecutionRequest>(
                 serde_json::to_value(request).map_err(|error| Error::Store(error.to_string()))?,
@@ -237,18 +235,15 @@ async fn remove_worker(
             .into());
         }
         if reconciliation.completed {
-            // The store rechecks canonical success and any required Job purge
-            // receipt; the current Runtime observation must name that same child.
-            // Do not replay preservation after a later legitimate Session erasure.
-            if completed.is_none() {
+            if !fence.originals_absent {
                 return Err(Error::RepositoryConflict(
-                    "Completed Subject reconciliation lacks current child success".into(),
+                    "Subject Worker originals still present".into(),
                 )
                 .into());
             }
             return Ok(());
         }
-        let mut purge = if reconciliation.is_job && completed.is_some() {
+        let mut purge = if reconciliation.is_job && fence.originals_absent {
             Some(
                 api.runtime
                     .purge_subject_job_removal(
@@ -261,25 +256,14 @@ async fn remove_worker(
         } else {
             None
         };
-        // Pending children still finish their original operation normally. After
-        // an early purge, canonical result/catalog replay keeps the old disposition.
         execute_removal(api, operation, worker).await?;
-        let result = if reconciliation.request.policy_id
-            == crate::retention::RETIRED_SUBJECT_ARCHIVE_POLICY_ID
-        {
-            api.runtime
-                .reconcile_completed_worker_retention(worker, reconciliation.request.clone())
-                .map_err(RuntimeRegistryError::into_error)?
-                .ok_or_else(|| {
-                    Error::RepositoryConflict(
-                        "Retired Archive Runtime receipt remains unconfirmed".into(),
-                    )
-                })?
-        } else {
-            api.runtime
-                .execute_worker_retention(worker, reconciliation.request.clone())
-                .map_err(RuntimeRegistryError::into_error)?
-        };
+        let result = api
+            .runtime
+            .reconcile_completed_worker_retention(worker, reconciliation.request.clone())
+            .map_err(RuntimeRegistryError::into_error)?
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Runtime Worker originals still present".into())
+            })?;
         if reconciliation.is_job && purge.is_none() {
             purge = Some(
                 api.runtime

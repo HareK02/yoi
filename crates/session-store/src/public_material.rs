@@ -4,6 +4,6 @@
 pub use crate::committed_replay::{
     PublicMaterialContent, PublicMaterialDescriptor, PublicMaterialError, PublicMaterialIdentity,
     PublicMaterialLimits, PublicMaterialOrigin, PublicMaterialUse, PublicRunBoundary,
-    PublicRunOutcome, RunTerminalCursor, RunTerminalFact, RunTerminalPage,
-    SessionPublicMaterialReader, scan_worker_run_terminals_guarded,
+    PublicRunOutcome, RecordingSource, RunTerminalCursor, RunTerminalFact, RunTerminalPage,
+    SessionPublicMaterialReader, recording_end_guarded, scan_worker_run_terminals_guarded,
 };

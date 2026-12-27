@@ -183,6 +183,57 @@ enum Layout {
     Fs(PathBuf),
 }
 
+pub enum RecordingSource<'a> {
+    Worker(&'a Path),
+    Retained(&'a Path),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    Catalog,
+    Position,
+}
+
+pub fn recording_end_guarded(
+    source: RecordingSource<'_>,
+    session: SessionId,
+    active: SegmentId,
+    guard: &crate::retention::SessionRetentionGuard,
+) -> Result<(u64, Option<PublicMaterialIdentity>), PublicMaterialError> {
+    if guard.session_id() != session {
+        return Err(PublicMaterialError::Inconsistent);
+    }
+    let layout = match source {
+        RecordingSource::Worker(root) => {
+            let stored = WorkerSessionStore::open_read_only(root)
+                .and_then(|store| store.session_id())
+                .map_err(|_| PublicMaterialError::Unavailable)?;
+            if stored != Some(session) {
+                return Err(PublicMaterialError::Inconsistent);
+            }
+            Layout::Worker(root.into())
+        }
+        RecordingSource::Retained(root) => Layout::Fs(root.join(session.to_string())),
+    };
+    let replay = CommittedPublicReplay::scan(
+        session,
+        active,
+        layout,
+        Default::default(),
+        None,
+        PublicMaterialUse::Recording,
+        Scan::Position,
+    )?;
+    Ok((
+        replay.materials.len() as u64,
+        replay
+            .materials
+            .into_iter()
+            .next_back()
+            .map(|entry| entry.descriptor.identity),
+    ))
+}
+
 impl Layout {
     fn path(&self, segment: SegmentId) -> PathBuf {
         match self {
@@ -425,6 +476,28 @@ impl CommittedPublicReplay {
         retention: Option<crate::retention::SessionRetentionStore>,
         purpose: PublicMaterialUse,
     ) -> Result<Self, PublicMaterialError> {
+        Self::scan(
+            session_id,
+            active_segment_id,
+            layout,
+            limits,
+            retention,
+            purpose,
+            Scan::Catalog,
+        )
+    }
+
+    // Position scans follow the same committed lineage and visibility rules.
+    // Only the entry count and final identity leave the position reader.
+    fn scan(
+        session_id: SessionId,
+        active_segment_id: SegmentId,
+        layout: Layout,
+        limits: PublicMaterialLimits,
+        retention: Option<crate::retention::SessionRetentionStore>,
+        purpose: PublicMaterialUse,
+        scan: Scan,
+    ) -> Result<Self, PublicMaterialError> {
         let _guard = retention
             .as_ref()
             .map(|store| store.lock_live(session_id).map_err(retention_error))
@@ -655,7 +728,8 @@ impl CommittedPublicReplay {
                     if in_run && ai_materialized(&entry.item) {
                         safe = true;
                     }
-                    let Some((sha256, total_bytes)) = canonical_metadata(entry, purpose)? else {
+                    let Some((sha256, total_bytes)) = canonical_metadata(entry, purpose, scan)?
+                    else {
                         continue;
                     };
                     let location = Location {
@@ -733,9 +807,14 @@ impl CommittedPublicReplay {
                     {
                         return Err(PublicMaterialError::Inconsistent);
                     }
-                    let mut sink = BodySink::new(0, 0);
-                    serde_json::to_writer(&mut sink, &CanonicalBody::RunBoundary { boundary })?;
-                    let (sha256, total_bytes, _) = sink.finish()?;
+                    let (sha256, total_bytes) = if scan == Scan::Catalog {
+                        let mut sink = BodySink::new(0, 0);
+                        serde_json::to_writer(&mut sink, &CanonicalBody::RunBoundary { boundary })?;
+                        let (digest, bytes, _) = sink.finish()?;
+                        (digest, bytes)
+                    } else {
+                        (String::new(), 0)
+                    };
                     pending.push(Material {
                         descriptor: PublicMaterialDescriptor {
                             identity: PublicMaterialIdentity {
@@ -1253,10 +1332,14 @@ fn canonical_body(
 fn canonical_metadata(
     entry: &LoggedHistoryEntry,
     purpose: PublicMaterialUse,
+    scan: Scan,
 ) -> Result<Option<(String, u64)>, PublicMaterialError> {
     let Some(body) = canonical_body(entry, purpose) else {
         return Ok(None);
     };
+    if scan == Scan::Position {
+        return Ok(Some((String::new(), 0)));
+    }
     let mut sink = BodySink::new(0, 0);
     serde_json::to_writer(&mut sink, &body)?;
     Ok(Some((hex_digest(&sink.digest.finalize()), sink.total)))

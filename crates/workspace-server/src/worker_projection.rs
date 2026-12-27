@@ -65,6 +65,7 @@ pub struct WorkerProjectionService {
     store: Arc<dyn ControlPlaneStore>,
     events: broadcast::Sender<WorkerProjectionEvent>,
     ordering: Mutex<()>,
+    removal_observer: std::sync::OnceLock<Box<dyn Fn(RuntimeWorkerRef) + Send + Sync>>,
     attach_gate: tokio::sync::Mutex<()>,
     tasks: Mutex<HashMap<String, RuntimeProjectionLifetime>>,
 }
@@ -84,6 +85,7 @@ impl WorkerProjectionService {
             store,
             events,
             ordering: Mutex::new(()),
+            removal_observer: Default::default(),
             attach_gate: tokio::sync::Mutex::new(()),
             tasks: Mutex::new(HashMap::new()),
         })
@@ -321,6 +323,13 @@ impl WorkerProjectionService {
             .await
     }
 
+    pub(crate) fn on_worker_removed(
+        &self,
+        observe: impl Fn(RuntimeWorkerRef) + Send + Sync + 'static,
+    ) {
+        assert!(self.removal_observer.set(Box::new(observe)).is_ok());
+    }
+
     async fn apply_broker_event_owned_async(
         self: &Arc<Self>,
         runtime_id: &str,
@@ -377,7 +386,13 @@ impl WorkerProjectionService {
         event: BrokerSubscriptionEvent,
     ) -> crate::Result<()> {
         let observed_at = Utc::now().to_rfc3339();
-        self.publish_ordered(|| {
+        let removed = match &event {
+            BrokerSubscriptionEvent::Event {
+                payload: SubscriptionEventPayload::WorkerRemoved { worker_id, .. },
+            } => Some(RuntimeWorkerRef::new(runtime_id, worker_id.as_str())),
+            _ => None,
+        };
+        self.publish_ordered::<_, crate::Error>(|| {
             let commit = match event {
                 BrokerSubscriptionEvent::Snapshot {
                     snapshot: SubscriptionSnapshot::Workers { workers },
@@ -432,7 +447,11 @@ impl WorkerProjectionService {
                 }
             };
             Ok(((), commit))
-        })
+        })?;
+        if let (Some(worker), Some(observe)) = (removed, self.removal_observer.get()) {
+            observe(worker);
+        }
+        Ok(())
     }
 
     fn publish_commit(&self, commit: WorkerRegistryProjectionCommit) {

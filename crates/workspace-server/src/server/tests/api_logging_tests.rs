@@ -219,7 +219,7 @@ fn dropped_removal_future_emits_timing_without_claiming_success() {
 #[tokio::test]
 async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
     assert_cleanup_retention_failure(
-        "runtime store read Worker retention receipt",
+        "runtime store archive Worker Session",
         CleanupRetentionRecovery::LostRuntimeAcknowledgement,
         |operations| {
             fs::write(operations, b"not a directory").unwrap();
@@ -230,13 +230,12 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cleanup_retention_pending_write_failure_preserves_cause_and_allows_retry() {
+async fn cleanup_retention_archive_write_failure_preserves_cause_and_allows_retry() {
     assert_cleanup_retention_failure(
-        "runtime store commit pending Worker retention receipt",
+        "runtime store archive Worker Session",
         CleanupRetentionRecovery::RetryBeforeRuntimeCommit,
         |operations| {
-            // Lookup of the child returns NotFound, but atomic_write_json cannot
-            // create its parent over a dangling link, even as root.
+            // Publishing an archive cannot create its parent over a dangling link.
             std::os::unix::fs::symlink("missing-directory", operations).unwrap();
         },
     )
@@ -303,7 +302,8 @@ async fn assert_cleanup_retention_failure(
     let session_manifest = fs::read(worker_root.join("session/session.json")).unwrap();
     sync_worker_observation(&api, &api.runtime.worker(&worker).unwrap()).unwrap();
     fs::create_dir_all(runtime_root.join("retention")).unwrap();
-    let operations = runtime_root.join("retention/operations");
+    let operations = runtime_root.join("archives/workers");
+    fs::create_dir_all(operations.parent().unwrap()).unwrap();
     inject(&operations);
     let app = authenticated_protocol_fixture_router(api.clone());
     let path = format!(
@@ -398,6 +398,13 @@ async fn assert_cleanup_retention_failure(
                 .unwrap()
                 .is_some()
         );
+        let Json(listed) = list_workers(State(api.clone())).await.unwrap();
+        assert!(
+            listed
+                .items
+                .iter()
+                .any(|item| item.worker_id == worker.worker_id)
+        );
         assert!(worker_root.exists());
         assert_eq!(
             fs::read(worker_root.join("session/session.json")).unwrap(),
@@ -407,15 +414,14 @@ async fn assert_cleanup_retention_failure(
     // Repair only the fault, then exercise both retry and lost-ack recovery.
     fs::remove_file(&operations).unwrap();
     let operation_id = operation_id.unwrap();
-    let receipt = operations.join(format!("{operation_id}.json"));
+    let receipt = runtime_root
+        .join("retention/operations")
+        .join(format!("{operation_id}.json"));
     assert!(!receipt.try_exists().unwrap());
-    let completed_only = matches!(
-        recovery,
-        CleanupRetentionRecovery::LostRuntimeAcknowledgement
-    );
     match recovery {
         CleanupRetentionRecovery::LostRuntimeAcknowledgement => {
-            // Finish Runtime retention without committing the Server result, as with a lost ACK.
+            // Drop the WorkerRemoved event as well as the Runtime response.
+            api.worker_projection.shutdown_async().await;
             let prepared = api
                 .store
                 .recover_worker_removal_execution(TEST_WORKSPACE_ID, &worker)
@@ -445,15 +451,19 @@ async fn assert_cleanup_retention_failure(
                 "runtime_total",
                 "runtime_preflight",
                 "runtime_storage_total",
-                "source_checksum",
-                "archive_checksum",
-                "canonical_replay",
                 "remove_and_sync",
-                "pending_receipt_write",
-                "final_receipt_write",
                 "runtime_catalog_commit",
             ] {
                 assert_removal_timing(&events, "runtime", stage, &worker, &operation_id);
+            }
+            for removed in [
+                "source_checksum",
+                "archive_checksum",
+                "canonical_replay",
+                "pending_receipt_write",
+                "final_receipt_write",
+            ] {
+                assert!(!text.contains(removed));
             }
             assert!(completed.source_removed);
             assert!(!worker_root.exists());
@@ -501,37 +511,44 @@ async fn assert_cleanup_retention_failure(
         #[cfg(unix)]
         CleanupRetentionRecovery::RetryBeforeRuntimeCommit => {}
     }
-    let (status, body, all_events) = cleanup(Some(&operation_id)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["results"][0]["status"], "deleted", "{body}");
-    assert!(
-        all_events.iter().all(|event| event["event"] != "api_error"),
-        "{all_events:?}"
-    );
-    for stage in [
-        "server_total",
-        "journal_advance",
-        "journal_validation",
-        if completed_only {
-            "runtime_retention_receipt"
-        } else {
-            "runtime_retention"
-        },
-        "journal_validation_and_metadata_commit",
-        "after_removal",
-    ] {
-        assert_removal_timing(&all_events, "server", stage, &worker, &operation_id);
+    if matches!(
+        recovery,
+        CleanupRetentionRecovery::LostRuntimeAcknowledgement
+    ) {
+        let Json(listed) = list_workers(State(api.clone())).await.unwrap();
+        assert!(
+            listed
+                .items
+                .iter()
+                .all(|item| item.worker_id != worker.worker_id)
+        );
+    } else {
+        let (status, body, all_events) = cleanup(Some(&operation_id)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["results"][0]["status"], "deleted", "{body}");
+        assert!(
+            all_events.iter().all(|event| event["event"] != "api_error"),
+            "{all_events:?}"
+        );
+        for stage in [
+            "server_total",
+            "journal_advance",
+            "journal_validation",
+            "runtime_retention",
+            "journal_validation_and_metadata_commit",
+            "after_removal",
+        ] {
+            assert_removal_timing(&all_events, "server", stage, &worker, &operation_id);
+        }
+        assert_removal_timing(
+            &all_events,
+            "runtime",
+            "runtime_total",
+            &worker,
+            &operation_id,
+        );
     }
-    assert_removal_timing(
-        &all_events,
-        "runtime",
-        "runtime_total",
-        &worker,
-        &operation_id,
-    );
-    let saved: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
-    assert_eq!(saved["result"]["operation_id"], operation_id);
-    assert_eq!(saved["result"]["source_removed"], true);
+    assert!(!receipt.exists());
     assert!(!worker_root.try_exists().unwrap());
     assert_eq!(
         api.store

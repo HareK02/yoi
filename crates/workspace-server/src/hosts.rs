@@ -3312,8 +3312,7 @@ impl RuntimeRegistry {
             })
     }
 
-    /// Reconcile only the exact completed Runtime receipt. No physical retention
-    /// is dispatched, even if the selected Runtime does not support this call.
+    /// Observe original source absence and any published archive for this removal.
     pub fn reconcile_completed_worker_retention(
         &self,
         worker: &RuntimeWorkerRef,
@@ -3339,17 +3338,16 @@ impl RuntimeRegistry {
                 code: cause.code,
                 message: cause.message,
             })?;
-        if let Some(receipt) = &result
-            && (!receipt.source_removed
-                || receipt.operation_id != expected.operation_id
-                || receipt.input_fingerprint != expected.input_fingerprint
-                || receipt.worker_id != expected.worker_id
-                || receipt.session_disposition != expected.session_disposition
-                || receipt.diagnostics_disposition != expected.diagnostics_disposition
-                || receipt.archive.as_ref().map(|a| a.archive_id.as_str())
-                    != expected.archive_id.as_deref()
-                || receipt.archive.as_ref().is_some_and(|a| {
-                    a.workspace_id != expected.workspace_id
+        if let Some(observation) = &result
+            && (!observation.source_removed
+                || observation.operation_id != expected.operation_id
+                || observation.input_fingerprint != expected.input_fingerprint
+                || observation.worker_id != expected.worker_id
+                || observation.session_disposition != expected.session_disposition
+                || observation.diagnostics_disposition != expected.diagnostics_disposition
+                || observation.archive.as_ref().is_some_and(|a| {
+                    Some(&a.archive_id) != expected.archive_id.as_ref()
+                        || a.workspace_id != expected.workspace_id
                         || a.source_runtime_id != expected.source_runtime_id
                         || a.source_worker_id != expected.worker_id
                         || a.operation_id != expected.operation_id
@@ -3363,8 +3361,8 @@ impl RuntimeRegistry {
         {
             return Err(RuntimeRegistryError::RuntimeOperationFailed {
                 runtime_id: worker.runtime_id.clone(),
-                code: "worker_retention_receipt_mismatch".into(),
-                message: "Runtime did not return an exact completed retention receipt".into(),
+                code: "worker_retention_observation_mismatch".into(),
+                message: "Runtime returned an inconsistent Worker removal observation".into(),
             });
         }
         Ok(result)
@@ -8809,8 +8807,8 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         )?;
         use runtime_api::WorkerRetentionReconciliationResponse as Outcome;
         match outcome {
-            Outcome::NotCompleted => Ok(None),
-            Outcome::Completed { receipt } => runtime_contract_convert(receipt).map(Some),
+            Outcome::Present => Ok(None),
+            Outcome::Absent { result } => runtime_contract_convert(result).map(Some),
         }
     }
 
