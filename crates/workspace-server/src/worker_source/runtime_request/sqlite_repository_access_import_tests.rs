@@ -45,6 +45,64 @@ async fn request(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+#[test]
+fn repository_ssh_archive_rejects_lost_or_contradictory_receipts() {
+    const DELETED_CREDENTIAL: &str = "INSERT INTO repository_secret_audit_events VALUES
+        ('workspace','create-audit','credential_created','deleted','create-op','owner','t0'),
+        ('workspace','delete-audit','credential_deleted','deleted','delete-op','owner','t1');
+        INSERT INTO repository_secret_operations VALUES
+        ('workspace','delete-op','delete-intent','credential','deleted','delete-op','t1');";
+    for contradiction in [
+        "",
+        "INSERT INTO repository_secret_operations VALUES
+         ('also-rehearsal','create-op','intent','credential','deleted','create-op','t0');",
+        "INSERT INTO repository_secret_operations VALUES
+         ('workspace','create-op','intent','host_trust','deleted','create-op','t0');",
+        "INSERT INTO repository_secret_operations VALUES
+         ('workspace','create-op','intent','credential','other','create-op','t0');",
+    ] {
+        let (_dir, archive) = archive(&format!("{DELETED_CREDENTIAL}{contradiction}"));
+        assert!(
+            Snapshot::read(&archive)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("audit lacks a matching operation receipt")
+        );
+    }
+
+    // Valid version and resource identity, but a corrupt result identifier.
+    for (seed, expected) in [
+        (
+            "INSERT INTO repository_ssh_credentials VALUES
+          ('workspace','key','key','ssh-ed25519','fp','create-op','active','t0',NULL);
+          INSERT INTO repository_ssh_credential_keys VALUES
+          ('workspace','key','create-op','ssh-ed25519','fp','t0');
+          INSERT INTO repository_secret_operations VALUES
+          ('workspace','create-op','intent','credential','key','other-op','t0');",
+            "credential lacks a matching current version or operation",
+        ),
+        (
+            "INSERT INTO repository_ssh_host_trusts VALUES
+          ('workspace','host','example.test',22,'ssh-ed25519','key','fp','create-op','t0','t0');
+          INSERT INTO repository_ssh_host_trust_keys VALUES
+          ('workspace','host','create-op','example.test',22,'ssh-ed25519','key','fp','t0');
+          INSERT INTO repository_secret_operations VALUES
+          ('workspace','create-op','intent','host_trust','host','other-op','t0');",
+            "host trust lacks a matching current version or operation",
+        ),
+    ] {
+        let (_dir, archive) = archive(seed);
+        assert!(
+            Snapshot::read(&archive)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(expected)
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_after_restart() {
@@ -113,7 +171,9 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
         "INSERT INTO repository_secret_operations VALUES
           ('workspace','old-unknown','old-fingerprint','credential','deleted','old-unknown','t0');
          INSERT INTO repository_secret_legacy_receipts VALUES
-          ('workspace','old-unknown','old-fingerprint','credential','deleted',7,'t0',NULL,NULL,NULL,NULL);",
+          ('workspace','old-unknown','old-fingerprint','credential','deleted',7,'t0',NULL,NULL,NULL,NULL);
+         INSERT INTO repository_secret_audit_events VALUES
+          ('workspace','deletion-audit','credential_deleted','deleted','old-unknown','owner','t0');",
     ).unwrap();
     zip();
     assert!(
@@ -331,7 +391,7 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
             .unwrap();
         (row.get(0), row.get(1), row.get(2), row.get(3))
     };
-    assert_eq!(counts, (4, 2, 2, 3));
+    assert_eq!(counts, (4, 2, 2, 4));
     assert!(!source.exists());
     drop(app);
     drop(observer);

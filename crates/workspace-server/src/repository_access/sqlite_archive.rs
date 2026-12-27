@@ -18,13 +18,30 @@ pub(crate) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
             "pending SQLite Repository SSH Workdir create cannot be resumed by the importer",
         ),
         (
+            // Audit survives resource deletion. Missing receipts must not turn
+            // an already accepted operation ID into a fresh admission.
+            "SELECT EXISTS(SELECT 1 FROM main.repository_secret_audit_events a
+               WHERE NOT EXISTS (SELECT 1 FROM main.repository_secret_operations o
+                   WHERE (o.workspace_id,o.operation_id,o.resource_id)=(a.workspace_id,a.operation_id,a.resource_id)
+                     AND o.resource_kind = CASE a.kind
+                         WHEN 'credential_created' THEN 'credential'
+                         WHEN 'credential_rotated' THEN 'credential'
+                         WHEN 'credential_deleted' THEN 'credential'
+                         WHEN 'host_trust_created' THEN 'host_trust'
+                         WHEN 'host_trust_rotated' THEN 'host_trust'
+                         WHEN 'host_trust_deleted' THEN 'host_trust'
+                     END))",
+            "SQLite Repository SSH audit lacks a matching operation receipt",
+        ),
+        (
             "SELECT EXISTS(SELECT 1 FROM main.repository_ssh_credentials c
                WHERE NOT EXISTS (SELECT 1 FROM main.repository_ssh_credential_keys k
                    WHERE (k.workspace_id,k.credential_id,k.operation_id,k.public_key_algorithm,k.public_key_fingerprint)
                        =(c.workspace_id,c.credential_id,c.current_operation_id,c.public_key_algorithm,c.public_key_fingerprint))
                   OR NOT EXISTS (SELECT 1 FROM main.repository_secret_operations o
                    WHERE (o.workspace_id,o.operation_id,o.resource_kind,o.resource_id)
-                       =(c.workspace_id,c.current_operation_id,'credential',c.credential_id)))",
+                       =(c.workspace_id,c.current_operation_id,'credential',c.credential_id)
+                     AND o.result_operation_id=c.current_operation_id))",
             "SQLite Repository SSH credential lacks a matching current version or operation",
         ),
         (
@@ -34,7 +51,8 @@ pub(crate) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
                        =(h.workspace_id,h.host_trust_id,h.current_operation_id,h.hostname,h.port,h.key_algorithm,h.host_key,h.fingerprint))
                   OR NOT EXISTS (SELECT 1 FROM main.repository_secret_operations o
                    WHERE (o.workspace_id,o.operation_id,o.resource_kind,o.resource_id)
-                       =(h.workspace_id,h.current_operation_id,'host_trust',h.host_trust_id)))",
+                       =(h.workspace_id,h.current_operation_id,'host_trust',h.host_trust_id)
+                     AND o.result_operation_id=h.current_operation_id))",
             "SQLite Repository SSH host trust lacks a matching current version or operation",
         ),
     ] {
