@@ -1721,6 +1721,9 @@ async fn plugin_management_cutover_replays_expired_upload_without_reinstalling()
     assert_eq!(std::fs::read(&fixture_archive).unwrap(), bytes);
 }
 
+#[path = "sqlite_repository_access_import_tests.rs"]
+mod repository_access;
+
 #[path = "sqlite_plugin_ledger_import_tests.rs"]
 mod plugin_ledger;
 
