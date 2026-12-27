@@ -134,6 +134,36 @@ fn inconsistent_enrollment_archive_is_refused_before_publication() {
     }
 }
 
+#[test]
+fn terminal_enrollment_requires_saved_clock_window_even_without_pending_rows() {
+    use crate::store::runtime_enrollment_store::RECEIPT_RETENTION;
+    let lifetime = server_api::RUNTIME_ENROLLMENT_LIFETIME_SECONDS;
+    for (expires_minus_clock, valid) in [
+        (lifetime + 31, false),
+        (lifetime + 30, true),
+        (1 - RECEIPT_RETENTION, true),
+        (-RECEIPT_RETENTION, false),
+    ] {
+        let (_dir, archive) = enrollment_archive(&format!(
+            "DELETE FROM runtime_enrollments WHERE state <> 'rejected';
+             UPDATE runtime_enrollment_clock SET observed_at_unix =
+                 (SELECT expires_at_unix FROM runtime_enrollments) - ({expires_minus_clock})
+             WHERE workspace_id='workspace';"
+        ));
+        match (valid, Snapshot::read(&archive)) {
+            (true, Ok(_)) => {}
+            (false, Err(err)) => assert!(
+                err.to_string().contains("outside its saved clock window"),
+                "{expires_minus_clock}: {err}"
+            ),
+            (true, Err(err)) => panic!("{expires_minus_clock}: {err}"),
+            (false, Ok(_)) => panic!(
+                "accepted terminal receipt outside a possible saved clock: {expires_minus_clock}"
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn enrollment_clock_mismatch_rolls_back_whole_import_and_preserves_receipts() {

@@ -3,7 +3,9 @@
 use server_api::{RuntimeEnrollmentIntent, runtime_enrollment_id};
 
 use super::*;
-use crate::store::runtime_enrollment_store::{intent_deadline, validate_new_intent};
+use crate::store::runtime_enrollment_store::{
+    RECEIPT_RETENTION, intent_deadline, intent_deadline_within_future_window, validate_new_intent,
+};
 
 pub(super) const TABLES: &[Table] = &[
     table!(runtime_enrollment_clock: workspace_id Text, observed_at_unix Int),
@@ -33,6 +35,13 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         }
         if intent_deadline(&intent).ok() != Some(expires) {
             return Err(reject("SQLite Runtime enrollment deadline mismatch"));
+        }
+        if !intent_deadline_within_future_window(expires, clock)
+            || expires <= clock.saturating_sub(RECEIPT_RETENTION)
+        {
+            return Err(reject(
+                "SQLite Runtime enrollment falls outside its saved clock window",
+            ));
         }
         // Compare against the saved watermark, not the importing machine's
         // clock. A pending row may be due to expire on the next product read.

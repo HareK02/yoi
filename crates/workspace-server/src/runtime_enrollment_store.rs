@@ -165,7 +165,7 @@ impl SqliteWorkspaceStore {
 
 pub(crate) fn validate_new_intent(intent: &RuntimeEnrollmentIntent, now: i64) -> Result<i64> {
     let expires = intent_deadline(intent)?;
-    if expires <= now || expires > now.saturating_add(ENROLLMENT_LIFETIME + 30) {
+    if expires <= now || !intent_deadline_within_future_window(expires, now) {
         return Err(Error::InvalidInput(
             "Runtime enrollment intent expired or is future dated; a fresh proof cannot renew it"
                 .into(),
@@ -179,6 +179,12 @@ pub(crate) fn validate_new_intent(intent: &RuntimeEnrollmentIntent, now: i64) ->
         validate_non_empty("runtime display_name", name)?;
     }
     Ok(expires)
+}
+
+// The same upper bound also holds for retained decisions: the saved clock
+// only advances after a valid intent is first admitted.
+pub(crate) fn intent_deadline_within_future_window(expires: i64, now: i64) -> bool {
+    expires <= now.saturating_add(ENROLLMENT_LIFETIME + 30)
 }
 
 // The immutable intent time is renewed only by an explicit new intent, not a proof retry.
