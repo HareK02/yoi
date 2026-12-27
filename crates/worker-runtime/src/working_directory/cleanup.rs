@@ -5,14 +5,10 @@
 //! inventory is captured. Git admission and per-entry checks are not an atomic snapshot against
 //! unmanaged processes, which must be quiescent.
 //!
-//! Keep `.git` until the payload is gone and the materialization record until last. Missing
-//! tracked files remain dirty on retry; ignored entries never block removal. Once Git is unusable, only an empty or absent checkout with a valid
-//! materialization record can finish automatically. A fresh explicit partial-discard request may
-//! remove managed pending residue if the standalone Git layout is incomplete, but cannot override
-//! a dirty or unrelated usable checkout. Final rmdir refusal restores the management record only
-//! in the same root; an abrupt stop between the two syscalls can leave ownership unprovable.
-//! Resuming work with a usable checkout returns the managed state to Active before use.
-//! Missing ownership evidence is not permission to remove.
+//! Active checkouts require Git admission before recording CleanupPending. Once
+//! admitted, unlinking tracked files can itself make Git dirty or unavailable.
+//! Retries finish the owned tree until actual work resumes and restores Active.
+//! Keep the management record until last and restore it on a refused final rmdir.
 use super::*;
 use std::io;
 
@@ -41,9 +37,8 @@ pub(super) fn os_failure(id: &str, action: &str, error: io::Error) -> WorkingDir
 pub(super) fn remove(
     materializer: &RuntimeGitMaterializer,
     id: &str,
-    discard_partial: bool,
 ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-    let result = remove_checked(materializer, id, discard_partial);
+    let result = remove_checked(materializer, id);
     if let Err(error) = &result {
         tracing::warn!(target: "yoi::workdir_cleanup", working_directory_id = id,
             action = "cleanup_working_directory", code = %error.code,
@@ -56,7 +51,6 @@ pub(super) fn remove(
 fn remove_checked(
     _materializer: &RuntimeGitMaterializer,
     _id: &str,
-    _discard_partial: bool,
 ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
     // No fallback to remove_dir_all: mount safety is a precondition.
     Err(cause(WorkdirManagementReason::CleanupMountCheckUnavailable))
@@ -69,18 +63,14 @@ use linux::*;
 fn remove_checked(
     materializer: &RuntimeGitMaterializer,
     id: &str,
-    discard_partial: bool,
 ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-    remove_with_mount_info(materializer, id, discard_partial, || {
-        fs::read("/proc/self/mountinfo")
-    })
+    remove_with_mount_info(materializer, id, || fs::read("/proc/self/mountinfo"))
 }
 
 #[cfg(target_os = "linux")]
 fn remove_with_mount_info(
     materializer: &RuntimeGitMaterializer,
     id: &str,
-    discard_partial: bool,
     mount_info: impl FnOnce() -> io::Result<Vec<u8>>,
 ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
     use std::ffi::OsStr;
@@ -151,34 +141,18 @@ fn remove_with_mount_info(
         Some(checkout) => !contains_only(checkout, &[]).map_err(|e| io("inspect_checkout", e))?,
         None => false,
     };
-    let git = if let Some(checkout) = &checkout
+    let git = if !pending
         && has_payload
+        && let Some(checkout) = &checkout
     {
-        match open_directory(checkout, git_name) {
-            Ok(git) => {
-                match inspect_git(&record.root, &["rev-parse", "--verify", "HEAD^{tree}"]) {
-                    Ok(_) => {
-                        check_creation_commit(
-                            &record.root,
-                            &record.working_directory.evidence.resolved_commit,
-                        )?;
-                        check_clean_checkout(&record.root)?;
-                    }
-                    Err(_)
-                        if pending
-                            && discard_partial
-                            && incomplete_standalone_git(&git)
-                                .map_err(|e| io("inspect_git_layout", e))? => {}
-                    Err(error) => return Err(error),
-                }
-                verify_directory(checkout, git_name, &git).map_err(|e| io("recheck_git", e))?;
-                Some(git)
-            }
-            Err(error) if pending && discard_partial && error.kind() == io::ErrorKind::NotFound => {
-                None
-            }
-            Err(error) => return Err(checkout_error(id, "open_git", error)),
-        }
+        let git = open_git(checkout, id)?;
+        check_git(
+            &record.root,
+            &record.working_directory.evidence.resolved_commit,
+        )?;
+        check_clean_checkout(&record.root)?;
+        verify_directory(checkout, git_name, &git).map_err(|e| io("recheck_git", e))?;
+        Some(git)
     } else {
         None
     };
@@ -198,9 +172,7 @@ fn remove_with_mount_info(
     }
     if let Some(checkout) = &checkout {
         if has_payload {
-            // Never erase a newly appeared .git on the Git-absent path. An
-            // initially empty checkout goes straight to rmdir without walking.
-            erase_children(checkout, Some(git_name), 0)
+            erase_children(checkout, git.as_ref().map(|_| git_name), 0)
                 .map_err(|e| io("unlink_checkout_payload", e))?;
         }
         if let Some(git) = git {
@@ -211,9 +183,7 @@ fn remove_with_mount_info(
                 .map_err(|e| io("recheck_checkout", e))?;
             verify_directory(checkout, git_name, &git).map_err(|e| io("recheck_git", e))?;
             prepare_known_directory(checkout).map_err(|e| io("prepare_checkout_permissions", e))?;
-            // After admission and payload removal, deliberately retire HEAD
-            // first. An interruption from here is a recognizable partial Git
-            // teardown, not a usable checkout with protected tracked changes.
+            // Invalidate the usable checkout before dismantling the Git directory.
             erase_git_head(&git).map_err(|e| io("unlink_git_head", e))?;
             erase_children(&git, None, 0).map_err(|e| io("unlink_git_contents", e))?;
             unlink_directory(checkout, git_name, &git).map_err(|e| io("unlink_git", e))?;
@@ -330,8 +300,8 @@ fn check_clean_checkout(root: &Path) -> Result<(), WorkingDirectoryDiagnostic> {
     Ok(())
 }
 
-/// Return a usable checkout to ordinary work, dropping the partial-discard state
-/// before effects. Listing, preflight and passive session bindings do not do this.
+/// Restore Active before work resumes so a later deletion checks for new changes.
+/// Listing, preflight and passive session bindings do not resume work.
 #[cfg(target_os = "linux")]
 pub(super) fn resume_working_use(root: &Path, id: &str) -> Result<(), WorkingDirectoryDiagnostic> {
     use std::ffi::OsStr;
@@ -582,27 +552,6 @@ mod linux {
         } else {
             Err(io::Error::last_os_error())
         }
-    }
-
-    pub(super) fn incomplete_standalone_git(git: &fs::File) -> io::Result<bool> {
-        // Do not generalize any Git error (e.g. unreadable configuration or
-        // object corruption) to permission. These are required entries of the
-        // standalone clone Runtime created, not linked-worktree metadata.
-        match inspect(git, OsStr::new("commondir")) {
-            Ok(_) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut missing = false;
-        for (name, directory) in [("HEAD", false), ("objects", true), ("refs", true)] {
-            match inspect(git, OsStr::new(name)) {
-                Ok(m) if if directory { m.is_dir() } else { m.is_file() } => {}
-                Ok(_) => return Ok(false),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => missing = true,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(missing)
     }
 
     pub(super) fn erase_git_head(git: &fs::File) -> io::Result<()> {

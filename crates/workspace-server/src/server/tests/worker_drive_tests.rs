@@ -675,7 +675,6 @@ async fn source_workdir_removal_keeps_published_drive_bytes_and_receipt() {
             "account:drive-test",
             "source no longer needed",
             "drive-source-removal",
-            false,
         )
     })
     .await

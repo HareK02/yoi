@@ -1502,16 +1502,6 @@ pub trait WorkerExecutionBackend: Send + Sync + 'static {
         ))
     }
 
-    fn discard_partial_working_directory(
-        &self,
-        _working_directory_id: &str,
-    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        Err(WorkingDirectoryDiagnostic::rejected(
-            "working_directory_cleanup_unsupported",
-            "This backend does not support explicit partial discard",
-        ))
-    }
-
     /// Observe a newer immutable Workspace Prompt projection. Profile-backed
     /// execution uses this as a content projection notification; other backends may
     /// safely ignore it.
@@ -2016,14 +2006,8 @@ impl WorkerExecutionBackendRef {
     pub(crate) fn cleanup_working_directory(
         &self,
         working_directory_id: &str,
-        discard_partial: bool,
     ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        if discard_partial {
-            self.backend
-                .discard_partial_working_directory(working_directory_id)
-        } else {
-            self.backend.cleanup_working_directory(working_directory_id)
-        }
+        self.backend.cleanup_working_directory(working_directory_id)
     }
 
     pub(crate) fn observe_workspace_prompt_projection(

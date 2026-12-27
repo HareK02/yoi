@@ -863,7 +863,6 @@ mod workspace_config_integration {
                 WorkingDirectoryRemovalRequest {
                     operation_id: "unsupported-logical-cleanup".into(),
                     reason: "unsupported logical cleanup".into(),
-                    discard_partial: false,
                 }
             )
             .await

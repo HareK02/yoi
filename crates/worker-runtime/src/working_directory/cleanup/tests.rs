@@ -112,7 +112,7 @@ fn ordinary_removal_repairs_owned_readonly_generated_directories_at_scale() {
 }
 
 #[test]
-fn old_gitless_partial_requires_new_explicit_discard_and_repairs_both_modes() {
+fn pending_gitless_checkout_resumes_and_repairs_readonly_directories() {
     for (permissions, count, has_old_record) in [(0o555, 2_876, true), (0o500, 2, false)] {
         let (runtime, materializer, binding) = fixture();
         let id = &binding.working_directory.id;
@@ -137,28 +137,24 @@ fn old_gitless_partial_requires_new_explicit_discard_and_repairs_both_modes() {
             WorkingDirectoryStatusKind::CleanupPending
         );
         assert_eq!(status.summary.cleanliness.as_deref(), Some("unknown"));
-        assert_eq!(
-            materializer.cleanup_working_directory(id).unwrap_err().code,
-            "working_directory_cleanup_changes_unknown"
-        );
         assert!(binding.root.join("target/0/not-opened").exists());
         assert_eq!(mode(&binding.root.join("target/0")), permissions);
-        assert!(!old.exists());
         assert_eq!(
             materializer
-                .discard_partial_working_directory(id)
+                .cleanup_working_directory(id)
                 .unwrap()
                 .summary
                 .status,
             WorkingDirectoryStatusKind::NotFound
         );
+        assert!(!old.exists());
         assert!(!binding.working_directory_root.exists());
         assert_outside_unchanged(&external);
     }
 }
 
 #[test]
-fn tracked_deletion_is_dirty_on_retry_even_after_explicit_confirmation() {
+fn pending_cleanup_resumes_after_unlinking_tracked_files() {
     let (runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     // Payload is one tracked file. The next attempted unlink is inside .git, so
@@ -169,49 +165,24 @@ fn tracked_deletion_is_dirty_on_retry_even_after_explicit_confirmation() {
     assert!(!runtime.path().join(".cleanup-authority").exists());
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
-    for result in [
-        restarted.cleanup_working_directory(id),
-        restarted.discard_partial_working_directory(id),
-    ] {
-        assert_eq!(
-            result.unwrap_err().code,
-            "working_directory_cleanup_changes_present"
-        );
-    }
-    assert!(binding.root.join(".git/HEAD").is_file());
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&binding.root)
-        .args(["restore", "README.md"])
-        .status()
-        .unwrap();
-    assert!(status.success());
     restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
 
 #[test]
-fn failure_after_git_removal_can_retry_empty_checkout_but_not_new_content() {
+fn pending_empty_checkout_remains_removable_after_git_teardown() {
     let (runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     interrupted(&materializer, id, Fault::Name(CHECKOUT_DIR));
     assert_eq!(fs::read_dir(&binding.root).unwrap().count(), 0);
-    let late = binding.root.join("new-work");
-    fs::write(&late, "preserve").unwrap();
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
-    assert_eq!(
-        restarted.cleanup_working_directory(id).unwrap_err().code,
-        "working_directory_cleanup_changes_unknown"
-    );
-    assert_eq!(fs::read(&late).unwrap(), b"preserve");
-    fs::remove_file(late).unwrap();
     restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
 
 #[test]
-fn ordinary_retry_blocks_on_new_untracked_but_discards_ignored_work() {
+fn pending_cleanup_removes_untracked_and_ignored_residue() {
     let (runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     fs::write(binding.root.join(".git/info/exclude"), "result\n").unwrap();
@@ -220,16 +191,6 @@ fn ordinary_retry_blocks_on_new_untracked_but_discards_ignored_work() {
     fs::write(binding.root.join("result"), "ignored").unwrap();
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
-    assert_eq!(
-        restarted
-            .discard_partial_working_directory(id)
-            .unwrap_err()
-            .code,
-        "working_directory_cleanup_changes_present"
-    );
-    fs::remove_file(binding.root.join("new-file")).unwrap();
-    // Ignored entries are not remaining work: ordinary retry discards
-    // them with the rest of the checkout.
     restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
@@ -299,40 +260,34 @@ fn unsafe_legacy_location_does_not_veto_removal_or_touch_external_files() {
 }
 
 #[test]
-fn explicit_partial_discard_still_requires_current_ownership_and_no_live_use() {
+fn cleanup_requires_current_ownership_and_no_live_use() {
     let (_runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     let resources = binding.session_resources().unwrap();
     assert_eq!(
-        materializer
-            .discard_partial_working_directory(id)
-            .unwrap_err()
-            .code,
+        materializer.cleanup_working_directory(id).unwrap_err().code,
         "working_directory_cleanup_resource_busy"
     );
     drop(resources);
     fail_once(&materializer, id);
     fs::remove_file(binding.working_directory_root.join(MATERIALIZATION_RECORD)).unwrap();
     assert_eq!(
-        materializer
-            .discard_partial_working_directory(id)
-            .unwrap_err()
-            .code,
+        materializer.cleanup_working_directory(id).unwrap_err().code,
         "working_directory_cleanup_ownership_unknown"
     );
     assert!(binding.root.join("README.md").exists());
 }
 
 #[test]
-fn missing_mount_inspection_stops_ordinary_and_explicit_paths() {
+fn missing_mount_inspection_stops_active_and_pending_cleanup() {
     let (_runtime, materializer, binding) = fixture();
-    for discard in [false, true] {
-        let error = remove_with_mount_info(
-            &materializer,
-            &binding.working_directory.id,
-            discard,
-            || Ok(b"invalid".to_vec()),
-        )
+    for pending in [false, true] {
+        if pending {
+            fail_once(&materializer, &binding.working_directory.id);
+        }
+        let error = remove_with_mount_info(&materializer, &binding.working_directory.id, || {
+            Ok(b"invalid".to_vec())
+        })
         .unwrap_err();
         assert_eq!(
             error.code,
@@ -528,10 +483,7 @@ fn actual_work_use_clears_pending_before_effects_but_observation_does_not() {
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
     assert_eq!(
-        restarted
-            .discard_partial_working_directory(id)
-            .unwrap_err()
-            .code,
+        restarted.cleanup_working_directory(id).unwrap_err().code,
         "working_directory_cleanup_changes_unknown"
     );
     assert_eq!(
@@ -569,19 +521,15 @@ fn owned_ipc_entries_are_unlinked_without_opening_fifo_or_connecting_socket() {
 }
 
 #[test]
-fn partial_git_teardown_needs_explicit_discard_if_head_was_removed() {
+fn pending_cleanup_resumes_without_git_head() {
     let (runtime, materializer, binding) = fixture();
     let id = &binding.working_directory.id;
     interrupted(&materializer, id, Fault::After(1));
     fs::remove_file(binding.root.join(".git/HEAD")).unwrap();
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
-    assert_eq!(
-        restarted.cleanup_working_directory(id).unwrap_err().code,
-        "working_directory_cleanup_changes_unknown"
-    );
     assert!(binding.root.join(".git/objects").is_dir());
-    restarted.discard_partial_working_directory(id).unwrap();
+    restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
 
@@ -596,16 +544,12 @@ fn fresh_git_teardown_removes_head_before_other_unlinks_and_can_retry() {
     assert!(binding.root.join(".git/teardown-stop").is_file());
     drop(materializer);
     let restarted = RuntimeGitMaterializer::new(runtime.path());
-    assert_eq!(
-        restarted.cleanup_working_directory(id).unwrap_err().code,
-        "working_directory_cleanup_changes_unknown"
-    );
-    restarted.discard_partial_working_directory(id).unwrap();
+    restarted.cleanup_working_directory(id).unwrap();
     assert!(!binding.working_directory_root.exists());
 }
 
 #[test]
-fn older_git_teardown_with_head_but_missing_objects_or_refs_can_explicitly_retry() {
+fn pending_cleanup_resumes_without_git_objects_or_refs() {
     for missing in ["objects", "refs"] {
         let (runtime, materializer, binding) = fixture();
         let id = &binding.working_directory.id;
@@ -615,12 +559,8 @@ fn older_git_teardown_with_head_but_missing_objects_or_refs_can_explicitly_retry
         assert!(binding.root.join(".git/HEAD").is_file());
         drop(materializer);
         let restarted = RuntimeGitMaterializer::new(runtime.path());
-        assert_eq!(
-            restarted.cleanup_working_directory(id).unwrap_err().code,
-            "working_directory_cleanup_changes_unknown"
-        );
         assert!(binding.root.join(".git/HEAD").is_file());
-        restarted.discard_partial_working_directory(id).unwrap();
+        restarted.cleanup_working_directory(id).unwrap();
         assert!(!binding.working_directory_root.exists());
     }
 }
@@ -659,10 +599,7 @@ fn rmdir_refusal_restores_only_the_existing_workdir_management_record_for_retry(
     // Never infer a now-missing identity from any directory with the same name.
     fs::create_dir(&binding.working_directory_root).unwrap();
     assert_eq!(
-        restarted
-            .discard_partial_working_directory(ID)
-            .unwrap_err()
-            .code,
+        restarted.cleanup_working_directory(ID).unwrap_err().code,
         "working_directory_cleanup_ownership_unknown"
     );
     assert!(binding.working_directory_root.is_dir());
