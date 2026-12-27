@@ -1136,6 +1136,22 @@ mod removal_tests {
             matches!(runtime.execute_worker_retention(&removal), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
         );
         assert!(!owner.freeze_path().exists());
+        let held_source = root.path().join("held-worker-source");
+        std::fs::rename(owner.worker_root(), &held_source).unwrap();
+        let reconcile = || runtime.reconcile_completed_worker_retention_scoped(&scope, &removal);
+        assert!(
+            matches!(reconcile(), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
+        );
+        assert!(
+            matches!(runtime.execute_worker_retention(&removal), Err(RuntimeError::RecordingExecutionUnconfirmed { message }) if message.contains("Workdir route reservation"))
+        );
+        assert!(
+            runtime.lock().unwrap().workers[&worker_id]
+                .workdir_attachments_guard
+                .has_pending_route()
+        );
+        std::fs::rename(&held_source, owner.worker_root()).unwrap();
+        assert_eq!(observe(fresh.request.clone()), Outcome::Unconfirmed);
 
         // Exercise actual old aggregate bytes, not only the new serializer:
         // rejection and settled receipt alone must not block removal preflight.
@@ -1186,5 +1202,12 @@ mod removal_tests {
             );
         }
         assert_eq!(observe(fresh.request), Outcome::Absent);
+
+        // Once only settled history remains, source absence is sufficient.
+        std::fs::rename(owner.worker_root(), &held_source).unwrap();
+        let completed = reconcile().unwrap().unwrap();
+        assert!(completed.source_removed);
+        assert!(!runtime.lock().unwrap().workers.contains_key(&worker_id));
+        assert_eq!(reconcile().unwrap(), Some(completed));
     }
 }
