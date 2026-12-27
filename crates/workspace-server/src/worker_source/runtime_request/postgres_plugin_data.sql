@@ -30,8 +30,8 @@ CREATE TABLE plugin_data_cursors (
 CREATE INDEX plugin_data_cursor_expiry ON plugin_data_cursors (workspace_id, expires_at_ms);
 
 -- Keep the exact key and proof even when the cell disappears. No stored receipt
--- payload is returned by the Plugin API. The invocation owner will supply its FK
--- and result redaction when installing these sources together (see Rust contract).
+-- payload is returned by the Plugin API. The invocation lifetime controls the
+-- irreversible payload redaction, not the lifetime of the key or proof.
 CREATE TABLE plugin_data_receipts (
     workspace_id TEXT NOT NULL REFERENCES workspaces (workspace_id) ON DELETE CASCADE,
     invocation_id TEXT NOT NULL,
@@ -41,7 +41,9 @@ CREATE TABLE plugin_data_receipts (
     mutation_id TEXT NOT NULL UNIQUE,
     result_digest TEXT NOT NULL CHECK (result_digest COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'),
     result_json TEXT CHECK (result_json IS NULL OR (octet_length(result_json) <= 262144 AND result_json IS JSON)),
-    PRIMARY KEY (workspace_id, invocation_id, operation_key)
+    PRIMARY KEY (workspace_id, invocation_id, operation_key),
+    FOREIGN KEY (workspace_id, invocation_id)
+        REFERENCES plugin_invocations (workspace_id, invocation_id) ON DELETE CASCADE
 );
 
 CREATE TABLE plugin_data_purges (
@@ -56,3 +58,58 @@ CREATE TABLE plugin_data_purges (
 
 CREATE INDEX plugin_data_reference_installation
     ON plugin_references (workspace_id, installation_id) WHERE kind = 'data';
+
+CREATE FUNCTION plugin_data_receipt_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    invocation_expired BOOLEAN;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = OLD.workspace_id) THEN
+            RAISE EXCEPTION 'Plugin Data mutation receipt must be retained';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        -- Serialize receipt creation with expiry even when the caller does not
+        -- hold the invocation lock. The FK diagnoses a missing parent.
+        SELECT expired INTO invocation_expired FROM plugin_invocations
+            WHERE workspace_id = NEW.workspace_id AND invocation_id = NEW.invocation_id
+            FOR SHARE;
+        -- The offline import may insert a redacted receipt for an expired parent.
+        IF FOUND AND invocation_expired IS DISTINCT FROM (NEW.result_json IS NULL) THEN
+            RAISE EXCEPTION 'Plugin Data receipt payload must match invocation retention';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.result_json IS NULL OR NEW.result_json IS NOT NULL
+        OR (to_jsonb(NEW) - 'result_json') IS DISTINCT FROM (to_jsonb(OLD) - 'result_json')
+        OR NOT EXISTS (SELECT 1 FROM plugin_invocations
+            WHERE workspace_id = OLD.workspace_id AND invocation_id = OLD.invocation_id AND expired) THEN
+        RAISE EXCEPTION 'Plugin Data mutation receipt is immutable';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER plugin_data_receipt_guard BEFORE INSERT OR UPDATE OR DELETE ON plugin_data_receipts
+    FOR EACH ROW EXECUTE FUNCTION plugin_data_receipt_guard();
+
+CREATE FUNCTION plugin_data_receipt_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE plugin_data_receipts SET result_json = NULL
+        WHERE workspace_id = NEW.workspace_id AND invocation_id = NEW.invocation_id AND result_json IS NOT NULL;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER plugin_data_receipt_expiry AFTER UPDATE OF expired ON plugin_invocations
+    FOR EACH ROW WHEN (NEW.expired AND NOT OLD.expired) EXECUTE FUNCTION plugin_data_receipt_expiry();
+
+CREATE FUNCTION plugin_data_purge_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'Plugin Data purge receipt is immutable';
+    END IF;
+    IF EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = OLD.workspace_id) THEN
+        RAISE EXCEPTION 'Plugin Data purge receipt must be retained';
+    END IF;
+    RETURN OLD;
+END $$;
+CREATE TRIGGER plugin_data_purge_guard BEFORE UPDATE OR DELETE ON plugin_data_purges
+    FOR EACH ROW EXECUTE FUNCTION plugin_data_purge_guard();

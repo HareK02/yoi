@@ -361,3 +361,6 @@ async fn postgres_plugin_catalog_caps_are_workspace_scoped() {
             | (Err(Error::PluginCatalog(PluginCatalogError::Quota)), Ok(_))
     ));
 }
+
+#[path = "postgres_plugin_begin_tests.rs"]
+mod begin;

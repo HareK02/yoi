@@ -345,8 +345,8 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         Ok(())
     }
 
-    /// The Data owner's same-transaction payload expiry is required before this
-    /// can be hooked into Workspace retention. This never drops a tombstone.
+    /// Expire invocations and their bodies without dropping any tombstone.
+    /// The Data schema redacts its receipt payloads on the same flag update.
     pub(crate) async fn prune(&self, workspace: &str, now_ms: i64) -> Result<u64> {
         if !valid_identity(workspace, 512) || now_ms < 0 {
             return invalid();
