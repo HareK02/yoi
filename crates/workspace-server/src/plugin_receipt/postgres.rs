@@ -179,15 +179,15 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         &self,
         record: &InvocationRecord,
         key: &str,
-    ) -> Result<Option<SavedEffect>> {
+    ) -> Result<Option<(SavedEffect, bool)>> {
         let row = self.tx.query_opt(
-            "SELECT fingerprint, state, response_status, response_headers, response_body, error_json
-             FROM plugin_effect_receipts WHERE workspace_id=$1 AND invocation_id=$2 AND effect_key=$3",
+            "SELECT fingerprint, state, response_status, response_headers, response_body, error_json,
+                    native_admission FROM plugin_effect_receipts WHERE workspace_id=$1 AND invocation_id=$2 AND effect_key=$3",
             &[&record.workspace_id, &record.invocation_id, &key],
         ).await.map_err(unavailable)?;
         row.map(|row| {
             let status: Option<i32> = row.try_get(2).map_err(unavailable)?;
-            Ok(SavedEffect {
+            let saved = SavedEffect {
                 fingerprint: row.try_get(0).map_err(unavailable)?,
                 state: row.try_get(1).map_err(unavailable)?,
                 status: status
@@ -197,13 +197,14 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
                 headers: row.try_get(3).map_err(unavailable)?,
                 body: row.try_get(4).map_err(unavailable)?,
                 error: row.try_get(5).map_err(unavailable)?,
-            })
+            };
+            Ok((saved, row.try_get(6).map_err(unavailable)?))
         })
         .transpose()
     }
 
     // Call under the invocation lock. A missing Data table is unavailable,
-    // not an empty namespace, including when completing an imported pending receipt.
+    // not an empty namespace.
     async fn require_http_key(&self, record: &InvocationRecord, key: &str) -> Result<()> {
         let found = self
             .tx
@@ -246,7 +247,7 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
                 PluginEffectObservation::Indeterminate,
             );
         }
-        if let Some(saved) = self.saved_effect(&record, key).await? {
+        if let Some((saved, _)) = self.saved_effect(&record, key).await? {
             if saved.fingerprint != fingerprint {
                 return conflict();
             }
@@ -259,7 +260,7 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         self.require_http_key(&record, key).await?;
         let changed = self.tx.execute(
             "INSERT INTO plugin_effect_receipts(workspace_id, invocation_id, effect_key, fingerprint,
-                admitted_at_ms, state, error_json) VALUES($1,$2,$3,$4,$5,'pending',$6)",
+                admitted_at_ms, state, error_json, native_admission) VALUES($1,$2,$3,$4,$5,'pending',$6,TRUE)",
             &[&record.workspace_id, &record.invocation_id, &key, &fingerprint, &now_ms, &encode(&unknown)?],
         ).await.map_err(unavailable)?;
         if changed != 1 {
@@ -280,7 +281,7 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         if record.expired {
             return expired();
         }
-        let Some(saved) = self.saved_effect(&record, key).await? else {
+        let Some((saved, native_admission)) = self.saved_effect(&record, key).await? else {
             return not_found();
         };
         if saved.fingerprint != fingerprint {
@@ -297,6 +298,14 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
             }
             _ => (),
         }
+        if !native_admission {
+            // This Server cannot observe completion of a dispatch made by the
+            // retired owner. Keep its original indeterminate receipt intact.
+            return fail(
+                PluginHostErrorCode::Indeterminate,
+                PluginEffectObservation::Indeterminate,
+            );
+        }
         let (status, headers, body, error) = bounded_outcome(result)?;
         self.require_http_key(&record, key).await?;
         let status = status.map(i32::from);
@@ -305,7 +314,7 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
             .execute(
                 "UPDATE plugin_effect_receipts SET state='completed', response_status=$4,
                 response_headers=$5, response_body=$6, error_json=$7 WHERE workspace_id=$1
-                AND invocation_id=$2 AND effect_key=$3 AND state='pending' AND fingerprint=$8",
+                AND invocation_id=$2 AND effect_key=$3 AND state='pending' AND fingerprint=$8 AND native_admission",
                 &[
                     &record.workspace_id,
                     &record.invocation_id,

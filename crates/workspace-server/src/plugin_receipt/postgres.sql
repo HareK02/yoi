@@ -54,6 +54,8 @@ CREATE TABLE plugin_effect_receipts (
     fingerprint TEXT NOT NULL CHECK (fingerprint COLLATE "C" ~ '^sha256:[0-9a-f]{64}$'),
     admitted_at_ms BIGINT NOT NULL CHECK (admitted_at_ms >= 0),
     state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'expired')),
+    -- Offline intake carries the saved result but never admits live dispatch.
+    native_admission BOOLEAN NOT NULL DEFAULT FALSE,
     response_status INTEGER CHECK (response_status BETWEEN 100 AND 599),
     response_headers TEXT CHECK (CASE WHEN json_typeof(response_headers::json) = 'array'
         THEN json_array_length(response_headers::json) <= 128 AND octet_length(response_headers) <= 65536
@@ -84,9 +86,9 @@ BEGIN
         END IF;
         RETURN OLD;
     END IF;
-    IF ROW(NEW.workspace_id, NEW.invocation_id, NEW.effect_key, NEW.fingerprint, NEW.admitted_at_ms)
-       IS DISTINCT FROM ROW(OLD.workspace_id, OLD.invocation_id, OLD.effect_key, OLD.fingerprint, OLD.admitted_at_ms)
-       OR NOT ((OLD.state = 'pending' AND NEW.state = 'completed') OR
+    IF ROW(NEW.workspace_id, NEW.invocation_id, NEW.effect_key, NEW.fingerprint, NEW.admitted_at_ms, NEW.native_admission)
+       IS DISTINCT FROM ROW(OLD.workspace_id, OLD.invocation_id, OLD.effect_key, OLD.fingerprint, OLD.admitted_at_ms, OLD.native_admission)
+       OR NOT ((OLD.state = 'pending' AND NEW.state = 'completed' AND OLD.native_admission) OR
           (OLD.state IN ('pending', 'completed') AND NEW.state = 'expired' AND EXISTS (
              SELECT 1 FROM plugin_invocations WHERE workspace_id = OLD.workspace_id
                  AND invocation_id = OLD.invocation_id AND expired))) THEN

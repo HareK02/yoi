@@ -166,7 +166,9 @@ async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_pending_re
                 })
             )
             .await,
-        Err(Error::DbExecutorUnavailable)
+        Err(Error::PluginHost(error))
+            if error.code == PluginHostErrorCode::Indeterminate
+                && error.effect == PluginEffectObservation::Indeterminate
     ));
     tx.rollback().await.unwrap();
     let tx = pg.transaction().await.unwrap();

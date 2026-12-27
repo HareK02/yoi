@@ -1329,6 +1329,19 @@ impl Snapshot {
         check_catalog(tx, id).await?;
         job_import::reconcile_native_columns(tx).await?;
         self.device_login.reconcile(tx).await?;
+        if tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM yoi_catalog.plugin_effect_receipts WHERE native_admission)",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get::<_, bool>(0)
+            .map_err(unavailable)?
+        {
+            return Err(reject("PostgreSQL comparison mismatch in Plugin effect admission provenance"));
+        }
+
         for (table, rows) in imported_tables().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }
