@@ -18,8 +18,8 @@ use crate::plugin_catalog::{
     ACTOR_UPLOAD_BYTES, MAX_ACTOR_UPLOADS, MAX_ARTIFACTS, MAX_INSTALLATIONS, MAX_UPLOADS,
     PluginCatalogError, WORKSPACE_BYTES, bounded, check_installation_epoch, compare_data_schemas,
     decode, decode_catalog_artifact, encode, fail, id, kind_name, operation_fingerprint,
-    prepare_upload, publish_blob, read_blob, validate_alias, validate_identity,
-    validate_revocation,
+    prepare_upload, publish_blob, validate_alias, validate_identity, validate_revocation,
+    verify_saved_upload_bytes,
 };
 use crate::{Error, Result};
 
@@ -335,21 +335,9 @@ impl PostgresCatalog {
         let root = self.plugin_catalog_root()?;
         lock_blob(tx, &artifact.artifact_digest).await?;
         let artifact = artifact.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = read_blob(
-                &root,
-                &artifact.artifact_digest,
-                u64::from(artifact.artifact_size),
-            )?;
-            let (observed, _) =
-                prepare_upload(&bytes).map_err(|_| PluginCatalogError::Unavailable)?;
-            if observed != artifact {
-                return fail(PluginCatalogError::Unavailable);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| PluginCatalogError::Unavailable)?
+        tokio::task::spawn_blocking(move || verify_saved_upload_bytes(&root, &artifact))
+            .await
+            .map_err(|_| PluginCatalogError::Unavailable)?
     }
 }
 

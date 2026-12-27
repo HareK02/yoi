@@ -289,7 +289,7 @@ pub(crate) fn decode_catalog_artifact(
     result.revocation_reason = reason;
     Ok(result)
 }
-fn load_installation(
+pub(crate) fn load_installation(
     conn: &Connection,
     workspace: &str,
     installation: &str,
@@ -516,6 +516,21 @@ pub(crate) fn prepare_upload(
         plugin::pack_plugin_package(&package, &limits).map_err(|_| PluginCatalogError::Invalid)?;
     let artifact = artifact_metadata(&package, &canonical)?;
     Ok((artifact, canonical))
+}
+
+/// A live upload is usable only if the exact retained metadata describes its
+/// verified Host bytes. Expired history does not require the blob to survive.
+pub(crate) fn verify_saved_upload_bytes(root: &Path, artifact: &PluginArtifact) -> Result<()> {
+    let bytes = read_blob(
+        root,
+        &artifact.artifact_digest,
+        u64::from(artifact.artifact_size),
+    )?;
+    let (observed, _) = prepare_upload(&bytes).map_err(|_| PluginCatalogError::Unavailable)?;
+    if observed != *artifact {
+        return fail(PluginCatalogError::Unavailable);
+    }
+    Ok(())
 }
 
 pub(crate) fn operation_fingerprint(input: &impl Serialize) -> Result<String> {
