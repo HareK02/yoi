@@ -2974,18 +2974,7 @@ fn require_saved_removal_recording_complete(
         .as_ref()
         .ok_or_else(|| Error::RepositoryConflict("Subject removal has no fixed Sessions".into()))?
         .iter()
-        .map(|member| {
-            Ok(worker_runtime::retention::WorkerRemovalSessionMember {
-                session_id: member
-                    .session_id
-                    .parse()
-                    .map_err(|_| Error::Store("Invalid fixed Session identity".into()))?,
-                active_segment_id: member.active_segment_id,
-                materialized: member.materialized,
-                end: member.end,
-                descriptors: member.descriptors.clone(),
-            })
-        })
+        .map(crate::store::WorkerInputHandoffMember::removal_boundary)
         .collect::<Result<Vec<_>>>()?;
     if progress.metadata.discard_unrecorded {
         require_removal_effects_ended(api, store, attr, &members)
@@ -2997,9 +2986,9 @@ fn require_saved_removal_recording_complete(
 fn removal_attributions(
     store: &crate::subjektiv::SubjektivStore,
     attr: &crate::subjektiv::SubjectSessionAttribution,
-    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+    members: &[runtime_api::WorkerRemovalRecordingBoundary],
 ) -> Result<Vec<crate::subjektiv::SubjectSessionAttribution>> {
-    removal::verify_members(members)?;
+    removal::verify_recording_boundaries(members)?;
     let attributed = store
         .subject_session_attributions(&attr.subject_id)
         .map_err(subjektiv_store_error)?
@@ -3029,7 +3018,7 @@ pub(super) fn require_removal_recording_complete(
     api: &WorkspaceApi,
     store: &crate::subjektiv::SubjektivStore,
     attr: &crate::subjektiv::SubjectSessionAttribution,
-    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+    members: &[runtime_api::WorkerRemovalRecordingBoundary],
 ) -> Result<()> {
     for (member, session) in members
         .iter()
@@ -3059,7 +3048,7 @@ pub(super) fn require_removal_recording_complete(
                         "Journal checkpoint has not reached the fixed Session end".into(),
                     ));
                 }
-                if let Some(last) = member.descriptors.last() {
+                if let Some(last) = &member.recording_end.last {
                     let recorded = store
                         .read_journal_source(&host, &id, last.canonical_order)
                         .map_err(domain)?;
@@ -3084,7 +3073,7 @@ pub(super) fn require_removal_effects_ended(
     api: &WorkspaceApi,
     store: &crate::subjektiv::SubjektivStore,
     attr: &crate::subjektiv::SubjectSessionAttribution,
-    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+    members: &[runtime_api::WorkerRemovalRecordingBoundary],
 ) -> Result<()> {
     for session in removal_attributions(store, attr, members)? {
         require_session_job_effects_ended(api, &session.session_id)?;
@@ -3099,7 +3088,7 @@ pub(super) fn abandon_removal_recording(
     api: &WorkspaceApi,
     store: &crate::subjektiv::SubjektivStore,
     attr: &crate::subjektiv::SubjectSessionAttribution,
-    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+    members: &[runtime_api::WorkerRemovalRecordingBoundary],
 ) -> Result<()> {
     require_removal_effects_ended(api, store, attr, members)?;
     for session in removal_attributions(store, attr, members)? {

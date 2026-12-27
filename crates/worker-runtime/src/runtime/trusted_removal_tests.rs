@@ -476,6 +476,64 @@ mod trusted_removal_tests {
     }
 
     #[test]
+    fn ordinary_removal_freezes_and_retries_without_building_a_recording_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, backend) = stored_runtime(root.path());
+        let worker = create(&runtime);
+        runtime.stop_worker(&worker.worker_ref, None).unwrap();
+        let session = saved_session(root.path(), &worker, "accepted-submission");
+        let session_root = worker_root(root.path(), worker.worker_id).join("session");
+        let store = session_store::WorkerSessionStore::open_read_only(&session_root).unwrap();
+        let segments = store.list_segments(session).unwrap();
+        let [segment] = segments.as_slice() else {
+            panic!("expected one Session segment");
+        };
+        let log = session_root.join("segments").join(format!("{segment}.jsonl"));
+        let bytes = std::fs::read_to_string(&log).unwrap();
+        let (header, records) = bytes.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["forked_from"] = serde_json::json!({
+            "segment_id": session_store::new_segment_id(),
+            "at_turn_index": 0,
+        });
+        std::fs::write(log, format!("{header}\n{records}")).unwrap();
+
+        let request = plan(worker.worker_id);
+        let confirmation = runtime
+            .confirm_worker_removal_scoped(&scope(), &request, Default::default())
+            .unwrap();
+        assert_eq!(confirmation.session_count.get(), 1);
+        assert!(confirmation.recording_boundaries.is_none());
+        let path = freeze_path(root.path(), worker.worker_id);
+        let saved = std::fs::read(&path).unwrap();
+        let freeze: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert!(freeze.get("freeze").is_none());
+        assert_eq!(freeze["sessions"][0]["session_id"], session.to_string());
+
+        // The missing lineage blocks a Journal catalog, proving ordinary removal
+        // did not try to build one and a failed later request preserves the fence.
+        assert!(matches!(
+            runtime.confirm_worker_removal_scoped(
+                &scope(),
+                &request,
+                runtime_api::WorkerRemovalFreezeQuery { recording_boundaries: true },
+            ),
+            Err(RuntimeError::RecordingSourceUnavailable { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        drop(runtime);
+        drop(backend);
+        let runtime = Runtime::with_fs_store(options(root.path())).unwrap();
+        runtime.bind_runtime_identity("trusted-removal-runtime").unwrap();
+        assert_eq!(
+            runtime.confirm_worker_removal_scoped(&scope(), &request, Default::default()).unwrap(),
+            confirmation
+        );
+        assert!(runtime.execute_worker_retention(&request).unwrap().source_removed);
+        assert_removed(&runtime, root.path(), &worker);
+    }
+
+    #[test]
     fn freeze_uses_optional_stop_history_to_match_inputs_and_durably_fences_ingress() {
         for history in [
             "absent",
@@ -535,6 +593,16 @@ mod trusted_removal_tests {
                 .bind_runtime_identity("trusted-removal-runtime")
                 .unwrap();
             let request = plan(worker.worker_id);
+            if matches!(history, "matching" | "missing-receipt" | "wrong-submission") {
+                let ordinary =
+                    runtime.confirm_worker_removal_scoped(&scope(), &request, Default::default());
+                if history == "matching" {
+                    assert_eq!(ordinary.unwrap().session_count.get(), 1);
+                } else {
+                    assert!(matches!(ordinary, Err(RuntimeError::RecordingExecutionUnconfirmed { .. })));
+                    assert!(!freeze_path(root.path(), worker.worker_id).exists());
+                }
+            }
             let result = runtime.freeze_worker_removal_scoped(&scope(), &request);
             if matches!(history, "missing-receipt" | "wrong-submission") {
                 assert!(

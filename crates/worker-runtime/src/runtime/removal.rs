@@ -1,5 +1,6 @@
 use super::*;
-use crate::retention::{WorkerRemovalFreeze, WorkerRemovalSessionMember};
+use crate::retention::{RecordingScopePurpose, WorkerRemovalFreeze, WorkerRemovalSessionMember};
+use runtime_api::{WorkerRemovalFreezeConfirmation, WorkerRemovalFreezeQuery};
 use serde::{Deserialize, Serialize};
 use session_store::capture::{RecordingCaptureSlice, RecordingPosition};
 use session_store::worker_sources::{WorkerSessionOwner, WorkerSessionSources};
@@ -11,7 +12,39 @@ use std::path::Path;
 struct SavedRemovalFreeze {
     request: WorkerRetentionExecutionRequest,
     create_fingerprint: Option<String>,
-    freeze: WorkerRemovalFreeze,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freeze: Option<WorkerRemovalFreeze>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<FrozenRemovalSession>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenRemovalSession {
+    session_id: SessionId,
+    active_segment_id: Option<SegmentId>,
+}
+
+impl From<&WorkerRemovalSessionMember> for FrozenRemovalSession {
+    fn from(member: &WorkerRemovalSessionMember) -> Self {
+        Self {
+            session_id: member.session_id,
+            active_segment_id: member.active_segment_id,
+        }
+    }
+}
+
+impl SavedRemovalFreeze {
+    fn session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.sessions
+            .iter()
+            .map(|session| session.session_id)
+            .chain(
+                self.freeze
+                    .iter()
+                    .flat_map(|freeze| freeze.members.iter().map(|member| member.session_id)),
+            )
+    }
 }
 
 fn rejected(message: impl Into<String>) -> RuntimeError {
@@ -38,30 +71,36 @@ fn read_saved(path: &Path) -> Result<Option<SavedRemovalFreeze>, RuntimeError> {
         Ok(bytes) => {
             let saved: SavedRemovalFreeze = serde_json::from_slice(&bytes)
                 .map_err(|_| ownership_unknown("Worker removal freeze is corrupt"))?;
-            let freeze = &saved.freeze;
             let mut sessions = std::collections::HashSet::new();
-            if saved
-                .create_fingerprint
-                .as_deref()
-                .is_some_and(str::is_empty)
-                || freeze.operation_id != saved.request.operation_id
-                || freeze.input_fingerprint != saved.request.input_fingerprint
-                || freeze.workspace_id != saved.request.workspace_id
-                || freeze.source_runtime_id != saved.request.source_runtime_id
-                || freeze.worker_id != saved.request.worker_id
-                || freeze.members.is_empty()
-                || freeze.members.iter().any(|member| {
-                    !sessions.insert(member.session_id)
-                        || member.end.byte_offset != 0
-                        || member.end.canonical_order != member.descriptors.len() as u64
-                        || member.materialized != member.active_segment_id.is_some()
-                        || (!member.materialized && !member.descriptors.is_empty())
-                        || member
-                            .descriptors
-                            .iter()
-                            .enumerate()
-                            .any(|(index, descriptor)| descriptor.canonical_order != index as u64)
-                })
+            let invalid_scope = match &saved.freeze {
+                None => saved.sessions.is_empty(),
+                Some(freeze) => {
+                    !saved.sessions.is_empty()
+                        || freeze.operation_id != saved.request.operation_id
+                        || freeze.input_fingerprint != saved.request.input_fingerprint
+                        || freeze.workspace_id != saved.request.workspace_id
+                        || freeze.source_runtime_id != saved.request.source_runtime_id
+                        || freeze.worker_id != saved.request.worker_id
+                        || freeze.members.is_empty()
+                        || freeze.members.iter().any(|member| {
+                            member.end.byte_offset != 0
+                                || member.end.canonical_order != member.descriptors.len() as u64
+                                || member.materialized != member.active_segment_id.is_some()
+                                || (!member.materialized && !member.descriptors.is_empty())
+                                || member.descriptors.iter().enumerate().any(
+                                    |(index, descriptor)| {
+                                        descriptor.canonical_order != index as u64
+                                    },
+                                )
+                        })
+                }
+            };
+            if invalid_scope
+                || saved
+                    .create_fingerprint
+                    .as_deref()
+                    .is_some_and(str::is_empty)
+                || saved.session_ids().any(|session| !sessions.insert(session))
             {
                 return Err(ownership_unknown(
                     "Worker removal freeze metadata is inconsistent",
@@ -130,17 +169,9 @@ fn source_error(error: session_store::StoreError) -> RuntimeError {
     source_unavailable(error.to_string())
 }
 
-#[derive(Clone, Copy)]
-enum RecordingScopePurpose {
-    Removal,
-    SubjectRelease,
-}
-
-// Both Remove and explicit Release enumerate every producer-owned Session.
-// Removal fixes the ordinary Journal active canonical scope; Release still includes
-// branch originals. The caller owns the exclusive publication lock and, for live
-// Release, an actual Controller reservation. Optional termination history below
-// reconciles accepted input, not whether execution has stopped.
+// Both Remove and explicit Release enumerate every producer-owned Session under
+// the exclusive publication lock. Only Journal consumers need recording catalogs.
+// Optional termination history reconciles accepted input before fencing ingress.
 fn recording_scope_members(
     root: &Path,
     owner: &WorkerSessionSources,
@@ -228,6 +259,7 @@ fn recording_scope_members(
             }
 
             let descriptors = match purpose {
+                RecordingScopePurpose::RemovalFence => Ok(Vec::new()),
                 RecordingScopePurpose::Removal => {
                     session_store::capture::recording_catalog_worker_guarded(
                         &owner.worker_root().join("session"),
@@ -304,7 +336,7 @@ fn recording_scope_members(
             &owner.worker_root(),
             workspace_id,
             &_guard,
-            matches!(purpose, RecordingScopePurpose::SubjectRelease),
+            purpose,
         )?,
     );
     for binding in external {
@@ -333,6 +365,7 @@ fn recording_scope_members(
         .map_err(source_error)?;
         ensure_inputs_settled(&entries, purpose)?;
         let descriptors = match purpose {
+            RecordingScopePurpose::RemovalFence => Ok(Vec::new()),
             RecordingScopePurpose::Removal => session_store::capture::recording_catalog_fs_guarded(
                 &owner.retained_root(),
                 binding.session_id,
@@ -841,13 +874,51 @@ impl Runtime {
         Ok(())
     }
 
-    /// Freeze a canonically settled producer under its lifecycle lease. Optional
-    /// Stop history preserves accepted-input checks, not a second shutdown gate.
+    /// Freeze and retain the recording catalog required by Journal handoff.
     pub fn freeze_worker_removal_scoped(
         &self,
         scope: &RuntimeWorkspaceScope,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRemovalFreeze, RuntimeError> {
+        self.prepare_worker_removal_freeze(scope, request, true)?
+            .freeze
+            .ok_or_else(|| ownership_unknown("Worker removal recording freeze is missing"))
+    }
+
+    /// Confirm the exact removal fence. Ordinary deletion can settle inputs
+    /// and fence the Session identities without replaying their recording views.
+    pub fn confirm_worker_removal_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        request: &WorkerRetentionExecutionRequest,
+        query: WorkerRemovalFreezeQuery,
+    ) -> Result<WorkerRemovalFreezeConfirmation, RuntimeError> {
+        if query.recording_boundaries {
+            return self
+                .freeze_worker_removal_scoped(scope, request)?
+                .confirmation(query)
+                .map_err(|error| source_unavailable(error.to_string()));
+        }
+        let saved = self.prepare_worker_removal_freeze(scope, request, false)?;
+        let session_count = std::num::NonZeroUsize::new(saved.session_ids().count())
+            .ok_or_else(|| ownership_unknown("Worker removal freeze has no Sessions"))?;
+        Ok(WorkerRemovalFreezeConfirmation {
+            operation_id: saved.request.operation_id,
+            input_fingerprint: saved.request.input_fingerprint,
+            workspace_id: saved.request.workspace_id,
+            source_runtime_id: saved.request.source_runtime_id,
+            worker_id: saved.request.worker_id,
+            session_count,
+            recording_boundaries: None,
+        })
+    }
+
+    fn prepare_worker_removal_freeze(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        request: &WorkerRetentionExecutionRequest,
+        recording_catalog: bool,
+    ) -> Result<SavedRemovalFreeze, RuntimeError> {
         crate::retention::validate_request(request)?;
         if request.workspace_id != scope.workspace_id {
             return Err(rejected("Worker removal Workspace mismatch"));
@@ -897,14 +968,19 @@ impl Runtime {
         let owner = sources(&root, &scope.workspace_id, request.worker_id)?;
         let _publication = owner.lock_exclusive().map_err(source_error)?;
         let path = owner.freeze_path();
-        if let Some(saved) = read_saved(&path)? {
+        let previous_sessions = if let Some(saved) = read_saved(&path)? {
             if saved.request != *request || saved.create_fingerprint != create_fingerprint {
                 return Err(ownership_unknown(
                     "Worker removal operation or source identity conflicts with saved freeze",
                 ));
             }
-            return Ok(saved.freeze);
-        }
+            if !recording_catalog || saved.freeze.is_some() {
+                return Ok(saved);
+            }
+            Some(saved.sessions)
+        } else {
+            None
+        };
         // The execution preflight protects live Controller routes, including
         // in-process reservations. A retained managed admission (including the
         // older pre-dispatch form) may still own a source even without a live
@@ -914,32 +990,47 @@ impl Runtime {
                 "Worker removal is blocked by an unresolved Workdir route reservation",
             ));
         }
-        // The Worker lifecycle lock and producer lock exclude all ingress while
-        // the sources are inspected. Publish exclusion and fixed ends atomically;
-        // a queue requiring explicit recovery must not become irreversibly frozen.
+        // Publish the fence only after settling inputs under the lifecycle and
+        // producer locks. A later Journal view must bind the same frozen sources.
+        let purpose = if recording_catalog {
+            RecordingScopePurpose::Removal
+        } else {
+            RecordingScopePurpose::RemovalFence
+        };
         let members = recording_scope_members(
             &root,
             &owner,
             &scope.workspace_id,
             request.worker_id,
             termination.as_ref(),
-            RecordingScopePurpose::Removal,
+            purpose,
         )?;
-        let freeze = WorkerRemovalFreeze {
+        let sessions: Vec<_> = members.iter().map(FrozenRemovalSession::from).collect();
+        if previous_sessions.is_some_and(|previous| previous != sessions) {
+            return Err(ownership_unknown(
+                "Worker removal Session scope changed after freeze",
+            ));
+        }
+        let freeze = recording_catalog.then(|| WorkerRemovalFreeze {
             operation_id: request.operation_id.clone(),
             input_fingerprint: request.input_fingerprint.clone(),
             workspace_id: request.workspace_id.clone(),
             source_runtime_id: request.source_runtime_id.clone(),
             worker_id: request.worker_id,
             members,
-        };
+        });
         let saved = SavedRemovalFreeze {
             request: request.clone(),
             create_fingerprint,
-            freeze: freeze.clone(),
+            freeze,
+            sessions: if recording_catalog {
+                Vec::new()
+            } else {
+                sessions
+            },
         };
         crate::retention::atomic_write_json(&path, &saved, "save Worker removal sources")?;
-        Ok(freeze)
+        Ok(saved)
     }
 
     pub(super) fn additional_session_binding_scoped(
@@ -1558,6 +1649,24 @@ mod external_source_tests {
             .find(|member| member.session_id == fixture.session)
             .unwrap();
         assert_eq!(removal_member.descriptors.len(), 1);
+        let ordinary_members = fixture
+            .members(RecordingScopePurpose::RemovalFence)
+            .unwrap();
+        assert_eq!(
+            ordinary_members
+                .iter()
+                .map(FrozenRemovalSession::from)
+                .collect::<Vec<_>>(),
+            removal_members
+                .iter()
+                .map(FrozenRemovalSession::from)
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            ordinary_members
+                .iter()
+                .all(|member| member.descriptors.is_empty())
+        );
         let guard = retention.lock_live(fixture.session).unwrap();
         let canonical = session_store::capture::recording_catalog_worker_guarded(
             &binding.source_path(fixture.session).join("session"),
@@ -1911,14 +2020,13 @@ pub(super) fn check_retention_freeze(
                 && saved.request.source_runtime_id == request.source_runtime_id
                 && saved.request.worker_id == request.worker_id
                 && saved.request.source_created_at == request.source_created_at;
-            let erased_scope = !saved.freeze.members.is_empty()
-                && saved.freeze.members.iter().all(|member| {
-                    matches!(
-                        super::super::retention::runtime_session_retention(root)
-                            .ensure_live(member.session_id),
-                        Err(session_store::StoreError::SessionErased(_))
-                    )
-                });
+            let retention = crate::retention::runtime_session_retention(root);
+            let erased_scope = saved.session_ids().all(|session| {
+                matches!(
+                    retention.ensure_live(session),
+                    Err(session_store::StoreError::SessionErased(_))
+                )
+            });
             if exact_body
                 && request.session_disposition == crate::retention::SessionDisposition::Purge
                 && request.diagnostics_disposition

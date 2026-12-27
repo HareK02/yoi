@@ -1,4 +1,4 @@
-//! Current Workspace Flow sources and their immutable, compiled revisions.
+//! Current Workspace Flow sources and their immutable, digest-addressed content.
 
 use flow::{CompiledFlowDefinition, FlowSourceKind};
 use server_api::ServerRequestContext;

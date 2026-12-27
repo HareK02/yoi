@@ -1232,7 +1232,7 @@ async fn wait_members_recorded(
             let mut complete = true;
             for member in members
                 .iter()
-                .filter(|member| member.materialized && !member.descriptors.is_empty())
+                .filter(|member| member.materialized && member.end.canonical_order != 0)
             {
                 let ids = recording_owner_ids(&mut statement, &member.session_id);
                 assert!(
@@ -1262,7 +1262,7 @@ async fn wait_members_recorded(
     .expect("finite owning Jobs complete, independently of handoff admission");
     let store = open_subjektiv_store(f.api()).unwrap();
     for member in members {
-        if !member.materialized || member.descriptors.is_empty() {
+        if !member.materialized || member.end.canonical_order == 0 {
             continue;
         }
         let attr = store
@@ -1645,6 +1645,12 @@ async fn stopped_removal_waits_for_recording_then_rejects_stale_restore() {
     assert_waiting(&f.remove().await);
     f.assert_held();
     assert!(f.jobs(&f.attr.session_id).is_empty());
+    let progress = f.handoff();
+    let [member] = progress.metadata.members.as_deref().unwrap() else {
+        panic!("expected one frozen Session");
+    };
+    assert!(member.descriptors.is_empty());
+    assert!(member.recording_end.as_ref().unwrap().last.is_some());
     record_scope(&f, &f.attr);
     f.wait_for_input().await;
     f.model.set(ModelAction::Record);
@@ -1929,13 +1935,15 @@ async fn multisession_multisegment_utf8_history_chains_bounded_jobs_before_remov
             matches!(&catalog, runtime_api::SessionMaterialCatalogAvailability::Page { page } if !page.descriptors.is_empty()),
             "each archived primary/retained member stays scoped-readable: {catalog:?}"
         );
-        for descriptor in &member.descriptors {
-            assert!(
-                archive
-                    .segment_ids
-                    .contains(&descriptor.identity.segment_id.to_string()),
-                "archive must preserve the source Segment of each frozen descriptor"
-            );
+        if let runtime_api::SessionMaterialCatalogAvailability::Page { page } = catalog {
+            for descriptor in &page.descriptors {
+                assert!(
+                    archive
+                        .segment_ids
+                        .contains(&descriptor.segment_id.to_string()),
+                    "archive must retain the source Segment for each catalog entry"
+                );
+            }
         }
     }
     assert!(

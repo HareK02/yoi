@@ -2,15 +2,22 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum RecordingScopePurpose {
+    RemovalFence,
+    Removal,
+    SubjectRelease,
+}
+
 impl FsWorkerRetentionProvider {
-    /// Subject release includes branch originals; removal uses the ordinary
-    /// active canonical recording scope for its fixed-end comparison.
+    /// Subject release includes branch originals. Journal removal uses the active
+    /// canonical scope, while ordinary deletion only fences the Session identities.
     pub(crate) fn capture_external_recording_members(
         &self,
         owner: &Path,
         workspace: &str,
         parent: &session_store::retention::SessionRetentionGuard,
-        include_branches: bool,
+        purpose: RecordingScopePurpose,
     ) -> Result<Vec<WorkerRemovalSessionMember>, RuntimeError> {
         if aggregate_session_id(owner)? != Some(parent.session_id()) {
             return Err(RuntimeError::InvalidRequest(
@@ -45,23 +52,27 @@ impl FsWorkerRetentionProvider {
             let descriptors = match binding.active_segment_id {
                 Some(segment) if binding.materialized => {
                     let root = binding.aggregate(owner).join("session");
-                    let result = if include_branches {
-                        session_store::capture::recording_union_catalog_worker_guarded(
-                            &root,
-                            session,
-                            segment,
-                            Default::default(),
-                            guard,
-                        )
-                    } else {
-                        session_store::capture::recording_catalog_worker_guarded(
-                            &root,
-                            session,
-                            segment,
-                            Default::default(),
-                            guard,
-                            |descriptors| descriptors.to_vec(),
-                        )
+                    let result = match purpose {
+                        RecordingScopePurpose::RemovalFence => Ok(Vec::new()),
+                        RecordingScopePurpose::SubjectRelease => {
+                            session_store::capture::recording_union_catalog_worker_guarded(
+                                &root,
+                                session,
+                                segment,
+                                Default::default(),
+                                guard,
+                            )
+                        }
+                        RecordingScopePurpose::Removal => {
+                            session_store::capture::recording_catalog_worker_guarded(
+                                &root,
+                                session,
+                                segment,
+                                Default::default(),
+                                guard,
+                                |descriptors| descriptors.to_vec(),
+                            )
+                        }
                     };
                     result.map_err(|error| RuntimeError::RecordingSourceUnavailable {
                         message: error.to_string(),

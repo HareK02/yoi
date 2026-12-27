@@ -2665,6 +2665,11 @@ pub(crate) struct SessionRewriteSource {
     location: SegmentLocation,
     entries_written: usize,
     history_ids: Vec<SessionHistoryEntryId>,
+    /// Engine turn count at snapshot time. The replacement segment's
+    /// `compacted_from.at_turn_index` must name this split point, not the
+    /// later activation-time count: recording replay requires the source
+    /// history to complete exactly at the recorded turn.
+    turn_count: usize,
 }
 
 impl SessionRewriteSource {
@@ -9252,12 +9257,17 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         Ok(())
     }
 
+    /// Snapshot the rewrite source under the append lock. Also returns the
+    /// recording-level history ids (seed plus records, before scheme
+    /// projection drops entries such as summarized reasoning items) for
+    /// callers that must name recording entries, e.g. compaction derivation.
     fn session_rewrite_snapshot(
         &self,
     ) -> Result<
         (
             SessionRewriteSource,
             Vec<HistoryEntry<SessionHistoryMetadata>>,
+            Vec<SessionHistoryEntryId>,
         ),
         WorkerError,
     > {
@@ -9285,8 +9295,17 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                         .iter()
                         .map(|entry| entry.annotation.entry_id.clone())
                         .collect(),
+                    turn_count: self
+                        .engine
+                        .as_ref()
+                        .map(|engine| engine.turn_count())
+                        .unwrap_or_default(),
                 },
                 history,
+                saved
+                    .iter()
+                    .map(|entry| entry.annotation.entry_id.clone())
+                    .collect(),
             )
         };
         Ok(snapshot)
@@ -9332,7 +9351,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         }
         let new_segment_id = session_store::new_segment_id();
         let old_loc = segment_state.location();
-        let source_turn_count = self.engine.as_ref().unwrap().turn_count();
+        let source_turn_count = source.turn_count;
         let w = self.engine.as_ref().unwrap();
         let entry = LogEntry::AnnotatedSegmentStart {
             ts: segment_log::now_millis(),
@@ -9516,7 +9535,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .map_err(WorkerError::InvalidState)?;
         // Freeze the source identity and append position together. Concurrent accepted
         // Submit/Notify invalidates the candidate rather than disappearing in a rewrite.
-        let (source, history) = self.session_rewrite_snapshot()?;
+        let (source, history, recording_history_ids) = self.session_rewrite_snapshot()?;
         let registry = self
             .internal_worker_registry
             .get_or_insert_with(
@@ -9526,6 +9545,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let snapshot = Snapshot {
             source: source.clone(),
             history,
+            recording_history_ids,
             usage: self.usage_history(),
             retained_tokens,
             frozen_context,
@@ -16133,7 +16153,7 @@ status: 200,
     async fn rewrite_source_rejects_late_notification_without_losing_accepted_input() {
         let (_dir, mut worker) = rewind_test_worker().await;
         let location = worker.segment_state.location();
-        let (source, history) = worker.session_rewrite_snapshot().unwrap();
+        let (source, history, _) = worker.session_rewrite_snapshot().unwrap();
         worker
             .pending_submission_handle()
             .accept_notification(
@@ -16162,14 +16182,14 @@ status: 200,
     async fn rewrite_source_rejects_other_writer_and_untracked_store_append() {
         let (_dir, mut worker) = rewind_test_worker().await;
         let (_other_dir, other) = rewind_test_worker().await;
-        let (mut source, history) = worker.session_rewrite_snapshot().unwrap();
+        let (mut source, history, _) = worker.session_rewrite_snapshot().unwrap();
         source.owner = other.segment_state.clone();
         assert!(
             worker
                 .activate_session_rewrite(source, history, vec![])
                 .is_err()
         );
-        let (source, history) = worker.session_rewrite_snapshot().unwrap();
+        let (source, history, _) = worker.session_rewrite_snapshot().unwrap();
         append_test_entry(
             &worker,
             LogEntry::TurnEnd {
@@ -16283,7 +16303,7 @@ status: 200,
             .unwrap();
         assert_eq!(handle.list().len(), 21);
         assert!(handle.get(22).is_none());
-        let (source, _) = worker.session_rewrite_snapshot().unwrap();
+        let (source, _, _) = worker.session_rewrite_snapshot().unwrap();
         assert!(source.tasks.snapshot_text().contains("1 omitted"));
         assert!(!source.tasks.snapshot_text().contains("step-21-private"));
         let segment = worker
@@ -16397,7 +16417,7 @@ status: 200,
                     .await
                     .unwrap();
                 assert_eq!(store.list(), expected);
-                let (source, history) = worker.session_rewrite_snapshot().unwrap();
+                let (source, history, _) = worker.session_rewrite_snapshot().unwrap();
                 let segment = worker
                     .activate_session_rewrite(source, history, vec![])
                     .unwrap();

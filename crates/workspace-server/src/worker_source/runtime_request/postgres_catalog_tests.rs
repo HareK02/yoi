@@ -1571,7 +1571,7 @@ async fn catalog_refuses_retired_v1_without_modifying_it() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn product_flow_sources_preserve_existing_routes_and_pinned_revisions() {
+async fn product_flow_sources_preserve_existing_routes_and_pinned_content() {
     use crate::server::{CatalogLaunch, flow_source_route_contract, postgres_flow_test_router};
     use axum::{
         body::{Body, to_bytes},
@@ -1726,15 +1726,15 @@ async fn product_flow_sources_preserve_existing_routes_and_pinned_revisions() {
         ),
     );
     assert_eq!((left.0, right.0), (StatusCode::OK, StatusCode::OK));
-    let revisions = db
+    let stored_content_count = db
         .client
         .query_one("SELECT count(*) FROM flow_source_contents", &[])
         .await
         .unwrap()
         .get::<_, i64>(0);
     assert_eq!(
-        revisions, 2,
-        "reusing earlier source retains only the original pinned revision"
+        stored_content_count, 2,
+        "reusing earlier content keeps the two existing content records"
     );
     drop(app);
     let app = open().await;

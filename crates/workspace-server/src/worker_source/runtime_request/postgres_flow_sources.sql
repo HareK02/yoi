@@ -22,7 +22,7 @@ CREATE TABLE yoi_catalog.flow_source_contents (
         REFERENCES yoi_catalog.flow_sources(workspace_id, flow_id) ON DELETE CASCADE
 );
 
--- The source and its first revision are inserted in one transaction.
+-- The source and its initial content are inserted in one transaction.
 ALTER TABLE yoi_catalog.flow_sources ADD CONSTRAINT flow_source_current_content
     FOREIGN KEY (workspace_id, flow_id, content_digest)
     REFERENCES yoi_catalog.flow_source_contents(workspace_id, flow_id, content_digest)

@@ -303,7 +303,10 @@ fn recover_release_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
                         || removal.metadata.binding.database != progress.handoff.binding.database
                         || removal.metadata.binding.writer_binding_id
                             != progress.handoff.binding.writer_binding_id
-                        || removal.metadata.members.as_ref() != Some(&progress.handoff.members)
+                        || !WorkerInputHandoffMember::same_removal_members(
+                            removal.metadata.members.as_deref().unwrap_or_default(),
+                            &progress.handoff.members,
+                        )?
                     {
                         return Err(Error::RepositoryConflict(
                             "Removal changed released pin cleanup scope".into(),

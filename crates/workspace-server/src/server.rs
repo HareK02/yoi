@@ -2999,14 +2999,7 @@ impl WorkerRemovalService {
         if !subject_deletion && !prepared.plan.is_erased_journal_purge() {
             let workdir_timing = timing.phase("workdir_release");
             match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
-                Ok(freeze) if !freeze.members.is_empty() => {}
-                Ok(_) => {
-                    return Ok(worker_remove_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "worker_removal_freeze_unconfirmed",
-                        "Runtime returned an empty removal freeze; no Workdir release was attempted",
-                    ));
-                }
+                Ok(_) => {}
                 Err(error) if recovering && removal_freeze_source_absent(&error) => {
                     // Absence alone is not success. Only the exact terminal receipt
                     // can recover metadata; never close or detach by Worker ID here.

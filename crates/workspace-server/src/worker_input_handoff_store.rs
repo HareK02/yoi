@@ -53,6 +53,8 @@ pub struct WorkerInputHandoffMember {
     pub materialized: bool,
     pub end: RecordingPosition,
     pub descriptors: Vec<session_store::public_material::PublicMaterialDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_end: Option<runtime_api::WorkerRemovalRecordingEnd>,
 }
 
 impl From<&runtime_api::WorkerRemovalSessionMember> for WorkerInputHandoffMember {
@@ -63,7 +65,68 @@ impl From<&runtime_api::WorkerRemovalSessionMember> for WorkerInputHandoffMember
             materialized: member.materialized,
             end: member.end,
             descriptors: member.descriptors.clone(),
+            recording_end: None,
         }
+    }
+}
+
+impl From<&runtime_api::WorkerRemovalRecordingBoundary> for WorkerInputHandoffMember {
+    fn from(member: &runtime_api::WorkerRemovalRecordingBoundary) -> Self {
+        Self {
+            session_id: member.session_id.to_string(),
+            active_segment_id: member.active_segment_id,
+            materialized: member.materialized,
+            end: member.end,
+            descriptors: Vec::new(),
+            recording_end: Some(member.recording_end.clone()),
+        }
+    }
+}
+
+impl WorkerInputHandoffMember {
+    pub(crate) fn removal_boundary(&self) -> Result<runtime_api::WorkerRemovalRecordingBoundary> {
+        let recording_end = match &self.recording_end {
+            Some(end) if self.descriptors.is_empty() => end.clone(),
+            None => {
+                if self.end.canonical_order != self.descriptors.len() as u64
+                    || self
+                        .descriptors
+                        .iter()
+                        .enumerate()
+                        .any(|(index, entry)| entry.canonical_order != index as u64)
+                {
+                    return Err(invalid("Invalid saved Worker removal catalog"));
+                }
+                runtime_api::WorkerRemovalRecordingEnd::from_catalog(&self.descriptors)
+                    .map_err(|_| invalid("Could not fingerprint saved Worker removal catalog"))?
+            }
+            Some(_) => return Err(invalid("Ambiguous Worker removal recording evidence")),
+        };
+        Ok(runtime_api::WorkerRemovalRecordingBoundary {
+            session_id: self
+                .session_id
+                .parse()
+                .map_err(|_| invalid("Invalid fixed Session identity"))?,
+            active_segment_id: self.active_segment_id,
+            materialized: self.materialized,
+            end: self.end,
+            recording_end,
+        })
+    }
+
+    pub(crate) fn same_removal_members(saved: &[Self], current: &[Self]) -> Result<bool> {
+        if saved == current {
+            return Ok(true);
+        }
+        if saved.len() != current.len() {
+            return Ok(false);
+        }
+        for (previous, incoming) in saved.iter().zip(current) {
+            if previous.removal_boundary()? != incoming.removal_boundary()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -381,7 +444,7 @@ impl SqliteWorkspaceStore {
         }
         self.change_worker_input_handoff(prepared, expected, |_, metadata| {
             if let Some(frozen) = &metadata.members {
-                if frozen != members {
+                if !WorkerInputHandoffMember::same_removal_members(frozen, members)? {
                     return Err(invalid("Journal removal frozen scope changed"));
                 }
                 return Ok(());
