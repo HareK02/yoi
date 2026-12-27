@@ -371,8 +371,8 @@ BEGIN
         -- Another consumer may prune while this one is paused for pressure or
         -- authorization. An explicit AcceptGap can abandon the lost prefix,
         -- never a stopped event that is still retained above the floor.
-        IF NOT (expected = 'retention_gap' AND new_cursor >= c.cursor
-            OR expected IN ('queue_full','authorization') AND new_cursor > c.cursor
+        IF new_cursor <= c.cursor OR NOT (expected = 'retention_gap'
+            OR expected IN ('queue_full','authorization')
                 AND COALESCE(c.current_sequence,c.blocked_sequence,c.cursor) <= new_cursor) THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service has no matching retention gap';
         END IF;
@@ -386,6 +386,12 @@ BEGIN
             attempt = CASE WHEN restart_budget THEN c.attempt ELSE 0 END,
             retry_base = CASE WHEN restart_budget THEN c.attempt ELSE 0 END,
             next_attempt_ms = 0, drain_through = new_drain
+          WHERE workspace_id = w AND consumer_id = id;
+    ELSIF kind = 'accept_gap' AND c.current_sequence > new_cursor THEN
+        -- Prune removes a prefix. The head beyond that prefix still owns its
+        -- invocation and retry state. Poll must reconcile that same attempt,
+        -- not start a fresh invocation or treat AcceptGap as Resume.
+        UPDATE plugin_service_consumers SET cursor = new_cursor, pause_reason = NULL
           WHERE workspace_id = w AND consumer_id = id;
     ELSE
         UPDATE plugin_service_consumers SET cursor = new_cursor, pause_reason = NULL, current_sequence = NULL,
