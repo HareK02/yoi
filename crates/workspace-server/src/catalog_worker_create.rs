@@ -28,8 +28,10 @@ pub(super) struct VerifiedWorkerRuntime {
 pub(super) struct PostgresWorkerCreate {
     store: Arc<PostgresCatalog>,
     native: Option<VerifiedWorkerRuntime>,
+    external: Option<Arc<external_sharing::PostgresExternalSharing>>,
     workdir_removal_locks: WorkdirRemovalLocks,
     observation_ready: Option<super::catalog_startup::WorkerObservationStatus>,
+    pub(super) job_owners: Arc<super::catalog_backend_job::JobOwners>,
     prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
 }
 
@@ -40,6 +42,46 @@ enum CreationSource<'a> {
 }
 
 impl PostgresWorkerCreate {
+    pub(super) fn with_external_sharing(
+        mut self,
+        external: Arc<external_sharing::PostgresExternalSharing>,
+    ) -> Self {
+        self.external = Some(external);
+        self
+    }
+
+    pub(super) fn restore_router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
+        if self.native.is_none() {
+            return Router::new();
+        }
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
+        server_api::server_api_axum::runtime_worker_restore(service.clone())
+            .merge(server_api::server_api_axum::runtime_worker_restore_alias(
+                service,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                routes,
+                catalog_worker_restore::account_context,
+            ))
+    }
+
+    pub(super) async fn restore(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: Option<&str>,
+        runtime: &str,
+        worker: &str,
+        request: server_api::WorkerRestoreRequest,
+    ) -> ApiResult<server_api::WorkerRestoreResponse> {
+        let native = self
+            .native
+            .clone()
+            .ok_or_else(|| Error::UnknownRuntime(runtime.to_owned()))?;
+        catalog_worker_restore::PostgresWorkerRestore::new(self.store.clone(), native)
+            .restore(context, workspace, runtime, worker, request)
+            .await
+    }
+
     pub(super) fn router(self: Arc<Self>, routes: WorkspaceCatalogRoutes) -> Router {
         let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
         server_api::server_api_axum::workspace_worker_create(service.clone())
@@ -76,6 +118,231 @@ impl PostgresWorkerCreate {
             .merge(server_api::server_api_axum::runtime_cleanup_execute(
                 service,
             ))
+            .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
+    pub(super) async fn record_journal(
+        self: &Arc<Self>,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+    ) -> Result<subjektiv::journal::transport::JournalRecordingResponse> {
+        use subjektiv::journal::transport::JournalRecordingResponse;
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| {
+                native.binding.workspace_id == workspace
+                    && native.binding.runtime_id == source.runtime_id
+                    && native.binding.binding_id == source.authentication_binding_id
+            })
+            .ok_or_else(|| {
+                Error::WorkspacePermissionDenied("Current Journal source Runtime required".into())
+            })?;
+        let parents = self
+            .store
+            .capture_journal_parents(workspace.clone(), source, native.runtime.clone())
+            .await?;
+        let accepted = !parents.is_empty();
+        // Durable acceptance precedes any submission. Advancing no-source replays
+        // may claim only a Reserved child, never a Dispatching/Dispatched one.
+        let create = self.clone();
+        tokio::spawn(async move {
+            if create.advance_journal_parents(&workspace).await.is_err() {
+                tracing::warn!(workspace, "Journal parent continuation remains held");
+            }
+        });
+        Ok(if accepted {
+            JournalRecordingResponse::Accepted
+        } else {
+            JournalRecordingResponse::NoNewSources
+        })
+    }
+
+    pub(super) async fn advance_journal_parents(&self, workspace: &str) -> Result<()> {
+        let Some(native) = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+        else {
+            return Ok(());
+        };
+        if !self.store.job_host_storage_available() {
+            return Ok(());
+        }
+        let path = self.store.job_host_storage(workspace)?;
+        let mut after: Option<String> = None;
+        loop {
+            let parents = self
+                .store
+                .pending_journal_parents(workspace, after.as_deref())
+                .await?;
+            for parent in &parents {
+                let run = async {
+                    if let Some(child) = self
+                        .store
+                        .advance_recording_parent(workspace.into(), parent.clone())
+                        .await?
+                    {
+                        super::catalog_backend_job::dispatch_native(
+                            &self.store,
+                            native,
+                            &self.job_owners,
+                            &path,
+                            &self.prompt_cache,
+                            super::catalog_backend_job::JobDispatch::Journal(&self.store, child),
+                        )
+                        .await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if run.is_err() {
+                    tracing::warn!(
+                        workspace,
+                        parent,
+                        "Journal continuation held without replay"
+                    );
+                }
+            }
+            if parents.len() < 100 {
+                return Ok(());
+            }
+            after = parents.into_iter().last();
+        }
+    }
+
+    pub(super) async fn advance_unsent_memory_jobs(&self, workspace: &str) -> Result<()> {
+        use super::catalog_backend_job::{JobDispatch, dispatch_native};
+        let Some(native) = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+        else {
+            return Ok(());
+        };
+        if !self.store.job_host_storage_available() {
+            return Ok(());
+        }
+        let path = self.store.job_host_storage(workspace)?;
+        let mut after: Option<String> = None;
+        loop {
+            let ids = self
+                .store
+                .next_unsent_memory_jobs(workspace, after.as_deref())
+                .await?;
+            for id in &ids {
+                let advanced = async {
+                    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+                    if let Some((reserved, origin)) = self
+                        .store
+                        .read_unsent_memory_job(workspace, id, &now)
+                        .await?
+                    {
+                        dispatch_native(
+                            &self.store,
+                            native,
+                            &self.job_owners,
+                            &path,
+                            &self.prompt_cache,
+                            JobDispatch::ReservedMemory(reserved, &origin),
+                        )
+                        .await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if advanced.is_err() {
+                    tracing::debug!(
+                        workspace,
+                        job_id = id,
+                        "Memory reservation could not advance"
+                    );
+                }
+            }
+            if ids.len() < 100 {
+                return Ok(());
+            }
+            after = ids.into_iter().last();
+        }
+    }
+
+    pub(super) async fn consolidate_memory(
+        &self,
+        workspace: String,
+        source: VerifiedRuntimeRequestSource,
+        force: bool,
+    ) -> Result<server_api::MemoryConsolidationResponse> {
+        use crate::backend_job::MemoryJobAction;
+        let native = self
+            .native
+            .as_ref()
+            .filter(|native| native.binding.workspace_id == workspace)
+            .ok_or_else(|| {
+                Error::Config("Selected Workspace Runtime required for Memory Job".into())
+            })?;
+        let plan = self
+            .store
+            .prepare_memory_job(workspace.clone(), source, force)
+            .await?;
+        let response = match plan.action {
+            MemoryJobAction::Skip { status, summary } => MemoryConsolidationOutput {
+                status: status.into(),
+                summary,
+                candidate_count: plan.candidate_count,
+                total_bytes: plan.total_bytes,
+            },
+            MemoryJobAction::Dispatch { origin, request } => {
+                let batch_len = request
+                    .grants
+                    .subjektiv_consolidation
+                    .as_ref()
+                    .map_or(0, |g| g.candidate_ids.len());
+                let path = self.store.job_host_storage(&workspace)?;
+                // Transfer ownership past cancellation of the HTTP waiter. A
+                // lost response cannot grant another dispatch for this subject.
+                let job_owners = self.job_owners.clone();
+                let store = self.store.clone();
+                let native = native.clone();
+                let cache = self.prompt_cache.clone();
+                let reserved = tokio::spawn(async move {
+                    super::catalog_backend_job::dispatch_native(
+                        &store,
+                        &native,
+                        &job_owners,
+                        &path,
+                        &cache,
+                        super::catalog_backend_job::JobDispatch::NewMemory(&request, &origin),
+                    )
+                    .await
+                })
+                .await
+                .map_err(|_| Error::DbOperationOutcomeUnknown)??;
+                super::subjektiv_job::consolidation_started(
+                    reserved,
+                    batch_len,
+                    plan.candidate_count,
+                    plan.total_bytes,
+                )
+            }
+        };
+        Ok(server_api::MemoryConsolidationResponse {
+            status: response.status,
+            summary: response.summary,
+            candidate_count: response.candidate_count,
+            total_bytes: response.total_bytes,
+        })
+    }
+
+    /// Read-only Workspace Workdir inventory for the detached (no Runtime
+    /// selected) catalog. Account authentication and Workspace permission
+    /// checks are the same `account_context` layer as the full router, but no
+    /// Runtime operation, Worker creation or mutation route is enabled.
+    pub(super) fn workspace_workdir_list_router(
+        self: Arc<Self>,
+        routes: WorkspaceCatalogRoutes,
+    ) -> Router {
+        let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
+        server_api::server_api_axum::workspace_workdir_list(service)
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
@@ -165,17 +432,16 @@ impl PostgresWorkerCreate {
         // Like SQLite's Workspace inventory, return the saved projection when
         // there is no Runtime to observe. Do not select an archived binding or
         // use this path for a Runtime-scoped read, a session or a mutation.
-        let items = self
+        let entries = self
             .store
-            .list_repository_workdirs(workspace, &actor.account_id, 200)
-            .await?
-            .iter()
-            .map(|entry| workdir_creation_backend::project_entry(entry).into())
-            .collect();
+            .list_workspace_workdirs(workspace, &actor.account_id, 200)
+            .await?;
+        let (items, diagnostics) =
+            workdir_creation_backend::workspace_inventory_projection(&entries);
         Ok(BrowserWorkingDirectoryListResponse {
             workspace_id: workspace.to_owned(),
             items,
-            diagnostics: Vec::new(),
+            diagnostics,
         })
     }
 
@@ -213,16 +479,18 @@ impl PostgresWorkerCreate {
         Self {
             store,
             native,
+            external: None,
             workdir_removal_locks: Default::default(),
             observation_ready: None,
+            job_owners: Default::default(),
             prompt_cache: Default::default(),
         }
     }
 
-    /// Observe the exact signed source in the selected Runtime before a Drive
+    /// Observe the exact signed source in the selected Runtime before a catalog
     /// effect. This is not authority: the effect must still recheck the binding,
     /// registration and grants under its publication fence.
-    pub(super) async fn observe_drive_worker(
+    pub(super) async fn observe_runtime_worker(
         &self,
         workspace: &str,
         source: &VerifiedRuntimeRequestSource,
@@ -435,6 +703,7 @@ impl PostgresWorkerCreate {
                 &native.binding,
                 &native.runtime,
                 &account,
+                self.external.as_deref(),
                 &spawn,
             )
             .await?;
@@ -793,7 +1062,52 @@ impl PostgresWorkerCreate {
         } else {
             AccountWorkerFinalization::Reconcile(&launch)
         };
-        let workdirs = finalize_worker_workdirs(&record, &requested_workdirs, &worker);
+        let workdirs = async {
+            let observations = finalize_worker_workdirs(
+                &record,
+                &requested_workdirs,
+                &worker,
+                &launch.external_startup_links,
+            )?;
+            if !launch.external_startup_links.is_empty() {
+                let logical = requested_workdirs
+                    .iter()
+                    .map(|claim| {
+                        let capabilities = launch
+                            .external_startup_links
+                            .iter()
+                            .find(|link| link.alias == claim.alias.as_str())
+                            .map_or(workdir::WorkdirSessionCapabilities::ALL, |link| {
+                                link.capabilities
+                            });
+                        worker_runtime::catalog::LogicalWorkdirAttachment {
+                            alias: claim.alias.clone(),
+                            working_directory_id: claim.working_directory_id.clone(),
+                            capabilities,
+                        }
+                    })
+                    .collect();
+                let runtime = native.runtime.clone();
+                let id = expected.worker_id.clone();
+                let observed = RemoteWorkerRuntime::run_workdir_on_host(
+                    &HostExecutors::shared().host()?,
+                    move || {
+                        Ok::<_, Error>(runtime.observe_worker_workdir_attachments(&id, logical))
+                    },
+                )
+                .await?;
+                if observed.cause.is_some()
+                    || observed.current_generation.is_none()
+                    || observed.result != Some(runtime_api::WorkerWorkdirAttachmentsMatch::Matching)
+                {
+                    return Err(Error::WorkdirAttachmentConflict(
+                        "Runtime has not confirmed the admitted logical startup attachments".into(),
+                    ));
+                }
+            }
+            Ok(observations)
+        }
+        .await;
         let completed = match source {
             CreationSource::Account(account) => {
                 self.store

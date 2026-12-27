@@ -191,20 +191,21 @@ async fn execute_operation(
     let reference = input
         .operation_ref
         .unwrap_or_else(workdir::diagnostic::OperationRef::fresh);
-    match workdir::diagnostic::scope(
+    let (result, audit_failures) = external_operation_audit::capture(workdir::diagnostic::scope(
         reference,
         Box::pin(route.host.execute_operation(&workspace_id, source, input)),
-    )
-    .await
-    {
+    ))
+    .await;
+    match result {
         Ok(result) => Json(workdir::http::WorkdirSessionOperationResponse {
             result,
-            audit_failures: Vec::new(),
+            audit_failures,
         })
         .into_response(),
         Err(error) => {
             let mut error = error.into_contract_error();
             error.operation_ref = Some(reference);
+            error.audit_failures = audit_failures;
             if let Some(details) = &mut error.failure_details {
                 details.operation_ref = Some(reference);
             }

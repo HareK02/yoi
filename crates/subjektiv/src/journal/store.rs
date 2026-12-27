@@ -407,6 +407,25 @@ pub(super) fn job(
     }
     Ok(g)
 }
+/// Only a persisted completion on the exact inactive generation is evidence.
+/// Inactive generations can also be cancelled, leaving this column empty.
+pub(super) fn saved_job_completion(
+    tx: &Connection,
+    g: &JournalGeneration,
+) -> JournalResult<Option<super::transport::JournalJobCompletion>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT completion_json FROM journal_generations
+             WHERE id=?1 AND journal_id=?2 AND job_id=?3 AND attempt_id=?4 AND active=0",
+            params![g.id, g.journal_id, g.job.job_id, g.job.attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    raw.map(|saved| Ok(serde_json::from_str(&saved)?))
+        .transpose()
+}
+
 fn saved(
     tx: &Connection,
     journal_id: &str,

@@ -67,24 +67,26 @@ pub(super) async fn owner_operation<T: Send + 'static>(
         workspace,
         Some(failure_operation),
         operation,
-        |error, can_view_cause| {
-            if can_view_cause {
-                if let Error::Configuration(cause) = &error.error {
-                    use error_contract::{Browser, FailureFacts, project_failure};
-                    let visibility = crate::configuration_failure::ConfigurationFailureVisibility {
-                        can_view_cause: true,
-                    };
-                    if let Ok(projected) = FailureFacts::new(*cause.details())
-                        .and_then(|facts| project_failure::<Browser, _>(&facts, &visibility))
-                    {
-                        return ConfigurationApiError::projected(projected);
-                    }
-                }
-            }
-            error.into_repository_api_error().into()
-        },
+        project_adoption_error,
     )
     .await
+}
+
+fn project_adoption_error(error: ApiError, can_view_cause: bool) -> ConfigurationApiError {
+    if can_view_cause {
+        if let Error::Configuration(cause) = &error.error {
+            use error_contract::{Browser, FailureFacts, project_failure};
+            let visibility = crate::configuration_failure::ConfigurationFailureVisibility {
+                can_view_cause: true,
+            };
+            if let Ok(projected) = FailureFacts::new(*cause.details())
+                .and_then(|facts| project_failure::<Browser, _>(&facts, &visibility))
+            {
+                return ConfigurationApiError::projected(projected);
+            }
+        }
+    }
+    error.into_repository_api_error().into()
 }
 
 pub(super) async fn owner_repository_operation<T: Send + 'static>(
@@ -436,5 +438,285 @@ impl ConfigurationAdoptionApi for WorkspaceServerApi {
             },
         )
         .await
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct PostgresAdoptionApi {
+    store: Arc<crate::worker_source::PostgresCatalog>,
+    runtime: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+    prompt_cache: crate::prompt_settings::WorkspacePromptProjectionCache,
+    publication_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// The PostgreSQL catalog uses the same generated routes and DTOs. Admission
+/// lives here because these routes never enter the legacy Workspace dispatcher.
+#[cfg(unix)]
+pub(super) fn postgres_routes(
+    routes: super::catalog_hosting_routes::WorkspaceCatalogRoutes,
+    store: Arc<crate::worker_source::PostgresCatalog>,
+    runtime: Option<super::catalog_worker_create::VerifiedWorkerRuntime>,
+) -> Router {
+    let service = Arc::new(PostgresAdoptionApi {
+        store,
+        runtime,
+        prompt_cache: Default::default(),
+        publication_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+    });
+    use server_api::configuration_adoption_api_axum as generated;
+    use server_api::feature_permissions::feature_permissions_api_axum as permissions;
+    Router::new()
+        .merge(generated::configuration_source(service.clone()))
+        .merge(generated::configuration_preview(service.clone()))
+        .merge(generated::configuration_adopt(service.clone()))
+        .merge(generated::configuration_reconcile(service.clone()))
+        .merge(generated::configuration_publication(service.clone()))
+        .merge(permissions::permission_catalog(service.clone()))
+        .merge(permissions::validate_permissions(service))
+        .route_layer(middleware::from_fn_with_state(
+            routes,
+            admit_postgres_configuration,
+        ))
+}
+
+#[cfg(unix)]
+async fn admit_postgres_configuration(
+    State(routes): State<super::catalog_hosting_routes::WorkspaceCatalogRoutes>,
+    mut request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request
+        .headers()
+        .contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+    {
+        return repository_api_rejection(
+            request.uri().path(),
+            StatusCode::FORBIDDEN,
+            "Runtime source proofs cannot authorize owner configuration management",
+        );
+    }
+    use super::catalog_hosting_routes::catalog_actor_for_browser_mutation;
+    let actor = match catalog_actor_for_browser_mutation(
+        &routes,
+        request.headers(),
+        request.method(),
+    )
+    .await
+    {
+        Ok(Some(actor)) => actor,
+        Ok(None) => {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            );
+        }
+        Err(error) => return *error,
+    };
+    let context = server_request_context(Some(actor), None, None, None, request.headers());
+    request.extensions_mut().insert(context);
+    next.run(request).await
+}
+
+#[cfg(unix)]
+fn configuration_account(context: &ServerRequestContext) -> ApiResult<String> {
+    if context.transport_headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+    }) {
+        return Err(Error::WorkspacePermissionDenied(
+            "Runtime source proofs cannot authorize owner configuration management".into(),
+        )
+        .into());
+    }
+    Ok(subject_authorization::administration_actor(context)?
+        .account_id
+        .clone())
+}
+
+#[cfg(unix)]
+fn postgres_adoption_error(operation: FailureOperation, error: Error) -> ConfigurationApiError {
+    let error = crate::config_adoption::during(operation, error);
+    let is_denied = matches!(&error, Error::Configuration(cause) if cause.details().reason == FailureReason::OwnerRequired);
+    project_adoption_error(ApiError::from(error), !is_denied)
+}
+
+#[cfg(unix)]
+impl ConfigurationAdoptionApi for PostgresAdoptionApi {
+    async fn configuration_source(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+    ) -> std::result::Result<ConfigurationSourceResponse, ConfigurationApiError> {
+        let account = configuration_account(&context)
+            .map_err(|error| project_adoption_error(error, false))?;
+        let (current, host) = self
+            .store
+            .configuration_current(&workspace_id, &account, FailureOperation::Source)
+            .await
+            .map_err(|error| postgres_adoption_error(FailureOperation::Source, error))?;
+        let catalog_digest = crate::config_adoption::catalog_digest(&host)
+            .map_err(|error| postgres_adoption_error(FailureOperation::Source, error))?;
+        Ok(ConfigurationSourceResponse {
+            state: workspace_config_state_to_api(current.state),
+            history_head: current.history_head,
+            source_stored: true,
+            catalog: host.catalog(),
+            catalog_digest,
+            policies: current
+                .policies
+                .into_values()
+                .map(|policy| policy_to_api(policy, &host))
+                .collect(),
+        })
+    }
+
+    async fn configuration_preview(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+        request: ConfigurationAdoptionRequest,
+    ) -> std::result::Result<ConfigurationPreviewResponse, ConfigurationApiError> {
+        let op = FailureOperation::Preview;
+        let account = configuration_account(&context)
+            .map_err(|error| project_adoption_error(error, false))?;
+        let request = request_from_api(request)
+            .map_err(|error| project_adoption_error(ApiError::from(error), false))?;
+        let preview = self
+            .store
+            .preview_configuration_adoption(&workspace_id, &account, &request)
+            .await
+            .map_err(|error| postgres_adoption_error(op, error))?;
+        Ok(ConfigurationPreviewResponse {
+            expected_head: preview.expected_head,
+            state: workspace_config_state_to_api(preview.state),
+            changed_paths: preview.changed_paths,
+            changed_subjects: preview.changed_subjects,
+        })
+    }
+
+    async fn configuration_adopt(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+        request: ConfigurationAdoptionRequest,
+    ) -> std::result::Result<ConfigurationAdoptionReceipt, ConfigurationApiError> {
+        let op = FailureOperation::Adopt;
+        let account = configuration_account(&context)
+            .map_err(|error| project_adoption_error(error, false))?;
+        let request = request_from_api(request)
+            .map_err(|error| project_adoption_error(ApiError::from(error), false))?;
+        let service = self.clone();
+        // HTTP cancellation must not drop an admitted writer between the
+        // commit acknowledgement and the publication admission attempt.
+        tokio::spawn(async move {
+            let (identity, fresh) = service
+                .store
+                .adopt_configuration(&workspace_id, &account, &request)
+                .await?;
+            let receipt = receipt_to_api(identity.receipt.clone());
+            if fresh {
+                publication::dispatch_postgres_publication(service, account, identity).await;
+            }
+            Ok(receipt)
+        })
+        .await
+        .map_err(|_| postgres_adoption_error(op, Error::DbOperationOutcomeUnknown))?
+        .map_err(|error| postgres_adoption_error(op, error))
+    }
+
+    async fn configuration_reconcile(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+        request: ConfigurationAdoptionRequest,
+    ) -> std::result::Result<ConfigurationReconciliation, ConfigurationApiError> {
+        let op = FailureOperation::Reconcile;
+        let account = configuration_account(&context)
+            .map_err(|error| project_adoption_error(error, false))?;
+        let request = request_from_api(request)
+            .map_err(|error| project_adoption_error(ApiError::from(error), false))?;
+        let result = self
+            .store
+            .configuration_request_result(&workspace_id, &account, &request)
+            .await
+            .map_err(|error| postgres_adoption_error(op, error))?;
+        Ok(match result {
+            Some(result) => ConfigurationReconciliation::Adopted {
+                receipt: receipt_to_api(result),
+            },
+            None => ConfigurationReconciliation::NotObserved,
+        })
+    }
+
+    async fn configuration_publication(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+        operation_id: String,
+    ) -> std::result::Result<server_api::ConfigurationPublicationLookup, ConfigurationApiError>
+    {
+        let op = FailureOperation::Publication;
+        let account = configuration_account(&context)
+            .map_err(|error| project_adoption_error(error, false))?;
+        server_api::authorization::validate_authorization_identifier(&operation_id)
+            .map_err(|error| postgres_adoption_error(op, Error::InvalidInput(error)))?;
+        let result = self
+            .store
+            .configuration_publication(&workspace_id, &account, &operation_id)
+            .await
+            .and_then(|record| record.map(publication_to_api).transpose())
+            .map_err(|error| postgres_adoption_error(op, error))?;
+        Ok(server_api::ConfigurationPublicationLookup {
+            publication: result,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl server_api::feature_permissions::FeaturePermissionsApi for PostgresAdoptionApi {
+    async fn permission_catalog(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+    ) -> std::result::Result<
+        server_api::feature_permissions::PermissionCatalogResponse,
+        server_api::RepositoryApiError,
+    > {
+        let account =
+            configuration_account(&context).map_err(ApiError::into_repository_api_error)?;
+        let host = self
+            .store
+            .configuration_owner_host(&workspace_id, &account)
+            .await
+            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+        Ok(server_api::feature_permissions::PermissionCatalogResponse(
+            host.catalog(),
+        ))
+    }
+
+    async fn validate_permissions(
+        &self,
+        context: ServerRequestContext,
+        workspace_id: String,
+        request: server_api::feature_permissions::PermissionValidationRequest,
+    ) -> std::result::Result<
+        server_api::feature_permissions::PermissionResolutionResponse,
+        server_api::RepositoryApiError,
+    > {
+        let account =
+            configuration_account(&context).map_err(ApiError::into_repository_api_error)?;
+        let host = self
+            .store
+            .configuration_owner_host(&workspace_id, &account)
+            .await
+            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+        Ok(
+            server_api::feature_permissions::PermissionResolutionResponse(
+                host.resolve(Some(&request.0.assignment))
+                    .projection()
+                    .clone(),
+            ),
+        )
     }
 }

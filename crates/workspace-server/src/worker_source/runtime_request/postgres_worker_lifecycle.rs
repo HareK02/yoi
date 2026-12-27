@@ -667,6 +667,7 @@ pub(crate) struct AccountWorkerLaunch {
     pub request_fingerprint: String,
     failure_preimage: Option<String>,
     pub completed: Option<CompletedAccountWorkerLaunch>,
+    pub external_startup_links: Vec<crate::store::WorkerWorkdirLinkRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -1192,9 +1193,11 @@ impl PostgresCatalog {
                     expected_owner.as_ref(),
                 )
                 .await?;
-                if !workdirs.is_empty() {
-                    reserve_startup_workdirs(tx, &grant, &worker, display_name, workdirs).await?;
-                }
+                let external_startup_links = if workdirs.is_empty() {
+                    Vec::new()
+                } else {
+                    reserve_startup_workdirs(tx, &grant, &worker, display_name, workdirs).await?
+                };
                 let bundle_json = encode_launch(bundle)?;
                 tx.execute(
                     "INSERT INTO core_worker_launch_bindings
@@ -1214,6 +1217,10 @@ impl PostgresCatalog {
                 )
                 .await
                 .map_err(unavailable)?;
+                if !external_startup_links.is_empty() {
+                    tx.execute("INSERT INTO external_workdir_worker_launch_links (workspace_id,operation_id,links_json) VALUES ($1,$2,$3)",
+                        &[&workspace, &operation, &encode_launch(&external_startup_links)?]).await.map_err(unavailable)?;
+                }
                 Ok((
                     AccountWorkerLaunch {
                         reservation: WorkerCreateReservation {
@@ -1229,6 +1236,7 @@ impl PostgresCatalog {
                         request_fingerprint: request_fingerprint.to_owned(),
                         failure_preimage: None,
                         completed: None,
+                        external_startup_links,
                     },
                     true,
                 ))
@@ -1557,7 +1565,16 @@ impl PostgresCatalog {
                 }
                 stage = FinalizeStage::WorkerRegistry;
                 let result = async {
-                    refresh_startup_workdirs(tx, record, &workdirs?).await?;
+                    if launch.external_startup_links != preimage.external_startup_links {
+                        return Err(conflict("External Workdir startup evidence changed"));
+                    }
+                    refresh_startup_workdirs(
+                        tx,
+                        record,
+                        &workdirs?,
+                        &launch.external_startup_links,
+                    )
+                    .await?;
                     let key = allocate_worker_key(tx, workspace, &record.worker).await?;
                     upsert_registry(tx, record).await?;
                     stage = FinalizeStage::CreateReservation;
@@ -1934,6 +1951,13 @@ async fn load_launch(
         }),
         _ => return Err(launch_denied()),
     };
+    let external_startup_links = match tx.query_opt(
+        "SELECT links_json FROM external_workdir_worker_launch_links WHERE workspace_id=$1 AND operation_id=$2",
+        &[&workspace, &operation],
+    ).await.map_err(unavailable)? {
+        Some(row) => serde_json::from_str(row.try_get(0).map_err(unavailable)?).map_err(|_| launch_denied())?,
+        None => Vec::new(),
+    };
     Ok(Some(AccountWorkerLaunch {
         reservation: WorkerCreateReservation {
             worker_id: canonical_worker_id(worker_id)?,
@@ -1948,6 +1972,7 @@ async fn load_launch(
         request_fingerprint,
         failure_preimage: row.try_get(8).map_err(unavailable)?,
         completed,
+        external_startup_links,
     }))
 }
 
@@ -2342,8 +2367,14 @@ async fn reserve_startup_workdirs(
     worker: &RuntimeWorkerRef,
     display_name: &str,
     workdirs: &[PreparedWorkerWorkdir],
-) -> Result<()> {
+) -> Result<Vec<crate::store::WorkerWorkdirLinkRecord>> {
     let workspace = grant.workspace_id.as_str();
+    let mut external_links = Vec::new();
+    // Membership is checked before taking the Workdir keys used by revoke and attach.
+    for item in workdirs {
+        super::workdir_links::require_external_creator_on(tx, workspace, item.external_grant())
+            .await?;
+    }
     let ids: Vec<_> = workdirs
         .iter()
         .map(PreparedWorkerWorkdir::workdir_id)
@@ -2374,11 +2405,24 @@ async fn reserve_startup_workdirs(
             .ok_or_else(|| {
                 Error::WorkdirAttachmentConflict("Workdir was removed before Worker startup".into())
             })?;
-        let repository =
-            super::workspace_bootstrap::read_repository(tx, workspace, item.repository_key())
+        if let Some(external) = item.external_grant() {
+            let grant_id = current
+                .source
+                .external_grant_id()
+                .ok_or_else(|| conflict("External Workdir source changed"))?;
+            super::workdir_links::require_live_external_binding_on(
+                tx, &current, grant_id, external,
+            )
+            .await?;
+        } else {
+            let key = item
+                .repository_key()
+                .ok_or_else(|| conflict("Missing repository Workdir source"))?;
+            let repository = super::workspace_bootstrap::read_repository(tx, workspace, key)
                 .await?
-                .ok_or_else(|| Error::UnknownRepository(item.repository_key().into()))?;
-        item.revalidate(&record, &current, &repository)?;
+                .ok_or_else(|| Error::UnknownRepository(key.into()))?;
+            item.revalidate(&record, &current, &repository)?;
+        }
         let reservation_id = uuid::Uuid::now_v7().to_string();
         super::workdir_links::reserve_worker_workdir_attachment_on(
             tx,
@@ -2388,25 +2432,30 @@ async fn reserve_startup_workdirs(
             &record.created_at,
         )
         .await?;
-        super::workdir_links::finalize_reserved_worker_workdir_attachment_on(
+        let link = super::workdir_links::finalize_reserved_worker_workdir_attachment_on(
             tx,
             &item.startup_link(&record),
             &reservation_id,
         )
         .await?;
+        if item.external_grant().is_some() {
+            external_links.push(link);
+        }
     }
-    Ok(())
+    Ok(external_links)
 }
 
 async fn refresh_startup_workdirs(
     tx: &Transaction<'_>,
     worker: &WorkerRegistryRecord,
     workdirs: &[ObservedWorkerWorkdir],
+    external: &[crate::store::WorkerWorkdirLinkRecord],
 ) -> Result<()> {
     let workspace = worker.workspace_id.as_str();
     let ids: Vec<_> = workdirs
         .iter()
         .map(ObservedWorkerWorkdir::workdir_id)
+        .chain(external.iter().map(|link| link.workdir_id.as_str()))
         .collect();
     let links = super::managed_workdirs::require_managed_workdir_admission_for_worker(
         tx,
@@ -2415,7 +2464,7 @@ async fn refresh_startup_workdirs(
         &ids,
     )
     .await?;
-    verify_worker_workdir_startup_links(worker, workdirs, &links)?;
+    verify_worker_workdir_startup_links(worker, workdirs, &links, external)?;
     for item in workdirs {
         let current = super::workdir::load_registry(tx, workspace, item.workdir_id())
             .await?

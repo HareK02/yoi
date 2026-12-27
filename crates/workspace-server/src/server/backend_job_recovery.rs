@@ -2,7 +2,7 @@
 //! Runtime receipts, domain completion and execution/Host termination are independent facts.
 //! Only initial dispatch opens Host admission; a reconstructed empty map proves nothing.
 use super::*;
-use crate::backend_job::BackendJobRecord;
+use crate::backend_job::{BackendJobRecord, input_request, receipt_matches};
 use crate::backend_job_host_effects::{
     JobHostDrain, JobHostEffects, JobHostOwner, JobHostRequestLease,
 };
@@ -13,7 +13,7 @@ use std::time::Duration;
 pub(super) const SETTLEMENT_BACKOFF_MS: [u64; 5] = [100, 200, 400, 800, 1600];
 
 #[derive(Default)]
-pub(super) struct RecoveryOwners {
+pub(crate) struct RecoveryOwners {
     pub(super) running: Mutex<HashSet<String>>,
     cleanup_running: Mutex<HashSet<String>>,
     gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -126,7 +126,7 @@ impl RecoveryOwners {
             .contains(&owner.attempt_id))
     }
 
-    fn claim_initial_submission(&self, owner: &JobHostOwner) -> Result<bool> {
+    pub(super) fn claim_initial_submission(&self, owner: &JobHostOwner) -> Result<bool> {
         self.effects(owner)?;
         // Set BEFORE the external call. Once set, even a lost response can only
         // be reconciled by receipt; restoring an empty owner never reaches here.
@@ -137,7 +137,7 @@ impl RecoveryOwners {
             .insert(owner.attempt_id.clone()))
     }
 
-    fn close_host_admission(&self, expected: &JobHostOwner) -> Result<()> {
+    pub(super) fn close_host_admission(&self, expected: &JobHostOwner) -> Result<()> {
         let hosts = self
             .hosts
             .lock()
@@ -177,27 +177,6 @@ impl Drop for RecoveryLease {
             .remove(&self.attempt);
         self.owners.changed.notify_waiters();
     }
-}
-
-fn input_request(attempt: &BackendJobAttemptRecord, content: String) -> WorkerInputRequest {
-    WorkerInputRequest {
-        source: None,
-        kind: WorkerInputKind::User,
-        content,
-        submission_request_id: attempt.runtime_run_id.clone(),
-        segments: None,
-    }
-}
-
-fn receipt_matches(
-    attempt: &BackendJobAttemptRecord,
-    result: &crate::hosts::WorkerInputResult,
-) -> bool {
-    result.state == InternalWorkerOperationState::Accepted
-        && result.disposition == WorkerInputDisposition::Accepted
-        && attempt.worker.as_ref() == Some(&result.worker)
-        && attempt.runtime_run_id.is_some()
-        && result.runtime_run_id == attempt.runtime_run_id
 }
 
 fn transient_subjektiv_storage(error: &Error) -> bool {
@@ -1476,49 +1455,13 @@ impl WorkspaceApi {
     ) -> Result<WorkerSpawnRequest> {
         let request = job.load_executable_request()?;
         let (profile, config_bundle) = self.resolve_backend_job_profile(&request)?;
-        Ok(WorkerSpawnRequest {
-            requested_worker_name: Some(format!("job:{}", request.purpose)),
-            singleton_key: None,
-            intent: WorkerSpawnIntent::BackendJob {
-                job_id: request.job_id.clone(),
-                attempt_id: attempt.attempt_id.clone(),
-                purpose: request.purpose.clone(),
-                input_digest: request.input_digest()?,
-                subjektiv_consolidation: request.grants.subjektiv_consolidation.is_some(),
-                subjektiv_journal: request.grants.subjektiv_journal.is_some(),
-            },
-            acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                expected_segments: 0,
-            },
+        super::backend_job_profile::spawn_request(
+            self.workspace_id(),
+            job,
+            attempt,
             profile,
-            initial_submit: Vec::new(),
-            workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachments: Vec::new(),
-            resolved_config_bundle: Some(config_bundle),
-            resolved_worker_observation_enabled: false,
-            resolved_worker_observation_grants: Vec::new(),
-            resolved_workspace_api: None,
-            resolved_subjektiv_memory_settings: None,
-
-            // Journal Jobs use their independent frozen Job Host grant, not the
-            // main-Subject/Memory attachment or its resident/extraction policy.
-            feature_connections: Default::default(),
-            resolved_feature_initialization: match request.grants.subjektiv_consolidation.as_ref() {
-                Some(grant) => subjektiv_worker_initialization::consolidation_connection(
-                    self.workspace_id(),
-                    grant.subject_id.clone(),
-                )?,
-                None => Default::default(),
-            },
-            resolved_control_operation: Some(WorkerControlOperation {
-                operation_id: allocation_key(&attempt.attempt_id),
-                input_fingerprint: job.intent_fingerprint.clone(),
-            }),
-            resolved_execution_grant: None,
-            authorization: None,
-            resolved_core_execution_grant: None,
-        })
+            config_bundle,
+        )
     }
 
     fn reconcile_backend_job_allocation(

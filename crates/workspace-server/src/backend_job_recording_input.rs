@@ -130,7 +130,7 @@ fn conflict(message: &str) -> Error {
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes))
 }
 fn json(value: &impl Serialize) -> Result<String> {
@@ -146,16 +146,19 @@ fn identity(value: &str) -> Result<()> {
     Ok(())
 }
 
-struct PreparedInput {
-    scope_json: String,
-    digest: String,
-    chunks: Vec<String>,
-    total_bytes: usize,
+pub(crate) struct PreparedInput {
+    pub(crate) scope_json: String,
+    pub(crate) digest: String,
+    pub(crate) chunks: Vec<String>,
+    pub(crate) total_bytes: usize,
 }
 
 /// Validate a fixed, complete interval. Fragment joins must retain *all* source
 /// metadata. Full descriptors spanning several chunks are hashed incrementally.
-fn prepare(scope: &BackendJobRecordingScope, chunks: &[SessionCapture]) -> Result<PreparedInput> {
+pub(crate) fn prepare(
+    scope: &BackendJobRecordingScope,
+    chunks: &[SessionCapture],
+) -> Result<PreparedInput> {
     for id in [
         &scope.subject_id,
         &scope.session_id,
@@ -304,13 +307,17 @@ fn prepare(scope: &BackendJobRecordingScope, chunks: &[SessionCapture]) -> Resul
     })
 }
 
+pub(crate) fn scope_digest_input(scope_digest: &str) -> Value {
+    serde_json::json!({"recording_scope_digest": scope_digest})
+}
+
 impl BackendJobRecordingScope {
     /// Bind the small common request input to the complete immutable body store.
     pub fn recording_scope_digest(&self, chunks: &[SessionCapture]) -> Result<String> {
         Ok(prepare(self, chunks)?.digest)
     }
     pub fn request_input(&self, chunks: &[SessionCapture]) -> Result<Value> {
-        Ok(serde_json::json!({"recording_scope_digest":self.recording_scope_digest(chunks)?}))
+        Ok(scope_digest_input(&self.recording_scope_digest(chunks)?))
     }
 }
 
@@ -394,7 +401,7 @@ impl SqliteWorkspaceStore {
             ));
         }
         let prepared = prepare(scope, chunks)?;
-        if request.input != serde_json::json!({"recording_scope_digest":prepared.digest}) {
+        if request.input != scope_digest_input(&prepared.digest) {
             return Err(invalid(
                 "Host recording request must bind the complete recording scope digest",
             ));

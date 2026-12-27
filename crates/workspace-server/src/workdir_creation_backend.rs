@@ -488,6 +488,36 @@ impl PgWorkdirs {
             .get_repository_workdir(workspace, &self.account, id)
             .await?
             .ok_or_else(|| workdir_missing(id))?;
+        if let crate::store::WorkdirRegistrySource::ExternalGrant { .. } = &record.source {
+            // External Workdirs have no Runtime inventory entry to observe:
+            // the Workspace detail is the saved grant projection with
+            // runtime_id omitted (mirrors scoped_working_directory_detail).
+            // Runtime-scoped detail never selects them.
+            if expected_runtime.is_some() {
+                return Err(Error::WorkspacePermissionDenied(
+                    "Workdir does not belong to the requested Runtime".into(),
+                )
+                .into());
+            }
+            let entry = self
+                .store
+                .workspace_workdir_projection(workspace, &self.account, id)
+                .await?
+                .ok_or_else(|| workdir_missing(id))?;
+            let Some(item) = project_workspace_entry(&entry) else {
+                // A None summary here is exactly a legacy non-hierarchical
+                // combination; reuse the canonical error for it.
+                return Err(super::external_workdir_permissions("command_only")
+                    .unwrap_err()
+                    .into());
+            };
+            return Ok(BrowserWorkingDirectoryDetailResponse {
+                workspace_id: workspace.to_owned(),
+                runtime_id: None,
+                item: item.into(),
+                diagnostics: Vec::new(),
+            });
+        }
         let runtime = record
             .source
             .runtime_id()
@@ -574,21 +604,39 @@ impl PgWorkdirs {
                 .refresh_repository_workdir(&self.account, &existing, &observed)
                 .await?;
         }
-        let items = self
-            .store
-            .list_repository_workdirs(workspace, &self.account, 200)
-            .await?
+        // Runtime-scoped inventory stays Repository-only: applying its
+        // runtime filter after a shared LIMIT would let External rows
+        // (RFC3339 updated_at sorts after epoch-millis strings) crowd out
+        // every Repository entry. The Workspace inventory uses the wider
+        // projection and carries legacy-grant diagnostics.
+        let (entries, legacy_diagnostics) = if expected_runtime.is_some() {
+            (
+                self.store
+                    .list_repository_workdirs(workspace, &self.account, 200)
+                    .await?,
+                Vec::new(),
+            )
+        } else {
+            let entries = self
+                .store
+                .list_workspace_workdirs(workspace, &self.account, 200)
+                .await?;
+            let (_, legacy) = workspace_inventory_projection(&entries);
+            (entries, legacy)
+        };
+        let items = entries
             .iter()
             .filter(|e| expected_runtime.is_none_or(|r| e.record.source.runtime_id() == Some(r)))
-            .map(|e| project_entry(e).into())
+            .filter_map(|e| project_workspace_entry(e).map(Into::into))
             .collect();
-        let diagnostics = workdir_inventory_diagnostics(
+        let mut diagnostics = workdir_inventory_diagnostics(
             result
                 .diagnostics
                 .into_iter()
                 .map(WorkdirInventoryDiagnostic::Runtime)
                 .collect(),
         );
+        diagnostics.extend(legacy_diagnostics);
         if expected_runtime.is_some() {
             self.store
                 .require_selected_workdir_runtime(&self.account, &self.binding)
@@ -611,6 +659,55 @@ pub(super) fn project_entry(entry: &crate::store::WorkdirCatalogEntry) -> Workin
     );
     summary.occupied_by = entry.occupied_by.clone();
     summary
+}
+
+/// Project one Workspace-inventory entry, or skip a legacy External grant whose
+/// non-hierarchical permissions have no summary (mirrors the SQLite worker
+/// catalog filter). Repository entries are always projected.
+#[cfg(unix)]
+pub(super) fn project_workspace_entry(
+    entry: &crate::store::WorkdirCatalogEntry,
+) -> Option<WorkingDirectorySummary> {
+    if matches!(
+        entry.record.source,
+        crate::store::WorkdirRegistrySource::ExternalGrant { .. }
+    ) && entry.external_grant_permissions.is_none()
+    {
+        return None;
+    }
+    Some(project_entry(entry))
+}
+
+/// Project a Workspace inventory and convert every skipped legacy External
+/// grant into its `external_workdir_legacy_permissions` diagnostic, matching
+/// the SQLite Workspace HTTP contract.
+#[cfg(unix)]
+pub(super) fn workspace_inventory_projection(
+    entries: &[crate::store::WorkdirCatalogEntry],
+) -> (
+    Vec<server_api::WorkingDirectorySummary>,
+    Vec<server_api::WorkingDirectoryManagementDiagnostic>,
+) {
+    let mut items = Vec::new();
+    let mut legacy = Vec::new();
+    for entry in entries {
+        match project_workspace_entry(entry) {
+            Some(summary) => items.push(summary.into()),
+            None => {
+                if let crate::store::WorkdirRegistrySource::ExternalGrant { grant_id } =
+                    &entry.record.source
+                {
+                    legacy.push(WorkdirInventoryDiagnostic::LegacyExternalGrantPermissions(
+                        crate::workdir_inventory_failure::LegacyExternalGrantPermissions {
+                            workdir_id: entry.record.workdir_id.clone(),
+                            grant_id: grant_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    (items, workdir_inventory_diagnostics(legacy))
 }
 
 #[cfg(unix)]

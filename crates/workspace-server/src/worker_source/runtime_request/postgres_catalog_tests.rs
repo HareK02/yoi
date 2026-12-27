@@ -2,6 +2,9 @@
 //! PostgreSQL 17 fixture (`.#postgresql-test`). Tests that use the server are
 //! opt-in; no running product catalog or external Repository is needed.
 
+#[path = "postgres_migration_tests.rs"]
+mod migrations;
+
 use tokio_postgres::{Config, GenericClient, config::Host};
 use uuid::Uuid;
 
@@ -230,64 +233,6 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
         catalog.resumable_workspace_deletion_operation_ids().await,
         Err(Error::DbExecutorUnavailable)
     ));
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn catalog_refuses_retired_v1_without_modifying_it() {
-    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
-
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;")
-        .await
-        .unwrap();
-    db.batch_execute(AUTHORITY_SCHEMA).await.unwrap();
-    db.batch_execute(PROOF_SCHEMA).await.unwrap();
-    db.batch_execute(include_str!("postgres_catalog_v1.sql"))
-        .await
-        .unwrap();
-    db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
-        &[&CATALOG_ID.to_string()],
-    )
-    .await
-    .unwrap();
-    db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
-         INSERT INTO workspaces VALUES ('v1-workspace', 'V1', 'active', '1', '1', 'owner');",
-    )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        PostgresCatalog::open(endpoint(&config, Uuid::from_u128(2)), OpenCatalog::Existing).await,
-        Err(Error::Config(_))
-    ));
-    let version_and_new_table = async || {
-        let row = db.query_one(
-            "SELECT schema_version, to_regclass('yoi_catalog.repositories') IS NOT NULL FROM catalog_identity",
-            &[],
-        ).await.unwrap();
-        (row.get::<_, i32>(0), row.get::<_, bool>(1))
-    };
-    assert_eq!(version_and_new_table().await, (1, false));
-    let open = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    assert!(matches!(open.await, Err(Error::Config(_))));
-    assert_eq!(version_and_new_table().await, (1, false));
-    assert_eq!(
-        db.query_one(
-            "SELECT display_name FROM workspaces WHERE workspace_id='v1-workspace'",
-            &[]
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0),
-        "V1"
-    );
     fixture.stop();
 }
 
@@ -871,7 +816,7 @@ async fn account_worker_reservation_registration_replacement_and_revocation() {
     fixture.stop();
 }
 
-async fn seed_v12_catalog(db: &impl GenericClient) {
+async fn seed_v13_catalog(db: &impl GenericClient) {
     use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
 
     db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog,pg_temp;")
@@ -896,11 +841,12 @@ async fn seed_v12_catalog(db: &impl GenericClient) {
         include_str!("postgres_subject_lifecycle.sql"),
         include_str!("postgres_subject_plugin_read.sql"),
         include_str!("postgres_catalog_v12.sql"),
+        include_str!("postgres_catalog_v13.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
     db.execute(
-        "INSERT INTO catalog_identity VALUES (TRUE, $1, 12)",
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 13)",
         &[&CATALOG_ID.to_string()],
     )
     .await
@@ -909,119 +855,14 @@ async fn seed_v12_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v12_upgrade_rolls_back_ticket_schema_and_preserves_catalog_data() {
+async fn adopted_v16_upgrade_preserves_ticket_receipts() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_v12_catalog(db).await;
+    migrations::seed_supported_catalog(db, 16).await;
     db.batch_execute(
-        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
-         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
-         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
-         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
-         INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 73);
-         INSERT INTO worker_registry
-             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
-         VALUES ('existing','runtime','fixture-worker','Retained Worker','normal','1','1');",
-    )
-    .await
-    .unwrap();
-    db.batch_execute(
-        "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
-             VALUES ('existing','owner','ticket','v12-event','{}','1');
-         INSERT INTO repositories
-             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
-             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1','url','https://example.test/repo','fixture-fingerprint');
-         INSERT INTO workdir_registry
-             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
-             VALUES ('existing','fixture-workdir','repository','runtime','repo','present','clean','1','2');
-         INSERT INTO worker_workdir_links
-             (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
-             VALUES ('existing','runtime','fixture-worker','fixture-workdir','src','1','2','former-link','read_only');",
-    )
-    .await
-    .unwrap();
-    let snapshot = async || {
-        db.query_one(
-            "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c),to_jsonb(w),to_jsonb(l),
-               (SELECT next_sequence FROM workspace_resource_key_counters
-                WHERE workspace_id='existing' AND resource_kind='ticket'),
-               (SELECT expires_at FROM worker_mutation_source_proof_jtis
-                WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti'),
-               (SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator)
-             )::text
-             FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
-             JOIN workdir_registry w ON w.workspace_id=n.workspace_id
-             JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(w.workspace_id,w.workdir_id)
-             WHERE n.source_event_id='v12-event' AND w.workdir_id='fixture-workdir'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0)
-    };
-    let retained = snapshot().await;
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // A failing v14 statement must roll back both v13 tables and the marker.
-    db.batch_execute("ALTER TABLE worker_removal_operations ADD COLUMN dispatch_phase INTEGER")
-        .await
-        .unwrap();
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    let rollback = db
-        .query_one(
-            "SELECT schema_version,
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NULL,
-                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NULL
-             FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(rollback.get::<_, i32>(0), 12);
-    assert!(rollback.get::<_, bool>(1));
-    assert!(rollback.get::<_, bool>(2));
-    assert_eq!(snapshot().await, retained);
-    db.batch_execute("ALTER TABLE worker_removal_operations DROP COLUMN dispatch_phase")
-        .await
-        .unwrap();
-    drop(open().await.unwrap());
-    let catalog = open().await.unwrap();
-    assert_eq!(
-        catalog.list_workspaces().await.unwrap()[0].workspace_id,
-        "existing"
-    );
-    assert_eq!(snapshot().await, retained);
-    let row = db
-        .query_one(
-            "SELECT schema_version,
-                    (SELECT count(*) FROM core_worker_launch_bindings),
-                    (SELECT count(*) FROM legacy_worker_registry_observations),
-                    (SELECT count(*) FROM worker_workdir_links WHERE unlinked_at IS NULL)
-             FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, i32>(0), VERSION);
-    assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v13_upgrade_preserves_ticket_receipts_and_adds_dispatch_phase() {
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    seed_v12_catalog(db).await;
-    db.batch_execute(include_str!("postgres_catalog_v13.sql"))
-        .await
-        .unwrap();
-    db.batch_execute(
-        "UPDATE catalog_identity SET schema_version=13 WHERE singleton;
-         INSERT INTO workspace_tag_operations
+        "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
          VALUES ('existing','tag-op','create','tag-id','{ \"name\": \"Migration\" }','{}','null','{ \"tag_id\": \"tag-id\" }','1');
          INSERT INTO typed_ticket_parent_operations
@@ -1334,4 +1175,1830 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
         "samples are not grants or links"
     );
     fixture.stop();
+}
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v16_upgrade_rolls_back_external_workdir_schema_and_preserves_catalog_data() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    migrations::seed_supported_catalog(db, 16).await;
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
+         INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',11);
+         INSERT INTO worker_mutation_source_proof_jtis VALUES ('existing','runtime','retained-jti',12345,'1');
+         INSERT INTO legacy_drive_grant_allocator VALUES (TRUE, 73);
+         INSERT INTO worker_registry
+             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+         VALUES ('existing','runtime','fixture-worker','Retained Worker','normal','1','1');",
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO user_notifications (workspace_id,account_id,source_domain,source_event_id,target_json,at)
+             VALUES ('existing','owner','ticket','retained-event','{}','1');
+         INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1','url','https://example.test/repo','fixture-fingerprint');
+         INSERT INTO workdir_registry
+             (workspace_id,workdir_id,source_kind,runtime_id,repository_id,materialization_status,cleanliness,created_at,updated_at)
+             VALUES ('existing','fixture-workdir','repository','runtime','repo','present','clean','1','2');
+         INSERT INTO worker_workdir_links
+             (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,unlinked_at,connection_id,capabilities)
+             VALUES ('existing','runtime','fixture-worker','fixture-workdir','src','1','2','former-link','read_only');",
+    )
+    .await
+    .unwrap();
+    let snapshot = async || {
+        db.query_one(
+            "SELECT jsonb_build_array(to_jsonb(n),to_jsonb(c),to_jsonb(w),to_jsonb(l),
+               (SELECT next_sequence FROM workspace_resource_key_counters
+                WHERE workspace_id='existing' AND resource_kind='ticket'),
+               (SELECT expires_at FROM worker_mutation_source_proof_jtis
+                WHERE workspace_id='existing' AND runtime_id='runtime' AND jti='retained-jti'),
+               (SELECT sqlite_high_watermark FROM legacy_drive_grant_allocator)
+             )::text
+             FROM user_notifications n JOIN user_notification_changes c ON c.notification_id=n.id
+             JOIN workdir_registry w ON w.workspace_id=n.workspace_id
+             JOIN worker_workdir_links l ON (l.workspace_id,l.workdir_id)=(w.workspace_id,w.workdir_id)
+             WHERE n.source_event_id='retained-event' AND w.workdir_id='fixture-workdir'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let retained = snapshot().await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    // A dangling external row was representable before v17. Do not invent
+    // grant authority for it; failing the new FK must roll back v17-v18.
+    db.batch_execute(
+        "INSERT INTO workdir_registry
+             (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+         VALUES ('existing','dangling','external_grant','no-grant','unknown','unknown','1','1')",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    let rollback = db
+        .query_one(
+            "SELECT schema_version,
+                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL,
+                    to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_attribute
+                        WHERE attrelid = 'worker_removal_operations'::regclass
+                          AND attname='dispatch_phase' AND NOT attisdropped),
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NULL,
+                    EXISTS (SELECT 1 FROM workdir_registry WHERE workdir_id='dangling')
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rollback.get::<_, i32>(0), 16);
+    assert!((1..=5).all(|idx| rollback.get::<_, bool>(idx)));
+    assert_eq!(snapshot().await, retained);
+    db.batch_execute("DELETE FROM workdir_registry WHERE workdir_id='dangling'")
+        .await
+        .unwrap();
+    drop(open().await.unwrap());
+    let catalog = open().await.unwrap();
+    assert_eq!(
+        catalog.list_workspaces().await.unwrap()[0].workspace_id,
+        "existing"
+    );
+    assert_eq!(snapshot().await, retained);
+    let row = db
+        .query_one(
+            "SELECT schema_version,
+                    (SELECT count(*) FROM core_worker_launch_bindings),
+                    (SELECT count(*) FROM legacy_worker_registry_observations),
+                    (SELECT count(*) FROM worker_workdir_links WHERE unlinked_at IS NULL)
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), VERSION);
+    assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn v16_upgrade_installs_external_workdir_authority_on_shared_tables() {
+    use super::{activation::wait_in_statement, pid};
+    use tokio_postgres::error::SqlState;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    migrations::seed_supported_catalog(db, 16).await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
+        &[&VERSION],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(open().await, Err(Error::Config(_))));
+    db.batch_execute("UPDATE catalog_identity SET schema_version=16 WHERE singleton")
+        .await
+        .unwrap();
+    drop(open().await.unwrap());
+    drop(open().await.unwrap());
+    assert_eq!(
+        db.query_one("SELECT schema_version FROM catalog_identity", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        VERSION
+    );
+
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Workspace','active','1','1','owner');
+         INSERT INTO worker_registry (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+           VALUES ('existing','runtime','worker','Worker','normal','1','1');",
+    )
+    .await
+    .unwrap();
+    let grant = "INSERT INTO external_workdir_grants
+           (workspace_id,grant_id,workdir_id,provider_instance_id,display_name,permissions,created_by,
+            generation,status,created_at,updated_at,session_credential_digest,reconnect_deadline_at,resource_owner)
+         VALUES ('existing','g','w','provider','External','read_only','owner',1,'offline','1','1',
+                 'fixture-digest','future','{\"state\":\"never_attached\"}')";
+    let registry = "INSERT INTO workdir_registry
+           (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
+         VALUES ('existing','w','external_grant','g','unknown','unknown','1','1')";
+    let expect_rejection = async |statement: &str, code: &SqlState| {
+        let error = db.batch_execute(statement).await.unwrap_err();
+        assert_eq!(error.code(), Some(code), "{error}");
+    };
+    expect_rejection(grant, &SqlState::FOREIGN_KEY_VIOLATION).await;
+    expect_rejection(registry, &SqlState::FOREIGN_KEY_VIOLATION).await;
+    let other_registry = registry.replace("'w'", "'other-workdir'");
+    expect_rejection(
+        &format!("{grant}; {registry}; {other_registry}"),
+        &SqlState::FOREIGN_KEY_VIOLATION,
+    )
+    .await;
+    db.batch_execute(&format!("{grant}; {registry}"))
+        .await
+        .unwrap();
+
+    let observations = "INSERT INTO external_workdir_connection_observations
+          (workspace_id,grant_id,provider_instance_id,grant_generation,connection_generation,closed_reason,observed_at)
+        VALUES ('existing','g','provider',1,1,'peer_closed','2'),
+               ('existing','g','provider',1,2,'activation_failed','2')";
+    db.batch_execute(observations).await.unwrap();
+    expect_rejection(
+        &observations.replace("activation_failed", "peer_closed"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(
+        "UPDATE external_workdir_connection_observations SET observed_at='3'",
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    db.batch_execute("UPDATE external_workdir_grants SET generation=2")
+        .await
+        .unwrap();
+
+    // Exercise the shared low-level write shape, including the managed
+    // insert/upsert and reactivation of a previously detached row.
+    let link = "INSERT INTO worker_workdir_links
+          (workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,connection_id,capabilities)
+        VALUES ('existing','runtime','worker','w','alias','2','connection-1','read_only')
+        ON CONFLICT (workspace_id,runtime_id,worker_id,workdir_id,alias) DO UPDATE SET
+            connection_id=excluded.connection_id, unlinked_at=NULL
+        WHERE worker_workdir_links.unlinked_at IS NOT NULL";
+    let detach = "UPDATE worker_workdir_links SET unlinked_at='3'";
+    let owner = async || {
+        db.query_one(
+            "SELECT resource_owner::jsonb #>> '{target,connection_id}',
+                    resource_owner::jsonb #>> '{target,worker,worker_id}',
+                    resource_owner::jsonb #>> '{target,worker,runtime_id}',
+                    resource_owner::jsonb #>> '{target,alias}',
+                    session_credential_digest, reconnect_deadline_at
+             FROM external_workdir_grants",
+            &[],
+        )
+        .await
+        .unwrap()
+    };
+    db.batch_execute(link).await.unwrap();
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
+    db.batch_execute(detach).await.unwrap();
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-1");
+    db.batch_execute(&link.replace("connection-1", "connection-2"))
+        .await
+        .unwrap();
+    db.batch_execute("UPDATE worker_workdir_links SET connection_id='connection-3'")
+        .await
+        .unwrap();
+    let retained = owner().await;
+    for (i, expected) in [
+        "connection-3",
+        "worker",
+        "runtime",
+        "alias",
+        "fixture-digest",
+        "future",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(retained.get::<_, &str>(i), expected);
+    }
+
+    let mut gate = PgSession::connect(&config).await.unwrap();
+    let gate_pid = pid(&gate.client).await;
+    let waiter = PgSession::connect(&config).await.unwrap();
+    let waiter_pid = pid(&waiter.client).await;
+    for client in [&gate.client, &waiter.client] {
+        client
+            .batch_execute("SET search_path = yoi_catalog,pg_temp")
+            .await
+            .unwrap();
+    }
+    // Updating an active link (even only capabilities) must wait for and
+    // recheck an uncommitted terminal transition, not just read its snapshot.
+    let tx = gate.client.transaction().await.unwrap();
+    tx.batch_execute(
+        "UPDATE external_workdir_grants SET status='revoked', cleanup_state='completed'",
+    )
+    .await
+    .unwrap();
+    let change = waiter
+        .client
+        .batch_execute("UPDATE worker_workdir_links SET capabilities='all'");
+    tokio::pin!(change);
+    tokio::select! {
+        result = &mut change => panic!("active link update did not wait for revocation: {result:?}"),
+        () = wait_in_statement(db, waiter_pid, gate_pid, "UPDATE worker_workdir_links%") => {},
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        change.await.unwrap_err().code(),
+        Some(&SqlState::CHECK_VIOLATION)
+    );
+    assert_eq!(owner().await.get::<_, &str>(0), "connection-3");
+    db.batch_execute(detach).await.unwrap();
+    expect_rejection(link, &SqlState::CHECK_VIOLATION).await;
+
+    let receipt = "INSERT INTO external_workdir_cleanup_receipts
+          (workspace_id,grant_id,workdir_id,created_by,cleanup_document,response_json,connection_history_json,retired_at)
+        VALUES ('existing','g','w','owner','{}','{}','[]','4')";
+    expect_rejection(receipt, &SqlState::CHECK_VIOLATION).await;
+    db.batch_execute(&format!(
+        "{receipt}; DELETE FROM workdir_registry WHERE workdir_id='w'"
+    ))
+    .await
+    .unwrap();
+    let row = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM external_workdir_grants),
+                    (SELECT count(*) FROM external_workdir_connection_observations),
+                    (SELECT count(*) FROM worker_workdir_links),
+                    (SELECT count(*) FROM external_workdir_cleanup_receipts)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| row.get::<_, i64>(i)),
+        [0, 0, 0, 1]
+    );
+    expect_rejection(
+        &grant.replace("'w'", "'other-workdir'"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(
+        &grant.replace("'g'", "'other-grant'"),
+        &SqlState::CHECK_VIOLATION,
+    )
+    .await;
+    expect_rejection(registry, &SqlState::CHECK_VIOLATION).await;
+
+    // Receipt replay/import and new registration serialize even with no live
+    // row to lock. The waiting writer must see the newly committed receipt.
+    let tx = gate.client.transaction().await.unwrap();
+    tx.batch_execute(
+        &receipt
+            .replace("'w'", "'race-workdir'")
+            .replace("'g'", "'race-grant'"),
+    )
+    .await
+    .unwrap();
+    let raced_registry = registry.replace("'w'", "'race-workdir'");
+    let create = waiter.client.batch_execute(&raced_registry);
+    tokio::pin!(create);
+    tokio::select! {
+        result = &mut create => panic!("registry insert did not wait for retirement: {result:?}"),
+        () = wait_in_statement(db, waiter_pid, gate_pid, "INSERT INTO workdir_registry%") => {},
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        create.await.unwrap_err().code(),
+        Some(&SqlState::CHECK_VIOLATION)
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn catalog_refuses_retired_v1_without_modifying_it() {
+    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;")
+        .await
+        .unwrap();
+    db.batch_execute(AUTHORITY_SCHEMA).await.unwrap();
+    db.batch_execute(PROOF_SCHEMA).await.unwrap();
+    db.batch_execute(include_str!("postgres_catalog_v1.sql"))
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
+        &[&CATALOG_ID.to_string()],
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
+         INSERT INTO workspaces VALUES ('v1-workspace', 'V1', 'active', '1', '1', 'owner');",
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        PostgresCatalog::open(endpoint(&config, Uuid::from_u128(2)), OpenCatalog::Existing).await,
+        Err(Error::Config(_))
+    ));
+    let version_and_new_table = async || {
+        let row = db.query_one(
+            "SELECT schema_version, to_regclass('yoi_catalog.repositories') IS NOT NULL FROM catalog_identity",
+            &[],
+        ).await.unwrap();
+        (row.get::<_, i32>(0), row.get::<_, bool>(1))
+    };
+    assert_eq!(version_and_new_table().await, (1, false));
+    let open = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    assert!(matches!(open.await, Err(Error::Config(_))));
+    assert_eq!(version_and_new_table().await, (1, false));
+    assert_eq!(
+        db.query_one(
+            "SELECT display_name FROM workspaces WHERE workspace_id='v1-workspace'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0),
+        "V1"
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn product_flow_sources_preserve_existing_routes_and_pinned_revisions() {
+    use crate::server::{CatalogLaunch, flow_source_route_contract, postgres_flow_test_router};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let db = PgSession::connect(&config).await.unwrap();
+    migrations::seed_supported_catalog(&db.client, 16).await;
+    db.client
+        .batch_execute(
+            "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),
+                                     ('outsider','user','fixture-outsider','Outsider','1','1');
+         INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1'),
+                                  ('outside-user','outsider','fixture-outsider','Outsider','1','1');
+         INSERT INTO workspaces VALUES ('flows','Workspace','active','1','1','owner'),
+                                      ('other','Other','active','1','1','outsider');",
+        )
+        .await
+        .unwrap();
+    for (user, token) in [
+        ("owner-user", "flow-owner"),
+        ("outside-user", "flow-outsider"),
+    ] {
+        db.client
+            .execute(
+                "INSERT INTO api_tokens (token_id,token_hash,user_id,label,created_at)
+                           VALUES ($1,$2,$3,'fixture','1')",
+                &[&token, &token_hash(token), &user],
+            )
+            .await
+            .unwrap();
+    }
+    db.client
+        .execute(
+            "INSERT INTO browser_sessions (session_id,token_hash,user_id,created_at,expires_at)
+                       VALUES ('flow-ui',$1,'owner-user','1','2099-01-01T00:00:00Z')",
+            &[&token_hash("flow-cookie")],
+        )
+        .await
+        .unwrap();
+    let dirs = tempfile::tempdir().unwrap();
+    let open = async || {
+        let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        postgres_flow_test_router(
+            CatalogLaunch::postgres(catalog, dirs.path().join("signers"), None)
+                .with_browser_origins(&["https://flows.example.test".into()])
+                .unwrap(),
+        )
+        .await
+    };
+    let app = open().await;
+    flow_source_route_contract(app.clone(), "flows", Some("flow-owner")).await;
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        path: &str,
+        body: Value,
+        auth: (&str, &str),
+        origin: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if !auth.0.is_empty() {
+            req = req.header(auth.0, auth.1);
+        }
+        if let Some(origin) = origin {
+            req = req.header("origin", origin);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let data = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&data).expect("existing JSON contract"),
+        )
+    }
+    let owner = ("authorization", "Bearer flow-owner");
+    let outsider = ("authorization", "Bearer flow-outsider");
+    let listing = "/api/w/flows/flows";
+    let resolve = "/api/w/flows/flows/resolve";
+    let (status, records) = call(&app, Method::GET, listing, Value::Null, owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial = records[0].clone();
+    let get = format!("{listing}/{}", initial["flow_id"].as_str().unwrap());
+    let update = json!({ "path": initial["path"], "content": initial["content"].as_str().unwrap().replace("Do the work.", "Do the revised work.") });
+    assert_eq!(
+        call(&app, Method::GET, &get, Value::Null, outsider, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, Method::GET, &get, Value::Null, ("", ""), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie_value = format!("{}=flow-cookie", crate::config::DEFAULT_AUTH_COOKIE_NAME);
+    let browser = ("cookie", cookie_value.as_str());
+    assert_eq!(
+        call(
+            &app,
+            Method::PUT,
+            listing,
+            update.clone(),
+            browser,
+            Some("https://other.example.test")
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        listing,
+        update.clone(),
+        browser,
+        Some("https://flows.example.test"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["flow_id"], initial["flow_id"]);
+    assert_eq!(updated["created_at"], initial["created_at"]);
+    assert_ne!(updated["content_digest"], initial["content_digest"]);
+    assert_eq!(
+        call(&app, Method::PUT, listing, update.clone(), owner, None).await,
+        (StatusCode::OK, updated.clone())
+    );
+    let (left, right) = tokio::join!(
+        call(&app, Method::PUT, listing, update, owner, None),
+        call(
+            &app,
+            Method::PUT,
+            listing,
+            json!({"path": initial["path"],"content":initial["content"]}),
+            owner,
+            None
+        ),
+    );
+    assert_eq!((left.0, right.0), (StatusCode::OK, StatusCode::OK));
+    let revisions = db
+        .client
+        .query_one("SELECT count(*) FROM flow_source_contents", &[])
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(
+        revisions, 2,
+        "reusing earlier source retains only the original pinned revision"
+    );
+    drop(app);
+    let app = open().await;
+    let (status, current) = call(&app, Method::GET, &get, Value::Null, owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, resolved) = call(
+        &app,
+        Method::POST,
+        resolve,
+        json!({"selector":"workspace:route-flow"}),
+        owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["flow_id"], initial["flow_id"]);
+    assert_eq!(resolved["content_digest"], current["content_digest"]);
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            resolve,
+            json!({"selector":"builtin:coder-review"}),
+            owner,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        db.client
+            .query_one("SELECT count(*) FROM flow_sources", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    drop(app);
+    fixture.stop();
+}
+
+async fn shared_store_http_fixture() -> (PgFixture, tempfile::TempDir, String, axum::Router) {
+    shared_store_http_fixture_with_repository(None).await
+}
+
+async fn shared_store_http_fixture_with_repository(
+    repository: Option<server_api::InitialRepositoryIntent>,
+) -> (PgFixture, tempfile::TempDir, String, axum::Router) {
+    use crate::{
+        server::{CatalogLaunch, postgres_flow_test_router},
+        workspace_signing_identity::FsWorkspaceSigningMaterialStore,
+    };
+    let fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let dir = tempfile::tempdir().unwrap();
+    let data_root = repository.as_ref().map(|_| {
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(
+            crate::server::ServerConfig::server_data_root_for_data_dir(&root)
+                .join("feature-storage"),
+        )
+        .unwrap();
+        root
+    });
+    let catalog = PostgresCatalog::open_for_serve(
+        endpoint(&config, CATALOG_ID),
+        OpenCatalog::InitializeEmpty,
+        data_root,
+    )
+    .await
+    .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client.batch_execute("SET search_path=yoi_catalog;
+        INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'), ('outside','user','fixture-outside','Outside','1','1');
+        INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1'), ('outside-user','outside','fixture-outside','Outside','1','1');").await.unwrap();
+    for (user, token) in [
+        ("owner-user", "fixture-owner-token"),
+        ("outside-user", "fixture-outside-token"),
+    ] {
+        db.client.execute("INSERT INTO api_tokens(token_id,token_hash,user_id,label,created_at) VALUES ($1,$2,$3,'fixture','1')",
+            &[&user,&token_hash(token),&user]).await.unwrap();
+    }
+    let keys = dir.path().join("signers");
+    let created = catalog
+        .create_workspace(
+            server_api::WorkspaceCreateRequest {
+                operation_key: "shared-store-fixture".into(),
+                display_name: "Fixture".into(),
+                repository,
+            },
+            "owner".into(),
+            std::sync::Arc::new(FsWorkspaceSigningMaterialStore::new(keys.clone())),
+        )
+        .await
+        .unwrap();
+    let app = postgres_flow_test_router(CatalogLaunch::postgres(catalog, keys, None)).await;
+    (fixture, dir, created.workspace.workspace_id, app)
+}
+
+async fn shared_store_http(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+fn signed_fixture_enrollment(
+    workspace: &str,
+    workspace_key_id: &str,
+    runtime: &worker_runtime::auth::RuntimeIdentityMaterial,
+    endpoint: &str,
+) -> serde_json::Value {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use chrono::{SecondsFormat, Utc};
+    use server_api::{
+        RuntimeEnrollmentIntent, RuntimePublicIdentityBundle, SignedRuntimeEnrollmentRequest,
+    };
+    let signing = runtime.signing_key().unwrap();
+    let now = Utc::now();
+    let intent = RuntimeEnrollmentIntent {
+        requested_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        workspace_id: workspace.into(),
+        workspace_key_id: workspace_key_id.into(),
+        public_bundle: RuntimePublicIdentityBundle {
+            identity_id: runtime.identity_id.clone(),
+            public_key: runtime.public_key.clone(),
+        },
+        endpoint: endpoint.into(),
+        display_name: None,
+    };
+    let issued = now.timestamp();
+    let expires = issued + 120;
+    let signature = URL_SAFE_NO_PAD.encode(
+        signing
+            .sign(&server_api::runtime_enrollment_signing_bytes(
+                &intent, issued, expires,
+            ))
+            .as_ref(),
+    );
+    serde_json::to_value(SignedRuntimeEnrollmentRequest {
+        intent,
+        issued_at_unix: issued,
+        expires_at_unix: expires,
+        signature,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_runtime_enrollment_signed_http() {
+    use axum::http::StatusCode as Status;
+    use serde_json::{Value, json};
+    use server_api::WorkspacePublicIdentityBundle;
+    use worker_runtime::auth::RuntimeIdentityMaterial;
+    let (mut fixture, _dir, workspace, app) = shared_store_http_fixture().await;
+    let enrollment = format!("/api/w/{workspace}/runtime-enrollment");
+    let (code, identity) = shared_store_http(
+        &app,
+        "GET",
+        &format!("{enrollment}/identity"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{identity}");
+    let identity: WorkspacePublicIdentityBundle = serde_json::from_value(identity).unwrap();
+    let runtime = RuntimeIdentityMaterial::generate("fixture-runtime").unwrap();
+    let request = signed_fixture_enrollment(
+        &workspace,
+        &identity.key_id,
+        &runtime,
+        "http://127.0.0.1:3139",
+    );
+    let mut altered = request.clone();
+    altered["intent"]["endpoint"] = json!("http://127.0.0.1:3140");
+    assert!(
+        shared_store_http(&app, "POST", &enrollment, None, altered)
+            .await
+            .0
+            .is_client_error()
+    );
+    let (code, pending) = shared_store_http(&app, "POST", &enrollment, None, request.clone()).await;
+    assert_eq!(code, Status::OK, "{pending}");
+    assert_eq!(pending["state"], "pending");
+    let status = format!("{enrollment}/status");
+    assert_eq!(
+        shared_store_http(&app, "POST", &status, None, request.clone())
+            .await
+            .1,
+        pending
+    );
+    let id = pending["enrollment_id"].as_str().unwrap();
+    let decision = format!("{enrollment}s/{id}/decision");
+    assert!(
+        shared_store_http(
+            &app,
+            "POST",
+            &decision,
+            Some("fixture-outside-token"),
+            json!({"decision":"approve"})
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    let db = PgSession::connect(&fixture.config()).await.unwrap();
+    db.client.batch_execute("ALTER TABLE yoi_catalog.runtime_enrollments ADD CONSTRAINT injected_decision_failure CHECK (state!='approved')").await.unwrap();
+    let (code, _) = shared_store_http(
+        &app,
+        "POST",
+        &decision,
+        Some("fixture-owner-token"),
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert!(code.is_server_error());
+    let bindings: i64 = db
+        .client
+        .query_one(
+            "SELECT count(*) FROM yoi_catalog.workspace_runtime_bindings",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(bindings, 0);
+    db.client
+        .batch_execute(
+            "ALTER TABLE yoi_catalog.runtime_enrollments DROP CONSTRAINT injected_decision_failure",
+        )
+        .await
+        .unwrap();
+    let (code, approved) = shared_store_http(
+        &app,
+        "POST",
+        &decision,
+        Some("fixture-owner-token"),
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{approved}");
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["binding_current"], true);
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "POST",
+            &decision,
+            Some("fixture-owner-token"),
+            json!({"decision":"reject"})
+        )
+        .await
+        .1,
+        approved
+    );
+    db.client.execute("UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='fixture' WHERE workspace_id=$1", &[&workspace]).await.unwrap();
+    let (code, retained) = shared_store_http(&app, "POST", &status, None, request).await;
+    assert_eq!(code, Status::OK, "{retained}");
+    assert_eq!(retained["binding_id"], approved["binding_id"]);
+    assert_eq!(retained["binding_current"], false);
+    drop(app);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_configuration_receipt_and_publication_http() {
+    use axum::http::StatusCode as Status;
+    use serde_json::{Value, json};
+    let (mut fixture, _dir, workspace, app) = shared_store_http_fixture().await;
+    let path = format!("/api/w/{workspace}/config/adoption");
+    let owner = Some("fixture-owner-token");
+    let (code, source) = shared_store_http(&app, "GET", &path, owner, Value::Null).await;
+    assert_eq!(code, Status::OK, "{source}");
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "GET",
+            &path,
+            Some("fixture-outside-token"),
+            Value::Null
+        )
+        .await
+        .0,
+        Status::FORBIDDEN
+    );
+    let request = json!({"operation_id":"configuration-http", "expected_head":source["history_head"],
+        "expected_catalog_digest":source["catalog_digest"],"source":{"base_digest":source["state"]["snapshot"]["digest"],
+            "entrypoints":source["state"]["contract"]["entrypoints"],"changes":[]}});
+    let preview = format!("{path}/preview");
+    let commit = format!("{path}/commit");
+    let reconcile = format!("{path}/reconcile");
+    let publication = format!("{path}/publication/configuration-http");
+    let (status, body) = shared_store_http(&app, "POST", &preview, owner, request.clone()).await;
+    assert_eq!(status, Status::OK, "{body}");
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1["status"],
+        "not_observed"
+    );
+    let db = PgSession::connect(&fixture.config()).await.unwrap();
+    db.client.batch_execute("ALTER TABLE yoi_catalog.workspace_configuration_receipts ADD CONSTRAINT injected_adopt_failure CHECK (FALSE)").await.unwrap();
+    assert!(
+        shared_store_http(&app, "POST", &commit, owner, request.clone())
+            .await
+            .0
+            .is_server_error()
+    );
+    assert_eq!(
+        shared_store_http(&app, "GET", &path, owner, Value::Null)
+            .await
+            .1,
+        source
+    );
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1["status"],
+        "not_observed"
+    );
+    db.client.batch_execute("ALTER TABLE yoi_catalog.workspace_configuration_receipts DROP CONSTRAINT injected_adopt_failure").await.unwrap();
+    let (status, receipt) = shared_store_http(&app, "POST", &commit, owner, request.clone()).await;
+    assert_eq!(status, Status::OK, "{receipt}");
+    assert!(receipt["history_head"].is_string());
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, request.clone())
+            .await
+            .1,
+        json!({"status":"adopted","receipt":receipt})
+    );
+    let mut changed = request.clone();
+    changed["expected_catalog_digest"] = json!("different");
+    assert_eq!(
+        shared_store_http(&app, "POST", &reconcile, owner, changed)
+            .await
+            .0,
+        Status::CONFLICT
+    );
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let (code, body) =
+                shared_store_http(&app, "GET", &publication, owner, Value::Null).await;
+            assert_eq!(code, Status::OK, "{body}");
+            let observation = &body["publication"];
+            if observation["observations"]
+                .as_array()
+                .is_some_and(|rows| rows.len() >= 2)
+            {
+                break observation.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(observed["history_head"], receipt["history_head"]);
+    assert_eq!(
+        observed["source_digest"],
+        receipt["state"]["snapshot"]["digest"]
+    );
+    assert_eq!(observed["observations"][0]["stage"], "dispatch");
+    assert_eq!(observed["observations"][1]["stage"], "projection");
+    assert_eq!(observed["observations"][1]["outcome"], "observed");
+    let fingerprint: String = db.client.query_one("SELECT request_fingerprint FROM yoi_catalog.workspace_configuration_receipts WHERE workspace_id=$1 AND operation_id='configuration-http'", &[&workspace]).await.unwrap().get(0);
+    assert_eq!(observed["request_fingerprint"], fingerprint);
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "GET",
+            &publication,
+            Some("fixture-outside-token"),
+            Value::Null
+        )
+        .await
+        .0,
+        Status::FORBIDDEN
+    );
+    drop(app);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_signed_flow_and_connected_runtime_publication_http() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode as Status},
+        response::IntoResponse,
+    };
+    use serde_json::{Value, json};
+    use server_api::WorkspacePublicIdentityBundle;
+    use tower::ServiceExt as _;
+    use worker_runtime::{
+        Runtime, RuntimeOptions,
+        auth::{
+            RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial,
+            RuntimeRequestSourceSigner, WORKSPACE_REQUEST_PERMISSION, unix_now_seconds,
+        },
+        execution::{
+            WorkerExecutionBackend, WorkerExecutionResult, WorkerExecutionSpawnRequest,
+            WorkerExecutionSpawnResult,
+        },
+        http_server::{WorkspaceRuntimeHttpAuth, runtime_http_router_with_workspace_auth},
+        identity::WorkerRef,
+        interaction::WorkerInput,
+        workspace_issuer::{
+            InMemoryWorkspaceClaimReplayProtection, WorkspaceCapabilityVerifier,
+            WorkspaceIssuerTrustRecord, WorkspaceIssuerTrustState,
+        },
+    };
+
+    use crate::server::{CatalogLaunch, flow_source_route_contract, postgres_flow_test_router};
+    use server_api::authorization::{
+        CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+    };
+
+    #[derive(Default)]
+    struct ProjectionRecorder(Mutex<Vec<worker::WorkspacePromptProjection>>);
+
+    impl WorkerExecutionBackend for ProjectionRecorder {
+        fn backend_id(&self) -> &str {
+            "postgres-publication-fixture"
+        }
+
+        fn spawn_worker(&self, request: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
+            assert_eq!(
+                request.request.backend_job.as_ref().unwrap().job_id,
+                "synthetic-original-allocation"
+            );
+            WorkerExecutionSpawnResult::connected(protocol::WorkerStatus::Idle.into(), Vec::new())
+        }
+
+        fn dispatch_input(&self, _: &WorkerRef, _: WorkerInput) -> WorkerExecutionResult {
+            panic!("publication must not submit Worker input")
+        }
+
+        fn observe_workspace_prompt_projection(
+            &self,
+            projection: worker::WorkspacePromptProjection,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(projection);
+            Ok(())
+        }
+    }
+
+    let (mut fixture, dir, workspace, detached) = shared_store_http_fixture().await;
+    let owner = Some("fixture-owner-token");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let enrollment = format!("/api/w/{workspace}/runtime-enrollment");
+    let (code, identity) = shared_store_http(
+        &detached,
+        "GET",
+        &format!("{enrollment}/identity"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{identity}");
+    let identity: WorkspacePublicIdentityBundle = serde_json::from_value(identity).unwrap();
+    let runtime_identity = RuntimeIdentityMaterial::generate("publication-runtime").unwrap();
+    let (code, pending) = shared_store_http(
+        &detached,
+        "POST",
+        &enrollment,
+        None,
+        signed_fixture_enrollment(
+            &workspace,
+            &identity.key_id,
+            &runtime_identity,
+            &format!("http://{address}"),
+        ),
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{pending}");
+    let enrollment_id = pending["enrollment_id"].as_str().unwrap();
+    let (code, approved) = shared_store_http(
+        &detached,
+        "POST",
+        &format!("{enrollment}s/{enrollment_id}/decision"),
+        owner,
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(code, Status::OK, "{approved}");
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(approved["binding_current"], true);
+    drop(detached);
+
+    let now = chrono::Utc::now().timestamp();
+    let verifier = WorkspaceCapabilityVerifier::new(
+        vec![WorkspaceIssuerTrustRecord {
+            workspace_id: workspace.clone(),
+            backend_url: identity.backend_url.clone(),
+            key_id: identity.key_id,
+            algorithm: identity.algorithm,
+            public_key: identity.public_key,
+            public_key_fingerprint: identity.public_key_fingerprint,
+            trust_id: "fixture-workspace-trust".into(),
+            state: WorkspaceIssuerTrustState::Active,
+            registered_at_unix: now,
+            updated_at_unix: now,
+        }],
+        Arc::new(InMemoryWorkspaceClaimReplayProtection::default()),
+    )
+    .unwrap();
+    let recorder = Arc::new(ProjectionRecorder::default());
+    let runtime =
+        Runtime::with_execution_backend(RuntimeOptions::default(), recorder.clone()).unwrap();
+    // No local/bearer fallback: startup ping and publication must pass the
+    // real Runtime HTTP Workspace capability middleware.
+    let worker_id = Uuid::now_v7().to_string();
+    let runtime_app = runtime_http_router_with_workspace_auth(
+        runtime.clone(),
+        None,
+        WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: runtime_identity.identity_id.clone(),
+        },
+    );
+    // The Job lookup crosses the real Backend signature and storage boundary;
+    // only the Runtime's read-only Worker observation is substituted.
+    let runtime_app = runtime_app.layer(axum::middleware::from_fn({
+        let worker_id = worker_id.clone();
+        let workspace = workspace.clone();
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let (worker_id, workspace) = (worker_id.clone(), workspace.clone());
+            async move {
+                if request.method() == Method::GET && request.uri().path() == format!("/v1/workers/{worker_id}") {
+                    return axum::Json(json!({"worker": {
+                        "worker_ref":{"worker_id":worker_id},"worker_id":worker_id,
+                        "status":"stopped","lifecycle":"stopped","execution_metadata_available":true,
+                        "workspace_id":workspace,"profile":{"kind":"builtin","value":"coder"},
+                        "profile_source":{"id":"fixture","digest":"digest","size_bytes":0,
+                            "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
+                    }})).into_response();
+                }
+                next.run(request).await
+            }
+        }
+    }));
+    let mut runtime_tasks = tokio::task::JoinSet::new();
+    runtime_tasks.spawn(async move { axum::serve(listener, runtime_app).await.unwrap() });
+    let config = fixture.config();
+    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    // Flow resolution can run as the Worker is being created, before it has a registry row.
+    catalog
+        .reserve_account_worker(
+            "owner",
+            &CoreWorkerExecutionGrant {
+                grant_id: "fixture-flow-grant".into(),
+                workspace_id: workspace.clone(),
+                creation_operation_id: "fixture-flow-create".into(),
+                runtime_id: runtime_identity.identity_id.clone(),
+                worker_id: worker_id.clone(),
+                profile: "builtin:coder".into(),
+                profile_digest: "fixture-flow-profile".into(),
+                assignment: Default::default(),
+                reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+                issuance_ceiling: None,
+                source: CoreWorkerGrantSource::Account {
+                    account_id: "owner".into(),
+                },
+            },
+            "flow-request",
+            "flow-create",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // The Runtime accepted this synthetic Worker, but its creation reply was
+    // lost before registration. Startup must use the signed original receipt.
+    let original = seed_unbound_job_creation(
+        &catalog,
+        &workspace,
+        &identity.backend_url,
+        &runtime_identity.identity_id,
+        &runtime,
+    )
+    .await;
+    let launch = CatalogLaunch::postgres(catalog, dir.path().join("signers"), Some(address));
+    let owners = launch.postgres_job_test_owners(&workspace);
+    let app = postgres_flow_test_router(launch).await;
+
+    let db = PgSession::connect(&config).await.unwrap();
+    let row = db
+        .client
+        .query_one(
+            "SELECT state,worker_id,runtime_run_id FROM yoi_catalog.backend_job_attempts
+         WHERE workspace_id=$1 AND job_id='synthetic-original-allocation'",
+            &[&workspace],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), "dispatched");
+    assert_eq!(row.get::<_, &str>(1), original.0.worker_id);
+    assert_eq!(
+        row.get::<_, &str>(2),
+        crate::backend_job::runtime_run_id(&original.1)
+    );
+    flow_source_route_contract(app.clone(), &workspace, owner).await;
+    let flows = format!("/api/w/{workspace}/flows");
+    let resolve = format!("{flows}/resolve");
+    let (code, stored) = shared_store_http(&app, "GET", &flows, owner, Value::Null).await;
+    assert_eq!(code, Status::OK, "{stored}");
+    let signer = RuntimeRequestSourceSigner::from_identity(&runtime_identity);
+    let selected = br#"{"selector":"workspace:route-flow"}"#;
+    let issue = |worker: &str| {
+        signer
+            .issue(
+                &identity.backend_url,
+                &workspace,
+                Some(worker),
+                WORKSPACE_REQUEST_PERMISSION,
+                "POST",
+                &resolve,
+                selected,
+                i64::try_from(unix_now_seconds()).unwrap(),
+                30,
+            )
+            .unwrap()
+    };
+    let resolve_with = async |proof: &str, bytes: &'static [u8]| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&resolve)
+                    .header("content-type", "application/json")
+                    .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+                    .body(Body::from(bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, response)
+    };
+    assert_eq!(
+        resolve_with(&issue("missing-fixture-worker"), selected)
+            .await
+            .0,
+        Status::FORBIDDEN
+    );
+    let bad_body_proof = issue(&worker_id);
+    assert_eq!(
+        resolve_with(&bad_body_proof, br#"{"selector":"builtin:coder-review"}"#)
+            .await
+            .0,
+        Status::UNAUTHORIZED
+    );
+    let proof = issue(&worker_id);
+    let (code, resolved) = resolve_with(&proof, selected).await;
+    assert_eq!(code, Status::OK, "{resolved}");
+    assert_eq!(resolved["workspace_id"], workspace);
+    assert_eq!(resolved["flow_id"], stored[0]["flow_id"]);
+    assert_eq!(resolved["content_digest"], stored[0]["content_digest"]);
+    assert_eq!(resolve_with(&proof, selected).await.0, Status::UNAUTHORIZED);
+
+    let adoption = format!("/api/w/{workspace}/config/adoption");
+    let commit = format!("{adoption}/commit");
+    let publication = format!("{adoption}/publication/connected-runtime");
+    let (code, source) = shared_store_http(&app, "GET", &adoption, owner, Value::Null).await;
+    assert_eq!(code, Status::OK, "{source}");
+    let request = json!({"operation_id":"connected-runtime", "expected_head":source["history_head"],
+        "expected_catalog_digest":source["catalog_digest"], "source":{"base_digest":source["state"]["snapshot"]["digest"],
+            "entrypoints":source["state"]["contract"]["entrypoints"], "changes":[]}});
+    let (code, receipt) = shared_store_http(&app, "POST", &commit, owner, request.clone()).await;
+    assert_eq!(code, Status::OK, "{receipt}");
+    let published = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (code, body) =
+                shared_store_http(&app, "GET", &publication, owner, Value::Null).await;
+            assert_eq!(code, Status::OK, "{body}");
+            if body["publication"]["observations"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 3)
+            {
+                break body["publication"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("dispatch, projection and connected Runtime observations");
+    assert_eq!(published["history_head"], receipt["history_head"]);
+    assert_eq!(
+        published["source_digest"],
+        receipt["state"]["snapshot"]["digest"]
+    );
+    let rows = published["observations"].as_array().unwrap();
+    for (row, stage) in rows.iter().zip(["dispatch", "projection", "runtime"]) {
+        assert_eq!(row["stage"], stage, "{published}");
+        assert_eq!(row["outcome"], "observed", "{published}");
+    }
+    assert_eq!(rows[2]["runtime_id"], runtime_identity.identity_id);
+    assert_eq!(rows[2]["projection_digest"], rows[1]["projection_digest"]);
+    {
+        let received = recorder.0.lock().unwrap();
+        let [projection] = received.as_slice() else {
+            panic!("expected exactly one Runtime publication");
+        };
+        assert_eq!(projection.workspace_id, workspace);
+        assert_eq!(published["source_digest"], projection.source_digest);
+        assert_eq!(rows[2]["projection_digest"], projection.projection_digest);
+    }
+    let db = PgSession::connect(&config).await.unwrap();
+    let retained_digest: String = db.client.query_one(
+        "SELECT projection_digest FROM yoi_catalog.workspace_configuration_publication_observations
+         WHERE workspace_id=$1 AND operation_id='connected-runtime' AND stage='runtime' AND runtime_id=$2 AND outcome='observed'",
+        &[&workspace, &runtime_identity.identity_id],
+    ).await.unwrap().get(0);
+    assert_eq!(rows[2]["projection_digest"], retained_digest);
+    assert_eq!(
+        shared_store_http(&app, "POST", &commit, owner, request).await,
+        (Status::OK, receipt)
+    );
+    assert_eq!(
+        shared_store_http(&app, "GET", &publication, owner, Value::Null)
+            .await
+            .1["publication"],
+        published
+    );
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+
+    // Drive the native catalog dispatch + signed result operation using a
+    // preallocated synthetic Worker and a submission-receipt double.
+    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let runtime_id = &runtime_identity.identity_id;
+    let worker = worker_runtime::identity::RuntimeWorkerRef::new(runtime_id, &worker_id);
+    catalog
+        .register_worker(
+            &crate::store::WorkerRegistryRecord {
+                workspace_id: workspace.clone(),
+                worker: worker.clone(),
+                display_name: "Synthetic receipt Worker".into(),
+                profile: Some("builtin:coder".into()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            },
+            "flow-create",
+        )
+        .await
+        .unwrap();
+    catalog
+        .complete_worker_create(&workspace, &worker, "flow-create")
+        .await
+        .unwrap();
+    let saved = crate::backend_job::BackendJobRequest {
+        job_id: "synthetic-read-only-result".into(),
+        purpose: "synthetic_job".into(),
+        input_ref: "synthetic-input-ref".into(),
+        input: json!({"fixture-private-input":true}),
+        instruction: "Synthetic fixture; not executed".into(),
+        profile: "builtin:coder".into(),
+        grants: Default::default(),
+        serialization_key: None,
+        source_worker: None,
+        notification_target: None,
+        limits: crate::backend_job::BackendJobLimits {
+            max_concurrent_jobs: 2,
+            ..Default::default()
+        },
+    };
+    use crate::backend_job::BackendJobState;
+    use crate::hosts::{InternalWorkerOperationState, WorkerInputDisposition, WorkerInputResult};
+    use crate::server::catalog_backend_job::{dispatch_generic, finish_generic};
+    let host_storage = dir.path().join("synthetic-job-host");
+    let seen = std::cell::Cell::new(0);
+    let reserved = dispatch_generic(
+        &catalog,
+        owners,
+        &host_storage,
+        &workspace,
+        &saved,
+        async |job, attempt, operation| {
+            assert_eq!(
+                operation.operation_id,
+                crate::backend_job::allocation_key(&attempt.attempt_id)
+            );
+            assert_eq!(operation.input_fingerprint, job.intent_fingerprint);
+            Ok(worker.clone())
+        },
+        async |target, command| {
+            assert_eq!(target, &worker);
+            assert!(command.submission_request_id.is_some());
+            seen.set(seen.get() + 1);
+            // This first delivery went to a double only. Lose its reply; the
+            // recovered receipt, not another input submission, is the evidence.
+            Err(crate::Error::RuntimeOperationFailed {
+                runtime_id: target.runtime_id.clone(),
+                code: "fixture_reply_lost".into(),
+                message: "synthetic".into(),
+            })
+        },
+        async |target, command| {
+            assert_eq!(seen.get(), 1);
+            Ok(WorkerInputResult {
+                submission: None,
+                command: None,
+                state: InternalWorkerOperationState::Accepted,
+                disposition: WorkerInputDisposition::Accepted,
+                worker: target.clone(),
+                runtime_run_id: command.submission_request_id,
+                diagnostics: Vec::new(),
+            })
+        },
+    )
+    .await
+    .unwrap();
+    let result = json!({"fixture-private-result":true});
+    let (digest, _) =
+        crate::backend_job::result_digest(&result, saved.limits.max_result_bytes).unwrap();
+    let expected = job::receipt::ResultIdentity {
+        workspace_id: workspace.clone(),
+        job_id: saved.job_id.clone(),
+        attempt_id: reserved.attempt.attempt_id.clone(),
+        input_digest: reserved.attempt.input_digest.clone(),
+        submission_digest: digest.clone(),
+    };
+    let job_path = format!("/api/w/{workspace}/workers/self/backend-job-result");
+    let body = serde_json::to_vec(&job::receipt::SubmitResult {
+        dispatch_id: "synthetic-result-dispatch".into(),
+        expected: expected.clone(),
+        result,
+    })
+    .unwrap();
+    let proof = signer
+        .issue(
+            &identity.backend_url,
+            &workspace,
+            Some(&worker_id),
+            WORKSPACE_REQUEST_PERMISSION,
+            "POST",
+            &job_path,
+            &body,
+            i64::try_from(unix_now_seconds()).unwrap(),
+            30,
+        )
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&job_path)
+                .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        Status::OK,
+        "valid signed result was not accepted"
+    );
+    let response: job::receipt::ResultReceipt =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        response,
+        job::receipt::ResultReceipt::Accepted {
+            identity: expected.clone()
+        }
+    );
+
+    let (job, attempt) = catalog
+        .observe_bound_generic_job(&workspace, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Finalizing);
+    assert_eq!(attempt.result_digest.as_deref(), Some(digest.as_str()));
+    let controller = serde_json::from_value(json!({
+        "scope":"controller", "worker_ref":{"worker_id":worker_id},
+        "stop_operation_id":"019a4ea8-0000-7000-8000-000000000001",
+        "execution_id":"019a4ea8-0000-7000-8000-000000000002",
+        "shutdown_command_id":1,"submissions":[],"feature_failures":[]
+    }))
+    .unwrap();
+    assert!(
+        finish_generic(&catalog, &host_storage, attempt, &controller)
+            .await
+            .unwrap()
+    );
+    let (job, _) = catalog
+        .observe_bound_generic_job(&workspace, &worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.state, BackendJobState::Completed);
+    let notification = db.client.query_one("SELECT input_event_id, facts_json::jsonb ->> 'result_digest' FROM yoi_catalog.notification_sources WHERE workspace_id=$1 AND role='backend_job'", &[&workspace]).await.unwrap();
+    assert_eq!(
+        notification.get::<_, &str>(0),
+        crate::backend_job::delivery_id(&expected.job_id, &expected.attempt_id)
+    );
+    assert_eq!(notification.get::<_, &str>(1), digest);
+    assert_eq!(seen.get(), 1);
+    let lookup_job = async |hint: Option<&str>| {
+        let proof = signer
+            .issue(
+                &identity.backend_url,
+                &workspace,
+                Some(&worker_id),
+                WORKSPACE_REQUEST_PERMISSION,
+                "GET",
+                &job_path,
+                &[],
+                i64::try_from(unix_now_seconds()).unwrap(),
+                30,
+            )
+            .unwrap();
+        let mut request = Request::builder()
+            .uri(&job_path)
+            .header(RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof);
+        if let Some(worker_hint) = hint {
+            request = request
+                .header("x-yoi-worker-id", worker_hint)
+                .header("x-yoi-runtime-id", runtime_id);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        lookup_job(Some("different-worker")).await.status(),
+        Status::FORBIDDEN
+    );
+    let response = lookup_job(None).await;
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let received: job::receipt::ResultReceipt =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        received,
+        job::receipt::ResultReceipt::Accepted { identity: expected }
+    );
+
+    db.client.execute(
+        "UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at='fixture' WHERE workspace_id=$1 AND runtime_id=$2",
+        &[&workspace, &runtime_identity.identity_id],
+    ).await.unwrap();
+    assert_eq!(
+        resolve_with(&issue(&worker_id), selected).await.0,
+        Status::UNAUTHORIZED
+    );
+    assert_eq!(lookup_job(None).await.status(), Status::UNAUTHORIZED);
+    drop(app);
+    runtime_tasks.shutdown().await;
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn shared_store_repository_ssh_setup_and_adoption_http() {
+    use axum::http::StatusCode as Status;
+    use serde_json::{Value, json};
+    let (mut fixture, _dir, workspace, app) =
+        shared_store_http_fixture_with_repository(Some(server_api::InitialRepositoryIntent {
+            repository_key: "fixture".into(),
+            uri: "ssh://git@repository.example.test:2222/project.git".into(),
+            default_ref: None,
+        }))
+        .await;
+    let owner = Some("fixture-owner-token");
+    let settings = format!("/api/w/{workspace}/settings/repository-access");
+    let generation = format!("{settings}/credentials/generate");
+    let generate =
+        json!({"operation_id":"fixture-key","credential_id":"test-key","name":"Synthetic key"});
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "POST",
+            &generation,
+            Some("fixture-outside-token"),
+            generate.clone()
+        )
+        .await
+        .0,
+        Status::FORBIDDEN
+    );
+    assert_eq!(
+        shared_store_http(&app, "POST", &generation, owner, generate)
+            .await
+            .0,
+        Status::CREATED
+    );
+    let (status, key) = shared_store_http(
+        &app,
+        "GET",
+        &format!("{settings}/credentials/test-key/public-key"),
+        owner,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, Status::OK);
+    let trust = json!({"operation_id":"fixture-trust", "host_trust_id":"test-host","hostname":"repository.example.test","port":2222,"host_key":key["public_key"]});
+    assert_eq!(
+        shared_store_http(
+            &app,
+            "POST",
+            &format!("{settings}/host-trusts"),
+            owner,
+            trust
+        )
+        .await
+        .0,
+        Status::CREATED
+    );
+    let adoption = format!("/api/w/{workspace}/config/adoption");
+    let (status, current) = shared_store_http(&app, "GET", &adoption, owner, Value::Null).await;
+    assert_eq!(status, Status::OK);
+    let request = |op: &str, credential: &str| {
+        json!({"operation_id":op,"expected_head":current["history_head"],"expected_catalog_digest":current["catalog_digest"],
+        "source":{"base_digest":current["state"]["snapshot"]["digest"],"entrypoints":current["state"]["contract"]["entrypoints"],"changes":[
+            {"kind":"update","path":"main.dcdl","expected_digest":current["state"]["snapshot"]["entries"]["main.dcdl"]["content_digest"],
+             "content":format!(r#"{{ repository_access = {{ fixture = {{ ssh = {{ credential = "{credential}"; host_trust = "test-host"; access = "read_only"; }}; }}; }}; }} as WorkspaceConfigSchema"#)}]}})
+    };
+    assert!(
+        shared_store_http(
+            &app,
+            "POST",
+            &format!("{adoption}/preview"),
+            owner,
+            request("bad", "missing")
+        )
+        .await
+        .0
+        .is_client_error()
+    );
+    let allowed = request("approved", "test-key");
+    let (status, preview) = shared_store_http(
+        &app,
+        "POST",
+        &format!("{adoption}/preview"),
+        owner,
+        allowed.clone(),
+    )
+    .await;
+    assert_eq!(status, Status::OK, "{preview}");
+    let (status, committed) =
+        shared_store_http(&app, "POST", &format!("{adoption}/commit"), owner, allowed).await;
+    assert_eq!(status, Status::OK, "{committed}");
+    assert_eq!(committed["state"], preview["state"]);
+    let (status, projection) = shared_store_http(&app, "GET", &settings, owner, Value::Null).await;
+    assert_eq!(status, Status::OK);
+    let bindings = projection["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["credential_id"], "test-key");
+    assert_eq!(bindings[0]["host_trust_id"], "test-host");
+    let db = PgSession::connect(&fixture.config()).await.unwrap();
+    let sealed: bool = db.client.query_one("SELECT count(*)=1 AND bool_and(encryption_algorithm = 'aes-256-gcm-v1' AND octet_length(nonce)=12 AND octet_length(ciphertext)>16) FROM yoi_catalog.server_secret_objects WHERE workspace_id=$1 AND secret_id='test-key'", &[&workspace]).await.unwrap().get(0);
+    assert!(sealed);
+    drop(app);
+    fixture.stop();
+}
+
+async fn seed_unbound_job_creation(
+    catalog: &PostgresCatalog,
+    workspace: &str,
+    backend_url: &str,
+    runtime_id: &str,
+    runtime: &worker_runtime::Runtime,
+) -> (worker_runtime::identity::RuntimeWorkerRef, String) {
+    use crate::backend_job::{BackendJobRequest, allocation_key};
+    use crate::hosts::WorkerControlOperation;
+    use crate::server::catalog_backend_job::prepare_job_spawn_fixture;
+    use worker_runtime::catalog::{
+        BackendJobExecutionBinding, CreateWorkerRequest, ProfileSourceArchiveSource,
+        WorkspaceApiRef,
+    };
+    use worker_runtime::config_bundle::{
+        ConfigBundle, ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
+    };
+    use worker_runtime::identity::RuntimeWorkerRef;
+    use worker_runtime::profile_archive::{ProfileSourceArchive, ProfileSourceArchiveInput};
+    let now = chrono::Utc::now().to_rfc3339();
+    let job = BackendJobRequest {
+        job_id: "synthetic-original-allocation".into(),
+        purpose: "synthetic_job".into(),
+        input_ref: "synthetic-fixture".into(),
+        input: serde_json::json!({}),
+        instruction: "Synthetic receipt fixture; not submitted".into(),
+        profile: "builtin:coder".into(),
+        grants: Default::default(),
+        serialization_key: None,
+        source_worker: None,
+        notification_target: None,
+        limits: crate::backend_job::BackendJobLimits {
+            max_concurrent_jobs: 2,
+            ..Default::default()
+        },
+    };
+    let reserved = catalog
+        .reserve_generic_job(workspace, &job, &now)
+        .await
+        .unwrap();
+    let (claimed, first) = catalog
+        .claim_generic_job(workspace, reserved, &now)
+        .await
+        .unwrap();
+    assert!(first);
+    let attempt = claimed.attempt;
+    let profile = worker_runtime::catalog::ProfileSelector::Builtin(job.profile.clone());
+    let bundle = ConfigBundle {
+        metadata: ConfigBundleMetadata {
+            id: "receipt-test-bundle".into(),
+            digest: String::new(),
+            workspace_id: workspace.into(),
+            created_at: now.clone(),
+            provenance: ConfigBundleProvenance {
+                source: "fixture".into(),
+                detail: None,
+            },
+        },
+        profiles: vec![ConfigProfileDescriptor {
+            selector: profile.clone(),
+            label: None,
+        }],
+        declarations: Vec::new(),
+        prompt_catalog: None,
+        profile_source_archive: None,
+        profile_source_archive_handle: None,
+    }
+    .with_computed_digest();
+    let selected = catalog
+        .list_startup_bindings(workspace)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.runtime_id == runtime_id)
+        .unwrap();
+    let (_, config) = catalog.read_job_launch_config(&selected).await.unwrap();
+    let spawn = prepare_job_spawn_fixture(
+        workspace,
+        &claimed.job,
+        &attempt,
+        profile.clone(),
+        bundle.clone(),
+    )
+    .unwrap();
+    let operation = WorkerControlOperation {
+        operation_id: allocation_key(&attempt.attempt_id),
+        input_fingerprint: claimed.job.intent_fingerprint,
+    };
+    let create = catalog
+        .reserve_generic_job_worker(
+            &selected,
+            &attempt,
+            &operation,
+            &spawn,
+            &config.projection_digest,
+            &now,
+        )
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .reserve_generic_job_worker(
+                &selected,
+                &attempt,
+                &operation,
+                &spawn,
+                &config.projection_digest,
+                &now
+            )
+            .await
+            .is_err()
+    );
+    let worker_id = create.worker_id;
+    let worker = RuntimeWorkerRef::new(runtime_id, worker_id.to_string());
+    let config_bundle = worker_runtime::catalog::ConfigBundleRef {
+        id: bundle.metadata.id.clone(),
+        digest: bundle.metadata.digest.clone(),
+    };
+    runtime.store_config_bundle(bundle).unwrap();
+    let source = ProfileSourceArchive::build(ProfileSourceArchiveInput {
+        id: "receipt-test-profile".into(),
+        entrypoints: std::collections::BTreeMap::from([(
+            job.profile.clone(),
+            "profiles/coder.dcdl".into(),
+        )]),
+        imports: Default::default(),
+        sources: std::collections::BTreeMap::from([("profiles/coder.dcdl".into(), "{}".into())]),
+    })
+    .unwrap();
+    runtime
+        .create_worker_scoped(
+            &worker_runtime::RuntimeWorkspaceScope::new(workspace, backend_url),
+            CreateWorkerRequest {
+                worker_id,
+                create_fingerprint: create.create_fingerprint,
+                profile,
+                display_name: None,
+                profile_source: ProfileSourceArchiveSource::Embedded { archive: source },
+                config_bundle: Some(config_bundle),
+                initial_input: None,
+                workdir_attachment_requests: Vec::new(),
+                workdir_attachments: Vec::new(),
+                worker_observation_enabled: false,
+                worker_observation_grants: Vec::new(),
+                workspace_api: Some(WorkspaceApiRef {
+                    workspace_id: workspace.into(),
+                    base_url: backend_url.into(),
+                }),
+                memory_settings: None,
+                feature_initialization: Default::default(),
+                plugin_execution: None,
+                backend_job: Some(BackendJobExecutionBinding {
+                    job_id: job.job_id,
+                    attempt_id: attempt.attempt_id.clone(),
+                    input_digest: Some(attempt.input_digest),
+                    subjektiv_consolidation: false,
+                    subjektiv_journal: false,
+                }),
+            },
+        )
+        .unwrap();
+    (worker, attempt.attempt_id)
 }

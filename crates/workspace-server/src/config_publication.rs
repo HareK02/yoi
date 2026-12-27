@@ -38,17 +38,17 @@ pub(crate) struct PublicationRecord {
     pub observations: Vec<PublicationObservation>,
 }
 
-fn invalid() -> Error {
+pub(crate) fn invalid() -> Error {
     Error::RegistryInconsistency("configuration publication evidence identity mismatch".into())
 }
-fn stage_key(stage: Stage) -> &'static str {
+pub(crate) fn stage_key(stage: Stage) -> &'static str {
     match stage {
         Stage::Dispatch => "dispatch",
         Stage::Projection => "projection",
         Stage::Runtime => "runtime",
     }
 }
-fn outcome_key(outcome: Outcome) -> &'static str {
+pub(crate) fn outcome_key(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Observed => "observed",
         Outcome::Unconfirmed => "unconfirmed",
@@ -105,13 +105,7 @@ impl SqliteWorkspaceStore {
             })?;
             let observations = rows.map(|row| {
                 let (stage, runtime_id, projection_digest, outcome, failure) = row?;
-                Ok(PublicationObservation {
-                    stage: serde_json::from_value(serde_json::Value::String(stage)).map_err(|_| invalid())?,
-                    runtime_id: (!runtime_id.is_empty()).then_some(runtime_id),
-                    projection_digest,
-                    outcome: serde_json::from_value(serde_json::Value::String(outcome)).map_err(|_| invalid())?,
-                    failure: failure.map(StoredFailure::from_storage),
-                })
+                decode_observation(stage, runtime_id, projection_digest, outcome, failure)
             }).collect::<Result<Vec<_>>>()?;
             Ok(Some(PublicationRecord {
                 identity: PublicationIdentity { request_fingerprint, receipt: result },
@@ -129,4 +123,21 @@ pub(crate) fn envelope<A: Audience, D: WireDetails>(
     let encoded =
         encode_projected_failure(projected, Budget::new(32768, 32768)).map_err(|_| invalid())?;
     serde_json::from_slice(encoded.as_bytes()).map_err(|_| invalid())
+}
+
+pub(crate) fn decode_observation(
+    stage: String,
+    runtime_id: String,
+    projection_digest: Option<String>,
+    outcome: String,
+    failure: Option<String>,
+) -> Result<PublicationObservation> {
+    Ok(PublicationObservation {
+        stage: serde_json::from_value(serde_json::Value::String(stage)).map_err(|_| invalid())?,
+        runtime_id: (!runtime_id.is_empty()).then_some(runtime_id),
+        projection_digest,
+        outcome: serde_json::from_value(serde_json::Value::String(outcome))
+            .map_err(|_| invalid())?,
+        failure: failure.map(StoredFailure::from_storage),
+    })
 }

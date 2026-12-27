@@ -689,20 +689,30 @@ async fn unknown_create_cannot_dispatch_again_or_release_the_singleton() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn missing_retirement_receipt_is_unknown_and_never_authorizes_execution_again() {
+async fn retirement_freeze_transport_failure_preserves_pre_claim_removal_across_restart() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const LAUNCH: &str = "retirement-freeze-transport";
     let mut f = WorkerProduct::start(true).await;
     let server = f.serve();
     ready(&server, &f.http).await;
     let first = body_at(
-        reply(f.create_worker(&singleton_create(FIRST))).await,
+        reply(f.create_worker(&singleton_create(LAUNCH))).await,
         StatusCode::OK,
     );
     let id = first["worker_id"].as_str().unwrap();
     f.stop_worker_for_cleanup(id).await;
-    let selection = cleanup_selection(&f.cleanup_plan().await, id, false);
-    // Gate admission after preflight so only the Runtime execution response is
-    // unavailable, not the plan or inventory. The fixture knows no execution
-    // happened; the product must not assume that from the transport failure.
+    let launch = f.observe_launch(&f.db, LAUNCH).await.unwrap();
+    let plan = f.cleanup_plan().await;
+    let selection = cleanup_selection(&plan, id, false);
+    assert!(plan.workers[0].removal_operation_id.is_none());
+
+    // Pause the fresh admission INSERT after preflight. Disconnect the Runtime
+    // before admission can commit, so the exact freeze cannot be confirmed.
+    // This is not a missing receipt after a successful retention claim.
     f.db.batch_execute("BEGIN; LOCK TABLE yoi_catalog.worker_removal_operations IN SHARE MODE")
         .await
         .unwrap();
@@ -725,65 +735,106 @@ async fn missing_retirement_receipt_is_unknown_and_never_authorizes_execution_ag
         }
     })
     .await
-    .expect("cleanup reached retention admission");
+    .expect("cleanup reached the fresh removal INSERT");
     f.stop_listener().await;
     f.db.batch_execute("COMMIT").await.unwrap();
-    let assert_unknown = |response: Value| {
-        let item = &response["results"][0];
-        assert_eq!(item["status"], "unknown", "{response}");
-        let message = item["message"].as_str().unwrap();
-        assert!(
-            message.starts_with("worker_removal_outcome_unconfirmed:"),
-            "{item}"
-        );
-        assert!(
-            message.contains("Reconcile the existing operation; do not repeat deletion."),
-            "{item}"
-        );
+    let response = body_at(execute.await.unwrap(), StatusCode::OK);
+    let [item] = response["results"].as_array().unwrap().as_slice() else {
+        panic!("expected one cleanup result: {response}");
     };
-    assert_unknown(body_at(execute.await.unwrap(), StatusCode::OK));
-    let pending = f.cleanup_plan().await;
-    let operation = pending.workers[0]
-        .removal_operation_id
-        .as_deref()
-        .expect("retained operation");
-    assert_unknown(body_at(
-        reply(f.execute_cleanup(&cleanup_selection(&pending, id, false))).await,
-        StatusCode::OK,
-    ));
-    f.restart_listener().await;
-    let live = f.cleanup_plan().await;
+    assert_eq!(item["target_id"], selection["worker_target_ids"][0]);
+    assert_eq!(item["status"], "unknown", "{response}");
     assert_eq!(
-        live.workers[0].removal_operation_id.as_deref(),
-        Some(operation)
+        item["message"],
+        "worker_removal_outcome_unconfirmed: Runtime removal freeze outcome unconfirmed; this request did not dispatch retention."
     );
-    assert_unknown(body_at(
-        reply(f.execute_cleanup(&cleanup_selection(&live, id, false))).await,
-        StatusCode::OK,
-    ));
-    let saved =
-        f.db.query_one(
-            "SELECT state, completion_fingerprint, blockers_json,
-          (SELECT count(*) FROM yoi_catalog.worker_retention_audit_events)
-         FROM yoi_catalog.worker_removal_operations WHERE operation_id=$1 AND worker_id=$2",
-            &[&operation, &id],
-        )
-        .await
-        .unwrap();
-    assert_eq!(saved.get::<_, String>(0), "executing");
-    assert!(saved.get::<_, Option<String>>(1).is_none());
-    assert_eq!(saved.get::<_, String>(2), "[]");
-    assert_eq!(saved.get::<_, i64>(3), 0);
-    assert_eq!(
-        f.runtime.list_workers().unwrap()[0].worker_id.to_string(),
-        id
-    );
-    assert_eq!(
-        f.singleton_owner(&f.db).await,
-        (RUNTIME_ID.into(), id.into(), 1)
-    );
-    f.assert_parent(id).await;
+
+    let assert_preserved = async |f: &WorkerProduct| {
+        let saved = f.db.query_one(
+            "SELECT o.operation_id, o.state, o.dispatch_phase, o.completion_fingerprint,
+                    o.blockers_json, NOT EXISTS (
+                      SELECT 1 FROM yoi_catalog.worker_session_archives WHERE operation_id=o.operation_id
+                      UNION ALL
+                      SELECT 1 FROM yoi_catalog.worker_diagnostics_archives WHERE operation_id=o.operation_id
+                      UNION ALL
+                      SELECT 1 FROM yoi_catalog.worker_tombstones WHERE operation_id=o.operation_id
+                      UNION ALL
+                      SELECT 1 FROM yoi_catalog.worker_retention_audit_events WHERE operation_id=o.operation_id
+                    )
+             FROM yoi_catalog.worker_removal_operations o
+             WHERE o.workspace_id=$1 AND o.runtime_id=$2 AND o.worker_id=$3",
+            &[&f.workspace, &RUNTIME_ID, &id],
+        ).await.unwrap();
+        assert_eq!(saved.get::<_, &str>(1), "executing");
+        assert_eq!(saved.get::<_, &str>(2), "initial_freeze");
+        assert!(saved.get::<_, Option<String>>(3).is_none());
+        assert_eq!(saved.get::<_, &str>(4), "[]");
+        assert!(saved.get::<_, bool>(5), "unexpected retention or audit row");
+        assert_eq!(
+            f.observe_launch(&f.db, LAUNCH).await.as_ref(),
+            Some(&launch)
+        );
+        assert_eq!(
+            f.singleton_owner(&f.db).await,
+            (RUNTIME_ID.into(), id.into(), 1)
+        );
+        let workers = f.runtime.list_workers().unwrap();
+        let [worker] = workers.as_slice() else {
+            panic!("expected the single stopped Worker: {workers:?}");
+        };
+        assert_eq!(worker.worker_id.to_string(), id);
+        assert_eq!(
+            f.runtime
+                .worker_detail(&worker.worker_ref)
+                .unwrap()
+                .lifecycle,
+            WorkerLifecycleState::Stopped
+        );
+        saved.get::<_, String>(0)
+    };
+    let operation = assert_preserved(&f).await;
     server.shutdown().unwrap();
+
+    // Restore transport and restart the Server, but never resubmit cleanup.
+    // Count and block any unexpected freeze or retention send from startup.
+    let mutation_calls = Arc::new(AtomicUsize::new(0));
+    let probe = mutation_calls.clone();
+    f.restart_listener_with(move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let probe = probe.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let path = request.uri().path();
+                    if request.method() == axum::http::Method::POST
+                        && (path.ends_with("/retention/freeze")
+                            || path.ends_with("/retention/execute"))
+                    {
+                        probe.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    let restarted = f.serve();
+    ready(&restarted, &f.http).await;
+    let retained = f.cleanup_plan().await;
+    let [candidate] = retained.workers.as_slice() else {
+        panic!("expected one retained cleanup candidate: {retained:?}");
+    };
+    assert_eq!(candidate.worker_id, id);
+    assert_eq!(
+        candidate.removal_operation_id.as_deref(),
+        Some(operation.as_str())
+    );
+    assert_eq!(assert_preserved(&f).await, operation);
+    f.assert_parent(id).await;
+    restarted.shutdown().unwrap();
+    f.stop_listener().await;
+    assert_eq!(mutation_calls.load(Ordering::SeqCst), 0);
     f.finish().await;
 }
 

@@ -20,7 +20,13 @@ mod backend_job_application;
 mod backend_job_profile;
 mod backend_job_receipt;
 mod backend_job_recovery;
-mod backend_recording_job;
+pub(crate) mod backend_recording_job;
+#[cfg(unix)]
+#[path = "catalog_mr_provider.rs"]
+mod catalog_mr_provider;
+#[cfg(unix)]
+#[path = "catalog_mr_routes.rs"]
+mod catalog_mr_routes;
 #[cfg(unix)]
 #[path = "catalog_subject_body.rs"]
 mod catalog_subject_body;
@@ -30,6 +36,9 @@ pub(crate) mod catalog_workdir_worker;
 #[cfg(unix)]
 #[path = "catalog_worker_create.rs"]
 mod catalog_worker_create;
+#[cfg(unix)]
+#[path = "catalog_worker_restore.rs"]
+mod catalog_worker_restore;
 #[path = "workdir_creation_backend.rs"]
 mod workdir_creation_backend;
 #[path = "workdir_removal_backend.rs"]
@@ -40,6 +49,8 @@ mod chat;
 mod core_worker_creation;
 mod external_grant_failure;
 mod external_operation_audit;
+mod external_sharing;
+use external_sharing::ExternalSharingHost;
 #[cfg(test)]
 mod external_receive_test;
 mod feature_initialization;
@@ -59,7 +70,7 @@ mod provider_source_policy;
 mod review_status;
 mod service_authority;
 pub(crate) mod session_registration;
-mod subject_authorization;
+pub(crate) mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
 pub(crate) mod ticket_conversation;
@@ -74,7 +85,7 @@ mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
 mod subject_body;
 mod subjektiv_deletion;
-mod subjektiv_job;
+pub(crate) mod subjektiv_job;
 pub(crate) mod subjektiv_journal;
 mod subjektiv_journal_browser;
 mod subjektiv_memory_journal;
@@ -246,7 +257,7 @@ use crate::backend_job::{
     ABSOLUTE_MAX_CONCURRENT_JOBS, BackendJobAttemptRecord, BackendJobAttemptState,
     BackendJobRequest, BackendJobReservation, BackendJobResultAcceptance,
     BackendJobResultSubmission, BackendJobState, BackendJobWorkerCleanupState,
-    MAX_JOB_DELIVERY_BYTES, allocation_key,
+    MAX_JOB_DELIVERY_BYTES,
 };
 use crate::companion::{
     CompanionCancelRequest, CompanionConsole, CompanionMessageRequest, CompanionMessageResponse,
@@ -1244,8 +1255,15 @@ impl ExternalProviderRegistry {
 }
 
 #[derive(Clone)]
+enum ExternalProviderAuditStore {
+    Sqlite(Arc<dyn ControlPlaneStore>),
+    #[cfg(unix)]
+    Postgres(Arc<crate::worker_source::PostgresCatalog>),
+}
+
+#[derive(Clone)]
 struct ExternalProviderAuditContext {
-    store: Arc<dyn ControlPlaneStore>,
+    store: ExternalProviderAuditStore,
     workspace_id: String,
     actor_key: String,
     attachment_alias: String,
@@ -1342,29 +1360,48 @@ impl ExternalProviderWorkdirSession {
         let operation_kind = operation_kind.to_owned();
         let outcome = outcome.to_owned();
         let connection = self.connection.clone();
-        let result = audit
-            .store
-            .db_executor()
-            .run(move || {
-                audit.store.record_external_workdir_audit(
-                    &audit.workspace_id,
-                    "worker",
-                    &audit.actor_key,
-                    "external_workdir_operation",
-                    &connection.grant_id,
-                    Some(operation_id.as_str()),
-                    &outcome,
-                    &format!(
-                        "workdir_id={} attachment_alias={} operation_kind={} generation={}",
-                        connection.workdir_id,
-                        audit.attachment_alias,
-                        operation_kind,
-                        connection.generation
-                    ),
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                )
-            })
-            .await;
+        let summary = format!(
+            "workdir_id={} attachment_alias={} operation_kind={} generation={}",
+            connection.workdir_id, audit.attachment_alias, operation_kind, connection.generation,
+        );
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let result = match audit.store {
+            ExternalProviderAuditStore::Sqlite(store) => {
+                store
+                    .clone()
+                    .db_executor()
+                    .run(move || {
+                        store.record_external_workdir_audit(
+                            &audit.workspace_id,
+                            "worker",
+                            &audit.actor_key,
+                            "external_workdir_operation",
+                            &connection.grant_id,
+                            Some(operation_id.as_str()),
+                            &outcome,
+                            &summary,
+                            &now,
+                        )
+                    })
+                    .await
+            }
+            #[cfg(unix)]
+            ExternalProviderAuditStore::Postgres(store) => {
+                store
+                    .record_external_workdir_audit(
+                        &audit.workspace_id,
+                        "worker",
+                        &audit.actor_key,
+                        "external_workdir_operation",
+                        &connection.grant_id,
+                        Some(operation_id.as_str()),
+                        &outcome,
+                        &summary,
+                        &now,
+                    )
+                    .await
+            }
+        };
         result.map_err(|_| {
             let failure = workdir::http::WorkdirAuditFailure {
                 operation_id: operation_id_for_notification,
@@ -2406,6 +2443,12 @@ enum ServerApiContractService {
         Arc<crate::worker_source::PostgresCatalog>,
         crate::user_notifications::Changes,
     ),
+    #[cfg(unix)]
+    PostgresFlowSources(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresRuntimeEnrollment(Arc<runtime_enrollment::PostgresRuntimeEnrollment>),
+    #[cfg(unix)]
+    PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2419,7 +2462,10 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => {
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2443,7 +2489,10 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2459,7 +2508,10 @@ impl ServerApiContractService {
             #[cfg(unix)]
             Self::PostgresWorkerCreate(_)
             | Self::PostgresSubjectBody(_)
-            | Self::PostgresUserNotifications(..) => Err(Self::unavailable_contract()),
+            | Self::PostgresUserNotifications(..)
+            | Self::PostgresFlowSources(_)
+            | Self::PostgresRuntimeEnrollment(_)
+            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -5140,6 +5192,31 @@ mod catalog_hosting_routes;
 #[cfg(unix)]
 pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
 
+#[cfg(unix)]
+#[path = "catalog_flow_routes.rs"]
+mod catalog_flow_routes;
+#[cfg(unix)]
+#[path = "catalog_repository_access_routes.rs"]
+mod catalog_repository_access_routes;
+#[cfg(all(unix, test))]
+pub(crate) async fn postgres_flow_test_router(launch: CatalogLaunch) -> Router {
+    postgres_test_router_at(launch, "127.0.0.1:3137".parse().unwrap()).await
+}
+
+#[cfg(all(unix, test))]
+pub(crate) async fn postgres_test_router_at(
+    launch: CatalogLaunch,
+    listen: std::net::SocketAddr,
+) -> Router {
+    launch.prepare(Some(listen)).await.unwrap().0
+}
+
+#[cfg(all(unix, test))]
+pub(crate) use tests::flow_source_route_contract;
+
+#[cfg(unix)]
+#[path = "server/catalog_backend_job.rs"]
+pub(crate) mod catalog_backend_job;
 #[path = "catalog_startup.rs"]
 mod catalog_startup;
 pub use catalog_startup::CatalogLaunch;
@@ -8697,6 +8774,14 @@ fn generated_workspace_catalog_contract_router(service: ServerApiContractService
         ))
 }
 
+fn generated_flow_source_router(service: Arc<ServerApiContractService>) -> Router {
+    Router::new()
+        .merge(server_api::server_api_axum::flow_list(service.clone()))
+        .merge(server_api::server_api_axum::flow_put(service.clone()))
+        .merge(server_api::server_api_axum::flow_resolve(service.clone()))
+        .merge(server_api::server_api_axum::flow_get(service))
+}
+
 fn generated_workspace_contract_router(service: ServerApiContractService) -> Router {
     let service = Arc::new(service);
     Router::new()
@@ -8772,10 +8857,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::profile_settings(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::flow_list(service.clone()))
-        .merge(server_api::server_api_axum::flow_put(service.clone()))
-        .merge(server_api::server_api_axum::flow_resolve(service.clone()))
-        .merge(server_api::server_api_axum::flow_get(service.clone()))
+        .merge(generated_flow_source_router(service.clone()))
         .merge(server_api::server_api_axum::operation_authorize(
             service.clone(),
         ))
@@ -10684,6 +10766,17 @@ impl server_api::ServerApi for ServerApiContractService {
         actor: RequestActor,
         workspace_id: String,
     ) -> std::result::Result<RepositoryAccessProjection, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_access_projection(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10702,6 +10795,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshCredentialListResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, true)
+                        .await?;
+                    ssh::list_credentials(tx, &workspace_id, &projection)
+                        .await
+                        .map(server_api::RepositorySshCredentialListResponse)
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_list_repository_ssh_credentials(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10718,6 +10826,27 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: CreateRepositorySshCredentialRequest,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog_repository_access_routes::require_unreserved_credential(
+                        &request.credential_id,
+                    )?;
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::create_credential(
+                        tx,
+                        &protection,
+                        &workspace_id,
+                        request,
+                        &actor.account_id,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_create_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10735,6 +10864,27 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: GenerateRepositorySshCredentialRequest,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    catalog_repository_access_routes::require_unreserved_credential(
+                        &request.credential_id,
+                    )?;
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::generate_credential(
+                        tx,
+                        &protection,
+                        &workspace_id,
+                        request,
+                        &actor.account_id,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_generate_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10752,6 +10902,23 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         credential_id: String,
     ) -> std::result::Result<RepositorySshCredential, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_credentials(tx, &workspace_id, &projection)
+                        .await?
+                        .into_iter()
+                        .find(|item| item.credential_id == credential_id)
+                        .ok_or(Error::InvalidRecordId(credential_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_credential(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryCredentialPath {
@@ -10792,6 +10959,19 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         credential_id: String,
     ) -> std::result::Result<RepositorySshPublicKey, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let protection = catalog.repository_secret_protection().await?;
+                    ssh::credential_public_key(tx, &protection, &workspace_id, &credential_id)
+                        .await?
+                        .ok_or(Error::InvalidRecordId(credential_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_public_key(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryCredentialPath {
@@ -10834,6 +11014,21 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshHostTrustListResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_host_trusts(tx, &workspace_id, &projection)
+                        .await
+                        .map(server_api::RepositorySshHostTrustListResponse)
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_list_repository_ssh_host_trusts(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -10853,6 +11048,22 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositorySshHostTrustMutationResponse,
         server_api::RepositoryAccessApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let created = request.expected_fingerprint.is_none();
+                    let host_trust =
+                        ssh::put_host_trust(tx, &workspace_id, request, &actor.account_id).await?;
+                    Ok(server_api::RepositorySshHostTrustMutationResponse {
+                        host_trust,
+                        created,
+                    })
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         let created = request.expected_fingerprint.is_none();
         scoped_put_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
@@ -10876,6 +11087,23 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         host_trust_id: String,
     ) -> std::result::Result<RepositorySshHostTrust, server_api::RepositoryAccessApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            use crate::repository_access::postgres as ssh;
+            return catalog
+                .repository_settings(&workspace_id, &actor, async |tx| {
+                    let projection = catalog
+                        .repository_settings_projection(tx, &workspace_id, false)
+                        .await?;
+                    ssh::list_host_trusts(tx, &workspace_id, &projection)
+                        .await?
+                        .into_iter()
+                        .find(|item| item.host_trust_id == host_trust_id)
+                        .ok_or(Error::InvalidRecordId(host_trust_id))
+                })
+                .await
+                .map_err(|error| ApiError::from(error).into_repository_access_api_error());
+        }
         scoped_get_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryHostTrustPath {
@@ -11028,9 +11256,26 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_list(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
     ) -> std::result::Result<server_api::FlowSourceListResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    Ok(server_api::FlowSourceListResponse(
+                        PostgresCatalog::list_flow_sources_pg(tx, &workspace_id)
+                            .await?
+                            .into_iter()
+                            .map(flow_source_record_to_api)
+                            .collect(),
+                    ))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_list_flows(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11049,9 +11294,32 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_put(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         request: server_api::PutFlowRequest,
     ) -> std::result::Result<server_api::FlowSourceRecord, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, true, async |tx| {
+                    let definition = prepare_scoped_flow(&request)?;
+                    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                    PostgresCatalog::put_flow_source_pg(
+                        tx,
+                        &workspace_id,
+                        &request.path,
+                        &request.content,
+                        &definition,
+                        &now,
+                    )
+                    .await
+                    .map(flow_source_record_to_api)
+                    .map_err(FlowSourceFailure::from_storage)
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_put_flow(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11064,11 +11332,43 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_resolve(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         request: server_api::FlowSourceResolveRequest,
     ) -> std::result::Result<server_api::ResolvedFlowSource, server_api::RepositoryApiError> {
         let request = flow_source_resolve_request_from_api(request)
             .map_err(|error| ApiError::from(error).into_repository_api_error())?;
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    let response = match &request.selector {
+                        flow::FlowSelector::Builtin { slug } => resolve_builtin_flow(
+                            &workspace_id,
+                            &request.selector,
+                            slug,
+                            flow::builtin_flow_source(slug),
+                        )?,
+                        flow::FlowSelector::Workspace { slug } => {
+                            let (flow_id, content_digest, definition) =
+                                PostgresCatalog::resolve_flow_source_pg(tx, &workspace_id, slug)
+                                    .await
+                                    .map_err(FlowSourceFailure::from_storage)?;
+                            ResolvedFlowSource {
+                                selector: request.selector.clone(),
+                                workspace_id: workspace_id.clone(),
+                                flow_id,
+                                content_digest,
+                                definition,
+                            }
+                        }
+                    };
+                    Ok(resolved_flow_source_to_api(response))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_resolve_flow_source(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -11081,9 +11381,23 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn flow_get(
         &self,
+        _context: server_api::ServerRequestContext,
         workspace_id: String,
         flow_id: String,
     ) -> std::result::Result<server_api::FlowSourceRecord, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresFlowSources(store) = self {
+            use crate::worker_source::PostgresCatalog;
+            return store
+                .with_flow_sources(&workspace_id, &_context, false, async |tx| {
+                    PostgresCatalog::get_flow_source_pg(tx, &workspace_id, &flow_id)
+                        .await?
+                        .map(flow_source_record_to_api)
+                        .ok_or(Error::InvalidRecordId(flow_id))
+                })
+                .await
+                .map_err(|e| ApiError::from(e).into_repository_api_error());
+        }
         scoped_get_flow(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedFlowPath {
@@ -12694,6 +13008,13 @@ impl server_api::ServerApi for ServerApiContractService {
         &self,
         workspace_id: String,
     ) -> std::result::Result<WorkspacePublicIdentityBundle, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .identity(&workspace_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::identity(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12708,6 +13029,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::SignedRuntimeEnrollmentRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .submit(&workspace_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::submit(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12723,6 +13051,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::SignedRuntimeEnrollmentRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .status(&workspace_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::status(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12741,6 +13076,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RuntimeEnrollmentListResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .list(&workspace_id, &actor)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::list(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedWorkspacePath { workspace_id }),
@@ -12758,6 +13100,13 @@ impl server_api::ServerApi for ServerApiContractService {
         enrollment_id: String,
         request: server_api::RuntimeEnrollmentDecisionRequest,
     ) -> std::result::Result<server_api::RuntimeEnrollment, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeEnrollment(enrollment) = self {
+            return enrollment
+                .decide(&workspace_id, &enrollment_id, request, &actor)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         runtime_enrollment::decide(
             State(self.workspace_api()?.clone()),
             AxumPath(runtime_enrollment::DecisionPath {
@@ -13219,6 +13568,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(context, None, &runtime_id, &worker_id, request)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         restore_runtime_worker_with_context(api, runtime_id, worker_id, operation_context, request)
@@ -13236,6 +13592,19 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresWorkerCreate(create) = self {
+            return create
+                .restore(
+                    context,
+                    Some(&workspace_id),
+                    &runtime_id,
+                    &worker_id,
+                    request,
+                )
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
         validate_workspace_scope(&api, &workspace_id)
@@ -16512,7 +16881,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         post(managed_workdirs::prepare_runtime_source),
     )
     .route(
-        "/api/w/{workspace_id}/workers/self/backend-job-result",
+        backend_job_receipt::ROUTE,
         post(backend_job_receipt::submit),
     )
     .route("/api/w/{workspace_id}/subjektiv/journal/release", post(subjektiv_journal::release_route))
@@ -16536,7 +16905,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         // Job callback: require its own verified Worker and current binding,
         // without reopening admission for POST or any other Host operation.
         .route(
-            "/api/w/{workspace_id}/workers/self/backend-job-result",
+            backend_job_receipt::ROUTE,
             get(backend_job_receipt::lookup).with_state(api),
         )
         .layer(middleware::from_fn(log_failed_api_response))
@@ -16942,6 +17311,21 @@ async fn scoped_list_flows(
         .await
 }
 
+fn prepare_scoped_flow(
+    request: &server_api::PutFlowRequest,
+) -> Result<flow::CompiledFlowDefinition> {
+    let definition = flow::compile_flow_source(&request.content)
+        .map_err(FlowSourceFailure::InvalidSource)
+        .map_err(Error::from)?;
+    let expected_path = format!("flows/{}.dcdl", definition.name);
+    if request.path != expected_path {
+        return Err(
+            Error::InvalidInput(format!("Flow source path must be `{expected_path}`")).into(),
+        );
+    }
+    Ok(definition)
+}
+
 async fn scoped_put_flow(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
@@ -16951,16 +17335,7 @@ async fn scoped_put_flow(
         .db_executor()
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
-            let definition = flow::compile_flow_source(&request.content)
-                .map_err(FlowSourceFailure::InvalidSource)
-                .map_err(Error::from)?;
-            let expected_path = format!("flows/{}.dcdl", definition.name);
-            if request.path != expected_path {
-                return Err(Error::InvalidInput(format!(
-                    "Flow source path must be `{expected_path}`"
-                ))
-                .into());
-            }
+            prepare_scoped_flow(&request)?;
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
             let saved = api
                 .store
@@ -16975,6 +17350,25 @@ async fn scoped_put_flow(
             Ok(Json(saved))
         })
         .await
+}
+
+fn resolve_builtin_flow(
+    workspace_id: &str,
+    selector: &flow::FlowSelector,
+    slug: &str,
+    builtin: Option<flow::BuiltinFlowSource>,
+) -> Result<ResolvedFlowSource> {
+    let definition = builtin
+        .ok_or(FlowSourceFailure::SelectorNotFound)?
+        .compile()
+        .map_err(FlowSourceFailure::BuiltinEvaluationFailed)?;
+    Ok(ResolvedFlowSource {
+        selector: selector.clone(),
+        workspace_id: workspace_id.to_owned(),
+        flow_id: format!("builtin:{slug}"),
+        content_digest: definition.content_digest.clone(),
+        definition,
+    })
 }
 
 async fn scoped_resolve_flow_source(
@@ -16994,20 +17388,7 @@ async fn scoped_resolve_flow_source(
                         .flow_builtin_fixture
                         .filter(|source| source.slug == slug)
                         .or(builtin);
-                    let builtin = builtin
-                        .ok_or(FlowSourceFailure::SelectorNotFound)
-                        .map_err(Error::from)?;
-                    let definition = builtin
-                        .compile()
-                        .map_err(FlowSourceFailure::BuiltinEvaluationFailed)
-                        .map_err(Error::from)?;
-                    ResolvedFlowSource {
-                        selector: request.selector.clone(),
-                        workspace_id: path.workspace_id,
-                        flow_id: format!("builtin:{slug}"),
-                        content_digest: definition.content_digest.clone(),
-                        definition,
-                    }
+                    resolve_builtin_flow(&path.workspace_id, &request.selector, slug, builtin)?
                 }
                 flow::FlowSelector::Workspace { slug } => {
                     let source = api
@@ -17163,6 +17544,13 @@ fn project_workspace_signing_identity(
     api: &WorkspaceApi,
     identity: crate::store::WorkspaceSigningIdentityRecord,
 ) -> Result<WorkspaceSigningIdentityResponse> {
+    project_workspace_signing_identity_at_url(api.config.backend_base_url.as_deref(), identity)
+}
+
+fn project_workspace_signing_identity_at_url(
+    backend_url: Option<&str>,
+    identity: crate::store::WorkspaceSigningIdentityRecord,
+) -> Result<WorkspaceSigningIdentityResponse> {
     let state = match identity.state.as_str() {
         "pending_provisioning" => WorkspaceSigningIdentityState::PendingProvisioning,
         "active" => WorkspaceSigningIdentityState::Active,
@@ -17186,10 +17574,7 @@ fn project_workspace_signing_identity(
                 "Active Workspace signing identity has no public key fingerprint",
             )
         })?;
-        let backend_url = api
-            .config
-            .backend_base_url
-            .as_deref()
+        let backend_url = backend_url
             .ok_or_else(|| {
                 crate::workspace_signing_identity::identity_error(
                     "workspace_signing_identity_backend_url_unavailable",
@@ -19561,7 +19946,9 @@ fn public_review_decision(decision: merge_request::ReviewDecision) -> server_api
     }
 }
 
-fn internal_review_decision(decision: server_api::ReviewDecision) -> merge_request::ReviewDecision {
+pub(crate) fn internal_review_decision(
+    decision: server_api::ReviewDecision,
+) -> merge_request::ReviewDecision {
     match decision {
         server_api::ReviewDecision::Approve => merge_request::ReviewDecision::Approve,
         server_api::ReviewDecision::RequestChanges => merge_request::ReviewDecision::RequestChanges,
@@ -19578,7 +19965,9 @@ fn public_review_finding(finding: merge_request::ReviewFinding) -> server_api::R
     }
 }
 
-fn internal_review_finding(finding: server_api::ReviewFinding) -> merge_request::ReviewFinding {
+pub(crate) fn internal_review_finding(
+    finding: server_api::ReviewFinding,
+) -> merge_request::ReviewFinding {
     merge_request::ReviewFinding {
         severity: finding.severity,
         code: finding.code,
@@ -19835,7 +20224,14 @@ fn public_merge_request(
         .get_repository(workspace_id, &mr.repository_id)?
         .map(|repository| repository.repository_key)
         .ok_or_else(|| ApiError::from(Error::UnknownRepository(mr.repository_id.clone())))?;
-    Ok(server_api::PublicMergeRequest {
+    Ok(public_merge_request_from_record(mr, repository_key))
+}
+
+fn public_merge_request_from_record(
+    mr: merge_request::MergeRequest,
+    repository_key: String,
+) -> server_api::PublicMergeRequest {
+    server_api::PublicMergeRequest {
         workspace_id: mr.workspace_id,
         merge_request_id: mr.merge_request_id,
         repository_key,
@@ -19850,7 +20246,7 @@ fn public_merge_request(
             .into_iter()
             .map(public_merge_request_thread_event)
             .collect(),
-    })
+    }
 }
 
 async fn scoped_list_merge_requests(
@@ -21685,7 +22081,7 @@ async fn open_current_worker_workdir_session_locked(
             ExternalProviderWorkdirSession::new(
                 connection,
                 Some(ExternalProviderAuditContext {
-                    store: api.store.clone(),
+                    store: ExternalProviderAuditStore::Sqlite(api.store.clone()),
                     workspace_id: api.config.workspace_id.clone(),
                     actor_key: format!("{}:{}", worker.runtime_id, worker.worker_id),
                     attachment_alias: link.alias.clone(),
@@ -26557,25 +26953,28 @@ fn project_workspace_runtime_config(
                 Vec::new(),
             )
         })?;
+    Ok(runtime_config_bundle_response(bundle, if_none_match))
+}
+
+fn runtime_config_bundle_response(
+    bundle: worker_runtime::config_bundle::ConfigBundle,
+    if_none_match: Option<String>,
+) -> server_api::server_api_responses::WorkspaceRuntimeConfig {
     let etag = worker_runtime::config_bundle::workspace_config_etag(&bundle.metadata.digest);
     let header_cache_control = "no-cache".to_owned();
     if if_none_match.is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == etag))
     {
-        return Ok(
-            server_api::server_api_responses::WorkspaceRuntimeConfig::Status304 {
-                header_etag: etag,
-                header_cache_control,
-            },
-        );
-    }
-    let body = server_api::WorkspaceRuntimeConfigResponse::from(bundle);
-    Ok(
-        server_api::server_api_responses::WorkspaceRuntimeConfig::Status200 {
-            body,
+        return server_api::server_api_responses::WorkspaceRuntimeConfig::Status304 {
             header_etag: etag,
             header_cache_control,
-        },
-    )
+        };
+    }
+    let body = server_api::WorkspaceRuntimeConfigResponse::from(bundle);
+    server_api::server_api_responses::WorkspaceRuntimeConfig::Status200 {
+        body,
+        header_etag: etag,
+        header_cache_control,
+    }
 }
 
 async fn scoped_list_runtimes(
@@ -28528,24 +28927,60 @@ async fn scoped_create_external_workdir_grant(
     Json(request): Json<ExternalWorkdirGrantCreateRequest>,
     session_credential_digest: String,
 ) -> ApiResult<(StatusCode, Json<ExternalWorkdirGrantResponse>)> {
-    api.store.db_executor().run(move || {
+    api.store
+        .db_executor()
+        .run(move || {
+            validate_workspace_scope(&api, &path.workspace_id)?;
+            let (grant, workdir) = prepare_external_workdir_grant(
+                &path.workspace_id,
+                &actor.account_id,
+                request,
+                session_credential_digest,
+            )?;
+            api.store.create_external_workdir_grant(&grant, &workdir)?;
+            schedule_external_workdir_expiry(&api, &grant)?;
+            Ok((
+                StatusCode::CREATED,
+                Json(external_workdir_grant_response(&api, &grant)?),
+            ))
+        })
+        .await
+}
 
-    validate_workspace_scope(&api, &path.workspace_id)?;
+fn prepare_external_workdir_grant(
+    workspace: &str,
+    creator: &str,
+    request: ExternalWorkdirGrantCreateRequest,
+    session_credential_digest: String,
+) -> ApiResult<(ExternalWorkdirGrantRecord, WorkdirRegistryRecord)> {
     let display_name = request.display_name.trim();
     if display_name.is_empty()
         || display_name.len() > 100
         || display_name.chars().any(char::is_control)
     {
-        return Err(ApiError::workdir_management_source(Error::InvalidInput("Invalid External Workdir display name".into()), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantDisplayNameInvalid));
+        return Err(ApiError::workdir_management_source(
+            Error::InvalidInput("Invalid External Workdir display name".into()),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantDisplayNameInvalid,
+        ));
     }
     if request
         .ttl_seconds
         .is_some_and(|ttl_seconds| !(60..=86_400).contains(&ttl_seconds))
     {
-        return Err(ApiError::workdir_management_source(Error::InvalidInput("Invalid External Workdir expiry duration".into()), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantTtlInvalid));
+        return Err(ApiError::workdir_management_source(
+            Error::InvalidInput("Invalid External Workdir expiry duration".into()),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantTtlInvalid,
+        ));
     }
-    ExternalProviderInstanceId::new(request.provider_instance_id.clone())
-        .map_err(|message| ApiError::workdir_management_source(Error::InvalidInput(message), workdir::management_failure::WorkdirManagementOperation::GrantCreate, workdir::management_failure::WorkdirManagementReason::GrantProviderIdentityInvalid))?;
+    ExternalProviderInstanceId::new(request.provider_instance_id.clone()).map_err(|message| {
+        ApiError::workdir_management_source(
+            Error::InvalidInput(message),
+            workdir::management_failure::WorkdirManagementOperation::GrantCreate,
+            workdir::management_failure::WorkdirManagementReason::GrantProviderIdentityInvalid,
+        )
+    })?;
     let now = Utc::now();
     let created_at = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
     let expires_at = request
@@ -28557,15 +28992,19 @@ async fn scoped_create_external_workdir_grant(
     let workdir_id = format!("external-{}", Uuid::now_v7());
     let grant = ExternalWorkdirGrantRecord {
         grant_id: grant_id.clone(),
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.to_owned(),
         workdir_id: workdir_id.clone(),
         provider_instance_id: request.provider_instance_id,
         session_credential_digest: Some(session_credential_digest),
-        reconnect_deadline_at: Some((now + Duration::seconds(workdir::external::EXTERNAL_WORKDIR_RECONNECT_GRACE_SECS as i64))
-            .to_rfc3339_opts(SecondsFormat::Nanos, true)),
+        reconnect_deadline_at: Some(
+            (now + Duration::seconds(
+                workdir::external::EXTERNAL_WORKDIR_RECONNECT_GRACE_SECS as i64,
+            ))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true),
+        ),
         display_name: display_name.to_string(),
         permissions: permissions.to_string(),
-        created_by: actor.account_id,
+        created_by: creator.to_owned(),
         created_at: created_at.clone(),
         expires_at: expires_at.clone(),
         generation: 1,
@@ -28573,7 +29012,7 @@ async fn scoped_create_external_workdir_grant(
         updated_at: created_at.clone(),
     };
     let workdir = WorkdirRegistryRecord {
-        workspace_id: api.config.workspace_id.clone(),
+        workspace_id: workspace.to_owned(),
         workdir_id: workdir_id.clone(),
         display_name: Some(display_name.to_string()),
         source: WorkdirRegistrySource::ExternalGrant {
@@ -28591,14 +29030,7 @@ async fn scoped_create_external_workdir_grant(
         created_at,
         updated_at: grant.updated_at.clone(),
     };
-    api.store.create_external_workdir_grant(&grant, &workdir)?;
-    schedule_external_workdir_expiry(&api, &grant)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(external_workdir_grant_response(&api, &grant)?),
-    ))
-
-    }).await
+    Ok((grant, workdir))
 }
 
 fn external_workdir_grant_response(
@@ -28621,6 +29053,20 @@ fn external_workdir_grant_response(
     };
     let grant = &fresh;
     let (cleanup_state, cleanup_failures) = external_grant_failure::observation(api, grant);
+    project_external_workdir_grant(
+        grant,
+        cleanup_state,
+        cleanup_failures,
+        external_grant_failure::connection_observations(api, grant),
+    )
+}
+
+fn project_external_workdir_grant(
+    grant: &ExternalWorkdirGrantRecord,
+    cleanup_state: String,
+    cleanup_failures: Vec<protocol::startup_failure::StartupFailureAttachment>,
+    connection_observations: Vec<server_api::ExternalWorkdirConnectionObservation>,
+) -> Result<ExternalWorkdirGrantResponse> {
     Ok(ExternalWorkdirGrantResponse {
         grant_id: grant.grant_id.clone(),
         workspace_id: grant.workspace_id.clone(),
@@ -28633,7 +29079,7 @@ fn external_workdir_grant_response(
         status: grant.status.clone(),
         cleanup_state,
         cleanup_failures,
-        connection_observations: external_grant_failure::connection_observations(api, grant),
+        connection_observations,
     })
 }
 
@@ -28718,7 +29164,9 @@ async fn external_workdir_provider_upgrade(
     Ok(ws
         .max_message_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
         .max_frame_size(workdir::external::MAX_EXTERNAL_PROVIDER_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_external_workdir_provider(api, grant, socket)))
+        .on_upgrade(move |socket| {
+            serve_external_workdir_provider(ExternalSharingHost::Sqlite(api), grant, socket)
+        }))
 }
 
 async fn external_provider_membership(
@@ -28742,12 +29190,12 @@ async fn external_provider_membership(
 }
 
 async fn send_external_workdir_server_frame(
-    api: &WorkspaceApi,
+    api: &ExternalSharingHost,
     grant: &ExternalWorkdirGrantRecord,
     socket: &mut WebSocket,
     frame: &ExternalWorkdirServerFrame,
 ) -> Result<()> {
-    external_provider_membership(api, grant).await?;
+    api.authorize_frame(grant, frame).await?;
     let text = serde_json::to_string(frame).map_err(Error::ExternalWorkdirFrameEncoding)?;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -28789,7 +29237,7 @@ fn external_workdir_registration_parse_error(text: &str) -> String {
 }
 
 async fn serve_external_workdir_provider(
-    api: WorkspaceApi,
+    api: ExternalSharingHost,
     initial_grant: ExternalWorkdirGrantRecord,
     mut socket: WebSocket,
 ) {
@@ -28806,8 +29254,7 @@ async fn serve_external_workdir_provider(
                         reason: Reason::GrantConnectionProtocolFailed,
                     },
                 };
-                external_grant_failure::observe_connection(
-                    &api,
+                api.observe_connection(
                     &initial_grant,
                     initial_grant.generation,
                     Closed::InvalidFrame,
@@ -28826,18 +29273,14 @@ async fn serve_external_workdir_provider(
                 return;
             }
         };
-    if external_provider_membership(&api, &initial_grant)
-        .await
-        .is_err()
-    {
+    if api.membership(&initial_grant).await.is_err() {
         return;
     }
     let registration_frame =
         match serde_json::from_str::<ExternalWorkdirProviderFrame>(&registration_text) {
             Ok(frame) => frame,
             Err(error) => {
-                external_grant_failure::observe_connection(
-                    &api,
+                api.observe_connection(
                     &initial_grant,
                     initial_grant.generation,
                     Closed::InvalidFrame,
@@ -28857,8 +29300,7 @@ async fn serve_external_workdir_provider(
         ..
     } = registration_frame
     else {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -28879,8 +29321,7 @@ async fn serve_external_workdir_provider(
     let expected_capabilities = match external_workdir_capabilities(&initial_grant.permissions) {
         Ok(capabilities) => capabilities,
         Err(error) => {
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 initial_grant.generation,
                 Closed::ActivationFailed,
@@ -28897,8 +29338,7 @@ async fn serve_external_workdir_provider(
         }
     };
     if registration.read_limits != workdir::BoundedReadLimits::EXTERNAL_DEFAULT {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -28929,8 +29369,7 @@ async fn serve_external_workdir_provider(
         || registration.capabilities != expected_capabilities
         || registration.generation == 0
     {
-        external_grant_failure::observe_connection(
-            &api,
+        api.observe_connection(
             &initial_grant,
             initial_grant.generation,
             Closed::InvalidFrame,
@@ -28948,155 +29387,12 @@ async fn serve_external_workdir_provider(
         .await;
         return;
     }
-    let stage_api = api.clone();
-    let stage_grant = initial_grant.clone();
-    let registration_generation = registration.generation;
-    let registration_capabilities = registration.capabilities;
     let activation = api
-        .store
-        .db_executor()
-        .run(move || -> Result<_> {
-            let api = stage_api;
-            let initial_grant = stage_grant;
-            let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-            let expires_at = match external_workdir_expires_at(&initial_grant) {
-                Ok(value) => value,
-                Err(error) => {
-                    let _retained = external_grant_failure::save_connection(
-                        &api,
-                        &initial_grant,
-                        registration_generation,
-                        Closed::ActivationFailed,
-                        Some(external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantActivationFailed,
-                        )),
-                    );
-                    return Ok(None);
-                }
-            };
-            let activated = api.store.activate_external_workdir_grant(
-                &initial_grant.workspace_id,
-                &initial_grant.grant_id,
-                &initial_grant.provider_instance_id,
-                registration_generation,
-                &now,
-            );
-            match activated {
-                Ok(true) => {
-                    let current = api
-                        .store
-                        .get_external_workdir_grant(
-                            &initial_grant.workspace_id,
-                            &initial_grant.grant_id,
-                        )?
-                        .ok_or_else(|| {
-                            Error::Store("Activated External Workdir disappeared".into())
-                        })?;
-                    schedule_external_workdir_expiry(&api, &current)?;
-                }
-                Ok(false) => return Ok(None),
-                Err(error) => {
-                    let _retained = external_grant_failure::save_connection(
-                        &api,
-                        &initial_grant,
-                        registration_generation,
-                        Closed::ActivationFailed,
-                        Some(external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantActivationFailed,
-                        )),
-                    );
-                    return Ok(None);
-                }
-            }
-            if let Err(error) = api.store.record_external_workdir_audit(
-                &initial_grant.workspace_id,
-                "account",
-                &initial_grant.created_by,
-                "external_workdir_provider_connected",
-                &initial_grant.grant_id,
-                None,
-                "online",
-                &format!(
-                    "workdir_id={} generation={}",
-                    initial_grant.workdir_id, registration_generation
-                ),
-                &now,
-            ) {
-                let mut primary =
-                    external_grant_failure::connection_error(error, Reason::GrantAuditFailed);
-                if let Err(error) = api
-                    .store
-                    .update_external_workdir_grant_state(
-                        &initial_grant.workspace_id,
-                        &initial_grant.grant_id,
-                        &initial_grant.provider_instance_id,
-                        registration_generation,
-                        "offline",
-                        &now,
-                    )
-                    .and_then(|updated| {
-                        if updated {
-                            refresh_external_workdir_expiry(&api, &initial_grant.grant_id)?;
-                        }
-                        Ok(())
-                    })
-                {
-                    primary = external_grant_failure::combine(
-                        primary,
-                        external_grant_failure::connection_error(
-                            error,
-                            Reason::GrantConnectionStateFailed,
-                        ),
-                    );
-                }
-                let _retained = external_grant_failure::save_connection(
-                    &api,
-                    &initial_grant,
-                    registration_generation,
-                    Closed::ActivationFailed,
-                    Some(primary),
-                );
-                return Ok(None);
-            }
-            let (sender, commands) = tokio::sync::mpsc::channel(32);
-            let connection = Arc::new(ExternalProviderConnection {
-                grant_id: initial_grant.grant_id.clone(),
-                workdir_id: initial_grant.workdir_id.clone(),
-                provider_instance_id: initial_grant.provider_instance_id.clone(),
-                generation: registration_generation,
-                expires_at,
-                capabilities: registration_capabilities,
-                access_fenced: std::sync::atomic::AtomicBool::new(false),
-                admission: Arc::new(tokio::sync::Semaphore::new(16)),
-                shutdown_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                sender,
-            });
-            // Publish with the accepted activation stage, never in its cancellable waiter.
-            if api
-                .external_workdir_providers
-                .lock()
-                .expect("External Workdir provider registry poisoned")
-                .connected(connection.clone())
-                .is_some()
-            {
-                let _retained = external_grant_failure::save_connection(
-                    &api,
-                    &initial_grant,
-                    registration_generation,
-                    Closed::ActivationFailed,
-                    Some(external_grant_failure::connection_error(
-                        Error::WorkdirAttachmentConflict(
-                            "External provider registry already has a connection".into(),
-                        ),
-                        Reason::AttachmentConflict,
-                    )),
-                );
-                return Ok(None);
-            }
-            Ok(Some((connection, commands)))
-        })
+        .activate(
+            &initial_grant,
+            registration.generation,
+            registration.capabilities,
+        )
         .await;
     let (connection, mut commands) = match activation {
         Ok(Some(activated)) => activated,
@@ -29105,14 +29401,13 @@ async fn serve_external_workdir_provider(
             return;
         }
         Err(error) => {
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
-                .disconnect(&initial_grant.grant_id, registration_generation);
-            external_grant_failure::observe_connection(
-                &api,
+                .disconnect(&initial_grant.grant_id, registration.generation);
+            api.observe_connection(
                 &initial_grant,
-                registration_generation,
+                registration.generation,
                 Closed::ActivationFailed,
                 external_grant_failure::connection_error(error, Reason::GrantActivationFailed),
             )
@@ -29131,32 +29426,17 @@ async fn serve_external_workdir_provider(
         send_external_workdir_server_frame(&api, &initial_grant, &mut socket, &registered).await
     {
         let primary = Arc::new(error);
-        let stage_primary = primary.clone();
-        let stage_api = api.clone();
-        let stage_grant = initial_grant.clone();
-        let stage_connection = connection.clone();
         if let Err(error) = api
-            .store
-            .db_executor()
-            .run(move || -> Result<()> {
-                let _retained = external_grant_failure::registration_failed(
-                    &stage_api,
-                    &stage_grant,
-                    &stage_connection,
-                    stage_primary,
-                );
-                Ok(())
-            })
+            .registration_failed(&initial_grant, &connection, primary.clone())
             .await
         {
             // A generation-bound in-memory fence is safe for Unknown. Never
             // guess or resend the rejected durable state mutation.
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
                 .disconnect(&connection.grant_id, connection.generation);
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 connection.generation,
                 Closed::RegistrationSendFailed,
@@ -29299,7 +29579,7 @@ async fn serve_external_workdir_provider(
                 external_receive_test::selected(&initial_grant.grant_id);
                 #[cfg(test)]
                 external_receive_test::received(&initial_grant.grant_id).await;
-                let incoming = if external_provider_membership(&api, &initial_grant).await.is_ok() {
+                let incoming = if api.membership(&initial_grant).await.is_ok() {
                     incoming
                 } else {
                     None
@@ -29366,102 +29646,19 @@ async fn serve_external_workdir_provider(
     };
     pending.clear();
     let terminal_error = terminal_error.map(Arc::new);
-    let stage_error = terminal_error.clone();
-    let stage_api = api.clone();
-    let stage_grant = initial_grant.clone();
-    let stage_connection = connection.clone();
     let terminal_update = api
-        .store
-        .db_executor()
-        .run(move || -> Result<_> {
-            let api = stage_api;
-            let initial_grant = stage_grant;
-            let connection = stage_connection;
-            api.external_workdir_providers
-                .lock()
-                .expect("External Workdir provider registry poisoned")
-                .disconnect(&connection.grant_id, connection.generation);
-            let mut primary = stage_error.map(|error| {
-                external_grant_failure::connection_error(
-                    Error::ExternalWorkdirConnectionSource(error),
-                    if closed_reason == Closed::InvalidFrame {
-                        Reason::GrantConnectionProtocolFailed
-                    } else {
-                        Reason::GrantConnectionTransportFailed
-                    },
-                )
-            });
-            let state_updated = match api.store.update_external_workdir_grant_state(
-                &initial_grant.workspace_id,
-                &initial_grant.grant_id,
-                &connection.provider_instance_id,
-                connection.generation,
-                terminal_status,
-                &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-            ) {
-                Ok(updated) => updated,
-                Err(error) => {
-                    let followup = external_grant_failure::connection_error(
-                        error,
-                        Reason::GrantConnectionStateFailed,
-                    );
-                    primary = Some(match primary {
-                        Some(error) => external_grant_failure::combine(error, followup),
-                        None => followup,
-                    });
-                    false
-                }
-            };
-            if state_updated
-                && terminal_status == "offline"
-                && let Err(error) = refresh_external_workdir_expiry(&api, &initial_grant.grant_id)
-            {
-                let followup = external_grant_failure::connection_error(
-                    error,
-                    Reason::GrantConnectionStateFailed,
-                );
-                primary = Some(match primary {
-                    Some(error) => external_grant_failure::combine(error, followup),
-                    None => followup,
-                });
-            }
-            if state_updated
-                && let Err(error) = api.store.record_external_workdir_audit(
-                    &initial_grant.workspace_id,
-                    "account",
-                    &initial_grant.created_by,
-                    "external_workdir_provider_disconnected",
-                    &initial_grant.grant_id,
-                    None,
-                    terminal_status,
-                    &format!(
-                        "workdir_id={} generation={}",
-                        initial_grant.workdir_id, connection.generation
-                    ),
-                    &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-                )
-            {
-                let followup =
-                    external_grant_failure::connection_error(error, Reason::GrantAuditFailed);
-                primary = Some(match primary {
-                    Some(error) => external_grant_failure::combine(error, followup),
-                    None => followup,
-                });
-            }
-            let primary = external_grant_failure::save_connection(
-                &api,
-                &initial_grant,
-                connection.generation,
-                closed_reason,
-                primary,
-            );
-            Ok((state_updated, primary))
-        })
+        .closed(
+            &initial_grant,
+            &connection,
+            terminal_status,
+            closed_reason,
+            terminal_error.clone(),
+        )
         .await;
     let (state_updated, primary) = match terminal_update {
         Ok(result) => result,
         Err(error) => {
-            api.external_workdir_providers
+            api.providers()
                 .lock()
                 .expect("External Workdir provider registry poisoned")
                 .disconnect(&connection.grant_id, connection.generation);
@@ -29481,8 +29678,7 @@ async fn serve_external_workdir_provider(
                 ),
                 None => followup,
             };
-            external_grant_failure::observe_connection(
-                &api,
+            api.observe_connection(
                 &initial_grant,
                 connection.generation,
                 closed_reason,
@@ -29496,8 +29692,7 @@ async fn serve_external_workdir_provider(
     // evidence/audit failures do not authorize another mutation or release.
     if state_updated
         && matches!(terminal_status, "expired" | "revoked")
-        && let Err(error) =
-            cleanup_external_workdir_attachments(&api, &initial_grant.workdir_id).await
+        && let Err(error) = api.cleanup(&initial_grant).await
     {
         let mut release = external_grant_failure::connection_error(
             error.error,
@@ -29508,14 +29703,8 @@ async fn serve_external_workdir_provider(
             Some(primary) => external_grant_failure::combine(primary, release),
             None => release,
         };
-        external_grant_failure::observe_connection(
-            &api,
-            &initial_grant,
-            connection.generation,
-            closed_reason,
-            error,
-        )
-        .await;
+        api.observe_connection(&initial_grant, connection.generation, closed_reason, error)
+            .await;
     }
 }
 
@@ -29536,6 +29725,9 @@ fn completed_external_workdir_response(
         return Ok(None);
     };
     if creator != actor.account_id {
+        if operation == workdir::management_failure::WorkdirManagementOperation::GrantInspect {
+            return Err(external_workdir_inspection_creator_error(true));
+        }
         return Err(ApiError::workdir_management_source(
             Error::WorkspacePermissionDenied(
                 "External Workdir history requires the grant creator".into(),
@@ -29551,6 +29743,26 @@ fn completed_external_workdir_response(
         response.generation,
     );
     Ok(Some(response))
+}
+
+fn external_workdir_inspection_missing() -> ApiError {
+    ApiError::workdir_management_source(
+        Error::InvalidInput("Unknown External Workdir grant".into()),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
+    )
+}
+
+fn external_workdir_inspection_creator_error(retired: bool) -> ApiError {
+    ApiError::workdir_management_source(
+        Error::WorkspacePermissionDenied(if retired {
+            "External Workdir history requires the grant creator".into()
+        } else {
+            "External Workdir grant inspection requires the grant creator".into()
+        }),
+        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
+        workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
+    )
 }
 
 async fn scoped_get_external_workdir_grant(
@@ -29589,21 +29801,9 @@ async fn scoped_get_external_workdir_grant(
             let grant = stage_api
                 .store
                 .get_external_workdir_grant(&stage_workspace_id, &stage_grant_id)?
-                .ok_or_else(|| {
-                    ApiError::workdir_management_source(
-                        Error::InvalidInput("Unknown External Workdir grant".into()),
-                        workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                        workdir::management_failure::WorkdirManagementReason::GrantNotFound,
-                    )
-                })?;
+                .ok_or_else(external_workdir_inspection_missing)?;
             if grant.created_by != actor.account_id {
-                return Err(ApiError::workdir_management_source(
-                    Error::WorkspacePermissionDenied(
-                        "External Workdir grant inspection requires the grant creator".into(),
-                    ),
-                    workdir::management_failure::WorkdirManagementOperation::GrantInspect,
-                    workdir::management_failure::WorkdirManagementReason::GrantCreatorRequired,
-                ));
+                return Err(external_workdir_inspection_creator_error(false));
             }
             Ok(grant)
         })
@@ -53553,6 +53753,7 @@ mod tests {
     // The receiver belongs to one mock execution, not to a Runtime WorkerRecord.
     // Bound protocol senders become terminal when Stop drops this execution.
     struct DeterministicWorkerExecution {
+        job_session: Option<PathBuf>,
         execution_id: uuid::Uuid,
         background: Mutex<Vec<std::thread::JoinHandle<()>>>,
         subject_release: std::sync::Mutex<
@@ -53582,6 +53783,7 @@ mod tests {
             let (method_tx, method_rx) = tokio::sync::mpsc::channel(32);
             let (events, _) = tokio::sync::broadcast::channel(32);
             Self {
+                job_session: None,
                 execution_id: uuid::Uuid::now_v7(),
                 background: Mutex::new(Vec::new()),
                 subject_release: std::sync::Mutex::new(None),
@@ -53709,6 +53911,7 @@ mod tests {
     }
 
     struct DeterministicExecutionBackend {
+        job_session_root: Option<PathBuf>,
         route_result: Mutex<Option<runtime_api::WorkerWorkdirRouteReservationOutcome>>,
         fail_settlement: std::sync::atomic::AtomicBool,
         admissions:
@@ -53788,6 +53991,7 @@ mod tests {
                     .as_nanos()
             );
             Self {
+                job_session_root: None,
                 route_result: Default::default(),
                 fail_settlement: Default::default(),
                 admissions: Arc::default(),
@@ -53828,12 +54032,20 @@ mod tests {
     }
 
     impl DeterministicExecutionBackend {
+        fn with_job_session_root(root: &Path) -> Self {
+            Self {
+                job_session_root: Some(root.to_owned()),
+                ..Self::default()
+            }
+        }
+
         // Server-only reopen retains this substituted execution owner's genuine
         // shutdown records. It does not attest a Runtime/provider process restart.
         fn with_retained_stopped_executions(&self) -> Self {
             Self {
                 admissions: self.admissions.clone(),
                 terminations: self.terminations.clone(),
+                job_session_root: self.job_session_root.clone(),
                 ..Self::default()
             }
         }
@@ -54174,6 +54386,19 @@ mod tests {
                     ),
                 );
             }
+            let job_session = match (
+                &self.job_session_root,
+                &request.workspace_scope,
+                &request.request.backend_job,
+            ) {
+                (Some(root), Some(scope), Some(_)) => {
+                    let worker_id = request.worker_ref.worker_id.to_string();
+                    let directory = root.join("workers").join(&worker_id);
+                    seed_worker_session_at_root(&directory, &scope.workspace_id, &worker_id);
+                    Some(directory)
+                }
+                _ => None,
+            };
             let workdir_attachments = request
                 .workdir_attachments
                 .iter()
@@ -54182,13 +54407,13 @@ mod tests {
                     working_directory: binding.status(),
                 })
                 .collect();
-            self.contexts.lock().unwrap().insert(
-                request.worker_ref.clone(),
-                Arc::new(DeterministicWorkerExecution::new(
-                    request.context,
-                    self.protocol_methods.clone(),
-                )),
-            );
+            let mut execution =
+                DeterministicWorkerExecution::new(request.context, self.protocol_methods.clone());
+            execution.job_session = job_session;
+            self.contexts
+                .lock()
+                .unwrap()
+                .insert(request.worker_ref.clone(), Arc::new(execution));
             worker_runtime::execution::WorkerExecutionSpawnResult::Connected {
                 worker_state: protocol::WorkerStateSnapshot {
                     ..protocol::WorkerStatus::Idle.into()
@@ -54791,9 +55016,39 @@ mod tests {
                     .unwrap();
                 receipt.worker_state = Some(execution.state.lock().unwrap().clone());
             }
+
             receipt.execution_id = Some(execution.execution_id);
             if let Some(id) = &input.submission_request_id {
-                self.receipts.lock().unwrap().insert(
+                let mut saved = self.receipts.lock().unwrap();
+                if let (Some(worker_root), Some(ack)) =
+                    (&execution.job_session, &receipt.submission)
+                {
+                    let payload = serde_json::to_value(&input).unwrap();
+                    let checkpoint = |input: &serde_json::Value, ack: &worker_runtime::execution::WorkerSubmissionAck| {
+                        serde_json::json!({
+                            "submission_request_id": ack.submission_request_id,
+                            "submission_id": ack.submission_id,
+                            "disposition": ack.disposition,
+                            "outcome": ack.outcome,
+                            "source_namespace": "job-fixture",
+                            "payload_digest": worker_runtime::auth::request_body_digest(&serde_json::to_vec(input).unwrap()),
+                        })
+                    };
+                    let mut entries: Vec<_> = saved
+                        .iter()
+                        .filter(|((worker, key), _)| worker == worker_ref && key != id)
+                        .filter_map(|(_, (input, result))| {
+                            result.submission.as_ref().map(|ack| checkpoint(input, ack))
+                        })
+                        .collect();
+                    entries.push(checkpoint(&payload, ack));
+                    save_fixture_job_submit_checkpoint(
+                        worker_root,
+                        &worker_ref.worker_id.to_string(),
+                        entries,
+                    );
+                }
+                saved.insert(
                     (worker_ref.clone(), id.clone()),
                     (serde_json::to_value(&input).unwrap(), receipt.clone()),
                 );
@@ -55021,11 +55276,23 @@ mod tests {
         let worker_root = root
             .join(".test-embedded-runtime-store/workers")
             .join(&worker.worker_id);
-        seed_worker_session_at_root(&worker_root);
+        seed_worker_session_at_root(&worker_root, TEST_WORKSPACE_ID, &worker.worker_id);
     }
 
-    fn seed_worker_session_at_root(worker_root: &Path) {
-        use session_store::Store;
+    fn seed_worker_session_at_root(worker_root: &Path, workspace: &str, worker_id: &str) {
+        use session_store::{Store, WorkerMetadataStore};
+        let name = format!("worker-runtime-{worker_id}");
+        let aggregate = session_store::WorkerAggregateStore::new(worker_root, &name).unwrap();
+        if let Some(metadata) = aggregate.read_read_only().unwrap() {
+            assert_eq!(metadata.workspace_id.as_deref(), Some(workspace));
+            assert!(
+                metadata
+                    .active
+                    .and_then(|active| active.segment_id)
+                    .is_some()
+            );
+            return;
+        }
         let store = session_store::WorkerSessionStore::new(worker_root.join("session")).unwrap();
         let session = session_store::new_session_id();
         let segment = session_store::new_segment_id();
@@ -55044,6 +55311,45 @@ mod tests {
                 }],
             )
             .unwrap();
+        aggregate
+            .write(
+                &session_store::WorkerMetadata::new(
+                    name,
+                    Some(session_store::WorkerActiveSegmentRef::active_segment(
+                        session, segment,
+                    )),
+                )
+                .with_workspace_id(workspace),
+            )
+            .unwrap();
+    }
+
+    fn save_fixture_job_submit_checkpoint(
+        worker_root: &Path,
+        worker_id: &str,
+        receipts: Vec<serde_json::Value>,
+    ) {
+        use session_store::Store;
+        let active = session_store::WorkerAggregateStore::open_read_only(
+            worker_root,
+            format!("worker-runtime-{worker_id}"),
+        )
+        .unwrap()
+        .read_read_only()
+        .unwrap()
+        .unwrap()
+        .active
+        .unwrap();
+        // This double has no pending-activation queue. Persist only its own
+        // actual acknowledged pairs, never turn a rejected Submit into a receipt.
+        session_store::WorkerSessionStore::new(worker_root.join("session")).unwrap().append(
+            active.session_id, active.segment_id.unwrap(), &session_store::LogEntry::Extension {
+                ts: 2, domain: "worker.pending_activations.v1".into(), payload: serde_json::json!({
+                    "next_activation_sequence": 0, "activating": null, "activating_notification": [],
+                    "pending": [], "pending_notifications": [], "receipts": receipts, "notification_receipts": [],
+                }),
+            },
+        ).unwrap();
     }
 
     fn job_notification_evidence(
@@ -61762,7 +62068,9 @@ mod tests {
         workspace_root: impl Into<PathBuf>,
     ) -> (WorkspaceApi, Arc<DeterministicExecutionBackend>) {
         let config = test_server_config(workspace_root);
-        let execution = Arc::new(DeterministicExecutionBackend::default());
+        let execution = Arc::new(DeterministicExecutionBackend::with_job_session_root(
+            &config.embedded_runtime_store_root,
+        ));
         let api = WorkspaceApi::new_api_fixture(config, execution.clone())
             .await
             .unwrap();
@@ -72448,7 +72756,23 @@ mod tests {
     async fn scoped_flow_source_route_persists_compiled_dcdl() {
         let temp = tempfile::tempdir().unwrap();
         let app = test_app(temp.path()).await;
-        let workspace_id = test_workspace().workspace_id;
+        flow_source_route_contract(app, &test_workspace().workspace_id, None).await;
+    }
+
+    pub(crate) async fn flow_source_route_contract(
+        app: Router,
+        workspace_id: &str,
+        bearer: Option<&str>,
+    ) {
+        let request = || {
+            let builder = Request::builder();
+            match bearer {
+                Some(token) => {
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                }
+                None => builder,
+            }
+        };
         let source = r#"{
             schema_version = 1;
             name = "route-flow";
@@ -72469,7 +72793,7 @@ mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::PUT)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .header(CONTENT_TYPE, "application/json")
@@ -72489,7 +72813,7 @@ mod tests {
         let response = app
             .clone()
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::GET)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .body(Body::empty())
@@ -72501,7 +72825,7 @@ mod tests {
 
         let response = app
             .oneshot(
-                Request::builder()
+                request()
                     .method(Method::PUT)
                     .uri(format!("/api/w/{workspace_id}/flows"))
                     .header(CONTENT_TYPE, "application/json")

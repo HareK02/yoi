@@ -1850,7 +1850,9 @@ async fn backend_job_delivery_recovery_replays_same_tracked_notification_id() {
     let temp = tempfile::tempdir().unwrap();
     let config = test_server_config(temp.path());
     let store = SqliteWorkspaceStore::open_for_test(config.database_path.clone()).unwrap();
-    let execution = Arc::new(DeterministicExecutionBackend::default());
+    let execution = Arc::new(DeterministicExecutionBackend::with_job_session_root(
+        &config.embedded_runtime_store_root,
+    ));
     let api = WorkspaceApi::new_with_execution_backend(
         config.clone(),
         Arc::new(store),

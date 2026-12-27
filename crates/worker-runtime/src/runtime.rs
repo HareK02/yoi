@@ -2091,15 +2091,57 @@ impl Runtime {
         create_fingerprint: &str,
         binding: &crate::catalog::BackendJobExecutionBinding,
     ) -> Result<Option<WorkerDetail>, RuntimeError> {
+        self.lookup_job_worker_creation_inner(
+            None,
+            workspace_id,
+            worker_ref,
+            create_fingerprint,
+            binding,
+        )
+    }
+
+    /// Read the original creation identity without claiming Workspace ownership.
+    pub fn lookup_job_worker_creation_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+        create_fingerprint: &str,
+        binding: &crate::catalog::BackendJobExecutionBinding,
+    ) -> Result<Option<WorkerDetail>, RuntimeError> {
+        self.lookup_job_worker_creation_inner(
+            Some(scope),
+            &scope.workspace_id,
+            worker_ref,
+            create_fingerprint,
+            binding,
+        )
+    }
+
+    fn lookup_job_worker_creation_inner(
+        &self,
+        scope: Option<&RuntimeWorkspaceScope>,
+        workspace_id: &str,
+        worker_ref: &WorkerRef,
+        create_fingerprint: &str,
+        binding: &crate::catalog::BackendJobExecutionBinding,
+    ) -> Result<Option<WorkerDetail>, RuntimeError> {
         if workspace_id.is_empty() || create_fingerprint.is_empty() {
             return Err(RuntimeError::InvalidRequest(
                 "Job creation lookup requires Workspace and fingerprint".into(),
             ));
         }
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        if let Some(scope) = scope {
+            state.ensure_workspace_owner(scope, false)?;
+        }
         let Some(worker) = state.workers.get(&worker_ref.worker_id) else {
             return Ok(None);
         };
+        if worker.workspace_id.as_deref() != Some(workspace_id) {
+            return Err(RuntimeError::WorkerNotFound {
+                worker_id: worker_ref.worker_id,
+            });
+        }
         let request = worker
             .request
             .as_ref()
@@ -2108,8 +2150,7 @@ impl Runtime {
                 worker_id: worker_ref.worker_id,
                 message: "saved Job Worker creation metadata unavailable".into(),
             })?;
-        if worker.workspace_id.as_deref() != Some(workspace_id)
-            || request.create_fingerprint != create_fingerprint
+        if request.create_fingerprint != create_fingerprint
             || request.backend_job.as_ref() != Some(binding)
         {
             return Err(RuntimeError::InvalidRequest(
@@ -2117,6 +2158,35 @@ impl Runtime {
             ));
         }
         Ok(Some(worker.detail()))
+    }
+
+    /// A signed Job termination lookup checks Workspace and dedicated Worker
+    /// identity under the same operation lock as the receipt read.
+    pub fn execution_termination_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        worker_ref: &WorkerRef,
+    ) -> Result<Option<crate::execution::WorkerExecutionTermination>, RuntimeError> {
+        let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
+        let _guard = operation_lock
+            .lock()
+            .map_err(|_| RuntimeError::StatePoisoned)?;
+        {
+            let mut state = self.lock()?;
+            state.ensure_workspace_owner(scope, false)?;
+            let worker = state.worker(worker_ref)?;
+            if worker.workspace_id.as_deref() != Some(scope.workspace_id.as_str())
+                || !worker
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.backend_job.is_some())
+            {
+                return Err(RuntimeError::WorkerNotFound {
+                    worker_id: worker_ref.worker_id,
+                });
+            }
+        }
+        self.execution_termination_under_lock(worker_ref)
     }
 
     fn ensure_worker_in_workspace(

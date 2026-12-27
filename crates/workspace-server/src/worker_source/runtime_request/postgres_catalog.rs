@@ -29,8 +29,9 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// Incompatible DDL changes require a new version and explicit migration.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 14;
+// v16 owns MR/implementation history; v17 owns external Workdirs.
+// v18 installs the Job and remaining shared-store schemas after those owners.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 18;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -54,7 +55,31 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
 );
 const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 const TICKET_CLASSIFICATION_SCHEMA: &str = include_str!("postgres_catalog_v13.sql");
+const LOCAL_SHARED_STORES: &str = concat!(
+    include_str!("postgres_flow_sources.sql"),
+    "\n",
+    include_str!("postgres_runtime_enrollment.sql"),
+    "\n",
+    include_str!("postgres_config_adoption.sql"),
+    "\n",
+    include_str!("postgres_repository_access.sql")
+);
+pub(super) const BACKEND_JOB_SCHEMA: &str = include_str!("postgres_backend_jobs.sql");
+const JOB_SETTLEMENT_SCHEMA: &str = concat!(
+    include_str!("postgres_backend_job_settlement.sql"),
+    "
+",
+    include_str!("postgres_recording_input.sql")
+);
 const ACCOUNT_REMOVAL_DISPATCH_SCHEMA: &str = include_str!("postgres_catalog_v14.sql");
+const MERGE_REQUEST_SCHEMA_V15: &str = concat!(
+    include_str!("postgres_mr_schema.sql"),
+    "\n",
+    include_str!("postgres_mr_notifications.sql")
+);
+const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementation_result.sql");
+const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
+const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -78,6 +103,43 @@ pub struct PostgresCatalog {
     authority: PostgresProofStore,
     pub(super) drive: Option<super::drive::DrivePlacement>,
     pub(super) native_subjects: Option<super::subject_policy::NativeSubjectPlacement>,
+    #[cfg(test)]
+    job_preflight_pause: std::sync::Mutex<Option<JobPreflightPause>>,
+}
+
+#[cfg(test)]
+struct JobPreflightPause {
+    reached: tokio::sync::oneshot::Sender<crate::backend_job::BackendJobAttemptRecord>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl PostgresCatalog {
+    /// Order a test mutation after claim commit but before any create reservation.
+    pub(crate) fn pause_next_job_preflight(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<crate::backend_job::BackendJobAttemptRecord>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, observed) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let mut pause = self.job_preflight_pause.lock().unwrap();
+        assert!(pause.is_none());
+        *pause = Some(JobPreflightPause { reached, resume });
+        (observed, release)
+    }
+
+    pub(crate) async fn reach_job_preflight(
+        &self,
+        attempt: &crate::backend_job::BackendJobAttemptRecord,
+    ) {
+        let pause = self.job_preflight_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(attempt.clone());
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 /// The existing Host FeatureStorage placement, not a feature's payload path.
@@ -277,6 +339,8 @@ impl PostgresCatalog {
             authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
             drive: None,
             native_subjects: None,
+            #[cfg(test)]
+            job_preflight_pause: Default::default(),
         };
         catalog
             .pool()
@@ -473,17 +537,33 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        VERSION => return Ok(()),
-        12 | 13 => (),
+        16 | 17 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
-    // Do not repair or reinterpret a marker whose baseline tables are absent.
+    // A version marker alone is not evidence of the adopted schema.
     let baseline_present: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
-                AND ($1 = 12 OR (
-                    to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
-                    AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL
+                AND to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
+                AND to_regclass('yoi_catalog.typed_ticket_parent_operations') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = to_regclass('yoi_catalog.worker_removal_operations')
+                      AND conname = 'worker_removal_dispatch_matches_state'
+                )
+                AND to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL
+                AND to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL
+                AND ($1 < 17 OR (
+                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+                    AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
+                    AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
+                ))
+                AND ($1 < 18 OR (
+                    to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
+                    AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
+                    AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL
                 ))",
             &[&version],
         )
@@ -494,20 +574,37 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if !baseline_present {
         return Err(unsupported_version());
     }
-    if version == 12 {
-        tx.batch_execute(TICKET_CLASSIFICATION_SCHEMA)
+    if version == VERSION {
+        return Ok(());
+    }
+    if version < 17 {
+        tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
+            .await
+            .map_err(unavailable)?;
+        tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
-        .await
-        .map_err(unavailable)?;
+    install_v18(tx).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
     )
     .await
     .map_err(unavailable)?;
+    Ok(())
+}
+
+async fn install_v18(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(LOCAL_SHARED_STORES)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(BACKEND_JOB_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(JOB_SETTLEMENT_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     Ok(())
 }
 
@@ -618,6 +715,19 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
     tx.batch_execute(ACCOUNT_REMOVAL_DISPATCH_SCHEMA)
         .await
         .map_err(unavailable)?;
+    tx.batch_execute(MERGE_REQUEST_SCHEMA_V15)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(IMPLEMENTATION_RESULT_SCHEMA_V16)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
+        .await
+        .map_err(unavailable)?;
+    install_v18(tx).await?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

@@ -3,7 +3,8 @@ use super::*;
 use crate::backend_job::{BackendJobGrants, SubjektivConsolidationGrant};
 
 const PURPOSE: &str = "subjektiv_consolidation";
-const CANDIDATE_BATCH_LIMIT: usize = 100;
+pub(crate) const CONSOLIDATION_PROFILE: &str = "builtin:subjektiv-memory-consolidation";
+pub(crate) const CANDIDATE_BATCH_LIMIT: usize = 100;
 
 /// Load Host authority from the authenticated Worker registry and current attempt.
 /// Model input, Profile tags, display names and a subject-body lease are not grants.
@@ -172,7 +173,7 @@ pub(super) async fn retire_legacy_worker(api: &WorkspaceApi, subject_id: &str) -
         .await
 }
 
-fn bounded_candidate_batch(
+pub(crate) fn bounded_candidate_batch(
     ids: impl IntoIterator<Item = String>,
     max_result_bytes: u32,
 ) -> Result<Vec<String>> {
@@ -200,23 +201,45 @@ pub(super) fn dispatch(
         crate::backend_job::DEFAULT_MAX_RESULT_BYTES,
     )?;
     let batch_len = candidate_ids.len();
-    let request = BackendJobRequest {
+    let request = consolidation_request(subject_id, source_worker, candidate_ids);
+    job_result_consumers::recover(api)?;
+    let reservation = api.dispatch_backend_job(&request)?;
+    Ok(consolidation_started(
+        reservation,
+        batch_len,
+        candidate_count,
+        total_bytes,
+    ))
+}
+
+pub(crate) fn consolidation_request(
+    subject_id: &str,
+    source_worker: Option<RuntimeWorkerRef>,
+    candidate_ids: Vec<String>,
+) -> BackendJobRequest {
+    BackendJobRequest {
         job_id: format!("subjektiv-consolidation:{}", Uuid::new_v4()),
         purpose: PURPOSE.into(),
         input_ref: format!("subjektiv://{subject_id}/consolidation"),
         input: serde_json::json!({"subject_id": subject_id, "candidate_ids": candidate_ids}),
         instruction: "Resolve ONLY the immutable candidate_ids batch using MemoryStagingList/Read, confirmed Memory reads and MemoryApplyCandidate. Already resolved candidates are retained receipts, not work to repeat. Leave newly arriving candidates to a subsequent Job. When every batch candidate has a durable disposition, call SubmitBackendJobResult with {subject_id, candidate_ids}; its Host capability awaits bounded clean-context surface generation and adds the actual surface outcome before submission. Final prose is not completion.".into(),
         // Selection belongs here, never in the common runner's purpose switch.
-        profile: format!("builtin:{SUBJEKTIV_MEMORY_CONSOLIDATION_PROFILE}"),
+        profile: CONSOLIDATION_PROFILE.into(),
         grants: BackendJobGrants { subjektiv_consolidation: Some(SubjektivConsolidationGrant { subject_id: subject_id.into(), candidate_ids }), ..Default::default() },
         serialization_key: None,
         source_worker,
         notification_target: None,
         limits: crate::backend_job::BackendJobLimits { timeout_seconds: 600, ..Default::default() },
-    };
-    job_result_consumers::recover(api)?;
-    let reservation = api.dispatch_backend_job(&request)?;
-    Ok(MemoryConsolidationOutput {
+    }
+}
+
+pub(super) fn consolidation_started(
+    reservation: BackendJobReservation,
+    batch_len: usize,
+    candidate_count: usize,
+    total_bytes: u64,
+) -> MemoryConsolidationOutput {
+    MemoryConsolidationOutput {
         status: if reservation.resource_reused {
             "skipped_existing_job"
         } else {
@@ -241,7 +264,7 @@ pub(super) fn dispatch(
         ),
         candidate_count,
         total_bytes,
-    })
+    }
 }
 
 /// Receive every terminal execution result, including timeout with partially

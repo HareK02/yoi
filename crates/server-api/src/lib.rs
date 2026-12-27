@@ -1714,6 +1714,7 @@ pub trait ServerApi {
     )]
     async fn flow_list(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
     ) -> Result<FlowSourceListResponse, RepositoryApiError>;
     #[put(
@@ -1726,6 +1727,7 @@ pub trait ServerApi {
     )]
     async fn flow_put(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[body] request: PutFlowRequest,
     ) -> Result<FlowSourceRecord, RepositoryApiError>;
@@ -1739,6 +1741,7 @@ pub trait ServerApi {
     )]
     async fn flow_resolve(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[body] request: FlowSourceResolveRequest,
     ) -> Result<ResolvedFlowSource, RepositoryApiError>;
@@ -1752,6 +1755,7 @@ pub trait ServerApi {
     )]
     async fn flow_get(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] flow_id: String,
     ) -> Result<FlowSourceRecord, RepositoryApiError>;

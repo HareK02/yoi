@@ -4,8 +4,9 @@ use super::*;
 use crate::worker_source::VerifiedRuntimeRequestSource;
 use axum::extract::FromRequest;
 use server_api::server_api_operations::{
-    BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend, SubjektivRecordSession,
-    SubjektivWorkerConnection, WorkerControlSpawn,
+    BoundOperationAuthorize, OperationAuthorize, SubjektivMemoryBackend,
+    SubjektivMemoryConsolidation, SubjektivRecordSession, SubjektivWorkerConnection,
+    WorkerControlSpawn,
 };
 
 #[derive(Clone)]
@@ -44,12 +45,28 @@ pub(in crate::server) fn postgres_worker_read_router(
             axum::routing::post(authorize_operation),
         )
         .route(
+            SubjektivMemoryConsolidation::METADATA.path,
+            axum::routing::post(consolidate_memory),
+        )
+        .route(
             SubjektivMemoryBackend::METADATA.path,
-            axum::routing::post(read_subject_resident),
+            axum::routing::post(execute_subject_memory_operation),
         )
         .route(
             "/api/w/{workspace_id}/subjektiv/journal/startup",
             axum::routing::get(read_subject_journal_startup),
+        )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/recording",
+            axum::routing::post(record_journal),
+        )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/job",
+            axum::routing::post(run_journal_child),
+        )
+        .route(
+            "/api/w/{workspace_id}/subjektiv/journal/job/finish",
+            axum::routing::post(finish_journal_child),
         )
         .with_state(WorkerReadRoutes {
             store,
@@ -57,6 +74,27 @@ pub(in crate::server) fn postgres_worker_read_router(
             workdir_enabled,
             create,
         })
+}
+
+/// Keep the existing admission lease through the native executor, even
+/// when a client disconnects after the executor has accepted the work.
+async fn with_job_host_admission<T>(
+    route: &WorkerReadRoutes,
+    workspace: &str,
+    source: VerifiedRuntimeRequestSource,
+    required: bool,
+    run: impl AsyncFnOnce(VerifiedRuntimeRequestSource) -> Result<T>,
+) -> Result<T> {
+    match route.store.live_job_host_owner(workspace, &source).await? {
+        Some(owner) => {
+            let (_, lease) = route.create.job_owners.admit(&owner).await?;
+            crate::db_executor::with_operation_lifetime(Arc::new(lease), run(source)).await
+        }
+        None if !required => run(source).await,
+        None => Err(Error::WorkspacePermissionDenied(
+            "Live Backend Job required".into(),
+        )),
+    }
 }
 
 async fn verified_worker_read(
@@ -346,10 +384,17 @@ async fn authorize_bound(
     }
     let authorized = match request.target {
         BoundAuthorizationTarget::Subject {} => {
-            route
-                .store
-                .authorize_subject_startup_operation(workspace_id, source, request.operation)
-                .await
+            with_job_host_admission(&route, &workspace_id, source, false, async |source| {
+                route
+                    .store
+                    .authorize_subject_bound_operation(
+                        workspace_id.clone(),
+                        source,
+                        request.operation,
+                    )
+                    .await
+            })
+            .await
         }
         _ => Err(Error::WorkspacePermissionDenied(
             "Bound authorization target is not available on this catalog".into(),
@@ -367,7 +412,39 @@ async fn authorize_bound(
     }
 }
 
-async fn read_subject_resident(
+async fn consolidate_memory(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Memory consolidation requires a verified Subject Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(input)) =
+        Json::<server_api::MemoryConsolidateStagingRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match route
+        .create
+        .consolidate_memory(workspace_id, source, input.force)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn execute_subject_memory_operation(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
@@ -389,10 +466,22 @@ async fn read_subject_resident(
     else {
         return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
     };
-    match route
-        .store
-        .read_subject_resident(workspace_id, source, request.operation)
-        .await
+    match with_job_host_admission(
+        &route,
+        &workspace_id,
+        source,
+        !matches!(
+            &request.operation,
+            server_api::SubjektivMemoryBackendOperation::ResidentContext(_)
+        ),
+        async |source| {
+            route
+                .store
+                .execute_subject_memory_operation(workspace_id.clone(), source, request.operation)
+                .await
+        },
+    )
+    .await
     {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
         Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
@@ -419,6 +508,88 @@ async fn read_subject_journal_startup(
         .store
         .read_subject_journal_startup(workspace_id, source)
         .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn journal_body<T: serde::de::DeserializeOwned>(
+    route: &WorkerReadRoutes,
+    workspace: &str,
+    mut request: Request,
+) -> std::result::Result<(VerifiedRuntimeRequestSource, T), Response> {
+    let source = verified_worker_read(
+        route,
+        workspace,
+        &mut request,
+        "Journal requires a verified Worker",
+    )
+    .await?;
+    let path = request.uri().path().to_owned();
+    let Json(body) = Json::<T>::from_request(request, route).await.map_err(|_| {
+        repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body")
+    })?;
+    Ok((source, body))
+}
+
+async fn record_journal(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    use subjektiv::journal::transport::JournalRecordingRequest;
+    let source = match journal_body::<JournalRecordingRequest>(&route, &workspace_id, request).await
+    {
+        Ok((source, _)) => source,
+        Err(response) => return response,
+    };
+    match route.create.record_journal(workspace_id, source).await {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn run_journal_child(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    let (source, body) = match journal_body(&route, &workspace_id, request).await {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+    match with_job_host_admission(&route, &workspace_id, source, true, async |source| {
+        route
+            .store
+            .execute_journal_child(workspace_id.clone(), source, body)
+            .await
+    })
+    .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),
+    }
+}
+
+async fn finish_journal_child(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    request: Request,
+) -> Response {
+    let source =
+        match journal_body::<super::subjektiv_journal::Empty>(&route, &workspace_id, request).await
+        {
+            Ok((source, _)) => source,
+            Err(response) => return response,
+        };
+    match with_job_host_admission(&route, &workspace_id, source, true, async |source| {
+        route
+            .store
+            .finish_journal_child(workspace_id.clone(), source)
+            .await
+    })
+    .await
     {
         Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
         Err(error) => catalog_error_response(ApiError::from(error).into_repository_api_error()),

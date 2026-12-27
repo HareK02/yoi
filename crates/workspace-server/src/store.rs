@@ -111,6 +111,8 @@ mod notification_routing;
 mod notification_scan;
 #[path = "worker_lifecycle_notifications.rs"]
 mod worker_lifecycle_notifications;
+#[cfg(unix)]
+pub(crate) use notification_routing::jobs::no_recipient_decision;
 pub use notification_routing::{
     JobNotificationFacts, JobNotificationSource, NotificationDeliveryKey, NotificationEventKind,
     NotificationFailureCode, NotificationPurpose, NotificationReason, TicketWorkerNotification,
@@ -120,11 +122,11 @@ pub use worker_lifecycle_notifications::{
     WorkerLifecycleEvent, WorkerLifecycleNotification, WorkerLifecycleOutcome, WorkerLifecycleScan,
 };
 #[path = "implementation_result.rs"]
-mod implementation_result;
+pub(crate) mod implementation_result;
 
 const OLDEST_SCHEMA_VERSION: i64 = 146;
 #[path = "backend_job_recording_input.rs"]
-mod backend_job_recording_input;
+pub(crate) mod backend_job_recording_input;
 pub use backend_job_recording_input::{
     BackendJobRecordingInput, BackendJobRecordingOutcome, BackendJobRecordingScope,
     MAX_RECORDING_CHUNK_BYTES, MAX_RECORDING_CHUNKS, MAX_RECORDING_INPUT_BYTES,
@@ -203,7 +205,7 @@ mod repository_unregistration;
 mod retire_assignment_routing;
 mod retire_ticket_assignments;
 #[path = "runtime_enrollment_store.rs"]
-mod runtime_enrollment_store;
+pub(crate) mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
 mod schema_convergence;
 #[path = "store/ticket_comment_inputs.rs"]
@@ -3916,21 +3918,7 @@ impl SqliteWorkspaceStore {
         job: &BackendJobRecord,
         attempt: &BackendJobAttemptRecord,
     ) -> Result<Option<(WorkerCreateReservation, String)>> {
-        if job.workspace_id != workspace_id
-            || attempt.workspace_id != workspace_id
-            || job.request.job_id != attempt.job_id
-            || job.current_attempt != attempt.attempt
-            || job.input_digest != attempt.input_digest
-            || attempt.attempt_id
-                != crate::backend_job::attempt_id(&job.request.job_id, attempt.attempt)
-        {
-            return Err(Error::InvalidInput(
-                "allocation lookup requires the exact current Job intent".into(),
-            ));
-        }
-        if job.input_disposition == crate::backend_job::JobInputDisposition::Available {
-            job.load_executable_request()?;
-        }
+        crate::backend_job::validate_current_allocation_intent(workspace_id, job, attempt)?;
         let key = crate::backend_job::allocation_key(&attempt.attempt_id);
         self.with_conn(|conn| {
             let saved_job = read_backend_job(conn, workspace_id, &attempt.job_id)?
@@ -8060,12 +8048,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let previous_id = attempt_id(job_id, job.current_attempt);
             let previous = read_backend_job_attempt(&tx, workspace_id, job_id, &previous_id)?
                 .ok_or_else(|| Error::Store("Backend Job current attempt is missing".to_string()))?;
-            if job.state != BackendJobState::Failed || previous.state != BackendJobAttemptState::Failed {
-                return Err(Error::InvalidInput(
-                    "Backend Job re-evaluation requires a definitively failed current attempt; unknown execution outcomes cannot be retried"
-                        .to_string(),
-                ));
-            }
+            crate::backend_job::require_failed_retry_owner(&job, &previous)?;
             if backend_job_has_unfinished_execution(&tx, workspace_id, job_id)? {
                 return Err(Error::InvalidInput(
                     "Backend Job retry requires finished execution for every prior attempt".into(),
@@ -8079,12 +8062,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     "Backend Job retry resource is reserved by another Job".into(),
                 ));
             }
-            if job.current_attempt >= job.request.limits.max_attempts {
-                return Err(Error::InvalidInput(format!(
-                    "Backend Job `{job_id}` reached its attempt limit"
-                )));
-            }
-            let next = job.current_attempt + 1;
+            let next = crate::backend_job::next_retry_number(&job)?;
             let next_id = attempt_id(job_id, next);
             let deadline = backend_job_deadline(now, job.request.limits.timeout_seconds)?;
             let changed = tx.execute(
@@ -8611,42 +8589,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             let attempt = read_backend_job_attempt(&tx, workspace_id, &submission.job_id, &submission.attempt_id)?
                 .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job attempt `{}`", submission.attempt_id)))?;
             subject_deletion_store::require_job_admission(&tx, workspace_id, &job.request)?;
-            let (digest, result_json) = result_digest(&submission.result, job.request.limits.max_result_bytes)?;
-            if submission.input_digest != job.input_digest
-                || attempt.input_digest != submission.input_digest
-                || attempt.attempt != job.current_attempt
-            {
-                return Err(Error::InvalidInput(
-                    "Backend Job result is stale for the current attempt or input digest".to_string(),
-                ));
-            }
-            if attempt.worker.as_ref() != Some(source_worker) {
-                return Err(Error::InvalidInput(
-                    "Backend Job result source is not the attempt Worker".to_string(),
-                ));
-            }
-            if attempt.runtime_run_id.is_none() {
-                return Err(Error::InvalidInput(
-                    "Backend Job result source has no fenced Runtime run".to_string(),
-                ));
-            }
-            if attempt.state == BackendJobAttemptState::Completed {
-                if attempt.result_digest.as_deref() != Some(digest.as_str()) {
-                    return Err(Error::InvalidInput(
-                        "Backend Job result replay conflicts with the accepted result".to_string(),
-                    ));
+            let (digest, result_json) = match crate::backend_job::plan_result_acceptance(&job, &attempt, source_worker, submission)? {
+                crate::backend_job::ResultAcceptancePlan::Replay => {
+                    tx.commit()?;
+                    return Ok(BackendJobResultAcceptance { job, attempt, replayed: true });
                 }
-                tx.commit()?;
-                return Ok(BackendJobResultAcceptance { job, attempt, replayed: true });
-            }
-            subject_deletion_store::require_job_admission(&tx, workspace_id, &job.request)?;
-            job.load_executable_request()?;
-
-            if attempt.state != BackendJobAttemptState::Dispatched || job.state != BackendJobState::Pending {
-                return Err(Error::InvalidInput(
-                    "Backend Job attempt no longer accepts results".to_string(),
-                ));
-            }
+                crate::backend_job::ResultAcceptancePlan::Accept { digest, result_json } => (digest, result_json),
+            };
             let attempt_changed = tx.execute(
                 "UPDATE backend_job_attempts SET state = 'completed', result_json = ?4, result_digest = ?5, failure_category = NULL, failure_detail = NULL, failure_cause = NULL, worker_cleanup_state = 'pending', worker_cleanup_failure_category = NULL, worker_cleanup_failure_detail = NULL, worker_cleanup_failure_cause = NULL, worker_cleanup_updated_at = ?6, worker_cleanup_completed_at = NULL, completed_at = ?6, updated_at = ?6 WHERE workspace_id = ?1 AND job_id = ?2 AND attempt_id = ?3 AND state = 'dispatched'",
                 params![workspace_id, submission.job_id, submission.attempt_id, result_json, digest, now],
@@ -12251,58 +12200,8 @@ fn read_backend_job(
             row.get::<_, String>(9)?, row.get::<_, Option<String>>(10)?, row.get::<_, String>(11)?, row.get::<_, String>(12)?, row.get::<_, Option<String>>(13)?,
         )),
     ).optional()?;
-    let Some((
-        request_json,
-        intent_fingerprint,
-        state,
-        current_attempt,
-        result_json,
-        result_digest,
-        failure_category,
-        failure_detail,
-        created_at,
-        updated_at,
-        completed_at,
-        input_digest,
-        input_disposition,
-        failure_cause,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let request_value: serde_json::Value = serde_json::from_str(&request_json)
-        .map_err(|error| Error::Store(format!("invalid stored Backend Job request: {error}")))?;
-    if request_value.get("input").is_none() {
-        return Err(Error::Store(
-            "stored Backend Job input field is missing".into(),
-        ));
-    }
-    let request: BackendJobRequest = serde_json::from_value(request_value)
-        .map_err(|error| Error::Store(format!("invalid stored Backend Job request: {error}")))?;
-    let result = result_json
-        .map(|value| serde_json::from_str(&value))
+    row.map(|row| crate::backend_job::decode_job_row(workspace_id, row))
         .transpose()
-        .map_err(|error| Error::Store(format!("invalid stored Backend Job result: {error}")))?;
-    let current_attempt = u8::try_from(current_attempt)
-        .map_err(|_| Error::Store("Backend Job attempt number is out of range".to_string()))?;
-    Ok(Some(BackendJobRecord {
-        workspace_id: workspace_id.to_string(),
-        request,
-        intent_fingerprint,
-        input_digest,
-        input_disposition: serde_json::from_value(serde_json::Value::String(input_disposition))
-            .map_err(|e| Error::Store(format!("invalid Job input disposition: {e}")))?,
-        state: BackendJobState::parse(&state)?,
-        current_attempt,
-        result,
-        result_digest,
-        failure_category,
-        failure_detail,
-        failure_cause: failure_cause.map(crate::backend_job::StoredFailure::from_storage),
-        created_at,
-        updated_at,
-        completed_at,
-    }))
 }
 
 fn read_backend_job_attempt(
@@ -12326,91 +12225,8 @@ fn read_backend_job_attempt(
             row.get::<_, Option<String>>(23)?, row.get::<_, Option<String>>(24)?,
         )),
     ).optional()?;
-    let Some((
-        attempt,
-        input_digest,
-        state,
-        runtime_id,
-        worker_id,
-        runtime_run_id,
-        dispatched_at,
-        deadline_at,
-        result_json,
-        result_digest,
-        failure_category,
-        failure_detail,
-        worker_cleanup_state,
-        worker_cleanup_failure_category,
-        worker_cleanup_failure_detail,
-        worker_cleanup_updated_at,
-        worker_cleanup_completed_at,
-        created_at,
-        updated_at,
-        completed_at,
-        allocation_precluded_at,
-        failure_cause,
-        worker_cleanup_failure_cause,
-        result_application_disposition,
-        result_application_recorded_at,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let worker = match (runtime_id, worker_id) {
-        (Some(runtime_id), Some(worker_id)) => Some(RuntimeWorkerRef::new(runtime_id, worker_id)),
-        (None, None) => None,
-        _ => {
-            return Err(Error::Store(
-                "Backend Job attempt has a partial Worker binding".to_string(),
-            ));
-        }
-    };
-    let result = result_json
-        .map(|value| serde_json::from_str(&value))
+    row.map(|row| crate::backend_job::decode_attempt_row(workspace_id, job_id, attempt_id, row))
         .transpose()
-        .map_err(|error| {
-            Error::Store(format!(
-                "invalid stored Backend Job attempt result: {error}"
-            ))
-        })?;
-    let attempt = u8::try_from(attempt)
-        .map_err(|_| Error::Store("Backend Job attempt number is out of range".to_string()))?;
-    Ok(Some(BackendJobAttemptRecord {
-        workspace_id: workspace_id.to_string(),
-        job_id: job_id.to_string(),
-        attempt_id: attempt_id.to_string(),
-        attempt,
-        input_digest,
-        state: BackendJobAttemptState::parse(&state)?,
-        worker,
-        runtime_run_id,
-        dispatched_at,
-        allocation_precluded_at,
-        deadline_at,
-        result,
-        result_digest,
-        failure_category,
-        failure_detail,
-        failure_cause: failure_cause.map(crate::backend_job::StoredFailure::from_storage),
-        worker_cleanup_failure_cause: worker_cleanup_failure_cause
-            .map(crate::backend_job::StoredFailure::from_storage),
-        result_application_disposition: result_application_disposition
-            .as_deref()
-            .map(JobResultApplicationDisposition::parse)
-            .transpose()?,
-        result_application_recorded_at,
-        worker_cleanup_state: worker_cleanup_state
-            .as_deref()
-            .map(BackendJobWorkerCleanupState::parse)
-            .transpose()?,
-        worker_cleanup_failure_category,
-        worker_cleanup_failure_detail,
-        worker_cleanup_updated_at,
-        worker_cleanup_completed_at,
-        created_at,
-        updated_at,
-        completed_at,
-    }))
 }
 
 fn worker_registry_select_sql(where_clause: &str) -> String {

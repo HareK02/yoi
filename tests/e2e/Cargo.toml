@@ -30,6 +30,7 @@ async-trait.workspace = true
 axum.workspace = true
 feature-permissions.workspace = true
 futures.workspace = true
+tokio-tungstenite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tokio-postgres = "=0.7.19"
 wiremock = "0.6.5"

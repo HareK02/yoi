@@ -502,7 +502,12 @@ impl PostgresCatalog {
         &self,
         workspace: &str,
         source: &crate::worker_source::VerifiedRuntimeRequestSource,
-    ) -> Result<(String, WorkspaceConfigState)> {
+        profile: &str,
+    ) -> Result<(
+        String,
+        WorkspaceConfigState,
+        Option<worker_runtime::config_bundle::ConfigBundle>,
+    )> {
         self.pool()
             .transact(async |tx| {
                 let row = tx
@@ -537,7 +542,8 @@ impl PostgresCatalog {
                     }
                 }
                 let created_at = row.try_get(0).map_err(unavailable)?;
-                Ok((created_at, read_config(tx, workspace).await?))
+                let frozen = super::backend_job_allocation::read_domain_launch_bundle(tx, workspace, &source.runtime_id, profile).await?;
+                Ok((created_at, read_config(tx, workspace).await?, frozen))
             })
             .await
     }

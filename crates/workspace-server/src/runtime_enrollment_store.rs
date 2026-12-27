@@ -10,7 +10,7 @@ use server_api::{
 pub(super) const MIGRATION_NAME: &str = "Immutable Runtime enrollment intents and atomic decisions";
 const SCHEMA: &str = include_str!("runtime_enrollment_schema.sql");
 const ENROLLMENT_LIFETIME: i64 = server_api::RUNTIME_ENROLLMENT_LIFETIME_SECONDS;
-const RECEIPT_RETENTION: i64 = 7 * 24 * 3600;
+pub(crate) const RECEIPT_RETENTION: i64 = 7 * 24 * 3600;
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
     if !conn.is_autocommit() || current_schema_version(conn)? != 149 {
@@ -56,17 +56,7 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(saved);
             }
-            let expires = intent_deadline(&intent)?;
-            if expires <= now || expires > now.saturating_add(ENROLLMENT_LIFETIME + 30) {
-                return Err(Error::InvalidInput("Runtime enrollment intent expired or is future dated; a fresh proof cannot renew it".into()));
-            }
-            validate_identifier("workspace_key_id", &intent.workspace_key_id)?;
-            validate_identifier("runtime_id", &intent.public_bundle.identity_id)?;
-            validate_runtime_base_url(&intent.endpoint)?;
-            normalize_runtime_public_key(&intent.public_bundle.public_key)?;
-            if let Some(name) = &intent.display_name {
-                validate_non_empty("runtime display_name", name)?;
-            }
+            let expires = validate_new_intent(&intent, now)?;
             require_current_signer(&tx, &intent)?;
             let (pending, retained): (i64, i64) = tx.query_row(
                 "SELECT COALESCE(SUM(state = 'pending'), 0), COUNT(*) FROM runtime_enrollments WHERE workspace_id = ?1",
@@ -173,6 +163,24 @@ impl SqliteWorkspaceStore {
     }
 }
 
+pub(crate) fn validate_new_intent(intent: &RuntimeEnrollmentIntent, now: i64) -> Result<i64> {
+    let expires = intent_deadline(intent)?;
+    if expires <= now || expires > now.saturating_add(ENROLLMENT_LIFETIME + 30) {
+        return Err(Error::InvalidInput(
+            "Runtime enrollment intent expired or is future dated; a fresh proof cannot renew it"
+                .into(),
+        ));
+    }
+    validate_identifier("workspace_key_id", &intent.workspace_key_id)?;
+    validate_identifier("runtime_id", &intent.public_bundle.identity_id)?;
+    validate_runtime_base_url(&intent.endpoint)?;
+    normalize_runtime_public_key(&intent.public_bundle.public_key)?;
+    if let Some(name) = &intent.display_name {
+        validate_non_empty("runtime display_name", name)?;
+    }
+    Ok(expires)
+}
+
 // The immutable intent time is renewed only by an explicit new intent, not a proof retry.
 fn intent_deadline(intent: &RuntimeEnrollmentIntent) -> Result<i64> {
     let requested = chrono::DateTime::parse_from_rfc3339(&intent.requested_at)
@@ -234,7 +242,7 @@ fn require_current_signer(conn: &Connection, intent: &RuntimeEnrollmentIntent) -
     Ok(())
 }
 
-fn binding_matches_intent(
+pub(crate) fn binding_matches_intent(
     binding: &WorkspaceRuntimeBinding,
     intent: &RuntimeEnrollmentIntent,
 ) -> Result<bool> {
@@ -282,9 +290,19 @@ fn get_on_conn(conn: &Connection, workspace: &str, id: &str) -> Result<Option<Ru
     let Some((json, state, binding_id, binding)) = row else {
         return Ok(None);
     };
+    enrollment_from_parts(id, &json, &state, binding_id, binding).map(Some)
+}
+
+pub(crate) fn enrollment_from_parts(
+    id: &str,
+    json: &str,
+    state: &str,
+    binding_id: Option<String>,
+    binding: Option<WorkspaceRuntimeBinding>,
+) -> Result<RuntimeEnrollment> {
     let intent: RuntimeEnrollmentIntent =
-        serde_json::from_str(&json).map_err(|e| Error::Store(e.to_string()))?;
-    let state = match state.as_str() {
+        serde_json::from_str(json).map_err(|e| Error::Store(e.to_string()))?;
+    let state = match state {
         "expired" => RuntimeEnrollmentState::Expired,
         "pending" => RuntimeEnrollmentState::Pending,
         "approved" => RuntimeEnrollmentState::Approved,
@@ -297,7 +315,7 @@ fn get_on_conn(conn: &Connection, workspace: &str, id: &str) -> Result<Option<Ru
             .map(|b| binding_matches_intent(b, &intent))
             .transpose()?
             .unwrap_or(false);
-    Ok(Some(RuntimeEnrollment {
+    Ok(RuntimeEnrollment {
         enrollment_id: id.to_owned(),
         intent,
         state,
@@ -305,7 +323,7 @@ fn get_on_conn(conn: &Connection, workspace: &str, id: &str) -> Result<Option<Ru
         binding_current,
         connection_test: None,
         follow_up: None,
-    }))
+    })
 }
 
 #[cfg(test)]

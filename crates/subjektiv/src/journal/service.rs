@@ -179,6 +179,19 @@ fn require_input_delivery(
     Ok(())
 }
 
+/// Check the immutable delivery binding without projecting any Journal state.
+pub fn verify_snapshot_delivery(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: &str,
+) -> JournalResult<()> {
+    store.journal_connection(|tx| {
+        super::lifecycle::reject_erased(tx, &context.host)?;
+        super::store::job(store, tx, context, true)?;
+        require_input_delivery(tx, context, input_digest)
+    })
+}
+
 /// Production sequential execution over Journal state and the Host-attested immutable input.
 /// The digest is taken from the bound saved Job by the Host, not from model arguments. Every
 /// request requires the matching delivery binding and an active generation/writer. Source text
@@ -485,6 +498,48 @@ fn require_delivery(
     })
 }
 
+fn completion_end(generation: &JournalGeneration) -> JournalResult<(u64, u64)> {
+    let last = generation
+        .selected_ranges
+        .last()
+        .ok_or_else(|| JournalError::InvalidInput("empty generation selection".into()))?;
+    if last.bytes.end == last.source.total_bytes {
+        Ok((
+            last.source
+                .order
+                .checked_add(1)
+                .ok_or_else(|| JournalError::InvalidInput("source order exhausted".into()))?,
+            0,
+        ))
+    } else {
+        Ok((last.source.order, last.bytes.end))
+    }
+}
+
+/// Read an already saved completion for this exact generation. A checkpoint,
+/// an active generation, or a cancelled generation is not a completion receipt.
+/// Unlike `finish`, this cannot advance or close a generation.
+pub fn lookup_saved_completion(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+) -> JournalResult<Option<JournalJobCompletion>> {
+    store.journal_connection(|tx| {
+        let generation = super::store::job(store, tx, context, false)?;
+        super::lifecycle::reject_erased(tx, &context.host)?;
+        let Some(saved) = super::store::saved_job_completion(tx, &generation)? else {
+            return Ok(None);
+        };
+        if saved.generation_id != generation.id
+            || (saved.process_order, saved.process_byte) != completion_end(&generation)?
+        {
+            return Err(JournalError::Conflict(
+                "saved completion differs from its generation".into(),
+            ));
+        }
+        Ok(Some(saved))
+    })
+}
+
 /// Atomically saves completion and fences new operations. Exact replay returns the same saved
 /// completion even after later generations advance the Journal. Cancelled incomplete generations
 /// cannot manufacture completion, and neither fixing an entry nor updating position can substitute
@@ -493,8 +548,28 @@ pub fn finish(
     store: &SubjektivStore,
     context: &JournalJobContext,
 ) -> JournalResult<JournalJobCompletion> {
+    finish_inner(store, context, None)
+}
+
+/// Complete the live immutable-input path only after the tracked delivery was saved.
+pub fn finish_snapshot(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: &str,
+) -> JournalResult<JournalJobCompletion> {
+    finish_inner(store, context, Some(input_digest))
+}
+
+fn finish_inner(
+    store: &SubjektivStore,
+    context: &JournalJobContext,
+    input_digest: Option<&str>,
+) -> JournalResult<JournalJobCompletion> {
     store.journal_transaction(|tx| {
         let generation = super::store::job(store, tx, context, false)?;
+        if let Some(input_digest) = input_digest {
+            require_input_delivery(tx, context, input_digest)?;
+        }
         let saved: Option<String> = tx
             .query_row(
                 "SELECT completion_json FROM journal_generations WHERE id=?1",
@@ -508,21 +583,7 @@ pub fn finish(
         }
         super::store::job(store, tx, context, true)?;
         super::binding::require_saved_position(tx, &generation.id)?;
-        let last = generation
-            .selected_ranges
-            .last()
-            .ok_or_else(|| JournalError::InvalidInput("empty generation selection".into()))?;
-        let end = if last.bytes.end == last.source.total_bytes {
-            (
-                last.source
-                    .order
-                    .checked_add(1)
-                    .ok_or_else(|| JournalError::InvalidInput("source order exhausted".into()))?,
-                0,
-            )
-        } else {
-            (last.source.order, last.bytes.end)
-        };
+        let end = completion_end(&generation)?;
         let journal = super::store::journal(tx, &context.host, &generation.journal_id, true)?;
         if (journal.process_order, journal.process_byte) != end {
             return Err(JournalError::Conflict(

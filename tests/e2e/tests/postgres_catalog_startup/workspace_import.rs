@@ -210,7 +210,7 @@ pub(super) async fn stop_and_archive(
     legacy: &Legacy,
     http: &Client,
 ) -> ArchivedWorkspace {
-    archive_workspace(product, legacy, http, None, None).await
+    archive_workspace(product, legacy, http, None, None, false, |_, _, _| {}).await
 }
 
 pub(super) async fn stop_and_archive_source(
@@ -219,7 +219,16 @@ pub(super) async fn stop_and_archive_source(
     http: &Client,
     keep_drive_source: Option<bool>,
 ) -> ArchivedWorkspace {
-    archive_workspace(product, legacy, http, None, keep_drive_source).await
+    archive_workspace(
+        product,
+        legacy,
+        http,
+        None,
+        keep_drive_source,
+        false,
+        |_, _, _| {},
+    )
+    .await
 }
 
 pub(super) async fn stop_and_archive_with_workers(
@@ -228,7 +237,25 @@ pub(super) async fn stop_and_archive_with_workers(
     http: &Client,
     worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
 ) -> ArchivedWorkspace {
-    archive_workspace(product, legacy, http, worker_fixture, None).await
+    archive_workspace(
+        product,
+        legacy,
+        http,
+        worker_fixture,
+        None,
+        false,
+        |_, _, _| {},
+    )
+    .await
+}
+
+pub(super) async fn stop_and_archive_with_ticket_evidence(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    seed: impl FnOnce(&rusqlite::Connection, &str, &str),
+) -> ArchivedWorkspace {
+    archive_workspace(product, legacy, http, None, None, false, seed).await
 }
 
 async fn archive_workspace(
@@ -237,6 +264,8 @@ async fn archive_workspace(
     http: &Client,
     worker_fixture: Option<&legacy_worker_fixture::LegacyWorkerFixture>,
     keep_drive_source: Option<bool>,
+    browser_sessions: bool,
+    seed: impl FnOnce(&rusqlite::Connection, &str, &str),
 ) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
@@ -365,10 +394,22 @@ async fn archive_workspace(
     // catalog. This synthetic row does not exercise proof authentication.
     {
         let db = rusqlite::Connection::open(&source).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        seed(&db, id, first["id"].as_str().unwrap());
         db.execute(
             "INSERT INTO worker_mutation_source_proof_jtis VALUES (?1,?2,'fixture-consumed',9999999999,?3)",
             rusqlite::params![id, yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID, "2025-01-02T03:04:05Z"],
         ).unwrap();
+    }
+    if browser_sessions {
+        let db = rusqlite::Connection::open(&source).unwrap();
+        for (token, expires, revoked) in BROWSER_SESSIONS {
+            assert_eq!(db.execute(
+                "INSERT INTO browser_sessions (session_id,token_hash,user_id,created_at,expires_at,revoked_at)
+                 VALUES (?1,?2,?3,'2025-01-02T03:04:05Z',?4,?5)",
+                rusqlite::params![token,token_hash(token),owner["user"]["user_id"].as_str().unwrap(),expires,revoked],
+            ).unwrap(), 1);
+        }
     }
     stamp(
         "SQLite listener stopped and final offline fixture write completed",
@@ -581,6 +622,42 @@ pub(super) async fn check_archived_policies(pg: &Config, source: &ArchivedWorksp
     ));
 }
 
+const BROWSER_SESSIONS: [(&str, &str, Option<&str>); 3] = [
+    ("imported-live", "2999-01-01T00:00:00Z", None),
+    ("imported-expired", "2025-02-01T00:00:00Z", None),
+    (
+        "imported-revoked",
+        "2999-01-01T00:00:00Z",
+        Some("2025-02-01T00:00:00Z"),
+    ),
+];
+
+async fn check_imported_browser_sessions(http: &Client, url: &str, source: &ArchivedWorkspace) {
+    let route = format!("{}/T-1", ticket_collection(url, &source.id));
+    for (token, expected) in [
+        ("imported-live", StatusCode::OK),
+        ("imported-expired", StatusCode::UNAUTHORIZED),
+        ("imported-revoked", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = http
+            .get(&route)
+            .header(
+                reqwest::header::COOKIE,
+                format!("yoi_workspace_session={token}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "imported session {token}");
+        if expected == StatusCode::OK {
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["id"],
+                source.open["id"]
+            );
+        }
+    }
+}
+
 async fn rehearse() {
     let product = Product::new();
     let legacy = Legacy::new();
@@ -594,7 +671,7 @@ async fn rehearse() {
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
     stamp("private PG provision", start);
-    let source = stop_and_archive(&product, &legacy, &http).await;
+    let source = archive_workspace(&product, &legacy, &http, None, None, true, |_, _, _| {}).await;
     let digest = source.archive_digest();
 
     let start = Instant::now();
@@ -612,6 +689,7 @@ async fn rehearse() {
     let config = product.config("raw-workspace-import.toml", &pg, CATALOG_ID);
     let first = Listener::ready(product.serve(&config, false), &http).await;
     check_archived_reads(&http, &first.url, &source).await;
+    check_imported_browser_sessions(&http, &first.url, &source).await;
     stamp(
         "verified product admission and scoped reads from source fence",
         source.outage,
@@ -622,6 +700,7 @@ async fn rehearse() {
     let start = Instant::now();
     let restarted = Listener::ready(product.serve(&config, false), &http).await;
     check_archived_reads(&http, &restarted.url, &source).await;
+    check_imported_browser_sessions(&http, &restarted.url, &source).await;
     check_archived_policies(&pg, &source).await;
     let members = format!("{}/api/w/{}/members", restarted.url, source.id);
     denied(

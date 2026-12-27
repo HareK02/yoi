@@ -821,7 +821,7 @@ impl LegacyWorkerFixture {
 // Restore only the synthetic Workspace issuer kept outside SQLite. The fresh
 // Runtime generates its own identity and has no Worker, grants, or receipts
 // from the source. The product probes and uses the normal signed connection.
-fn stage_fixture_issuer(product: &Product, legacy: &Legacy, source: &ArchivedWorkspace) {
+pub(crate) fn stage_fixture_issuer(product: &Product, legacy: &Legacy, source: &ArchivedWorkspace) {
     let db = checked_sqlite(&source.path);
     let (key, public, material_ref): (String, String, String) = db
         .query_row(

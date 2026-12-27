@@ -1,5 +1,7 @@
 //! Catalog HTTP boundaries common to normal startup and the migration slice.
 
+#[cfg(unix)]
+use super::catalog_worker_create::VerifiedWorkerRuntime;
 use super::*;
 #[cfg(unix)]
 use crate::hosts::WorkspaceWorkerRuntime;
@@ -135,10 +137,26 @@ pub(super) enum WorkspaceCatalogRoutes {
         signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
         browser_origins: Arc<[String]>,
         notification_changes: crate::user_notifications::Changes,
+        ticket_source_runtime: Option<VerifiedWorkerRuntime>,
     },
 }
 
 impl WorkspaceCatalogRoutes {
+    #[cfg(unix)]
+    pub(super) fn postgres_external_workdir_inspection(&self) -> Router {
+        use server_api::server_api_operations::ExternalWorkdirGrantGet;
+        Router::new()
+            .route(
+                ExternalWorkdirGrantGet::METADATA.path,
+                get(inspect_external_grant),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_catalog,
+            ))
+            .with_state(self.clone())
+    }
+
     #[cfg(unix)]
     pub(super) fn postgres_subject_policy_routes(
         &self,
@@ -406,18 +424,25 @@ async fn authenticate_catalog_user(
             "Runtime Ticket requests are not available on this PostgreSQL catalog",
         );
     }
-    let actor =
-        match catalog_actor_at_origin(&routes, headers, request.method(), notifications).await {
-            Ok(Some(actor)) => actor,
-            Ok(None) => {
-                return repository_api_rejection(
-                    request.uri().path(),
-                    StatusCode::UNAUTHORIZED,
-                    "authentication required",
-                );
-            }
-            Err(rejection) => return *rejection,
-        };
+    let actor = match catalog_actor_at_origin(
+        &routes,
+        headers,
+        request.method(),
+        notifications,
+        notifications,
+    )
+    .await
+    {
+        Ok(Some(actor)) => actor,
+        Ok(None) => {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            );
+        }
+        Err(rejection) => return *rejection,
+    };
     let context = server_request_context(
         Some(actor.clone()),
         None,
@@ -465,7 +490,7 @@ impl CatalogNotificationConnection {
             ));
         };
         if actor.account_id != self.account
-            || !notification_origin_allowed(&self.routes, &actor, &self.headers)
+            || !catalog_browser_origin_allowed(&self.routes, &actor, &self.headers)
         {
             return Err(Error::WorkspacePermissionDenied(
                 "Workspace connection authorization changed".into(),
@@ -570,10 +595,19 @@ pub(super) async fn catalog_actor_for_request(
     headers: &HeaderMap,
     method: &Method,
 ) -> std::result::Result<Option<RequestActor>, Box<Response>> {
-    catalog_actor_at_origin(catalog, headers, method, false).await
+    catalog_actor_at_origin(catalog, headers, method, false, false).await
 }
 
-fn notification_origin_allowed(
+#[cfg(unix)]
+pub(super) async fn catalog_actor_for_browser_mutation(
+    catalog: &WorkspaceCatalogRoutes,
+    headers: &HeaderMap,
+    method: &Method,
+) -> std::result::Result<Option<RequestActor>, Box<Response>> {
+    catalog_actor_at_origin(catalog, headers, method, true, false).await
+}
+
+fn catalog_browser_origin_allowed(
     catalog: &WorkspaceCatalogRoutes,
     actor: &RequestActor,
     headers: &HeaderMap,
@@ -592,29 +626,118 @@ async fn catalog_actor_at_origin(
     catalog: &WorkspaceCatalogRoutes,
     headers: &HeaderMap,
     method: &Method,
-    notifications: bool,
+    configured_postgres_origin: bool,
+    protect_upgrade: bool,
 ) -> std::result::Result<Option<RequestActor>, Box<Response>> {
     let actor = catalog
         .actor(headers)
         .await
         .map_err(|error| Box::new(server_error_response(error)))?;
-    // Enable the explicit PG origin policy only for notification operations.
-    // Other catalog mutation/upgrade capabilities are not enabled by this setting.
+    // Explicitly opt in per route group; configuring an origin does not enable
+    // unrelated catalog mutations or upgrades.
     let check_origin =
-        !method.is_safe() || (notifications && headers.contains_key(axum::http::header::UPGRADE));
+        !method.is_safe() || (protect_upgrade && headers.contains_key(axum::http::header::UPGRADE));
     if let Some(actor) = &actor
         && check_origin
         && matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
-        && ((!notifications && !matches!(catalog, WorkspaceCatalogRoutes::Current(_)))
-            || !notification_origin_allowed(catalog, actor, headers))
+        && ((!configured_postgres_origin && !matches!(catalog, WorkspaceCatalogRoutes::Current(_)))
+            || !catalog_browser_origin_allowed(catalog, actor, headers))
     {
-        return Err(Box::new(forbidden_server_response(if notifications {
+        return Err(Box::new(forbidden_server_response(if protect_upgrade {
             "cookie-authenticated mutations and upgrades require the configured Browser origin"
         } else {
             "cookie-authenticated mutations require the configured Browser origin"
         })));
     }
     Ok(actor)
+}
+
+#[cfg(unix)]
+async fn inspect_external_grant(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    AxumPath((workspace, grant_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    use workdir::management_failure::WorkdirManagementOperation as Op;
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return repository_api_rejection(
+            "",
+            StatusCode::FORBIDDEN,
+            "External Workdir inspection requires an authenticated account",
+        );
+    }
+    let Some(actor) = actor else {
+        return repository_api_rejection("", StatusCode::UNAUTHORIZED, "authentication required");
+    };
+    let result = external_workdir_inspection(&store, &workspace, &grant_id, &actor).await;
+    match result {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => {
+            let error = error.into_workdir_management_api_error(Op::GrantInspect);
+            let status = api_macros::HttpError::status_code(&error);
+            api_macros::axum::http_error_response(api_macros::axum::status(status), error)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn external_workdir_inspection(
+    store: &crate::worker_source::PostgresCatalog,
+    workspace: &str,
+    grant_id: &str,
+    actor: &RequestActor,
+) -> ApiResult<ExternalWorkdirGrantResponse> {
+    use crate::worker_source::ExternalGrantInspection;
+    match store
+        .inspect_external_workdir_grant(workspace, grant_id, actor)
+        .await?
+    {
+        ExternalGrantInspection::Missing => Err(external_workdir_inspection_missing()),
+        ExternalGrantInspection::NotCreator { retired } => {
+            Err(external_workdir_inspection_creator_error(retired))
+        }
+        ExternalGrantInspection::Live {
+            grant,
+            cleanup_state,
+            cleanup_document,
+            observations,
+        } => {
+            let failures = cleanup_document
+                .as_deref()
+                .map(crate::grant_cleanup_operation::diagnostic_failures)
+                .unwrap_or_default();
+            Ok(project_external_workdir_grant(
+                &grant,
+                cleanup_state,
+                failures
+                    .iter()
+                    .filter_map(external_grant_failure::publish)
+                    .collect(),
+                external_grant_failure::project_connection_observations(
+                    observations,
+                    grant.generation,
+                ),
+            )?)
+        }
+        ExternalGrantInspection::Retired {
+            mut response,
+            observations,
+        } => {
+            response.connection_observations =
+                external_grant_failure::project_connection_observations(
+                    observations,
+                    response.generation,
+                );
+            Ok(response)
+        }
+    }
 }
 
 async fn list_workspaces(
@@ -659,13 +782,27 @@ async fn ticket_detail(
     path: ScopedRecordPath,
     request: server_api::TicketShowRequest,
 ) -> Response {
-    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+    let WorkspaceCatalogRoutes::Postgres {
+        store,
+        ticket_source_runtime,
+        ..
+    } = routes
+    else {
         return server_error_response(Error::Config(
             "PostgreSQL Ticket router has no PostgreSQL store".into(),
         ));
     };
     match store
-        .read_ticket_detail(&path.workspace_id, &actor, &path.id, request)
+        .read_ticket_detail_with_source(
+            &path.workspace_id,
+            &actor,
+            &path.id,
+            request,
+            ticket_source_runtime.as_ref().map(|native| &native.binding),
+            |repository, digest, selector| {
+                observe_ticket_source(ticket_source_runtime.as_ref(), repository, digest, selector)
+            },
+        )
         .await
     {
         Ok(detail) => api_macros::axum::json_response(StatusCode::OK, detail),
@@ -895,10 +1032,58 @@ async fn query_tickets(
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(query): Json<server_api::TicketQueryRequest>,
 ) -> Response {
+    let ticket_source_runtime = match &routes {
+        WorkspaceCatalogRoutes::Postgres {
+            ticket_source_runtime,
+            ..
+        } => ticket_source_runtime.as_ref(),
+        _ => None,
+    }
+    .cloned();
     postgres_ticket_page(routes, async |store| {
-        store.query_tickets(&workspace_id, &actor, query).await
+        store
+            .query_tickets(
+                &workspace_id,
+                &actor,
+                query,
+                ticket_source_runtime.as_ref().map(|native| &native.binding),
+                |repository, digest, selector| {
+                    observe_ticket_source(
+                        ticket_source_runtime.as_ref(),
+                        repository,
+                        digest,
+                        selector,
+                    )
+                },
+            )
+            .await
     })
     .await
+}
+
+#[cfg(unix)]
+pub(super) async fn observe_ticket_source(
+    native: Option<&VerifiedWorkerRuntime>,
+    repository: crate::store::RepositoryRecord,
+    digest: String,
+    selector: String,
+) -> std::result::Result<String, server_api::MergeRequestRefDiagnostic> {
+    let native = native.ok_or_else(|| server_api::MergeRequestRefDiagnostic {
+        code: "source_ref_runtime_unavailable".into(),
+        message: "No Runtime source observer is configured".into(),
+    })?;
+    let workspace = repository.workspace_id.clone();
+    let repository = super::catalog_mr_routes::configured_repository(repository);
+    super::catalog_mr_provider::observe_published_source_ref(
+        native,
+        &workspace,
+        &repository,
+        &selector,
+        &digest,
+    )
+    .await
+    .map(|observation| observation.resolved_ref)
+    .map_err(merge_ref_diagnostic)
 }
 
 #[cfg(unix)]

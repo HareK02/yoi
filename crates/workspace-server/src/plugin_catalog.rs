@@ -210,7 +210,7 @@ fn publish_blob(root: &Path, artifact: &str, bytes: &[u8]) -> Result<()> {
         .map_err(|_| Error::PluginCatalog(PluginCatalogError::Unavailable))?;
     Ok(())
 }
-fn artifact_metadata(
+pub(crate) fn artifact_metadata(
     package: &plugin::MaterializedPluginPackage,
     canonical: &plugin::CanonicalPluginArtifact,
 ) -> Result<PluginArtifact> {
@@ -276,7 +276,15 @@ fn load_artifact(
     let Some((json, revoked, reason)) = row else {
         return fail(PluginCatalogError::NotFound);
     };
-    let mut result: PluginArtifact = decode(&json)?;
+    decode_catalog_artifact(&json, revoked, reason)
+}
+
+pub(crate) fn decode_catalog_artifact(
+    json: &str,
+    revoked: bool,
+    reason: Option<String>,
+) -> Result<PluginArtifact> {
+    let mut result: PluginArtifact = decode(json)?;
     result.revoked = revoked;
     result.revocation_reason = reason;
     Ok(result)
@@ -311,14 +319,24 @@ fn compare_installation(
     expected: &str,
 ) -> Result<PluginInstallation> {
     let current = load_installation(conn, workspace, installation)?;
-    if current.uninstalled {
-        return fail(PluginCatalogError::NotFound);
-    }
-    if current.last_operation != expected {
-        return fail(PluginCatalogError::Conflict);
-    }
+    check_installation_epoch(current.uninstalled, &current.last_operation, expected)?;
     Ok(current)
 }
+
+pub(crate) fn check_installation_epoch(
+    uninstalled: bool,
+    last_operation: &str,
+    expected: &str,
+) -> Result<()> {
+    if uninstalled {
+        return fail(PluginCatalogError::NotFound);
+    }
+    if last_operation != expected {
+        return fail(PluginCatalogError::Conflict);
+    }
+    Ok(())
+}
+
 fn load_upload(
     conn: &Connection,
     workspace: &str,
@@ -769,6 +787,13 @@ pub fn plugin_artifact_admit(
 ) -> Result<PluginArtifact> {
     compare_installation(tx, workspace, installation, expected_last_operation)?;
     let artifact = load_artifact(tx, workspace, installation, artifact_digest)?;
+    check_artifact_admission(artifact, package_digest)
+}
+
+pub(crate) fn check_artifact_admission(
+    artifact: PluginArtifact,
+    package_digest: &str,
+) -> Result<PluginArtifact> {
     if artifact.revoked || artifact.package_digest != package_digest {
         return fail(PluginCatalogError::Conflict);
     }

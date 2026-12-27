@@ -51,7 +51,7 @@ fn end(capture: &SessionCapture) -> Result<RecordingPosition> {
 
 /// Capture a finite view before accepting work. Every saved prefix is body-bearing;
 /// an admission error never releases originals or claims an accepted Job.
-pub(super) fn capture_scope(
+pub(crate) fn capture_scope(
     mut start: RecordingPosition,
     fixed_end: Option<RecordingPosition>,
     mut capture: impl FnMut(u64, u64, usize) -> Result<SessionCapture>,
@@ -139,11 +139,28 @@ pub(super) fn admit(
     scope: BackendJobRecordingScope,
     chunks: &[SessionCapture],
 ) -> Result<String> {
+    let request = recording_host_request(&scope, chunks)?;
+    let id = request.job_id.clone();
+    api.config_store.reserve_backend_job_recording_input(
+        api.workspace_id(),
+        &request,
+        &scope,
+        chunks,
+        &now(),
+    )?;
+    own(api, &id);
+    Ok(id)
+}
+
+pub(crate) fn recording_host_request(
+    scope: &BackendJobRecordingScope,
+    chunks: &[SessionCapture],
+) -> Result<BackendJobRequest> {
     let input = scope.request_input(chunks)?;
     let digest = scope.recording_scope_digest(chunks)?;
     let id = format!("recording-scope:{digest}");
-    let request = BackendJobRequest {
-        job_id: id.clone(),
+    Ok(BackendJobRequest {
+        job_id: id,
         purpose: "journal_recording".into(),
         input_ref: format!(
             "subjektiv://{}/session/{}/recording",
@@ -157,16 +174,7 @@ pub(super) fn admit(
         source_worker: None,
         notification_target: None,
         limits: Default::default(),
-    };
-    api.config_store.reserve_backend_job_recording_input(
-        api.workspace_id(),
-        &request,
-        &scope,
-        chunks,
-        &now(),
-    )?;
-    own(api, &id);
-    Ok(id)
+    })
 }
 
 pub(super) fn recover(api: &WorkspaceApi) -> Result<()> {
@@ -330,59 +338,8 @@ fn captured_prefix(
             1,
         )?;
         for chunk in page.chunks {
-            let capture = chunk.capture;
-            let mut entries: Vec<_> = capture
-                .entries()
-                .filter(|entry| {
-                    if entry.order < order {
-                        return false;
-                    }
-                    if entry.order > order {
-                        return true;
-                    }
-                    match &entry.body {
-                        CaptureBody::CanonicalPublic {
-                            byte_offset, text, ..
-                        } => byte_offset.saturating_add(text.len() as u64) > offset,
-                        _ => false,
-                    }
-                })
-                .cloned()
-                .collect();
-            if let Some(first) = entries.first_mut() {
-                if first.order == order {
-                    if let CaptureBody::CanonicalPublic {
-                        byte_offset, text, ..
-                    } = &mut first.body
-                    {
-                        if offset < *byte_offset {
-                            return Err(Error::RepositoryConflict(
-                                "Saved recording input has a cursor gap".into(),
-                            ));
-                        }
-                        let skip = usize::try_from(offset - *byte_offset)
-                            .map_err(|_| Error::InvalidInput("Recording offset overflow".into()))?;
-                        if !text.is_char_boundary(skip) {
-                            return Err(Error::RepositoryConflict(
-                                "Recording cursor is not a source scalar boundary".into(),
-                            ));
-                        }
-                        text.drain(..skip);
-                        *byte_offset = offset;
-                    }
-                }
-                return SessionCapture::from_entries(
-                    capture.session_id().to_owned(),
-                    capture.segment_id().to_owned(),
-                    capture.view_entry_count(),
-                    entries,
-                    session_store::capture::CaptureLimits {
-                        max_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
-                        max_text_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| Error::InvalidInput(e.to_string()));
+            if let Some(capture) = slice_recording_chunk(&chunk.capture, order, offset)? {
+                return Ok(capture);
             }
         }
         let Some(next) = page.next_index else {
@@ -392,6 +349,70 @@ fn captured_prefix(
         };
         index = next;
     }
+}
+
+/// Slice a saved chunk at a canonical UTF-8 cursor without reading original Sessions.
+pub(crate) fn slice_recording_chunk(
+    capture: &SessionCapture,
+    order: u64,
+    offset: u64,
+) -> Result<Option<SessionCapture>> {
+    let mut entries: Vec<_> = capture
+        .entries()
+        .filter(|entry| {
+            if entry.order < order {
+                return false;
+            }
+            if entry.order > order {
+                return true;
+            }
+            match &entry.body {
+                CaptureBody::CanonicalPublic {
+                    byte_offset, text, ..
+                } => byte_offset.saturating_add(text.len() as u64) > offset,
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect();
+    if let Some(first) = entries.first_mut() {
+        if first.order == order {
+            if let CaptureBody::CanonicalPublic {
+                byte_offset, text, ..
+            } = &mut first.body
+            {
+                if offset < *byte_offset {
+                    return Err(Error::RepositoryConflict(
+                        "Saved recording input has a cursor gap".into(),
+                    ));
+                }
+                let skip = usize::try_from(offset - *byte_offset)
+                    .map_err(|_| Error::InvalidInput("Recording offset overflow".into()))?;
+                if !text.is_char_boundary(skip) {
+                    return Err(Error::RepositoryConflict(
+                        "Recording cursor is not a source scalar boundary".into(),
+                    ));
+                }
+                text.drain(..skip);
+                *byte_offset = offset;
+            }
+        }
+        return SessionCapture::from_entries(
+            capture.session_id().to_owned(),
+            capture.segment_id().to_owned(),
+            capture.view_entry_count(),
+            entries,
+            session_store::capture::CaptureLimits {
+                max_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                max_text_bytes: crate::store::MAX_RECORDING_CHUNK_BYTES,
+                ..Default::default()
+            },
+        )
+        .map(Some)
+        .map_err(|e| Error::InvalidInput(e.to_string()));
+    }
+
+    Ok(None)
 }
 
 // Legacy executions may predate finite-input adoption. A checkpoint or Failed

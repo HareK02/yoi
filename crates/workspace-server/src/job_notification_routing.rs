@@ -121,12 +121,14 @@ fn capture_result(
     target: &Option<RuntimeWorkerRef>,
     result_digest: Option<&str>,
 ) -> Result<()> {
-    let source = JobNotificationSource {
-        job_id: job.into(),
-        attempt_id: attempt.into(),
-        delivery_id: id.into(),
-    };
-    let facts = serde_json::json!({"principal_kind":if target.is_some(){Some("worker")}else{None}, "principal_id":null,"runtime_id":target.as_ref().map(|w|&w.runtime_id),"worker_id":target.as_ref().map(|w|&w.worker_id),"status":null,"case_state":"open","released":false,"backend_job":source,"recipient_kind":"fixed_worker","job_purpose":purpose,"result_digest":result_digest});
+    let facts = crate::backend_job::job_notification_facts(
+        job,
+        attempt,
+        id,
+        purpose,
+        target,
+        result_digest,
+    );
     conn.execute("INSERT OR IGNORE INTO notification_sources(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json) VALUES(?1,NULL,?2,'backend_job','','backend_job_result',?3)",params![workspace,id,json(&facts)?])?;
     Ok(())
 }
@@ -154,9 +156,13 @@ pub(in crate::store) fn pending(
     })
 }
 
+pub(crate) fn no_recipient_decision() -> (&'static str, NotificationReason) {
+    ("suppress", NotificationReason::NoRecipient)
+}
+
 fn policy(target: bool, facts: &JobNotificationFacts) -> (&'static str, NotificationReason) {
     if !target {
-        return ("suppress", NotificationReason::NoRecipient);
+        return no_recipient_decision();
     }
     match facts {
         JobNotificationFacts::Result(_) => ("deliver", NotificationReason::Result),

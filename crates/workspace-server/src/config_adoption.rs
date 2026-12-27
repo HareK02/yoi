@@ -78,19 +78,19 @@ impl Authority for OwnerScope<'_> {
 fn content_error(e: impl std::fmt::Display) -> Error {
     Error::Store(format!("configuration content: {e}"))
 }
-fn failure(operation: FailureOperation, reason: FailureReason) -> Error {
+pub(crate) fn failure(operation: FailureOperation, reason: FailureReason) -> Error {
     ConfigurationFailure::new(operation, reason).into()
 }
-fn during(operation: FailureOperation, error: Error) -> Error {
+pub(crate) fn during(operation: FailureOperation, error: Error) -> Error {
     match error {
         Error::Configuration(cause) => cause.with_operation(operation).into(),
         other => other,
     }
 }
-fn json<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn json<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|e| Error::Store(e.to_string()))
 }
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|e| Error::RegistryInconsistency(e.to_string()))
 }
 fn scope(workspace: &str) -> ScopeKey {
@@ -186,7 +186,10 @@ pub(crate) fn receipt(
         .transpose()
 }
 
-fn changed_paths(before: &ConfigTreeSnapshot, after: &ConfigTreeSnapshot) -> Vec<String> {
+pub(crate) fn changed_paths(
+    before: &ConfigTreeSnapshot,
+    after: &ConfigTreeSnapshot,
+) -> Vec<String> {
     before
         .entries
         .keys()
@@ -378,28 +381,16 @@ fn prepare(
     host: &PermissionHost,
     operation: FailureOperation,
 ) -> Result<(WorkspaceConfigState, WorkspaceConfigState, PermissionSource)> {
-    if host.catalog().workspace.as_str() != workspace {
-        return Err(Error::WorkspacePermissionDenied(
-            "permission registry belongs to another Workspace".into(),
-        ));
-    }
-    if catalog_digest(host)? != request.expected_catalog_digest {
-        return Err(failure(operation, FailureReason::CatalogChanged));
-    }
-    if head(tx, workspace)?.map(|id| id.to_string()) != request.expected_head {
-        return Err(failure(operation, FailureReason::EditingHeadChanged));
-    }
+    check_candidate_catalog(workspace, request, host, operation)?;
+    let current_head = head(tx, workspace)?.map(|id| id.to_string());
+    check_candidate_head(request, current_head.as_deref(), operation)?;
     let current = crate::config_source::load_state(tx, workspace)?
         .ok_or_else(|| Error::InvalidInput("Workspace source not materialized".into()))?;
-    let editing_base = &current;
-    if editing_base.snapshot.digest != request.source.base_digest {
-        return Err(failure(operation, FailureReason::SourceContentChanged));
-    }
-    crate::config_source::validate_entrypoint_request(&request.source.entrypoints)?;
+    check_candidate_source(request, &current, operation)?;
     let candidate = crate::config_source::evaluate_candidate_in_transaction(
         tx,
         workspace,
-        editing_base.clone(),
+        current.clone(),
         crate::config_source::load_evaluation_identity(tx, workspace)?,
         &request.source.changes,
         schema,
@@ -407,6 +398,14 @@ fn prepare(
     .map_err(|error| during(operation, error))?;
     crate::config_source::validate_workspace_config_candidate_projections(workspace, &candidate)?;
     crate::repository_access::validate_repository_access_in_transaction(tx, workspace, &candidate)?;
+    let (state, source) = finish_candidate(candidate, host)?;
+    Ok((current, state, source))
+}
+
+pub(crate) fn finish_candidate(
+    candidate: crate::config_source::EvaluatedConfigCandidate,
+    host: &PermissionHost,
+) -> Result<(WorkspaceConfigState, PermissionSource)> {
     let source = policy_config::source(&candidate.evaluation)?;
     policy_config::validate_source(host, &source)?;
     let state = WorkspaceConfigState {
@@ -414,7 +413,7 @@ fn prepare(
         contract: candidate.contract,
         projection_digest: candidate.evaluation.projection_digest,
     };
-    Ok((current, state, source))
+    Ok((state, source))
 }
 
 mod worker_permissions;
@@ -428,3 +427,42 @@ mod worker_permissions_tests;
 #[cfg(test)]
 #[path = "config_adoption_tests.rs"]
 mod tests;
+
+pub(crate) fn check_candidate_catalog(
+    workspace: &str,
+    request: &ConfigurationAdoptionRequest,
+    host: &PermissionHost,
+    operation: FailureOperation,
+) -> Result<()> {
+    if host.catalog().workspace.as_str() != workspace {
+        return Err(Error::WorkspacePermissionDenied(
+            "permission registry belongs to another Workspace".into(),
+        ));
+    }
+    if catalog_digest(host)? != request.expected_catalog_digest {
+        return Err(failure(operation, FailureReason::CatalogChanged));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_candidate_head(
+    request: &ConfigurationAdoptionRequest,
+    current_head: Option<&str>,
+    operation: FailureOperation,
+) -> Result<()> {
+    if current_head != request.expected_head.as_deref() {
+        return Err(failure(operation, FailureReason::EditingHeadChanged));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_candidate_source(
+    request: &ConfigurationAdoptionRequest,
+    current: &WorkspaceConfigState,
+    operation: FailureOperation,
+) -> Result<()> {
+    if current.snapshot.digest != request.source.base_digest {
+        return Err(failure(operation, FailureReason::SourceContentChanged));
+    }
+    crate::config_source::validate_entrypoint_request(&request.source.entrypoints)
+}

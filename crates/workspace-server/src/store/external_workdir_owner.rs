@@ -41,13 +41,6 @@ BEGIN
 END;
 "#;
 
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-enum ResourceOwner {
-    NeverAttached,
-    Attached { target: CleanupResourceTarget },
-}
-
 /// None is unknown legacy ownership; Some(None) is proven never attached.
 pub(crate) fn read(
     conn: &Connection,
@@ -59,15 +52,10 @@ pub(crate) fn read(
         params![workspace, grant],
         |row| row.get(0),
     )?;
-    raw.map(|raw| {
-        match serde_json::from_str(&raw).map_err(|_| {
-            Error::RegistryInconsistency("External Workdir resource owner cannot be read".into())
-        })? {
-            ResourceOwner::NeverAttached => Ok(None),
-            ResourceOwner::Attached { target } => Ok(Some(target)),
-        }
-    })
-    .transpose()
+    Ok(
+        crate::grant_cleanup_operation::decode_resource_owner(raw.as_deref())?
+            .map(|snapshot| snapshot.target),
+    )
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {

@@ -559,7 +559,7 @@ fn unsupported_workdir_credential_or_column_is_not_silently_discarded() {
     for (sql, reason) in [
         (
             "INSERT INTO workdir_create_credential_candidates VALUES ('workspace','create',0,'primary','ssh','fingerprint');",
-            "unsupported nonempty SQLite table: workdir_create_credential_candidates",
+            "SQLite Workdir credential candidates lack consistent completed SSH evidence",
         ),
         (
             "UPDATE workdir_create_operations SET source_uri='unrepresentable' || char(0);",
@@ -628,6 +628,12 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
         (
             "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
             "unsupported allocated SQLite AUTOINCREMENT state",
+        ),
+        (
+            "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,
+             request_json,intent_fingerprint,state,current_attempt,created_at,updated_at)
+             VALUES ('workspace','retained-job','fixture','digest','input','{}','intent','pending',1,'t0','t0')",
+            "unsupported nonempty SQLite table: backend_jobs",
         ),
         (
             "UPDATE workspace_runtime_bindings SET authentication_mode='workspace_identity'",
@@ -1120,3 +1126,9 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
 
 #[path = "sqlite_subject_import_tests.rs"]
 mod subject_tests;
+
+#[path = "sqlite_remaining_import_tests.rs"]
+mod remaining_tests;
+
+#[path = "sqlite_mr_import_tests.rs"]
+mod mr_import_tests;

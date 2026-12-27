@@ -531,7 +531,7 @@ async fn product_postgres_worker_list_omits_unconfirmed_startup_workdir_reservat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_postgres_worker_list_distinguishes_reservations_and_missing_keys_at_limit() {
-    let fixture = WorkerProduct::start(false).await;
+    let mut fixture = WorkerProduct::start(false).await;
     let owner_id = fixture.owner["user"]["account_id"].as_str().unwrap();
     // Seed only projection inputs in this private catalog. The other test
     // exercises a real launch; this one isolates list classification at the cap.
@@ -581,12 +581,25 @@ async fn product_postgres_worker_list_distinguishes_reservations_and_missing_key
          VALUES ($1,'fixture-201',$3,'synthetic',$2,'fixture-201','synthetic-grant','{}')",
         &[&fixture.workspace, &RUNTIME_ID, &owner_id],
     ).await.unwrap();
-    fixture.db.execute(
+    // The deferred foreign keys require both halves of the synthetic identity.
+    let tx = fixture.db.transaction().await.unwrap();
+    tx.execute(
+        "INSERT INTO yoi_catalog.external_workdir_grants
+            (workspace_id,grant_id,workdir_id,provider_instance_id,display_name,permissions,
+             created_by,created_at,generation,status,updated_at)
+         VALUES ($1,'synthetic','synthetic-workdir','synthetic-provider','Synthetic Workdir',
+                 'read_only',$2,'1',1,'offline','1')",
+        &[&fixture.workspace, &owner_id],
+    )
+    .await
+    .unwrap();
+    tx.execute(
         "INSERT INTO yoi_catalog.workdir_registry
             (workspace_id,workdir_id,source_kind,external_grant_id,materialization_status,cleanliness,created_at,updated_at)
          VALUES ($1,'synthetic-workdir','external_grant','synthetic','unknown','unknown','1','1')",
         &[&fixture.workspace],
     ).await.unwrap();
+    tx.commit().await.unwrap();
     fixture
         .db
         .execute(

@@ -297,30 +297,13 @@ async fn postgres_account_removal_freeze_resume() {
     db.execute("INSERT INTO workspace_runtime_bindings VALUES
         ($1,'runtime','Runtime','http://127.0.0.1:1','pk','fp','binding','workspace_identity',$2,$2,NULL)",
         &[&workspace,&NOW]).await.unwrap();
-    // Revert only the v14 addition on the private fixture; the Ticket v13
-    // schema stays installed. Run the resume cases on the migrated catalog.
-    let restore_adopted_v13 = async || {
-        db.batch_execute(
-            "ALTER TABLE worker_removal_operations DROP COLUMN dispatch_phase;
-             UPDATE catalog_identity SET schema_version=13 WHERE singleton;",
-        )
-        .await
-        .unwrap();
-    };
-    drop(catalog);
-    restore_adopted_v13().await;
-    catalog = Arc::new(
-        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
-            .await
-            .unwrap(),
-    );
     let phase = async |worker: &str| {
         db.query_opt("SELECT operation_id,dispatch_phase,state FROM worker_removal_operations WHERE worker_id=$1", &[&worker])
             .await.unwrap().map(|row| (row.get::<_, String>(0),row.get::<_, String>(1),row.get::<_, String>(2)))
     };
-    // The last case also crosses the migration with an executing removal
-    // already present. Its historical dispatch outcome must stay unknown.
-    for (fault, migrate_old_executing) in [
+    // The last case exercises the resume policy for a migrated executing
+    // removal. The catalog startup E2E separately verifies the v13 transition.
+    for (fault, legacy_executing) in [
         (Fault::BeforeFreeze, false),
         (Fault::AfterFreeze, false),
         (Fault::WrongFreeze, false),
@@ -475,9 +458,15 @@ async fn postgres_account_removal_freeze_resume() {
                 (before.as_str(), state.as_str()),
                 ("initial_freeze", "executing")
             );
-            if migrate_old_executing {
-                drop(catalog);
-                restore_adopted_v13().await;
+            if legacy_executing {
+                // Model the adopted v14 migration result without relabelling
+                // current DDL or removing unrelated MR schema from the fixture.
+                let updated = db.execute(
+                    "UPDATE worker_removal_operations SET dispatch_phase='legacy_completed_only'
+                     WHERE operation_id=$1 AND state='executing'",
+                    &[&operation],
+                ).await.unwrap();
+                assert_eq!(updated, 1);
             }
             catalog = Arc::new(
                 PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
@@ -490,10 +479,10 @@ async fn postgres_account_removal_freeze_resume() {
                     .require_no_unsettled_runtime_recovery(true)
                     .await
                     .is_err(),
-                migrate_old_executing
+                legacy_executing
             );
             peer.lock().unwrap().fault = Fault::None;
-            if migrate_old_executing {
+            if legacy_executing {
                 assert!(remove(&resume, &record, Some(&operation)).await.is_err());
                 assert_eq!(phase(&worker_id).await.unwrap().1, "legacy_completed_only");
                 let peer = peer.lock().unwrap();

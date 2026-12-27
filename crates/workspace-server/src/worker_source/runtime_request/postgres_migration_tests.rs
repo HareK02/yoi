@@ -1,0 +1,609 @@
+//! Exercise the product catalog open path against isolated PostgreSQL 17.
+//! Versioned SQL only seeds prior catalogs; startup owns the upgrade.
+
+use tokio_postgres::{Client, error::SqlState};
+
+use super::{
+    CATALOG_ID, Error, OpenCatalog, PgFixture, PgSession, PostgresCatalog, VERSION, endpoint,
+    seed_v13_catalog,
+};
+
+async fn seed_linked_mr(db: &Client) {
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
+         INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,
+              source_kind,source_uri,source_fingerprint)
+             VALUES ('existing','repo','repo','git','https://example.test/repo','1','1',
+                     'url','https://example.test/repo','fixture-fingerprint');
+         INSERT INTO typed_tickets
+             (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+             VALUES ('existing','ticket','T-1','Linked Ticket','open','task','P2','open',TRUE);
+         INSERT INTO merge_requests
+             (workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at)
+             VALUES ('existing','mr','repo','topic','develop','1','1');
+         INSERT INTO merge_request_thread_events
+             VALUES ('existing','mr','retained',1,'comment','{\"body\": \"before\"}','retained-op','1');
+         INSERT INTO merge_request_ticket_relations
+             VALUES ('existing','mr','ticket','implements','1');",
+    )
+    .await
+    .unwrap();
+}
+
+async fn retained_mr(db: &Client) -> (String, String, String) {
+    let row = db
+        .query_one(
+            "SELECT m.lifecycle, e.payload_json, r.ticket_id
+             FROM merge_requests m
+             JOIN merge_request_thread_events e USING (workspace_id, merge_request_id)
+             JOIN merge_request_ticket_relations r USING (workspace_id, merge_request_id)
+             WHERE e.event_id = 'retained'",
+            &[],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
+    let row = db
+        .query_one(
+            "SELECT schema_version,
+                    EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid='worker_removal_operations'::regclass
+                          AND conname='worker_removal_dispatch_matches_state'),
+                    to_regprocedure('yoi_catalog.merge_request_lifecycle_valid(text)') IS NOT NULL,
+                    to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL,
+                    to_regprocedure('yoi_catalog.emit_merge_request_notification(text,text,text,text,text)') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgrelid=to_regclass('yoi_catalog.merge_request_source_observations')
+                          AND tgname='notification_mr_source')
+             FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    (row.get(0), std::array::from_fn(|index| row.get(index + 1)))
+}
+
+pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
+    assert!(matches!(version, 16 | 17));
+    seed_v13_catalog(db).await;
+    for schema in [
+        include_str!("postgres_catalog_v14.sql"),
+        include_str!("postgres_mr_schema.sql"),
+        include_str!("postgres_mr_notifications.sql"),
+        include_str!("postgres_implementation_result.sql"),
+    ] {
+        db.batch_execute(schema).await.unwrap();
+    }
+    if version == 17 {
+        for schema in [
+            include_str!("postgres_external_workdir_schema.sql"),
+            include_str!("postgres_external_grant_audit.sql"),
+        ] {
+            db.batch_execute(schema).await.unwrap();
+        }
+    }
+    db.execute(
+        "UPDATE catalog_identity SET schema_version = $1",
+        &[&version],
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
+    let rejected = [
+        (
+            "not-approved",
+            r#"{"decision":"request_changes","decision":"approve","body":"before\u0000after"}"#,
+        ),
+        (
+            "not-a-string",
+            r#"{"decision":{"decision":"approve"},"decision":"approve"}"#,
+        ),
+        (
+            "no-top-level-decision",
+            r#"{"nested":{"decision":"approve"},"ot\u0000her":"approve"}"#,
+        ),
+    ];
+    let approved = r#"{"body":"before\u0000after literal \\u0000","d\u0065cision":"\u0061pprove","decision":"request_changes","findings":[{"body":"before\u0000after"}]}"#;
+    for (sequence, (event_id, payload)) in rejected
+        .into_iter()
+        .chain([("approved", approved)])
+        .enumerate()
+    {
+        let sequence = i64::try_from(sequence).unwrap() + 3;
+        db.execute(
+            "INSERT INTO merge_request_thread_events VALUES
+                 ('existing','mr',$1,$2,'review',$3,NULL,'3')",
+            &[&event_id, &sequence, &payload],
+        )
+        .await
+        .unwrap();
+        let result = db
+            .execute(
+                "UPDATE merge_requests SET lifecycle = $1 WHERE workspace_id='existing' AND merge_request_id='mr'",
+                &[&format!(r#"{{"kind":"integration","started_by":"{event_id}"}}"#)],
+            )
+            .await;
+        if event_id == "approved" {
+            assert_eq!(result.unwrap(), 1);
+            let preserved: String = db
+                .query_one(
+                    "SELECT payload_json FROM merge_request_thread_events
+                     WHERE workspace_id='existing' AND merge_request_id='mr' AND event_id='approved'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(preserved, approved);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.code(),
+                Some(&SqlState::CHECK_VIOLATION),
+                "{event_id}: {error:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
+    for source in [None, Some(16), Some(17)] {
+        let mut fixture = PgFixture::start().await;
+        let config = fixture.config();
+        let mut observer = PgSession::connect(&config).await.unwrap();
+        let db = &mut observer.client;
+        let open = |mode| PostgresCatalog::open(endpoint(&config, CATALOG_ID), mode);
+        if let Some(version) = source {
+            seed_supported_catalog(db, version).await;
+            seed_linked_mr(db).await;
+            let before = retained_mr(db).await;
+            drop(open(OpenCatalog::Existing).await.unwrap());
+            assert_eq!(retained_mr(db).await, before, "source: {source:?}");
+        } else {
+            drop(open(OpenCatalog::InitializeEmpty).await.unwrap());
+            db.batch_execute("SET search_path = yoi_catalog,pg_temp")
+                .await
+                .unwrap();
+            seed_linked_mr(db).await;
+        }
+        drop(open(OpenCatalog::Existing).await.unwrap());
+        assert_eq!(
+            catalog_shape(db).await,
+            (VERSION, [true; 5]),
+            "source: {source:?}"
+        );
+        let error = db
+            .execute("UPDATE merge_requests SET lifecycle = '{\"kind\":\"integration\",\"started_by\":\"missing\"}'", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::CHECK_VIOLATION));
+        let tx = db.transaction().await.unwrap();
+        let payload = r#"{"author":{"runtime_id":"runtime","worker_id":"author"},"body":"before\u0000after"}"#;
+        tx.execute(
+            "INSERT INTO merge_request_thread_events VALUES
+                 ('existing','mr','after',2,'comment',$1,'after-op','2')",
+            &[&payload],
+        )
+        .await
+        .unwrap();
+        // Product thread writers call this directly using the typed author.
+        tx.query_one(
+            "SELECT emit_merge_request_notification(
+                 'existing', 'mr', 'mr-event:mr:after', 'mr_comment', 'worker:runtime/author')",
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.batch_execute(
+            "INSERT INTO merge_request_source_observations
+                 (workspace_id,merge_request_id,subject_ref,previous_subject_ref,observed_at)
+                 VALUES ('existing','mr','first',NULL,'2'), ('existing','mr','next','first','3');",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let preserved: String = db
+            .query_one(
+                "SELECT payload_json FROM merge_request_thread_events WHERE event_id='after'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(preserved, payload);
+        let observed_sequence: i64 = db
+            .query_one(
+                "SELECT sequence FROM merge_request_source_observations WHERE subject_ref = 'next'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let sources: Vec<(String, String, String, Option<String>)> = db
+            .query(
+                "SELECT ticket_id, input_event_id, kind, actor FROM notification_sources
+                 WHERE role = 'mr_worker' ORDER BY sequence",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (
+                    String::from("ticket"),
+                    String::from("mr-event:mr:after"),
+                    String::from("mr_comment"),
+                    Some(String::from("worker:runtime/author")),
+                ),
+                (
+                    String::from("ticket"),
+                    format!("mr-source:mr:{observed_sequence}"),
+                    String::from("mr_source_changed"),
+                    None,
+                ),
+            ],
+            "source: {source:?}"
+        );
+        assert_lifecycle_uses_first_review_decision(db).await;
+        fixture.stop();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn catalog_upgrade_rejects_out_of_range_versions_without_mutation() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_v13_catalog(db).await;
+    seed_linked_mr(db).await;
+    let before = retained_mr(db).await;
+    for version in [15_i32, VERSION + 1] {
+        db.execute(
+            "UPDATE catalog_identity SET schema_version = $1",
+            &[&version],
+        )
+        .await
+        .unwrap();
+        let result =
+            PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing).await;
+        assert!(matches!(
+            result,
+            Err(Error::Config(message)) if message == "unsupported PostgreSQL catalog schema version"
+        ));
+        assert_eq!(catalog_shape(db).await, (version, [false; 5]));
+        assert_eq!(retained_mr(db).await, before);
+    }
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn implementation_result_admission_replay_and_settlement_share_the_product_store() {
+    use std::sync::Arc;
+
+    use feature_permissions::{
+        NamespaceId, NamespacePermissions, PermissionAssignment, PermissionKey, PermissionReference,
+    };
+    use server_api::{
+        ActorAuthMethod, MergeRequestReviewSubject, RequestActor, TicketImplementationResultKind,
+        TicketImplementationResultRequest, WorkspaceCreateRequest,
+        authorization::{
+            CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
+        },
+    };
+    use worker_runtime::identity::RuntimeWorkerRef;
+
+    use crate::{
+        store::WorkerRegistryRecord,
+        worker_source::{TicketClassificationActor, VerifiedRuntimeRequestSource},
+        workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore,
+    };
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let store = Arc::new(
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap(),
+    );
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute(
+        "SET search_path = yoi_catalog,pg_temp;
+        INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+        INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1');",
+    )
+    .await
+    .unwrap();
+    let workspace = store
+        .create_workspace(
+            WorkspaceCreateRequest {
+                operation_key: "fixture-workspace".into(),
+                display_name: "Results fixture".into(),
+                repository: None,
+            },
+            "owner".into(),
+            Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+        )
+        .await
+        .unwrap()
+        .workspace
+        .workspace_id;
+    let owner = RequestActor {
+        user_id: "owner-user".into(),
+        account_id: "owner".into(),
+        handle: "fixture-owner".into(),
+        display_name: "Owner".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let canonical = store
+        .create_ticket(&workspace, &owner, ticket::NewTicket::new("Linked"))
+        .await
+        .unwrap();
+    let other = store
+        .create_ticket(&workspace, &owner, ticket::NewTicket::new("Unlinked"))
+        .await
+        .unwrap();
+    let linked = canonical.id;
+    let other = other.id;
+    db.execute(
+        "INSERT INTO repositories
+             (workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,
+              source_kind,source_uri,source_fingerprint)
+          VALUES ($1,'repo','repo','git','https://example.test/repo','1','1',
+                  'url','https://example.test/repo','fixture-fingerprint')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO merge_requests
+             (workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at)
+          VALUES ($1,'mr','repo','topic','develop','1','1')", &[&workspace]).await.unwrap();
+    db.execute(
+        "INSERT INTO merge_request_ticket_relations VALUES ($1,'mr',$2,'implements','1')",
+        &[&workspace, &linked],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO merge_request_source_observations
+             (workspace_id,merge_request_id,subject_ref,observed_at)
+          VALUES ($1,'mr','observed','1')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO workspace_runtime_bindings
+           (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+            binding_id,authentication_mode,created_at,updated_at)
+           VALUES ($1,'runtime','Runtime','http://fixture.invalid','unused','fixture-key',
+                   'binding','workspace_identity','1','1')",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    let grant = CoreWorkerExecutionGrant {
+        grant_id: "fixture-grant".into(),
+        workspace_id: workspace.clone(),
+        creation_operation_id: "create".into(),
+        runtime_id: "runtime".into(),
+        worker_id: uuid::Uuid::now_v7().to_string(),
+        profile: "builtin:coder".into(),
+        profile_digest: "fixture-profile".into(),
+        assignment: PermissionAssignment {
+            grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                namespace: NamespaceId::parse("ticket").unwrap(),
+                keys: [
+                    "ticket.implementation_result.read",
+                    "ticket.implementation_result.write",
+                ]
+                .map(|key| PermissionKey::parse(key).unwrap())
+                .into(),
+            })],
+            ..Default::default()
+        },
+        reference_encoding: PermissionReferenceEncoding::FeatureSetsV2,
+        issuance_ceiling: None,
+        source: CoreWorkerGrantSource::Account {
+            account_id: owner.account_id.clone(),
+        },
+    };
+    store
+        .reserve_account_worker(&owner.account_id, &grant, "request", "create", None, None)
+        .await
+        .unwrap();
+    let worker = RuntimeWorkerRef::new("runtime", &grant.worker_id);
+    store
+        .register_worker(
+            &WorkerRegistryRecord {
+                workspace_id: workspace.clone(),
+                worker: worker.clone(),
+                display_name: "Fixture Worker".into(),
+                profile: Some(grant.profile.clone()),
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            },
+            "create",
+        )
+        .await
+        .unwrap();
+    store
+        .complete_worker_create(&workspace, &worker, "create")
+        .await
+        .unwrap();
+    let actor = TicketClassificationActor::Worker(VerifiedRuntimeRequestSource {
+        runtime_id: worker.runtime_id.clone(),
+        worker_id: Some(worker.worker_id.clone()),
+        authentication_binding_id: "binding".into(),
+        token_id_hash: None,
+    });
+    let owner = TicketClassificationActor::Account(owner);
+    let input = TicketImplementationResultRequest {
+        operation_key: "fixture-result".into(),
+        kind: TicketImplementationResultKind::Result,
+        body: "Synthetic result".into(),
+        merge_request: Some(MergeRequestReviewSubject {
+            merge_request_id: "mr".into(),
+            subject_ref: "observed".into(),
+        }),
+    };
+    let record = |ticket: String| {
+        store.record_ticket_implementation_result(&workspace, &actor, ticket, input.clone())
+    };
+    assert!(matches!(
+        store
+            .record_ticket_implementation_result(&workspace, &owner, linked.clone(), input.clone())
+            .await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        record(other.clone()).await,
+        Err(Error::InvalidInput(_))
+    ));
+    db.batch_execute("ALTER TABLE notification_decisions ADD CONSTRAINT fixture_result_failure CHECK (purpose <> 'result')").await.unwrap();
+    assert!(matches!(
+        record(linked.clone()).await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    let counts = async || {
+        let row = db
+            .query_one(
+                "SELECT (SELECT count(*) FROM ticket_implementation_results),
+                   (SELECT count(*) FROM notification_sources WHERE role='implementation_result'),
+                   (SELECT count(*) FROM notification_decisions WHERE purpose='result')",
+                &[],
+            )
+            .await
+            .unwrap();
+        std::array::from_fn::<i64, 3, _>(|index| row.get(index))
+    };
+    assert_eq!(counts().await, [0, 0, 0]);
+    db.batch_execute("ALTER TABLE notification_decisions DROP CONSTRAINT fixture_result_failure")
+        .await
+        .unwrap();
+    let (first, concurrent) = tokio::join!(record(linked.clone()), record(linked.clone()));
+    let first = first.unwrap();
+    assert_eq!(concurrent.unwrap(), first);
+    assert_eq!(counts().await, [1, 1, 1]);
+    let settled = db
+        .query_one(
+            "SELECT d.disposition,d.reason,s.facts_json
+         FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence
+         WHERE s.role='implementation_result'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled.get::<_, &str>(0), "suppress");
+    assert_eq!(settled.get::<_, &str>(1), "no_recipient");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(settled.get(2)).unwrap(),
+        serde_json::json!({"result_id":first.result_id,"merge_request_id":"mr"})
+    );
+    let get = |actor, ticket: String| {
+        store.read_ticket_implementation_result(&workspace, actor, ticket, first.result_id.clone())
+    };
+    assert_eq!(get(&actor, linked.clone()).await.unwrap(), first);
+    assert!(matches!(
+        get(&owner, other.clone()).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        record(other).await,
+        Err(Error::RepositoryConflict(_))
+    ));
+    db.execute(
+        "UPDATE workspace_runtime_bindings SET revoked_at='2' WHERE workspace_id=$1",
+        &[&workspace],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        record(linked.clone()).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        get(&actor, linked.clone()).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert_eq!(get(&owner, linked).await.unwrap(), first);
+    assert_eq!(counts().await, [1, 1, 1]);
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn adopted_v16_and_v17_upgrade_rolls_back_all_ddl_on_late_notification_conflict() {
+    for version in [16_i32, 17] {
+        let mut fixture = PgFixture::start().await;
+        let config = fixture.config();
+        let db = PgSession::connect(&config).await.unwrap();
+        seed_supported_catalog(&db.client, version).await;
+        db.client
+            .batch_execute(
+                "CREATE INDEX notification_job_identity ON notification_sources (workspace_id)",
+            )
+            .await
+            .unwrap();
+        let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+        assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+        let shape = async || {
+            db.client.query_one("SELECT schema_version,
+            to_regclass('external_workdir_grants') IS NOT NULL,
+            to_regclass('backend_job_attempts') IS NOT NULL,
+            to_regclass('backend_job_recording_inputs') IS NOT NULL,
+            (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
+            FROM catalog_identity", &[]).await.unwrap()
+        };
+        let failed = shape().await;
+        assert_eq!(
+            (
+                failed.get::<_, i32>(0),
+                failed.get::<_, bool>(1),
+                failed.get::<_, bool>(2),
+                failed.get::<_, bool>(3),
+                failed.get::<_, &str>(4)
+            ),
+            (version, version == 17, false, false, "NO")
+        );
+        db.client
+            .batch_execute("DROP INDEX notification_job_identity")
+            .await
+            .unwrap();
+        drop(open().await.unwrap());
+        drop(open().await.unwrap());
+        let settled = shape().await;
+        assert_eq!(
+            (
+                settled.get::<_, i32>(0),
+                settled.get::<_, bool>(1),
+                settled.get::<_, bool>(2),
+                settled.get::<_, bool>(3),
+                settled.get::<_, &str>(4)
+            ),
+            (VERSION, true, true, true, "YES")
+        );
+        fixture.stop();
+    }
+}

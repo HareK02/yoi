@@ -6,22 +6,77 @@
 
 #[path = "postgres_activation.rs"]
 mod activation;
+#[path = "postgres_backend_job_allocation.rs"]
+pub(super) mod backend_job_allocation;
+#[path = "postgres_backend_job_execution.rs"]
+mod backend_job_execution;
+#[path = "postgres_backend_job_receipt.rs"]
+mod backend_job_receipt;
+#[path = "postgres_backend_job_result.rs"]
+mod backend_job_result;
+#[path = "postgres_backend_job_settlement.rs"]
+mod backend_job_settlement;
+#[cfg(test)]
+#[path = "postgres_backend_job_tests.rs"]
+mod backend_job_tests;
+#[path = "postgres_backend_jobs.rs"]
+mod backend_jobs;
 #[path = "postgres_binding.rs"]
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
+#[path = "postgres_config_adoption.rs"]
+mod config_adoption;
+#[path = "postgres_config_plugins.rs"]
+mod config_plugins;
 #[path = "postgres_drive.rs"]
 mod drive;
 #[path = "postgres_drive_grants.rs"]
 mod drive_grants;
+#[path = "postgres_external_workdir.rs"]
+pub(crate) mod external_workdir;
 #[path = "postgres_feature_worker_launch.rs"]
 mod feature_worker_launch;
+#[path = "postgres_flow_sources.rs"]
+mod flow_sources;
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_managed_workdirs.rs"]
 mod managed_workdirs;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_mr.rs"]
+mod mr;
+pub(crate) use mr::CatalogMrSnapshot;
+#[path = "postgres_catalog_manual.rs"]
+mod catalog_manual;
+#[path = "postgres_catalog_publication.rs"]
+mod catalog_publication;
+pub(crate) use catalog_publication::{
+    CatalogPublicationEvidence, CatalogPublicationNoDispatch, CatalogPublicationObservation,
+    CatalogPublicationPreparation,
+};
+#[path = "postgres_catalog_review.rs"]
+mod catalog_review;
+#[path = "postgres_mr_authority.rs"]
+mod mr_authority;
+#[path = "postgres_mr_completion.rs"]
+mod mr_completion;
+#[path = "postgres_mr_read.rs"]
+mod mr_read;
+#[path = "postgres_mr_source.rs"]
+mod mr_source;
+pub(crate) use mr_source::{
+    ConfirmedCheckoutRejection, PublishedSourceCheck, SourceCheckout, SourceWorkdirs,
+};
+#[path = "postgres_mr_review.rs"]
+mod mr_review;
+#[path = "postgres_mr_write.rs"]
+mod mr_write;
+#[path = "postgres_repository_access.rs"]
+mod repository_access;
+#[path = "postgres_runtime_enrollment.rs"]
+pub(super) mod runtime_enrollment;
 #[path = "postgres_subject_body.rs"]
 mod subject_body;
 #[path = "postgres_subject_core_grant.rs"]
@@ -31,6 +86,8 @@ mod subject_policy;
 pub(crate) use subject_body::SubjectBodyStartAdmission;
 #[path = "postgres_subject_lifecycle.rs"]
 mod subject_lifecycle;
+#[path = "postgres_subject_memory_job.rs"]
+mod subject_memory_job;
 #[path = "postgres_subject_plugin_read.rs"]
 mod subject_plugin_read;
 #[path = "postgres_subject_resident.rs"]
@@ -43,6 +100,11 @@ mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
 pub(crate) use ticket_store::classification_authorization_pair;
+#[path = "postgres_external_grant_cleanup.rs"]
+mod external_grant_cleanup;
+#[path = "postgres_external_grant_write.rs"]
+mod external_grant_write;
+pub(crate) use external_grant_write::ExternalProviderOwnership;
 #[path = "postgres_workdir.rs"]
 mod workdir;
 #[path = "postgres_workdir_create.rs"]
@@ -53,6 +115,8 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_restore.rs"]
+mod worker_restore;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
 #[path = "postgres_user_notifications.rs"]
 mod user_notifications;
@@ -432,3 +496,14 @@ impl RuntimeProofStorage for PostgresProofStore {
         Ok(changed == 1)
     }
 }
+
+#[path = "postgres_journal_child.rs"]
+mod journal_child;
+#[path = "postgres_journal_producer.rs"]
+mod journal_producer;
+#[path = "postgres_recording_input.rs"]
+mod recording_input;
+
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[path = "postgres_journal_product_tests.rs"]
+mod journal_product_tests;

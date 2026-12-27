@@ -6235,7 +6235,7 @@ pub struct RemoteWorkerRuntime {
 }
 
 #[cfg(unix)]
-fn is_workdir_management_request(method: &str, path: &str) -> bool {
+fn is_workdir_provider_request(method: &str, path: &str) -> bool {
     // Classify the Workdir route without dropping the query from the signed URI.
     let path = if method == "DELETE" {
         path.strip_suffix("?discard_partial=true").unwrap_or(path)
@@ -6244,6 +6244,7 @@ fn is_workdir_management_request(method: &str, path: &str) -> bool {
     };
     match (method, path) {
         ("GET" | "POST", "/v1/working-directories") => true,
+        ("POST", "/v1/repository-refs/observe") => true,
         ("GET" | "DELETE", path) => path
             .strip_prefix("/v1/working-directories/")
             .is_some_and(|id| validate_backend_identifier("working_directory_id", id).is_ok()),
@@ -6253,7 +6254,7 @@ fn is_workdir_management_request(method: &str, path: &str) -> bool {
 
 #[cfg(all(unix, test))]
 #[test]
-fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
+fn postgres_sync_workdir_authorization_is_limited_to_provider_routes() {
     for (method, path) in [
         ("POST", "/v1/working-directories"),
         ("GET", "/v1/working-directories"),
@@ -6264,10 +6265,22 @@ fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
             "/v1/working-directories/workdir-id?discard_partial=true",
         ),
     ] {
-        assert!(is_workdir_management_request(method, path));
+        assert!(is_workdir_provider_request(method, path));
         assert_eq!(workspace_runtime_operation(method, path), "workers:create");
         assert_eq!(worker_id_from_remote_path(path), None);
     }
+    assert!(is_workdir_provider_request(
+        "POST",
+        "/v1/repository-refs/observe"
+    ));
+    assert!(!is_workdir_provider_request(
+        "GET",
+        "/v1/repository-refs/observe"
+    ));
+    assert_eq!(
+        workspace_runtime_operation("POST", "/v1/repository-refs/observe"),
+        SSH_HOST_KEY_PROBE_OPERATION
+    );
     for (method, path) in [
         ("POST", "/v1/workers"),
         ("POST", "/v1/working-directories/repository-access"),
@@ -6277,7 +6290,7 @@ fn postgres_sync_workdir_authorization_is_limited_to_management_routes() {
         ),
         ("POST", "/v1/working-directories/workdir-id/sessions"),
     ] {
-        assert!(!is_workdir_management_request(method, path));
+        assert!(!is_workdir_provider_request(method, path));
     }
 }
 
@@ -6329,7 +6342,10 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         if path.ends_with("/cancel/operations") {
             return "workers:stop";
         }
-        if path.ends_with("/cancel/outcome") {
+        if path.ends_with("/cancel/outcome")
+            || path.ends_with("/creation/lookup")
+            || path.ends_with("/termination/lookup")
+        {
             return "workers:read";
         }
     }
@@ -6891,17 +6907,12 @@ impl RemoteWorkerRuntime {
         &self,
         projection: worker::WorkspacePromptProjection,
     ) -> Result<(), RuntimeControlCause> {
-        use RuntimeControlCause as C;
-        let path = "/v1/workspace-prompt-projections";
-        let expected = RuntimeHttpWorkspacePromptProjectionResponse {
-            workspace_id: projection.workspace_id.clone(),
-            source_digest: projection.source_digest.clone(),
-            projection_digest: projection.projection_digest.clone(),
-        };
-        let body = serde_json::to_vec(&RuntimeHttpWorkspacePromptProjectionRequest { projection })
-            .map_err(|_| C::RequestEncodingFailed)?;
-        let capability_token = match &self.workspace_authorization {
-            Some(authorization) => Some(
+        let (expected, body) = encode_workspace_prompt_projection(projection)?;
+        let path = WORKSPACE_PROMPT_PROJECTIONS_PATH;
+        let capability = self
+            .workspace_authorization
+            .as_ref()
+            .map(|authorization| {
                 authorization
                     .issue(
                         "POST",
@@ -6910,12 +6921,51 @@ impl RemoteWorkerRuntime {
                         None,
                         &body,
                     )
-                    // Failure to obtain current request-bound authorization is not
-                    // a remote execution outcome; never inspect its diagnostic text.
-                    .map_err(|_| C::AuthorizationFailed)?,
-            ),
-            None => None,
-        };
+                    .map_err(|_| RuntimeControlCause::AuthorizationFailed)
+            })
+            .transpose()?;
+        self.send_workspace_prompt_projection(expected, body, capability)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn post_postgres_workspace_prompt_projection(
+        &self,
+        projection: worker::WorkspacePromptProjection,
+    ) -> Result<(), RuntimeControlCause> {
+        let (expected, body) = encode_workspace_prompt_projection(projection)?;
+        let path = WORKSPACE_PROMPT_PROJECTIONS_PATH;
+        // PG authorization must check the current saved binding and signer.
+        // Missing authority is not permission to fall back to a bearer token.
+        let authorization = self
+            .workspace_authorization
+            .as_ref()
+            .ok_or(RuntimeControlCause::AuthorizationFailed)?;
+        let capability = authorization
+            .issue_async(
+                "POST".into(),
+                path.into(),
+                workspace_runtime_operation("POST", path).into(),
+                None,
+                body.clone(),
+            )
+            .await
+            .map_err(|_| RuntimeControlCause::AuthorizationFailed)?;
+        let remote = self.clone();
+        tokio::task::spawn_blocking(move || {
+            remote.send_workspace_prompt_projection(expected, body, Some(capability))
+        })
+        .await
+        .map_err(|_| RuntimeControlCause::TransportFailed)?
+    }
+
+    fn send_workspace_prompt_projection(
+        &self,
+        expected: RuntimeHttpWorkspacePromptProjectionResponse,
+        body: Vec<u8>,
+        capability_token: Option<String>,
+    ) -> Result<(), RuntimeControlCause> {
+        use RuntimeControlCause as C;
+        let path = WORKSPACE_PROMPT_PROJECTIONS_PATH;
         let token = capability_token.as_deref().or(self.bearer_token.as_deref());
         let mut request = self
             .http
@@ -7080,8 +7130,12 @@ impl RemoteWorkerRuntime {
                 Some(match &authorization.authority {
                     #[cfg(unix)]
                     WorkspaceRuntimeAuthority::Postgres(authority)
-                        if is_workdir_management_request(method, path) =>
+                        if is_workdir_provider_request(method, path)
+                            || publication_permission.is_some() =>
                     {
+                        // Publication stays on the admitted provider Host lane and
+                        // uses the exact operation/body capability, never a cached
+                        // or general Repository write grant.
                         authority.issue_for_workdir_blocking(
                             authorization,
                             method,
@@ -7190,6 +7244,22 @@ impl RemoteWorkerRuntime {
                 Err(remote_http_status_diagnostic(&runtime_id, status, response))
             }
         })
+    }
+
+    fn job_receipt_registry_error(&self, error: RuntimeDiagnostic) -> RuntimeRegistryError {
+        if let Some(cause) = error.control {
+            RuntimeRegistryError::RuntimeControlFailed {
+                runtime_id: self.runtime_id.clone(),
+                cause,
+                diagnostics: vec![error],
+            }
+        } else {
+            RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: self.runtime_id.clone(),
+                code: error.code,
+                message: error.message,
+            }
+        }
     }
 
     fn map_worker_summary(
@@ -8473,6 +8543,85 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.coordinate_worker_stop(worker_id, request).await },
         )
+    }
+
+    fn lookup_job_worker_creation(
+        &self,
+        worker_id: &str,
+        create_fingerprint: &str,
+        binding: &worker_runtime::catalog::BackendJobExecutionBinding,
+    ) -> Result<Option<InternalWorkerSummary>, RuntimeRegistryError> {
+        let target = worker_id.to_owned();
+        let result = (|| {
+            let request = runtime_api::BackendJobWorkerCreationLookupRequest {
+                workspace_id: self.workspace_id.clone(),
+                create_fingerprint: create_fingerprint.to_owned(),
+                backend_job: runtime_contract_convert(binding)?,
+            };
+            let value = self.run_runtime_api(
+                self.request_timeout,
+                MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+                move |client| async move {
+                    client
+                        .lookup_backend_job_worker_creation(target, request)
+                        .await
+                },
+            )?;
+            let Some(worker) = value.worker else {
+                return Ok(None);
+            };
+            if worker.worker_id.to_string() != worker_id
+                || worker.worker_ref.worker_id != worker.worker_id
+                || worker.workspace_id.as_deref() != Some(self.workspace_id.as_str())
+                || !worker.execution_metadata_available
+            {
+                return Err(diagnostic(
+                    "job_creation_receipt_mismatch",
+                    HostDiagnosticSeverity::Error,
+                    "Runtime Job creation receipt does not match the requested Worker",
+                ));
+            }
+            let mut worker: EmbeddedWorkerDetail = runtime_contract_convert(worker)?;
+            worker.execution_reconstructed = value.execution_reconstructed;
+            Ok(Some(self.map_worker_detail(worker)))
+        })();
+        result.map_err(|error| self.job_receipt_registry_error(error))
+    }
+
+    fn backend_job_termination(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<worker_runtime::execution::WorkerExecutionTermination>, RuntimeRegistryError>
+    {
+        let target = worker_id.to_owned();
+        let request = runtime_api::BackendJobWorkerTerminationLookupRequest {
+            workspace_id: self.workspace_id.clone(),
+        };
+        let result = self
+            .run_runtime_api(
+                self.request_timeout,
+                MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+                move |client| async move {
+                    client
+                        .lookup_backend_job_worker_termination(target, request)
+                        .await
+                },
+            )
+            .and_then(|value| {
+                if value
+                    .termination
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.worker_ref.worker_id.to_string() != worker_id)
+                {
+                    return Err(diagnostic(
+                        "job_termination_receipt_mismatch",
+                        HostDiagnosticSeverity::Error,
+                        "Runtime Job termination receipt does not match the requested Worker",
+                    ));
+                }
+                runtime_contract_convert(value.termination)
+            });
+        result.map_err(|error| self.job_receipt_registry_error(error))
     }
 
     fn worker_stop_outcome(
@@ -9823,6 +9972,21 @@ fn percent_encode(input: &str, keep: impl Fn(u8) -> bool) -> String {
         }
     }
     encoded
+}
+
+const WORKSPACE_PROMPT_PROJECTIONS_PATH: &str = "/v1/workspace-prompt-projections";
+
+fn encode_workspace_prompt_projection(
+    projection: worker::WorkspacePromptProjection,
+) -> Result<(RuntimeHttpWorkspacePromptProjectionResponse, Vec<u8>), RuntimeControlCause> {
+    let expected = RuntimeHttpWorkspacePromptProjectionResponse {
+        workspace_id: projection.workspace_id.clone(),
+        source_digest: projection.source_digest.clone(),
+        projection_digest: projection.projection_digest.clone(),
+    };
+    let body = serde_json::to_vec(&RuntimeHttpWorkspacePromptProjectionRequest { projection })
+        .map_err(|_| RuntimeControlCause::RequestEncodingFailed)?;
+    Ok((expected, body))
 }
 
 /// Bounded, projection-specific receiver. Actual status and Content-Type participate
