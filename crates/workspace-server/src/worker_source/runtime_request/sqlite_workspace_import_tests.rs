@@ -1402,3 +1402,6 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
 
 #[path = "sqlite_flow_source_import_tests.rs"]
 mod flow_source_import_tests;
+
+#[path = "sqlite_runtime_enrollment_import_tests.rs"]
+mod runtime_enrollment_import_tests;

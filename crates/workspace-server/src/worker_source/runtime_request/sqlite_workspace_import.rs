@@ -211,6 +211,8 @@ mod flow_sources;
 mod job_recovery_history;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
+#[path = "sqlite_runtime_enrollment_import.rs"]
+mod runtime_enrollment;
 
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
@@ -344,6 +346,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(flow_sources::TABLES)
         .chain(job_recovery_history::TABLES)
         .chain(notification_history::TABLES)
+        .chain(runtime_enrollment::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -1028,6 +1031,7 @@ impl Snapshot {
             ],
         )?;
         flow_sources::validate(&conn)?;
+        runtime_enrollment::validate(&conn)?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",

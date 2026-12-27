@@ -2404,6 +2404,9 @@ mod flow_source_import;
 #[path = "postgres_catalog_startup/recovery.rs"]
 mod recovery;
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[path = "postgres_catalog_startup/runtime_enrollment_import.rs"]
+mod runtime_enrollment_import;
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/workspace_import.rs"]
 mod workspace_import;
 

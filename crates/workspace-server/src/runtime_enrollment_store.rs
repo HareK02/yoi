@@ -182,7 +182,7 @@ pub(crate) fn validate_new_intent(intent: &RuntimeEnrollmentIntent, now: i64) ->
 }
 
 // The immutable intent time is renewed only by an explicit new intent, not a proof retry.
-fn intent_deadline(intent: &RuntimeEnrollmentIntent) -> Result<i64> {
+pub(crate) fn intent_deadline(intent: &RuntimeEnrollmentIntent) -> Result<i64> {
     let requested = chrono::DateTime::parse_from_rfc3339(&intent.requested_at)
         .map_err(|_| Error::InvalidInput("Invalid enrollment requested_at".into()))?;
     if requested.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) != intent.requested_at {
