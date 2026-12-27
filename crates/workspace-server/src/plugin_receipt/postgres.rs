@@ -230,11 +230,15 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         if record.cancelled || record.expired || record.expires_at_ms <= now {
             return Ok(true);
         }
-        self.tx.query_one(
-            "SELECT EXISTS(SELECT 1 FROM plugin_effect_receipts WHERE workspace_id=$1 AND invocation_id=$2
-               AND (state IN ('pending','expired') OR error_json::json->>'effect'='indeterminate'))",
-            &[&record.workspace_id,&record.invocation_id],
-        ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+        self.tx
+            .query_one(
+                "SELECT plugin_service_has_uncertain_effect($1,$2)",
+                &[&record.workspace_id, &record.invocation_id],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get(0)
+            .map_err(unavailable)
     }
 
     pub(crate) async fn lookup(&self, workspace: &str, id: &str) -> Result<InvocationRecord> {

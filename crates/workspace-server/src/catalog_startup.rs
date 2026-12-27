@@ -437,6 +437,12 @@ impl CatalogLaunch {
                     listen,
                     control_plane_endpoints,
                 ));
+                // Service recovery is human-authorized and does not require an
+                // outbound Runtime, including after a signed lease was released.
+                let router = router.merge(super::catalog_plugin_service_routes::router(
+                    workspace_routes.clone(),
+                    postgres.clone(),
+                ));
                 if product {
                     if sources.iter().any(|source| {
                         !crate::hosts::is_local_catalog_runtime_origin(&source.base_url)
@@ -511,10 +517,6 @@ impl CatalogLaunch {
                     *ticket_source_runtime = creation.clone();
                 }
                 let router = router.merge(workspace_routes.postgres_ticket_routes());
-                let router = router.merge(super::catalog_plugin_service_routes::router(
-                    workspace_routes.clone(),
-                    postgres.clone(),
-                ));
                 let router = router.merge(super::configuration_adoption::postgres_routes(
                     workspace_routes.clone(),
                     postgres.clone(),

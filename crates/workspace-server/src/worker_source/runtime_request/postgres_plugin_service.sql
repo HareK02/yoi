@@ -15,10 +15,16 @@ CREATE TABLE plugin_service_consumers (
     lease_token TEXT,
     lease_until_ms BIGINT NOT NULL DEFAULT 0,
     pause_reason TEXT CHECK (pause_reason IN ('rejected','attempts_exhausted','queue_full','retention_gap','indeterminate','authorization')),
+    -- The undisclosed pre-delivery stop is not an invocation or Worker receipt.
+    blocked_event_id TEXT,
+    blocked_sequence BIGINT,
     current_sequence BIGINT,
     current_event_id TEXT,
     invocation_id TEXT,
-    attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt BETWEEN 0 AND 5),
+    -- Native ordinals never rewind within an event. Resume starts a new
+    -- five-attempt budget without reusing any past receipt identity.
+    attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    retry_base INTEGER NOT NULL DEFAULT 0 CHECK (retry_base >= 0 AND attempt - retry_base BETWEEN 0 AND 5),
     next_attempt_ms BIGINT NOT NULL DEFAULT 0,
     last_ack_event_id TEXT,
     last_outcome_json TEXT,
@@ -27,7 +33,10 @@ CREATE TABLE plugin_service_consumers (
     FOREIGN KEY (workspace_id, plan_id) REFERENCES plugin_execution_plans(workspace_id, plan_id),
     FOREIGN KEY (workspace_id, installation_id) REFERENCES plugin_installations(workspace_id, installation_id),
     CHECK ((current_sequence IS NULL AND current_event_id IS NULL AND invocation_id IS NULL)
-        OR (current_sequence IS NOT NULL AND current_event_id IS NOT NULL))
+        OR (current_sequence IS NOT NULL AND current_event_id IS NOT NULL)),
+    CHECK ((blocked_event_id IS NULL AND blocked_sequence IS NULL)
+        OR (blocked_event_id IS NOT NULL AND blocked_sequence IS NOT NULL AND blocked_sequence > cursor
+            AND pause_reason IS NOT DISTINCT FROM 'authorization' AND current_event_id IS NULL))
 );
 
 CREATE TABLE plugin_service_retention (
@@ -283,6 +292,8 @@ DECLARE skip_event text := action_json->>'event_id';
 DECLARE new_cursor bigint;
 DECLARE new_drain bigint;
 DECLARE now_ms bigint;
+DECLARE inv record;
+DECLARE restart_budget boolean := false;
 BEGIN
     PERFORM plugin_service_lock_outbox(w);
     SELECT a.fingerprint INTO saved FROM plugin_service_recovery_audit a WHERE a.workspace_id = w AND a.operation_key = key;
@@ -308,16 +319,40 @@ BEGIN
                  FROM plugin_service_queue(w, c.cursor, c.subscriptions_json::jsonb)) >= 256) THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service requires explicit abandonment or a different recovery';
         END IF;
-        IF c.current_event_id IS NOT NULL OR c.invocation_id IS NOT NULL THEN
-            -- Even an absent invocation ID does not prove absence of an effect
-            -- for a retained current event. The PG invocation/effect receipt owner is not in this slice.
-            -- No live row/receipt check means no authority to resume an effect.
-            RAISE SQLSTATE 'YS503' USING MESSAGE = 'Service invocation disposition unavailable';
+        IF expected = 'attempts_exhausted' OR c.current_event_id IS NOT NULL OR c.invocation_id IS NOT NULL THEN
+            -- Only a completed native retry at the limit can start another
+            -- budget. Imported or unfinished attempts are not positive evidence.
+            IF expected <> 'attempts_exhausted' OR c.attempt - c.retry_base <> 5
+               OR c.attempt > 2147483642
+               OR NOT EXISTS (SELECT 1 FROM plugin_service_delivery_attempts a
+                   WHERE (a.workspace_id,a.consumer_id,a.event_id,a.attempt,a.invocation_id)
+                     = (w,id,c.current_event_id,c.attempt,c.invocation_id)
+                     AND a.retry AND a.completion_fingerprint IS NOT NULL)
+               OR NOT COALESCE((SELECT (q.sequence,q.event_id) = (c.current_sequence,c.current_event_id)
+                   FROM plugin_service_queue(w,c.cursor,c.subscriptions_json::jsonb) q
+                   ORDER BY q.sequence LIMIT 1), false) THEN
+                RAISE SQLSTATE 'YS503' USING MESSAGE = 'Service invocation disposition unavailable';
+            END IF;
+            -- Consumer then invocation, the same fence as nested effects.
+            SELECT i.* INTO inv FROM plugin_invocations i
+              WHERE i.workspace_id=w AND i.invocation_id=c.invocation_id AND i.plan_id=c.plan_id
+                AND i.installation_id=c.installation_id AND i.runtime_id=c.runtime_id AND i.worker_id=c.worker_id
+              FOR UPDATE;
+            IF NOT FOUND OR inv.cancelled OR inv.expired OR inv.expires_at_ms <= plugin_service_now_ms()
+               OR plugin_service_has_uncertain_effect(w, c.invocation_id) THEN
+                RAISE SQLSTATE 'YS503' USING MESSAGE = 'Service invocation disposition unavailable';
+            END IF;
+            restart_budget := true;
         END IF;
         new_drain := CASE WHEN expected = 'queue_full' THEN plugin_service_tail(w) ELSE c.drain_through END;
     WHEN 'skip' THEN
         IF skip_event IS NOT NULL AND c.current_event_id = skip_event THEN
             new_cursor := c.current_sequence;
+        ELSIF expected = 'authorization' AND c.blocked_event_id = skip_event THEN
+            -- Poll retained the exact head under the outbox/consumer fence.
+            -- If it has since been pruned, a later Poll still detects any gap
+            -- beyond this event; never jump to a newly exposed head here.
+            new_cursor := c.blocked_sequence;
         ELSIF c.current_event_id IS NULL AND expected = 'queue_full' THEN
             SELECT q.sequence INTO new_cursor FROM plugin_service_queue(w, c.cursor, c.subscriptions_json::jsonb) q
               ORDER BY q.sequence LIMIT 1;
@@ -340,11 +375,15 @@ BEGIN
     INSERT INTO plugin_service_recovery_audit (workspace_id, operation_key, consumer_id, fingerprint, actor, reason, action_json, at_ms)
       VALUES (w, key, id, fp, actor_id, reason_text, action, now_ms);
     IF kind = 'resume' THEN
-        UPDATE plugin_service_consumers SET pause_reason = NULL, attempt = 0, next_attempt_ms = 0, drain_through = new_drain
+        UPDATE plugin_service_consumers SET pause_reason = NULL, blocked_event_id = NULL, blocked_sequence = NULL,
+            attempt = CASE WHEN restart_budget THEN c.attempt ELSE 0 END,
+            retry_base = CASE WHEN restart_budget THEN c.attempt ELSE 0 END,
+            next_attempt_ms = 0, drain_through = new_drain
           WHERE workspace_id = w AND consumer_id = id;
     ELSE
         UPDATE plugin_service_consumers SET cursor = new_cursor, pause_reason = NULL, current_sequence = NULL,
-            current_event_id = NULL, invocation_id = NULL, attempt = 0, next_attempt_ms = 0
+            current_event_id = NULL, blocked_event_id = NULL, blocked_sequence = NULL, invocation_id = NULL,
+            attempt = 0, retry_base = 0, next_attempt_ms = 0
           WHERE workspace_id = w AND consumer_id = id;
     END IF;
 END;

@@ -110,7 +110,7 @@ impl PostgresCatalog {
                 event_id, invocation_id, attempt,
             });
             if let Some(identity) = observation.invocation() {
-                if !(1..=service::MAX_ATTEMPTS).contains(&identity.attempt)
+                if identity.attempt == 0 || i32::try_from(identity.attempt).is_err()
                     || !service::valid(&identity.event_id, 1024) || !service::valid(&identity.invocation_id, 1024) {
                     return Err(conflict());
                 }
@@ -136,8 +136,17 @@ impl PostgresCatalog {
     ) -> Result<PluginServiceDiagnostics> {
         self.pool()
             .transact(async |tx| {
-                lock_actor(tx, workspace, actor, false).await?;
-                diagnostics(tx, workspace, consumer_id).await
+                // Only the same authority that can recover may identify a
+                // head that was never disclosed to the Service.
+                let can_recover = match lock_actor(tx, workspace, actor, true).await {
+                    Ok(()) => true,
+                    Err(crate::Error::WorkspacePermissionDenied(_)) => {
+                        lock_actor(tx, workspace, actor, false).await?;
+                        false
+                    }
+                    Err(e) => return Err(e),
+                };
+                diagnostics(tx, workspace, consumer_id, can_recover).await
             })
             .await
     }
@@ -154,7 +163,7 @@ impl PostgresCatalog {
                 recover(tx, workspace, actor, request).await?;
                 // The established HTTP contract returns current diagnostics, not a
                 // stored response snapshot. An exact replay never reapplies writes.
-                diagnostics(tx, workspace, &request.consumer_id).await
+                diagnostics(tx, workspace, &request.consumer_id, true).await
             })
             .await
     }
@@ -298,21 +307,25 @@ pub(super) async fn worker_diagnostics(
     .await
     .map_err(unavailable)?
     .ok_or_else(|| failure(PluginHostErrorCode::Denied))?;
-    diagnostics(tx, w, id).await
+    diagnostics(tx, w, id, false).await
 }
 
 async fn diagnostics(
     tx: &Transaction<'_>,
     workspace: &str,
     id: &str,
+    can_recover: bool,
 ) -> Result<PluginServiceDiagnostics> {
     if !service::valid(id, 512) {
         return Err(failure(PluginHostErrorCode::InvalidInput));
     }
     let max = service::MAX_OUTCOME_BYTES as i32;
-    let row = tx.query_opt(
-        "SELECT c.pause_reason, c.attempt,
-            CASE WHEN c.pause_reason='queue_full' THEN COALESCE(c.current_event_id,q.head) ELSE c.current_event_id END,
+    let row = tx
+        .query_opt(
+            "SELECT c.pause_reason, c.attempt,
+            CASE WHEN $4 AND c.blocked_event_id IS NOT NULL THEN c.blocked_event_id
+                 WHEN c.pause_reason='queue_full' THEN COALESCE(c.current_event_id,q.head)
+                 ELSE c.current_event_id END,
             c.lease_token IS NOT NULL AND c.lease_until_ms > plugin_service_now_ms(),
             CASE WHEN octet_length(c.last_outcome_json) > $3 THEN '' ELSE c.last_outcome_json END,
             q.depth
@@ -321,8 +334,12 @@ async fn diagnostics(
              SELECT count(*) AS depth, (array_agg(o.event_id ORDER BY o.sequence))[1] AS head
              FROM plugin_service_queue(c.workspace_id,c.cursor,c.subscriptions_json::jsonb) o
          ) q
-         WHERE c.workspace_id=$1 AND c.consumer_id=$2", &[&workspace, &id, &max])
-        .await.map_err(unavailable)?.ok_or_else(|| failure(PluginHostErrorCode::NotFound))?;
+         WHERE c.workspace_id=$1 AND c.consumer_id=$2",
+            &[&workspace, &id, &max, &can_recover],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| failure(PluginHostErrorCode::NotFound))?;
     let pause_reason = row
         .try_get::<_, Option<String>>(0)
         .map_err(unavailable)?

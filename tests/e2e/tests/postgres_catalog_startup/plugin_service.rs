@@ -1,6 +1,8 @@
 //! Signed Service delivery through the ordinary PostgreSQL product router. No
 //! guest execution: Worker launch evidence is staged, while package admission,
-//! Ticket writes, proof verification and the delivery ledger are production paths.
+//! Ticket writes, proof verification, recovery, and the ledger are production
+//! paths. Run via the `postgres_catalog_startup` target with `e2e`, the ordinary
+//! `YOI_E2E_SERVER_BIN`, and the local PostgreSQL fixture tools on PATH.
 
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
@@ -13,7 +15,7 @@ use server_api::{
     PluginOperationResponse, PluginServiceEventResult, PluginServiceInvocationIdentity,
     PluginServiceLease, PluginServiceLifecycleDiagnostic, PluginServiceLifecycleObservation,
     PluginServiceLifecycleOperation, PluginServiceRequest, PluginServiceResponse,
-    PluginTicketEventType, PluginUploadResponse,
+    PluginTicketAccess, PluginTicketEventType, PluginUploadResponse,
 };
 use worker_runtime::auth::{
     RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial, RuntimeRequestSourceSigner,
@@ -373,6 +375,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     let server = product.serve(&config, true);
     let url = ready(&server, &http).await;
     let owner = product.hosting_admin(&config, "service-owner");
+    let member = product.hosting_admin(&config, "service-member");
     let token = owner["access_token"].as_str().unwrap();
     let workspace = workspace_json(
         http.post(format!("{url}{WORKSPACES}"))
@@ -442,6 +445,9 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     })), StatusCode::OK).await;
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
+    db.batch_execute("SET search_path TO yoi_catalog, pg_catalog")
+        .await
+        .unwrap();
     db.batch_execute("SET statement_timeout = '5s'")
         .await
         .unwrap();
@@ -455,6 +461,34 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         binding: &binding,
     };
     let account = owner["user"]["account_id"].as_str().unwrap();
+    let member_token = member["access_token"].as_str().unwrap();
+    let member_account = member["user"]["account_id"].as_str().unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_members (workspace_id,account_id,membership_key)
+         VALUES ($1,$2,'service-member')",
+        &[&workspace, &member_account],
+    )
+    .await
+    .unwrap();
+    let manage = |bearer: &str,
+                  lease: &PluginServiceLease,
+                  expected: &str,
+                  action: Value,
+                  operation: &str| {
+        http.post(format!("{base}/plugins/service-consumers/recover"))
+            .bearer_auth(bearer)
+            .json(&json!({
+                "consumer_id": lease.consumer_id, "expected_pause": expected, "action": action,
+                "operation_key": operation, "reason": "fixture owner disposition",
+            }))
+    };
+    let admin_diagnostics = |bearer: &str, lease: &PluginServiceLease| {
+        http.get(format!(
+            "{base}/plugins/service-consumers/{}",
+            lease.consumer_id
+        ))
+        .bearer_auth(bearer)
+    };
     let worker = service.seed_worker(account, true).await;
     let withheld = service.seed_worker(account, false).await;
     let ticket = workspace_json(
@@ -955,8 +989,230 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     let paused: String = db.query_one("SELECT pause_reason FROM yoi_catalog.plugin_service_consumers WHERE workspace_id=$1 AND consumer_id=$2",
         &[&workspace,&retry_lease.consumer_id]).await.unwrap().get(0);
     assert_eq!(paused, "indeterminate");
+    assert_eq!(service.invocations().await.len(), 2);
+
+    // Drive both consumers from the same real outbox event. The first has
+    // durable RetryAfter receipts; the second never sends the original Complete.
+    let exhausted = service.seed_worker(account, true).await;
+    let uncertain = service.seed_worker(account, true).await;
+    let mut exhausted_lease = service.acquire(&exhausted).await;
+    let initial_uncertain = service.acquire(&uncertain).await;
+    workspace_json(append("Native retry and uncertain stop"), StatusCode::OK).await;
+    let (recovery_sequence, recovery_id, _, _) = outbox(retry_sequence).await;
+    let finish_recovery =
+        |lease: &PluginServiceLease, event: &str, result| PluginServiceRequest::Complete {
+            lease: lease.clone(),
+            event_id: event.into(),
+            result,
+            failure: None,
+        };
+    let mut exhausted_invocation = String::new();
+    for ordinal in 1..=5 {
+        let PluginServiceResponse::Delivery {
+            envelope,
+            invocation_id,
+            ..
+        } = ok(service.signed(&exhausted, poll(&exhausted_lease))).await
+        else {
+            panic!("expected attempt {ordinal}");
+        };
+        assert_eq!(envelope.attempt, ordinal);
+        assert_eq!(envelope.event_id, recovery_id);
+        if ordinal == 1 {
+            exhausted_invocation.clone_from(&invocation_id);
+        }
+        assert_eq!(invocation_id, exhausted_invocation);
+        assert_eq!(
+            ok(service.signed(
+                &exhausted,
+                finish_recovery(
+                    &exhausted_lease,
+                    &recovery_id,
+                    PluginServiceEventResult::RetryAfter { delay_ms: 0 }
+                )
+            ))
+            .await,
+            PluginServiceResponse::Completed
+        );
+        assert_eq!(
+            ok(service.signed(&exhausted, release(&exhausted_lease))).await,
+            PluginServiceResponse::Released
+        );
+        if ordinal < 5 {
+            exhausted_lease = service.acquire(&exhausted).await;
+        }
+    }
+    let resume = || {
+        manage(
+            token,
+            &exhausted_lease,
+            "attempts_exhausted",
+            json!({"kind":"resume"}),
+            "resume-native",
+        )
+    };
+    // Observe a pending receipt under the same invocation, then settle it in
+    // the fixture. Recovery must not write any audit row while it is pending.
+    db.execute(r#"INSERT INTO yoi_catalog.plugin_effect_receipts
+        (workspace_id,invocation_id,effect_key,fingerprint,admitted_at_ms,state,native_admission,error_json)
+        VALUES ($1,$2,'pending-at-resume','sha256:'||repeat('a',64),0,'pending',true,
+          '{"code":"indeterminate","effect":"indeterminate","diagnostic_id":"fixture"}')"#,
+        &[&workspace,&exhausted_invocation]).await.unwrap();
+    assert_eq!(
+        resume().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.plugin_service_recovery_audit WHERE workspace_id=$1",
+            &[&workspace]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
+    db.execute(
+        "UPDATE yoi_catalog.plugin_effect_receipts SET state='completed',error_json=NULL,
+        response_status=200,response_headers='[]',response_body=''::bytea
+        WHERE workspace_id=$1 AND invocation_id=$2 AND effect_key='pending-at-resume'",
+        &[&workspace, &exhausted_invocation],
+    )
+    .await
+    .unwrap();
+    let resumed = workspace_json(resume(), StatusCode::OK).await;
+    assert!(resumed["pause_reason"].is_null());
+    assert_eq!(resumed["current_event_id"], recovery_id);
+    let after_resume = service.acquire(&exhausted).await;
+    // Exact audit replay must not reset the now live successor's lifetime.
+    workspace_json(resume(), StatusCode::OK).await;
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id,
+        ..
+    } = ok(service.signed(&exhausted, poll(&after_resume))).await
+    else {
+        panic!("expected same event after recovery");
+    };
+    assert_eq!(
+        (envelope.event_id, envelope.attempt, invocation_id),
+        (recovery_id.clone(), 6, exhausted_invocation.clone())
+    );
+    rejected(
+        service.signed(
+            &exhausted,
+            finish_recovery(
+                &exhausted_lease,
+                &recovery_id,
+                PluginServiceEventResult::Ack,
+            ),
+        ),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(
+            &exhausted,
+            finish_recovery(&after_resume, &recovery_id, PluginServiceEventResult::Ack)
+        ))
+        .await,
+        PluginServiceResponse::Completed
+    );
+    assert_eq!(
+        service.cursor(&after_resume).await,
+        (recovery_sequence, Some(recovery_id.clone()))
+    );
+    let attempts = db.query("SELECT attempt,invocation_id,completion_fingerprint IS NOT NULL,retry
+        FROM yoi_catalog.plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2 ORDER BY attempt",
+        &[&workspace,&exhausted_lease.consumer_id]).await.unwrap();
+    assert_eq!(attempts.len(), 6);
+    for (i, row) in attempts.iter().enumerate() {
+        assert_eq!(row.get::<_, i32>(0), i as i32 + 1);
+        assert_eq!(row.get::<_, String>(1), exhausted_invocation);
+        assert!(row.get::<_, bool>(2));
+        assert_eq!(row.get::<_, bool>(3), i < 5);
+    }
+
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id,
+        ..
+    } = ok(service.signed(&uncertain, poll(&initial_uncertain))).await
+    else {
+        panic!("expected initial unconfirmed attempt");
+    };
+    assert_eq!(envelope.event_id, recovery_id);
+    let uncertain_invocation = invocation_id;
+    assert_eq!(
+        ok(service.signed(&uncertain, release(&initial_uncertain))).await,
+        PluginServiceResponse::Released
+    );
+    let parked = workspace_json(admin_diagnostics(token, &initial_uncertain), StatusCode::OK).await;
+    assert!(parked["pause_reason"].is_null());
+    assert_eq!(parked["lease_active"], false);
+    assert_eq!(parked["current_event_id"], recovery_id);
+    let control_lease = service.acquire(&uncertain).await;
+    for result in [
+        PluginServiceEventResult::Ack,
+        PluginServiceEventResult::RetryAfter { delay_ms: 0 },
+    ] {
+        rejected(
+            service.signed(
+                &uncertain,
+                finish_recovery(&control_lease, &recovery_id, result),
+            ),
+            StatusCode::CONFLICT,
+            PluginHostErrorCode::Conflict,
+        )
+        .await;
+    }
+    let stop = || {
+        finish_recovery(
+            &control_lease,
+            &recovery_id,
+            PluginServiceEventResult::Indeterminate,
+        )
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            ok(service.signed(&uncertain, stop())).await,
+            PluginServiceResponse::Completed
+        );
+    }
+    rejected(
+        service.signed(
+            &uncertain,
+            host(&control_lease, read(&uncertain_invocation)),
+        ),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(&uncertain, release(&control_lease))).await,
+        PluginServiceResponse::Released
+    );
+    let stopped_lease = service.acquire(&uncertain).await;
+    rejected(
+        service.signed(&uncertain, poll(&stopped_lease)),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    let stopped = workspace_json(admin_diagnostics(token, &stopped_lease), StatusCode::OK).await;
+    assert_eq!(stopped["pause_reason"], "indeterminate");
+    assert_eq!(stopped["current_event_id"], recovery_id);
+    assert_eq!(stopped["attempt"], 1);
+    assert_eq!(service.cursor(&stopped_lease).await, (retry_sequence, None));
+    let row = db.query_one("SELECT invocation_id,lease_digest=sha256(convert_to($3,'UTF8')),
+        completion_lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint IS NOT NULL, NOT retry
+        FROM yoi_catalog.plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2",
+        &[&workspace, &stopped_lease.consumer_id, &initial_uncertain.lease_token, &control_lease.lease_token]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), uncertain_invocation);
+    assert!((1..=4).all(|column| row.get::<_, bool>(column)));
     let retained = service.invocations().await;
-    assert_eq!(retained.len(), 2);
+    assert_eq!(retained.len(), 4);
     let missing = service.seed_worker(account, true).await;
     let missing_lease = service.acquire(&missing).await;
     let archived = service.seed_worker(account, true).await;
@@ -964,7 +1220,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     let withheld_lease = service.acquire(&withheld).await;
     let private_comment = "Private post after both leases exist";
     workspace_json(append(private_comment), StatusCode::OK).await;
-    let (hidden_sequence, hidden_id, hidden_ref, hidden_digest) = outbox(retry_sequence).await;
+    let (hidden_sequence, hidden_id, hidden_ref, hidden_digest) = outbox(recovery_sequence).await;
     let secrets = [
         ticket_id,
         &hidden_id,
@@ -1053,7 +1309,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         .unwrap(),
         1
     );
-    assert_eq!(outbox(retry_sequence).await.1, hidden_id);
+    assert_eq!(outbox(recovery_sequence).await.1, hidden_id);
     rejected_without_disclosure(
         service.signed(&missing, poll(&missing_lease)),
         StatusCode::CONFLICT,
@@ -1062,6 +1318,152 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     )
     .await;
     assert_eq!(service.invocations().await, retained);
+    let PluginServiceResponse::Diagnostics {
+        diagnostics: opaque,
+    } = ok(service.signed(&missing, diagnostics(&missing_lease))).await
+    else {
+        panic!("expected Worker diagnostics");
+    };
+    assert_eq!(
+        opaque.pause_reason,
+        Some(server_api::PluginServicePauseReason::Authorization)
+    );
+    assert_eq!(opaque.current_event_id, None);
+    let hidden_for_member = workspace_json(
+        admin_diagnostics(member_token, &missing_lease),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(hidden_for_member["current_event_id"].is_null());
+    let blocked = workspace_json(admin_diagnostics(token, &missing_lease), StatusCode::OK).await;
+    assert_eq!(blocked["current_event_id"], hidden_id);
+
+    // Stage only the retained metadata (the product has no delete route here).
+    // A fresh Worker without ticket.read starts immediately before this event.
+    let denied_deleted = service.seed_worker(account, false).await;
+    let denied_deleted_lease = service.acquire(&denied_deleted).await;
+    let deleted_id = "a70ff26c70f24e0fae8c58ca64c38b29";
+    let deleted_sequence: i64 = db.query_one("INSERT INTO yoi_catalog.typed_ticket_service_outbox
+        (event_id,workspace_id,ticket_id,event_type,occurred_at,domain_event_ref,content_digest,correlation_id,causation_id)
+        VALUES ($1,$2,$3,'deleted',$4,$5,$6,'fixture-delete','fixture-delete') RETURNING sequence",
+        &[&deleted_id,&workspace,&ticket_id,&chrono::Utc::now().to_rfc3339(), &hidden_ref, &hidden_digest])
+        .await.unwrap().get(0);
+    let skip = |bearer: &str, id: &str, op: &str| {
+        manage(
+            bearer,
+            &missing_lease,
+            "authorization",
+            json!({"kind":"skip", "event_id":id}),
+            op,
+        )
+    };
+    assert_eq!(
+        skip(token, &hidden_id, "skip-live")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ok(service.signed(&missing, release(&missing_lease))).await,
+        PluginServiceResponse::Released
+    );
+    assert_eq!(
+        skip(member_token, &hidden_id, "skip-member")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        skip(token, deleted_id, "skip-later")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        service.cursor(&missing_lease).await,
+        (recovery_sequence, None)
+    );
+    for _ in 0..2 {
+        workspace_json(skip(token, &hidden_id, "skip-hidden"), StatusCode::OK).await;
+    }
+    assert_eq!(
+        service.cursor(&missing_lease).await,
+        (hidden_sequence, None)
+    );
+    let audit = db.query("SELECT operation_key,reason,action_json::json->>'event_id'
+        FROM yoi_catalog.plugin_service_recovery_audit WHERE workspace_id=$1 ORDER BY operation_key",
+        &[&workspace]).await.unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].get::<_, String>(0), "resume-native");
+    assert_eq!(audit[1].get::<_, String>(0), "skip-hidden");
+    assert_eq!(audit[1].get::<_, String>(1), "fixture owner disposition");
+    assert_eq!(audit[1].get::<_, String>(2), hidden_id);
+    assert_eq!(service.invocations().await, retained);
+    rejected_without_disclosure(
+        service.signed(&denied_deleted, poll(&denied_deleted_lease)),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+        &[ticket_id, deleted_id, &hidden_ref, &hidden_digest],
+    )
+    .await;
+    let deleted_lease = service.acquire(&missing).await;
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id,
+        ..
+    } = ok(service.signed(&missing, poll(&deleted_lease))).await
+    else {
+        panic!("expected authorized Deleted metadata");
+    };
+    assert_eq!(
+        (
+            envelope.event_type,
+            envelope.event_id.as_str(),
+            envelope.ticket_id.as_str()
+        ),
+        (PluginTicketEventType::Deleted, deleted_id, ticket_id)
+    );
+    for request in [
+        PluginInvocationRequest::ResolveTicket {
+            invocation_id: invocation_id.clone(),
+            ticket_ref: key.into(),
+            access: PluginTicketAccess::Read,
+        },
+        read(&invocation_id),
+        mutate(&invocation_id, "no-deleted-data"),
+    ] {
+        let response = service
+            .signed(&missing, host(&deleted_lease, request))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+        let body = response.text().await.unwrap();
+        for secret in [ticket_id, TITLE, BODY] {
+            assert!(!body.contains(secret));
+        }
+    }
+    assert_eq!(
+        ok(service.signed(
+            &missing,
+            finish_recovery(&deleted_lease, deleted_id, PluginServiceEventResult::Ack)
+        ))
+        .await,
+        PluginServiceResponse::Completed
+    );
+    assert_eq!(
+        service.cursor(&deleted_lease).await,
+        (deleted_sequence, Some(deleted_id.into()))
+    );
 
     server.shutdown().unwrap();
     drop(db);

@@ -160,8 +160,16 @@ BEGIN
     EXCEPTION WHEN SQLSTATE 'YS409' THEN NULL;
     END;
     ASSERT plugin_service_floor(w)=c.cursor;
+    -- Reproduce the exact head witness saved by an opaque authorization pause.
+    -- Pruning must not let Skip target the newer floor or abandon a later event.
+    UPDATE plugin_service_consumers SET pause_reason='authorization',
+        blocked_event_id=tail.event_id, blocked_sequence=tail.sequence WHERE consumer_id=c.consumer_id;
     UPDATE typed_ticket_service_outbox SET occurred_at=(clock_timestamp()-interval '31 days')::text WHERE workspace_id=w;
     ASSERT plugin_service_prune(w,plugin_service_tail(w))=4;
+    PERFORM plugin_service_recover(w,c.consumer_id,'authorization',wrong,'skip-pruned','fp',actor,'abandon pruned head');
+    SELECT * INTO c FROM plugin_service_consumers WHERE workspace_id=w;
+    ASSERT c.cursor=tail.sequence AND c.blocked_event_id IS NULL AND c.blocked_sequence IS NULL;
+    ASSERT plugin_service_backpressure(c) = 'retention_gap';
     UPDATE plugin_service_consumers SET pause_reason='retention_gap' WHERE consumer_id=c.consumer_id;
     PERFORM plugin_service_recover(w,c.consumer_id,'retention_gap','{"kind":"accept_gap"}','gap','fp',actor,'explicit gap');
     ASSERT (SELECT cursor=plugin_service_floor(w) AND pause_reason IS NULL FROM plugin_service_consumers WHERE consumer_id=c.consumer_id);
