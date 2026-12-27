@@ -1687,3 +1687,9 @@ mod plugin_ledger;
 
 #[path = "sqlite_configuration_import_tests.rs"]
 mod configuration;
+
+#[path = "sqlite_external_workdir_import_tests.rs"]
+mod external_workdir;
+
+#[path = "sqlite_feature_create_import_tests.rs"]
+mod feature_create;
