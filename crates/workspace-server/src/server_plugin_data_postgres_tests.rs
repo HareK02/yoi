@@ -186,6 +186,25 @@ async fn postgres_toolcall_data_host_adapter_preserves_authorized_replay_and_can
     };
     let rw = admission(&artifact, &record, true);
     let ro = admission(&artifact, &record, false);
+    db.execute(
+        "INSERT INTO plugin_execution_plans VALUES ($1,$2,'fixture','prepare',$3,$4,'active')",
+        &[
+            &W,
+            &rw.plan.plan_id,
+            &rw.plan.fingerprint,
+            &rw.plan.plan.canonical_json().unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    let tx = db.transaction().await.unwrap();
+    record = crate::plugin_receipt::postgres::InvocationLedger::new(&tx)
+        .await
+        .unwrap()
+        .begin(&rw.plan, I, &record.consumer, now_ms(), 300_000)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     let put = |op: &str, value: &str| {
         Action::Mutate(
             address(),
