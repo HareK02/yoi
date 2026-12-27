@@ -115,6 +115,8 @@ mod plugin_delivery;
 mod plugin_diagnostics;
 #[path = "server_plugin_host.rs"]
 mod plugin_host;
+#[cfg(all(test, unix))]
+pub(crate) use plugin_host::postgres_plugin_host_test_router;
 #[path = "server_plugin_runtime.rs"]
 mod plugin_runtime;
 pub use plugin_delivery::InProcessPluginArtifactSource;
@@ -2452,7 +2454,7 @@ enum ServerApiContractService {
     #[cfg(unix)]
     PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
-    PostgresPluginHost(Arc<crate::worker_source::PostgresCatalog>),
+    PostgresPluginHost(Arc<plugin_host::PostgresPluginHost>),
 }
 
 impl ServerApiContractService {

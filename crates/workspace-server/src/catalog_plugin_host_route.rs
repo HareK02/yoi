@@ -10,9 +10,29 @@ struct Admission {
 pub(in crate::server) fn router(
     catalog: Arc<crate::worker_source::PostgresCatalog>,
     listen: std::net::SocketAddr,
+    control_plane_endpoints: Vec<String>,
 ) -> Router {
+    mount(
+        PostgresPluginHost::new(catalog, control_plane_endpoints),
+        listen,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn postgres_plugin_host_test_router(
+    catalog: Arc<crate::worker_source::PostgresCatalog>,
+    listen: std::net::SocketAddr,
+    transport: https::HttpsTransport,
+) -> Router {
+    let mut host = PostgresPluginHost::new(catalog, vec![format!("http://{listen}")]);
+    host.transport_override = Some(Arc::new(transport));
+    mount(host, listen)
+}
+
+fn mount(host: PostgresPluginHost, listen: std::net::SocketAddr) -> Router {
+    let catalog = host.catalog.clone();
     super::router(Arc::new(ServerApiContractService::PostgresPluginHost(
-        catalog.clone(),
+        Arc::new(host),
     )))
     .route_layer(middleware::from_fn_with_state(
         Admission {

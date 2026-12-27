@@ -762,32 +762,9 @@ async fn execute_with_transport(
                 operation.clone(),
             )
             .await?;
+            let (prepared, fingerprint) =
+                prepare_send(&admitted, &slot, &request).map_err(policy::map_error)?;
             let binding = admitted.binding.as_ref().ok_or_else(denied)?;
-            let prepared = https::prepare(
-                binding,
-                https::HttpsRequest {
-                    method: request.method.clone(),
-                    path: request.path.clone(),
-                    query: request.query.clone(),
-                    headers: request.headers.clone(),
-                    body: request.body.clone(),
-                    timeout_ms: request.timeout_ms,
-                    effect_key: request.effect_key.clone(),
-                },
-            )
-            .map_err(transport_error)?;
-            let normalized = prepared.normalized();
-            let normalized_dto = PluginHttpRequest {
-                method: normalized.method.clone(),
-                path: normalized.path.clone(),
-                query: normalized.query.clone(),
-                headers: normalized.headers.clone(),
-                body: normalized.body.clone(),
-                timeout_ms: normalized.timeout_ms,
-                effect_key: normalized.effect_key.clone(),
-            };
-            let fingerprint = policy::request_fingerprint(&admitted, &slot, &normalized_dto)
-                .map_err(policy::map_error)?;
             let store = api.config_store.clone();
             let r = record.clone();
             let fp = fingerprint.clone();
@@ -837,31 +814,13 @@ async fn execute_with_transport(
                         operation.clone(),
                     )
                     .await?;
-                    let secret = if binding.secret_ref.is_empty() {
-                        None
-                    } else {
-                        let root = ServerConfig::workspace_backend_data_root_for_data_dir(
-                            &api.config.data_root,
-                            &workspace,
-                        );
-                        Some(zeroize::Zeroizing::new(
-                            secrets::SecretStore::new(root)
-                                .get(&format!("plugin/{}", binding.secret_ref))
-                                .map_err(|_| denied())?
-                                .into_string(),
-                        ))
-                    };
+                    let secret = load_send_secret(&api.config.data_root, &workspace, binding)?;
                     let transport = match transport_override {
                         Some(transport) => transport,
                         None => Arc::new(transport(&api).await?),
                     };
-                    let cancellation = CancellationToken::new();
-                    let sending = transport.execute_with_guard(
-                        binding,
-                        prepared,
-                        secret.as_deref().map(|v| v.as_str()),
-                        &cancellation,
-                        || async {
+                    let result =
+                        send_with_authority(&transport, binding, prepared, secret, || async {
                             invocation(
                                 api.clone(),
                                 &context,
@@ -871,30 +830,8 @@ async fn execute_with_transport(
                             )
                             .await
                             .map(|_| ())
-                            .map_err(|_| https::TransportError::Denied)
-                        },
-                    );
-                    // Monitor the existing durable owners rather than maintaining
-                    // another revocation registry. Dropping the transport future
-                    // shuts down its single-use client/socket. A stalled authority
-                    // owner also closes the attempt; it is never permission to run
-                    // until the HTTP deadline. Admission remains consumed even if
-                    // the shutdown acknowledgement or completion write is lost.
-                    let result = tokio::select! {
-                        result = sending => result.map(|response| PluginHttpResponse {
-                            status: response.status,
-                            headers: response.headers,
-                            body: response.body,
-                        }).map_err(|error| {
-                            #[cfg(test)]
-                            eprintln!("HTTPS dispatch returned transport class {error:?}");
-                            sent_transport_error(error)
-                        }),
-                        error = monitor_invocation(api.clone(), &context, &workspace, &invocation_id, operation.clone()) => {
-                            cancellation.cancel();
-                            Err(error)
-                        }
-                    };
+                        })
+                        .await;
                     let store = api.config_store.clone();
                     let r = record;
                     let fp = fingerprint;
@@ -945,38 +882,100 @@ async fn execute_with_transport(
     }
 }
 
-async fn monitor_invocation(
-    api: Arc<WorkspaceApi>,
-    context: &ServerRequestContext,
+fn prepare_send(
+    admitted: &policy::AdmittedPluginOperation,
+    slot: &str,
+    request: &PluginHttpRequest,
+) -> crate::Result<(https::PreparedRequest, String)> {
+    let binding = admitted.binding.as_ref().ok_or_else(denied)?;
+    let prepared = https::prepare(
+        binding,
+        https::HttpsRequest {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            query: request.query.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+            timeout_ms: request.timeout_ms,
+            effect_key: request.effect_key.clone(),
+        },
+    )
+    .map_err(transport_error)?;
+    let normalized = prepared.normalized();
+    let normalized_dto = PluginHttpRequest {
+        method: normalized.method.clone(),
+        path: normalized.path.clone(),
+        query: normalized.query.clone(),
+        headers: normalized.headers.clone(),
+        body: normalized.body.clone(),
+        timeout_ms: normalized.timeout_ms,
+        effect_key: normalized.effect_key.clone(),
+    };
+    let fingerprint = policy::request_fingerprint(admitted, slot, &normalized_dto)?;
+    Ok((prepared, fingerprint))
+}
+
+fn load_send_secret(
+    data_root: &std::path::Path,
     workspace: &str,
-    invocation_id: &str,
-    operation: PluginHostOperation,
-) -> PluginHostError {
+    binding: &crate::plugin_binding::PluginConnectionBinding,
+) -> std::result::Result<Option<zeroize::Zeroizing<String>>, PluginHostError> {
+    if binding.secret_ref.is_empty() {
+        return Ok(None);
+    }
+    let root = ServerConfig::workspace_backend_data_root_for_data_dir(data_root, workspace);
+    let value = secrets::SecretStore::new(root)
+        .get(&format!("plugin/{}", binding.secret_ref))
+        .map_err(|_| denied())?;
+    Ok(Some(zeroize::Zeroizing::new(value.into_string())))
+}
+
+async fn send_with_authority<F, Fut>(
+    transport: &https::HttpsTransport,
+    binding: &crate::plugin_binding::PluginConnectionBinding,
+    prepared: https::PreparedRequest,
+    secret: Option<zeroize::Zeroizing<String>>,
+    check: F,
+) -> std::result::Result<PluginHttpResponse, PluginHostError>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = std::result::Result<(), PluginHostError>> + Send,
+{
+    let cancellation = CancellationToken::new();
+    let check = &check;
+    let sending = transport.execute_with_guard(
+        binding,
+        prepared,
+        secret.as_deref().map(String::as_str),
+        &cancellation,
+        || async move { check().await.map_err(|_| https::TransportError::Denied) },
+    );
+    // Dropping the single-use transport on revocation or a stalled owner
+    // cannot establish that the remote effect rolled back.
+    tokio::select! {
+        result = sending => result.map(|response| PluginHttpResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        }).map_err(sent_transport_error),
+        error = monitor_invocation(check) => {
+            cancellation.cancel();
+            Err(error)
+        }
+    }
+}
+
+async fn monitor_invocation<Fut>(check: impl Fn() -> Fut) -> PluginHostError
+where
+    Fut: std::future::Future<Output = std::result::Result<(), PluginHostError>>,
+{
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let checked = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            invocation(
-                api.clone(),
-                context,
-                workspace,
-                invocation_id,
-                operation.clone(),
-            ),
-        )
-        .await;
+        let checked = tokio::time::timeout(std::time::Duration::from_secs(1), check()).await;
         let error = match checked {
-            Ok(Ok(_)) => continue,
-            Ok(Err(error)) => {
-                #[cfg(test)]
-                eprintln!("HTTPS monitor current authority returned {:?}", error.code);
-                error
-            }
-            Err(_) => {
-                #[cfg(test)]
-                eprintln!("HTTPS monitor current authority exceeded one-second budget");
-                policy::map_error(policy::failure(PluginHostErrorCode::Unavailable))
-            }
+            Ok(Ok(())) => continue,
+            Ok(Err(error)) => error,
+            Err(_) => policy::map_error(policy::failure(PluginHostErrorCode::Unavailable)),
         };
         // After admission the request may have reached the peer. Neither a
         // failed check nor a local connection shutdown proves remote rollback.
@@ -990,14 +989,19 @@ async fn monitor_invocation(
 async fn transport(
     api: &WorkspaceApi,
 ) -> std::result::Result<https::HttpsTransport, PluginHostError> {
-    let policy = transport_policy(api, |host, port| async move {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map(|addresses| addresses.take(65).collect::<Vec<_>>())
-            .map_err(|_| https::TransportError::Dns)
-    })
-    .await?;
-    Ok(https::HttpsTransport::new(policy))
+    Ok(https::HttpsTransport::new(
+        transport_policy(api, resolve_control_plane).await?,
+    ))
+}
+
+async fn resolve_control_plane(
+    host: String,
+    port: u16,
+) -> std::result::Result<Vec<std::net::SocketAddr>, https::TransportError> {
+    tokio::net::lookup_host((host, port))
+        .await
+        .map(|addresses| addresses.take(65).collect())
+        .map_err(|_| https::TransportError::Dns)
 }
 
 pub(super) async fn transport_policy<F, Fut>(
@@ -1010,8 +1014,6 @@ where
             Output = std::result::Result<Vec<std::net::SocketAddr>, https::TransportError>,
         >,
 {
-    let mut hosts = std::collections::BTreeSet::new();
-    let mut ips = std::collections::BTreeSet::new();
     // Current server-owned bindings include dynamically registered endpoints in
     // other Workspaces, even when they were absent from the startup config.
     let store = api.config_store.clone();
@@ -1027,12 +1029,30 @@ where
         })
         .await
         .map_err(policy::map_error)?;
-    for address in api
-        .config
-        .plugin_control_plane_endpoints()
-        .iter()
-        .chain(registered.iter())
-    {
+    control_plane_policy(
+        api.config
+            .plugin_control_plane_endpoints()
+            .iter()
+            .chain(registered.iter())
+            .map(String::as_str),
+        resolve,
+    )
+    .await
+}
+
+async fn control_plane_policy<'a, F, Fut>(
+    endpoints: impl IntoIterator<Item = &'a str>,
+    resolve: F,
+) -> std::result::Result<https::TransportPolicy, PluginHostError>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Vec<std::net::SocketAddr>, https::TransportError>,
+        >,
+{
+    let mut hosts = std::collections::BTreeSet::new();
+    let mut ips = std::collections::BTreeSet::new();
+    for address in endpoints {
         if let Ok(url) = url::Url::parse(address) {
             if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
                 continue;
@@ -1119,16 +1139,24 @@ fn transport_error(error: https::TransportError) -> PluginHostError {
 #[cfg(unix)]
 #[path = "catalog_plugin_host_route.rs"]
 mod postgres_route;
+#[cfg(all(test, unix))]
+pub(crate) use postgres_route::postgres_plugin_host_test_router;
 #[cfg(unix)]
 pub(super) use postgres_route::router as postgres_router;
+#[cfg(unix)]
+#[path = "catalog_plugin_host_send.rs"]
+mod postgres_send;
+#[cfg(unix)]
+pub(super) use postgres_send::PostgresPluginHost;
 
 #[cfg(unix)]
 pub(super) async fn execute_postgres(
-    catalog: &Arc<crate::worker_source::PostgresCatalog>,
+    host: &PostgresPluginHost,
     context: ServerRequestContext,
     workspace: String,
     request: PluginHostRequest,
 ) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let catalog = &host.catalog;
     let source = context
         .runtime_source
         .filter(|source| source.worker_id.is_some())
@@ -1206,6 +1234,7 @@ pub(super) async fn execute_postgres(
                     source,
                     invocation_id,
                     PluginHostOperation::Admit,
+                    false,
                     |tx, record, _| {
                         Box::pin(async move {
                             receipt::postgres::InvocationLedger::new(tx)
@@ -1229,6 +1258,7 @@ pub(super) async fn execute_postgres(
                     source,
                     invocation_id,
                     operation,
+                    false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
                 )
                 .await
@@ -1245,6 +1275,7 @@ pub(super) async fn execute_postgres(
                     source,
                     invocation_id,
                     PluginHostOperation::Open { slot },
+                    false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
                 )
                 .await
@@ -1261,6 +1292,7 @@ pub(super) async fn execute_postgres(
                     source,
                     invocation_id.clone(),
                     PluginHostOperation::Log,
+                    false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
                 )
                 .await
@@ -1268,6 +1300,14 @@ pub(super) async fn execute_postgres(
             validate_log_entry(&entry)?;
             tracing::debug!(invocation = %invocation_id, "plugin log event admitted");
             Ok(PluginHostResponse::Logged)
+        }
+        PluginHostRequest::Send {
+            invocation_id,
+            slot,
+            request,
+        } => {
+            host.send(workspace, source, invocation_id, slot, request)
+                .await
         }
         // Do not expose admission for later effects before the durable receipt
         // storage and the execution owners are connected to this transaction.

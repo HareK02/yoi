@@ -40,6 +40,33 @@ pub(crate) struct PluginToolAdmission {
 }
 
 impl PostgresCatalog {
+    pub(crate) fn plugin_secret_data_root(&self) -> Result<&std::path::Path> {
+        let placement = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?;
+        placement.host_placement().verify_directories()?;
+        Ok(placement.host_data_root())
+    }
+
+    pub(crate) async fn plugin_runtime_endpoints(&self) -> Result<Vec<String>> {
+        self.pool()
+            .transact(async |tx| {
+                // Include every Workspace and retired bindings, matching the
+                // SQLite denylist. Registration after startup must not be missed.
+                tx.query(
+                    "SELECT DISTINCT base_url FROM workspace_runtime_bindings",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| row.try_get(0).map_err(unavailable))
+                .collect()
+            })
+            .await
+    }
+
     /// The return value is available only after the catalog's commit is
     /// acknowledged. The callback owns its effect, but may not call a provider.
     pub(crate) async fn with_plugin_tool_authority<T: Send + 'static>(
@@ -66,7 +93,7 @@ impl PostgresCatalog {
             move |tx, origin| {
                 Box::pin(async move {
                     let origin = origin.bind(tx, denied).await?;
-                    let admitted = admit(tx, &origin, &catalog, selection).await?;
+                    let admitted = admit(tx, &origin, &catalog, selection, false).await?;
                     effect(tx, admitted).await
                 })
             },
@@ -81,6 +108,7 @@ impl PostgresCatalog {
         source: ServerRuntimeSource,
         invocation_id: String,
         operation: PluginHostOperation,
+        require_publish: bool,
         effect: impl for<'a, 'client> FnOnce(
             &'a Transaction<'client>,
             InvocationRecord,
@@ -118,7 +146,7 @@ impl PostgresCatalog {
                         tools: vec![tool_name.clone()],
                         operation,
                     };
-                    let admitted = admit(tx, &origin, &catalog, selection).await?;
+                    let admitted = admit(tx, &origin, &catalog, selection, require_publish).await?;
                     if record.execution != *admitted.plan.plan.execution() {
                         return Err(denied());
                     }
@@ -138,6 +166,7 @@ async fn admit(
     origin: &BoundWorkerPolicyEffect<'_, '_>,
     catalog: &PostgresCatalog,
     selection: PluginToolAdmission,
+    require_publish: bool,
 ) -> Result<AdmittedPluginOperation> {
     let PluginToolAdmission {
         plan_id,
@@ -160,11 +189,16 @@ async fn admit(
             .map_err(|_| failure(PluginHostErrorCode::InvalidInput))?;
         Ok::<_, Error>(request)
     };
-    let op = require(policy::operation_name(&operation).into())?;
+    let mut operations = vec![require(policy::operation_name(&operation).into())?];
+    if require_publish {
+        operations.push(require(
+            policy::operation_name(&PluginHostOperation::Publish).into(),
+        )?);
+    }
     if plan_id.is_empty() || plan_id.len() > 512 || plan_id.chars().any(char::is_control) {
         return Err(failure(PluginHostErrorCode::InvalidInput));
     }
-    let subject = origin.require_validated(&[op]).await?;
+    let subject = origin.require_validated(&operations).await?;
     let execution = origin.plugin_identity(subject.as_deref())?;
     // Match Config adoption's lock order: config first, then installation and
     // artifact. Keep the loaded snapshot through binding digest verification.
@@ -244,7 +278,12 @@ async fn admit(
         origin.require_plugin_entries(&requests, &registry).await?;
     }
     let (required, selected) = policy::binding_requirements(&pin, &operation)?;
-    for reference in required {
+    let publication_bindings = if require_publish {
+        policy::binding_requirements(&pin, &PluginHostOperation::Publish)?.0
+    } else {
+        &[]
+    };
+    for reference in required.iter().chain(publication_bindings) {
         policy::binding_from_state(config.clone(), reference)?;
     }
     let binding = selected

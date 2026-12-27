@@ -409,10 +409,6 @@ impl CatalogLaunch {
                         listen,
                     ),
                 );
-                let router = router.merge(super::plugin_host::postgres_router(
-                    postgres.clone(),
-                    listen,
-                ));
                 let router = router.merge(super::catalog_flow_routes::router(
                     workspace_routes.clone(),
                     postgres.clone(),
@@ -430,6 +426,17 @@ impl CatalogLaunch {
                     PostgresRuntime::Product(endpoint) => (true, endpoint),
                     PostgresRuntime::Validation(endpoint) => (false, endpoint),
                 };
+                let control_plane_endpoints = browser_origins
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(format!("http://{listen}")))
+                    .chain(endpoint.map(|address| format!("http://{address}")))
+                    .collect();
+                let router = router.merge(super::plugin_host::postgres_router(
+                    postgres.clone(),
+                    listen,
+                    control_plane_endpoints,
+                ));
                 if product {
                     if sources.iter().any(|source| {
                         !crate::hosts::is_local_catalog_runtime_origin(&source.base_url)
