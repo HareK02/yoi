@@ -316,9 +316,7 @@ BEGIN
     END IF;
     CASE kind
     WHEN 'resume' THEN
-        IF expected IN ('retention_gap', 'indeterminate') OR c.cursor < plugin_service_floor(w)
-           OR (expected <> 'queue_full' AND (SELECT count(*)
-                 FROM plugin_service_queue(w, c.cursor, c.subscriptions_json::jsonb)) >= 256) THEN
+        IF expected IN ('retention_gap', 'indeterminate') OR c.cursor < plugin_service_floor(w) THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service requires explicit abandonment or a different recovery';
         END IF;
         IF expected = 'attempts_exhausted' OR c.current_event_id IS NOT NULL OR c.invocation_id IS NOT NULL THEN
@@ -354,7 +352,11 @@ BEGIN
             END IF;
             restart_budget := true;
         END IF;
-        new_drain := CASE WHEN expected = 'queue_full' THEN plugin_service_tail(w) ELSE c.drain_through END;
+        -- A resumable stop and capacity pressure can coexist. An audited
+        -- Resume can drain the bounded backlog, but cannot authorize a Ticket
+        -- or bypass Poll's live checks on each delivery.
+        new_drain := CASE WHEN expected = 'queue_full' OR plugin_service_backpressure(c) = 'queue_full'
+            THEN plugin_service_tail(w) ELSE c.drain_through END;
     WHEN 'skip' THEN
         IF skip_event IS NOT NULL AND c.current_event_id = skip_event THEN
             new_cursor := c.current_sequence;
