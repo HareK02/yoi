@@ -29,6 +29,8 @@ pub(super) mod catalog;
 mod config_adoption;
 #[path = "postgres_config_plugins.rs"]
 mod config_plugins;
+#[path = "postgres_device_login.rs"]
+mod device_login;
 #[path = "postgres_drive.rs"]
 mod drive;
 #[path = "postgres_drive_grants.rs"]

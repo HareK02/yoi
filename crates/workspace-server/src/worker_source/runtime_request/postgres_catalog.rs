@@ -29,8 +29,9 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v18 owns native Jobs; v19 adds a retained-history boundary for imported Jobs.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 19;
+// v20 adds one-time device authorizations to the shared account catalog.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 20;
+const DEVICE_LOGIN_SCHEMA: &str = include_str!("postgres_device_login.sql");
 const SQLITE_HISTORY_SCHEMA: &str = concat!(
     include_str!("postgres_legacy_job_history.sql"),
     "\n",
@@ -543,11 +544,11 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        17 | 18 | VERSION => (),
+        18 | 19 | VERSION => (),
         // Do not adopt an out-of-window catalog by rewriting its marker. The
-        // preceding release owns the v16 -> v18 transition and its checks.
-        16 => return Err(Error::Config(
-            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 must be upgraded with a v18 Server before starting this version".into(),
+        // v18 release owns the legacy transition and its checks.
+        16 | 17 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
         )),
         _ => return Err(unsupported_version()),
     }
@@ -579,7 +580,8 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                     AND to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL
                     AND to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL
                     AND to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL
-                ))",
+                ))
+                AND ($1 < 20 OR to_regclass('yoi_catalog.device_authorizations') IS NOT NULL)",
             &[&version],
         )
         .await
@@ -592,10 +594,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if version == VERSION {
         return Ok(());
     }
-    if version < 18 {
-        install_v18(tx).await?;
+    if version == 18 {
+        tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+            .await
+            .map_err(unavailable)?;
     }
-    tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+    tx.batch_execute(DEVICE_LOGIN_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -748,6 +752,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .map_err(unavailable)?;
     install_v18(tx).await?;
     tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(DEVICE_LOGIN_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

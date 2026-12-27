@@ -1178,7 +1178,7 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
 }
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v17_upgrade_preserves_external_workdir_authority() {
+async fn adopted_v18_upgrade_preserves_external_workdir_authority() {
     use super::{activation::wait_in_statement, pid};
     use tokio_postgres::error::SqlState;
 
@@ -1186,7 +1186,7 @@ async fn adopted_v17_upgrade_preserves_external_workdir_authority() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 17).await;
+    migrations::seed_supported_catalog(db, 18).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     db.execute(
         "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
@@ -1195,7 +1195,7 @@ async fn adopted_v17_upgrade_preserves_external_workdir_authority() {
     .await
     .unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
-    db.batch_execute("UPDATE catalog_identity SET schema_version=17 WHERE singleton")
+    db.batch_execute("UPDATE catalog_identity SET schema_version=18 WHERE singleton")
         .await
         .unwrap();
     drop(open().await.unwrap());
@@ -1473,7 +1473,7 @@ async fn product_flow_sources_preserve_existing_routes_and_pinned_content() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    migrations::seed_supported_catalog(&db.client, 17).await;
+    migrations::seed_supported_catalog(&db.client, 18).await;
     db.client
         .batch_execute(
             "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),

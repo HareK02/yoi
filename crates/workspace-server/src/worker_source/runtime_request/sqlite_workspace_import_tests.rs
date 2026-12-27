@@ -1405,3 +1405,84 @@ mod flow_source_import_tests;
 
 #[path = "sqlite_runtime_enrollment_import_tests.rs"]
 mod runtime_enrollment_import_tests;
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn device_login_import_fences_preexisting_consumed_and_undelivered_approvals() {
+    use crate::auth::token_hash;
+    use server_api::DeviceLoginPollStatus;
+    let seed = |db: &Connection, live_undelivered: bool| {
+        db.execute_batch(
+            "INSERT INTO device_login_flows VALUES
+             ('pending-device','PENDING','https://fixture.test/login/device',NULL,NULL,NULL,NULL,
+               '2026-01-01T12:00:00Z','2099-01-01T00:00:00.123456789Z',NULL,NULL),
+             ('erased-account','CONSUMED','https://fixture.test/login/device',NULL,NULL,NULL,NULL,
+               '2026-01-01T12:00:00Z','2099-01-01T00:00:00Z','2026-01-01T12:00:01Z','2026-01-01T12:00:02Z');",
+        ).unwrap();
+        db.execute(
+            "INSERT INTO api_tokens
+                    (token_id,token_hash,user_id,label,created_at,revoked_at)
+             SELECT 'undelivered-token-id',?1,user_id,'fixture-token','2025-01-01T00:00:00Z',
+                    '2025-01-01T00:00:02Z' FROM users",
+            [&token_hash("synthetic-undelivered-token")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO device_login_flows
+             SELECT 'undelivered-device','UNDELIVERED','https://fixture.test/login/device',NULL,
+                    user_id,'undelivered-token-id','synthetic-undelivered-token','2025-01-01T00:00:00Z',
+                    ?1,'2025-01-01T00:00:01Z',NULL FROM users",
+            [if live_undelivered { "2099-01-01T00:00:00Z" } else { "2025-01-01T00:10:00Z" }],
+        ).unwrap();
+    };
+    let (_blocked, blocked) = archive_with(|db| seed(db, true));
+    let (_archive, archive) = archive_with(|db| seed(db, false));
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let error = PostgresCatalog::import_synthetic_sqlite_workspace(&blocked, endpoint(&config))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("undelivered token; drain before cutover"),
+        "{error}"
+    );
+    assert!(
+        observer
+            .query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+        .await
+        .unwrap();
+    let retained_token = observer.query_one("SELECT token_hash,revoked_at FROM yoi_catalog.api_tokens WHERE token_id='undelivered-token-id'", &[]).await.unwrap();
+    assert_eq!(
+        retained_token.get::<_, &str>(0),
+        token_hash("synthetic-undelivered-token")
+    );
+    assert_eq!(retained_token.get::<_, &str>(1), "2025-01-01T00:00:02Z");
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    for (code, status) in [
+        ("pending-device", DeviceLoginPollStatus::Pending),
+        ("erased-account", DeviceLoginPollStatus::Consumed),
+        ("undelivered-device", DeviceLoginPollStatus::Expired),
+    ] {
+        let poll = catalog.poll_device_login(code).await.unwrap();
+        assert_eq!(poll.status, status);
+        assert!(poll.access_token.is_none());
+    }
+    drop(catalog);
+    drop(observer);
+    driver.abort();
+    fixture.stop();
+}

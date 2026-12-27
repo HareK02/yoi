@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 17 | 18));
+    assert!(matches!(version, 18 | 19));
     seed_v13_catalog(db).await;
     for schema in [
         include_str!("postgres_catalog_v14.sql"),
@@ -85,8 +85,15 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 18 {
-        for schema in crate::worker_source::runtime_request::postgres::catalog::V18_FIXTURE_STORES {
+    for schema in crate::worker_source::runtime_request::postgres::catalog::V18_FIXTURE_STORES {
+        db.batch_execute(schema).await.unwrap();
+    }
+    if version == 19 {
+        for schema in [
+            include_str!("postgres_legacy_job_history.sql"),
+            include_str!("postgres_legacy_job_recovery.sql"),
+            include_str!("postgres_legacy_notification_history.sql"),
+        ] {
             db.batch_execute(schema).await.unwrap();
         }
     }
@@ -159,7 +166,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(17), Some(18)] {
+    for source in [None, Some(18), Some(19)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -557,73 +564,66 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v17_and_v18_upgrade_rolls_back_on_late_job_history_conflict() {
-    for version in [17_i32, 18] {
-        let mut fixture = PgFixture::start().await;
-        let config = fixture.config();
-        let db = PgSession::connect(&config).await.unwrap();
-        seed_supported_catalog(&db.client, version).await;
+async fn adopted_v18_upgrade_rolls_back_on_late_job_history_conflict() {
+    let version = 18_i32;
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let db = PgSession::connect(&config).await.unwrap();
+    seed_supported_catalog(&db.client, version).await;
+    db.client
+        .batch_execute(
+            "CREATE TABLE legacy_backend_job_history (foreign_marker TEXT PRIMARY KEY);
+             INSERT INTO legacy_backend_job_history VALUES ('unchanged')",
+        )
+        .await
+        .unwrap();
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    let shape = async || {
+        db.client.query_one("SELECT schema_version,
+        to_regclass('external_workdir_grants') IS NOT NULL,
+        to_regclass('backend_job_attempts') IS NOT NULL,
+        to_regclass('backend_job_recording_inputs') IS NOT NULL,
+        (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
+        FROM catalog_identity", &[]).await.unwrap()
+    };
+    let failed = shape().await;
+    assert_eq!(
+        (
+            failed.get::<_, i32>(0),
+            failed.get::<_, bool>(1),
+            failed.get::<_, bool>(2),
+            failed.get::<_, bool>(3),
+            failed.get::<_, &str>(4)
+        ),
+        (version, true, true, true, "YES")
+    );
+    assert_eq!(
         db.client
-            .batch_execute(
-                "CREATE TABLE legacy_backend_job_history (foreign_marker TEXT PRIMARY KEY);
-                 INSERT INTO legacy_backend_job_history VALUES ('unchanged')",
-            )
+            .query_one("SELECT foreign_marker FROM legacy_backend_job_history", &[])
             .await
-            .unwrap();
-        let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-        assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-        let shape = async || {
-            db.client.query_one("SELECT schema_version,
-            to_regclass('external_workdir_grants') IS NOT NULL,
-            to_regclass('backend_job_attempts') IS NOT NULL,
-            to_regclass('backend_job_recording_inputs') IS NOT NULL,
-            (SELECT is_nullable FROM information_schema.columns WHERE table_schema='yoi_catalog' AND table_name='notification_sources' AND column_name='ticket_id')
-            FROM catalog_identity", &[]).await.unwrap()
-        };
-        let failed = shape().await;
-        assert_eq!(
-            (
-                failed.get::<_, i32>(0),
-                failed.get::<_, bool>(1),
-                failed.get::<_, bool>(2),
-                failed.get::<_, bool>(3),
-                failed.get::<_, &str>(4)
-            ),
-            (
-                version,
-                true,
-                version == 18,
-                version == 18,
-                if version == 18 { "YES" } else { "NO" }
-            )
-        );
-        assert_eq!(
-            db.client
-                .query_one("SELECT foreign_marker FROM legacy_backend_job_history", &[])
-                .await
-                .unwrap()
-                .get::<_, &str>(0),
-            "unchanged"
-        );
-        db.client
-            .batch_execute("DROP TABLE legacy_backend_job_history")
-            .await
-            .unwrap();
-        drop(open().await.unwrap());
-        drop(open().await.unwrap());
-        let settled = shape().await;
-        assert_eq!(
-            (
-                settled.get::<_, i32>(0),
-                settled.get::<_, bool>(1),
-                settled.get::<_, bool>(2),
-                settled.get::<_, bool>(3),
-                settled.get::<_, &str>(4)
-            ),
-            (VERSION, true, true, true, "YES")
-        );
-        fixture.stop();
-    }
+            .unwrap()
+            .get::<_, &str>(0),
+        "unchanged"
+    );
+    db.client
+        .batch_execute("DROP TABLE legacy_backend_job_history")
+        .await
+        .unwrap();
+    drop(open().await.unwrap());
+    drop(open().await.unwrap());
+    let settled = shape().await;
+    assert_eq!(
+        (
+            settled.get::<_, i32>(0),
+            settled.get::<_, bool>(1),
+            settled.get::<_, bool>(2),
+            settled.get::<_, bool>(3),
+            settled.get::<_, &str>(4)
+        ),
+        (VERSION, true, true, true, "YES")
+    );
+    fixture.stop();
 }
 
 #[tokio::test]

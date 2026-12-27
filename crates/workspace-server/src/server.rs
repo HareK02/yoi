@@ -5193,6 +5193,9 @@ mod catalog_hosting_routes;
 pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
 
 #[cfg(unix)]
+#[path = "catalog_device_login_routes.rs"]
+mod catalog_device_login_routes;
+#[cfg(unix)]
 #[path = "catalog_flow_routes.rs"]
 mod catalog_flow_routes;
 #[cfg(unix)]

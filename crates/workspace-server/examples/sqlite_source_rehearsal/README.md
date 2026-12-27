@@ -35,20 +35,18 @@ Use the same verified readonly SQLite snapshot as the mapping input and reconcil
 
 ### Existing PostgreSQL catalog upgrade boundary
 
-Do not relabel an existing PostgreSQL catalog to use a new Server. The retained
-Job graph needs durable provenance that is not represented by any v18 Job state;
-for example, `reserved` must remain history without authorizing dispatch. The v19
-catalog adds that boundary without reclassifying existing native v18 Jobs.
+Do not relabel an existing PostgreSQL catalog. This release adopts v18 and v19.
+A v16 or v17 catalog must first be opened by the preceding v18 release on an
+isolated verified copy with all admissions and execution fenced. Preserve the
+original backup and check the same identity, rows, references and allocators
+before stopping the preceding Server and starting the current one.
 
-v19 accepts adopted v17/v18 catalogs and a current v19 catalog. A v16 catalog
-must first be opened by the preceding v18 release on an isolated, verified copy,
-with ingress and execution fenced and the original backup retained. Observe
-successful v18 adoption with the same catalog identity, saved rows, references
-and allocators, and stop that Server before the v19 stage. Rehearse recovery on
-copies; do not keep two listeners open or downgrade a catalog by editing its
-marker. A direct v16 open under v19 is refused before changes. This is a staged
-use of two releases' ordinary catalog migration paths, not a v16 compatibility
-branch in the v19 Server.
+Device approvals that already minted an undelivered token must be drained or
+expired before an offline rehearsal can admit their saved rows. The new
+catalog retains pending approvals and consumed fences without copying cleartext
+codes or minting replacement bearers. The existing token ledger is independent.
+An expired undelivered approval remains permanently non-exchangeable after
+migration, including after a clock rollback.
 
 ### Replay and rollback fence
 

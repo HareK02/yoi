@@ -42,6 +42,9 @@ mod legacy_recording_integrity;
 #[path = "sqlite_remaining_import.rs"]
 mod remaining;
 
+#[path = "sqlite_device_login_import.rs"]
+mod device_login;
+
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const LEGACY_WORKFLOW: &str = "typed_ticket_legacy_workflow_snapshot";
 const OUTBOX: &str = "typed_ticket_service_outbox";
@@ -980,6 +983,7 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
 
 struct Snapshot {
     tables: Vec<Rows>,
+    device_login: device_login::Authorizations,
     ticket_operations: Vec<Rows>,
     outbox_next: i64,
     notification_next: i64,
@@ -1009,13 +1013,14 @@ impl Snapshot {
         data_root: Option<&Path>,
     ) -> Result<Self> {
         let conn = open_archive(path)?;
-        let mapped = imported_tables()
+        let mut mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) | Source::TableWithRowid(name) => Some(name),
                 Source::WorkspaceIdentityBindings | Source::LegacyJobKeys | Source::Empty => None,
             })
             .collect::<Vec<_>>();
+        mapped.push(device_login::SOURCE);
         require_supported_inventory(
             &conn,
             &mapped,
@@ -1139,6 +1144,7 @@ impl Snapshot {
         };
         Ok(Self {
             tables,
+            device_login: device_login::Authorizations::read(&conn)?,
             ticket_operations: TICKET_OPERATION_TABLES
                 .iter()
                 .map(|t| t.read(&conn))
@@ -1219,6 +1225,7 @@ impl Snapshot {
                         table.insert(tx, rows).await?;
                     }
                 }
+                self.device_login.insert(tx).await?;
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
                 for (sequence, next, _) in self.allocators() {
@@ -1295,6 +1302,7 @@ impl Snapshot {
     async fn reconcile(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
         check_catalog(tx, id).await?;
         job_import::reconcile_native_columns(tx).await?;
+        self.device_login.reconcile(tx).await?;
         for (table, rows) in imported_tables().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }

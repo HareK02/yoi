@@ -385,6 +385,10 @@ impl CatalogLaunch {
                 let external = external_sharing::PostgresExternalSharing::new(postgres.clone());
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
+                    .merge(super::catalog_device_login_routes::router(
+                        postgres.clone(),
+                        browser_origins,
+                    ))
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(super::catalog_repository_access_routes::router(
                         workspace_routes.clone(),
