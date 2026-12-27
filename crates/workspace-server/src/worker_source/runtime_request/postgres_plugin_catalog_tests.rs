@@ -364,3 +364,6 @@ async fn postgres_plugin_catalog_caps_are_workspace_scoped() {
 
 #[path = "postgres_plugin_send_tests.rs"]
 mod send;
+
+#[path = "postgres_plugin_begin_tests.rs"]
+mod begin;

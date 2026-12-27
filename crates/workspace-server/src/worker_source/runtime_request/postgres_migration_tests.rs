@@ -659,7 +659,7 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     // Collide late without pretending a receipt table is already installed.
     db.client
-        .batch_execute("CREATE TABLE plugin_invocation_expiry (unrelated text)")
+        .batch_execute("CREATE TABLE plugin_data_reference_installation (unrelated text)")
         .await
         .unwrap();
     assert!(open().await.is_err());
@@ -668,15 +668,20 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
         .query_one(
             "SELECT schema_version,
         to_regclass('yoi_catalog.plugin_invocations') IS NULL,
-        to_regclass('yoi_catalog.plugin_effect_receipts') IS NULL FROM catalog_identity",
+        to_regclass('yoi_catalog.plugin_effect_receipts') IS NULL,
+        to_regclass('yoi_catalog.plugin_data_receipts') IS NULL FROM catalog_identity",
             &[],
         )
         .await
         .unwrap();
     assert_eq!(rolled_back.get::<_, i32>(0), 22);
-    assert!(rolled_back.get::<_, bool>(1) && rolled_back.get::<_, bool>(2));
+    assert!(
+        rolled_back.get::<_, bool>(1)
+            && rolled_back.get::<_, bool>(2)
+            && rolled_back.get::<_, bool>(3)
+    );
     db.client
-        .batch_execute("DROP TABLE plugin_invocation_expiry")
+        .batch_execute("DROP TABLE plugin_data_reference_installation")
         .await
         .unwrap();
     drop(open().await.unwrap());
@@ -687,7 +692,7 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
             "SELECT schema_version,
         to_regclass('yoi_catalog.plugin_invocations') IS NOT NULL,
         to_regclass('yoi_catalog.plugin_effect_receipts') IS NOT NULL,
-        to_regclass('yoi_catalog.plugin_data_receipts') IS NULL FROM catalog_identity",
+        to_regclass('yoi_catalog.plugin_data_receipts') IS NOT NULL FROM catalog_identity",
             &[],
         )
         .await

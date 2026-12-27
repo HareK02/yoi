@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     plugin_plan::HostExecutionIdentity,
+    plugin_receipt::postgres::InvocationLedger,
     worker_source::runtime_request::{
         postgres::{
             PgSession,
@@ -25,7 +26,7 @@ fn conflict<T>(result: Result<T>) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn plugin_data_receipts_cursors_and_purge_are_fenced() {
+async fn plugin_data_receipts_expire_and_cursors_and_purge_are_fenced() {
     let fixture = PgFixture::start().await;
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let config = fixture.config();
@@ -73,6 +74,22 @@ async fn plugin_data_receipts_cursors_and_purge_are_fenced() {
             consumer: PluginConsumer::ToolCall { tool_call_id: "call".into(), tool_name: "tool".into() },
             expires_at_ms: NOW + 2 * CURSOR_LIFETIME_MS, cancelled: false, expired: false, service_lease: None,
         };
+        db.client.execute(
+            "INSERT INTO plugin_execution_plans VALUES ('w','plan','owner','op',$1,'{}','active')",
+            &[&digest(&"plan").unwrap()],
+        ).await.unwrap();
+        db.client.execute(
+            "INSERT INTO plugin_invocations(workspace_id, invocation_id, plan_id, plan_fingerprint,
+                installation_id, runtime_id, worker_id, execution_json, consumer_key, consumer_json,
+                created_at_ms, expires_at_ms)
+             VALUES('w','invocation','plan',$1,'i','runtime','worker',$2,'[]',$3,$4,$5)",
+            &[&digest(&"plan").unwrap(), &encode(&record.execution).unwrap(),
+              &encode(&record.consumer).unwrap(), &NOW, &record.expires_at_ms],
+        ).await.unwrap();
+        let load = async || catalog.pool().transact(async |tx| {
+            InvocationLedger::new(tx).await?.lookup(WORKSPACE, "invocation").await
+        }).await.unwrap();
+        assert_eq!(load().await, record);
         let ns = Namespace { workspace_id: WORKSPACE.into(), installation_id: INSTALLATION.into(), ticket_id: "t".into(), collection: PluginDataCollection {
             collection: "collection".into(), schema_id: "schema".into(), schema_version: "1".into(),
         }};
@@ -112,6 +129,65 @@ async fn plugin_data_receipts_cursors_and_purge_are_fenced() {
             tx, &record, &ns, &pin, "Z", "put-z", record.expires_at_ms, effect,
         ).await).await.unwrap();
         assert_eq!(expired, PluginDataMutationLookup::Expired);
+        let orphan = db.client.execute(
+            "INSERT INTO plugin_data_receipts SELECT workspace_id,'absent','orphan',namespace_json,
+                fingerprint,'orphan-mutation',result_digest,result_json FROM plugin_data_receipts
+             WHERE operation_key='put-z'", &[],
+        ).await.unwrap_err();
+        assert_eq!(orphan.code(), Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION));
+        for statement in [
+            "DELETE FROM plugin_data_receipts WHERE operation_key='put-z'",
+            "UPDATE plugin_data_receipts SET result_json=NULL WHERE operation_key='put-z'",
+        ] {
+            let error = db.client.execute(statement, &[]).await.unwrap_err();
+            assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::RAISE_EXCEPTION));
+        }
+        let evidence = async || {
+            let row = db.client.query_one(
+                "SELECT namespace_json,fingerprint,mutation_id,result_digest,result_json
+                 FROM plugin_data_receipts WHERE operation_key='put-z'", &[],
+            ).await.unwrap();
+            (
+                row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2),
+                row.get::<_, String>(3), row.get::<_, Option<String>>(4),
+            )
+        };
+        let before = evidence().await;
+        assert!(before.4.is_some());
+        db.client.execute(
+            "INSERT INTO plugin_effect_receipts(workspace_id,invocation_id,effect_key,fingerprint,
+                admitted_at_ms,state,native_admission,response_status,response_headers,response_body)
+             VALUES('w','invocation','effect',$1,$2,'completed',TRUE,200,'[]',convert_to('body','UTF8'))",
+            &[&digest(&"effect").unwrap(), &NOW],
+        ).await.unwrap();
+        let expiry = record.expires_at_ms;
+        // The ledger prune must redact both receipt bodies within the caller's transaction.
+        catalog.pool().transact(async |tx| {
+            let pruned = InvocationLedger::new(tx).await?.prune(WORKSPACE, expiry).await?;
+            assert_eq!(pruned, 1);
+            Ok(())
+        }).await.unwrap();
+        let mut redacted = before;
+        redacted.4 = None;
+        assert_eq!(evidence().await, redacted);
+        let state = db.client.query_one(
+            "SELECT state='expired' AND response_status IS NULL AND response_headers IS NULL
+                     AND response_body IS NULL AND error_json IS NULL
+             FROM plugin_effect_receipts WHERE effect_key='effect'", &[],
+        ).await.unwrap();
+        assert!(state.get::<_, bool>(0));
+        let expired = load().await;
+        assert!(expired.expired);
+        assert_eq!(catalog.pool().transact(async |tx| {
+            lookup_mutation(tx,&expired,&ns,&pin,"Z","put-z",expiry,effect).await
+        }).await.unwrap(), PluginDataMutationLookup::Expired);
+        for statement in [
+            "UPDATE plugin_data_receipts SET result_json='{}' WHERE operation_key='put-z'",
+            "DELETE FROM plugin_data_receipts WHERE operation_key='put-z'",
+        ] {
+            assert_eq!(db.client.execute(statement, &[]).await.unwrap_err().code(),
+                Some(&tokio_postgres::error::SqlState::RAISE_EXCEPTION));
+        }
         conflict(catalog.plugin_data_observe(WORKSPACE,INSTALLATION,&actor).await);
         let revoked = catalog.plugin_revoke(WORKSPACE, &actor, INSTALLATION, &PluginRevokeRequest {
             operation_key: "revoke".into(), expected_last_operation: "install".into(),
@@ -147,6 +223,13 @@ async fn plugin_data_receipts_cursors_and_purge_are_fenced() {
                     (SELECT count(*) FROM plugin_data_receipts)", &[],
         ).await.unwrap();
         assert_eq!((0..5).map(|idx| retained.get::<_,i64>(idx)).collect::<Vec<_>>(), [0,0,0,1,3]);
+        for statement in [
+            "DELETE FROM plugin_data_purges WHERE operation_key='purge'",
+            "UPDATE plugin_data_purges SET result_json='{}' WHERE operation_key='purge'",
+        ] {
+            let error = db.client.execute(statement, &[]).await.unwrap_err();
+            assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::RAISE_EXCEPTION));
+        }
         db.client.batch_execute("DELETE FROM plugin_references WHERE kind='config'").await.unwrap();
         assert!(catalog.plugin_uninstall(WORKSPACE,&actor,INSTALLATION,&uninstall).await.unwrap().installation.uninstalled);
         assert_eq!(catalog.plugin_data_purge(WORKSPACE,INSTALLATION,&actor,"purge",&snapshot).await.unwrap(),receipt);
@@ -183,6 +266,8 @@ async fn plugin_data_v22_upgrade_preserves_management_and_rolls_back_late_ddl_fa
         "SET search_path=yoi_catalog;
          DROP TABLE plugin_data_cells,plugin_data_cursors,plugin_data_receipts,plugin_data_purges;
          DROP INDEX plugin_data_reference_installation;
+         DROP TRIGGER plugin_data_receipt_expiry ON plugin_invocations;
+         DROP FUNCTION plugin_data_receipt_expiry(),plugin_data_receipt_guard(),plugin_data_purge_guard();
          DROP TABLE plugin_effect_receipts,plugin_invocations;
          DROP FUNCTION plugin_invocation_guard(),plugin_effect_receipt_guard();
          UPDATE catalog_identity SET schema_version=22;

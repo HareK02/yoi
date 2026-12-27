@@ -391,6 +391,16 @@ mod tests {
         .await
         .unwrap();
         references.insert(&tx, &refs).await.unwrap();
+        // Retain the actual expired parent through the same column mapping as
+        // the aggregate import, before inserting its redacted Data receipt.
+        for table in super::super::imported_tables()
+            .filter(|table| matches!(table.name, "plugin_execution_plans" | "plugin_invocations"))
+        {
+            let parents = table.read(&sqlite).unwrap();
+            assert_eq!(parents.len(), 1);
+            table.insert(&tx, &parents).await.unwrap();
+            table.reconcile(&tx, &parents).await.unwrap();
+        }
         for (table, rows) in TABLES.iter().zip(&rows) {
             table.insert(&tx, rows).await.unwrap();
             table.reconcile(&tx, rows).await.unwrap();
