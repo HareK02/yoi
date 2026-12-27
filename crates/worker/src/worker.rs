@@ -2929,6 +2929,13 @@ pub(crate) enum PendingActivation {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum SubmissionAdmission {
+    Activate,
+    Queue,
+    RejectBeforeCommit(protocol::SubmissionFailureReason),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SubmissionAcceptance {
     pub(crate) submission_request_id: String,
     pub(crate) submission_id: String,
@@ -3095,6 +3102,27 @@ where
         provenance: WorkerHistoryProvenance,
         activate_now: bool,
     ) -> Result<SubmissionAcceptance, PendingSubmissionError> {
+        self.record_submission(
+            submission_request_id,
+            input,
+            source_namespace,
+            provenance,
+            if activate_now {
+                SubmissionAdmission::Activate
+            } else {
+                SubmissionAdmission::Queue
+            },
+        )
+    }
+
+    pub(crate) fn record_submission(
+        &self,
+        submission_request_id: String,
+        input: Vec<Segment>,
+        source_namespace: String,
+        provenance: WorkerHistoryProvenance,
+        admission: SubmissionAdmission,
+    ) -> Result<SubmissionAcceptance, PendingSubmissionError> {
         let _admission = self.writer.state.mutation_authority.enter()?;
         if submission_request_id.trim().is_empty() {
             return Err(PendingSubmissionError::EmptyRequestId);
@@ -3140,6 +3168,31 @@ where
             return Err(PendingSubmissionError::ReceiptLimit);
         }
         let submission_id = uuid::Uuid::now_v7().to_string();
+        if let SubmissionAdmission::RejectBeforeCommit(reason) = admission {
+            // Record a terminal receipt atomically; no intermediate executable
+            // activation, including if the process stops before the reply.
+            let disposition = protocol::SubmissionDisposition::Started;
+            let outcome = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+            let mut rejected = original;
+            rejected.remember_receipt(SubmissionReceipt {
+                submission_request_id: submission_request_id.clone(),
+                source_namespace,
+                submission_id: submission_id.clone(),
+                payload_digest,
+                disposition,
+                outcome,
+            });
+            self.persist_locked(&rejected)?;
+            *current = rejected;
+            return Ok(SubmissionAcceptance {
+                submission_request_id,
+                submission_id,
+                disposition,
+                outcome,
+                activation: None,
+            });
+        }
+        let activate_now = matches!(admission, SubmissionAdmission::Activate);
         let pending = PendingSubmission {
             submission_request_id: submission_request_id.clone(),
             source_namespace: source_namespace.clone(),
@@ -7160,6 +7213,26 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         Ok(())
     }
 
+    fn has_active_flow(&self) -> bool {
+        self.flow_runtime_state
+            .lock()
+            .expect("flow_runtime_state poisoned")
+            .as_ref()
+            .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
+    }
+
+    /// The Controller can decide this refusal without resolving a selector or
+    /// starting a turn. Keep invalid Flow input on its usual validation path.
+    pub(crate) fn idle_submit_conflicts_with_active_flow(&self, input: &[Segment]) -> bool {
+        self.flow_feature_enabled
+            && input
+                .iter()
+                .filter(|s| matches!(s, Segment::Flow { .. }))
+                .count()
+                == 1
+            && self.has_active_flow()
+    }
+
     /// Resolves Submit's Flow selector and prepares initial state and instruction projections.
     ///
     /// Rejects duplicate active instances, multiple Flow segments, disabled Features, and Workspace
@@ -7197,13 +7270,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 "resolved Profile does not enable feature.flow".to_string(),
             ));
         }
-        if self
-            .flow_runtime_state
-            .lock()
-            .expect("flow_runtime_state poisoned")
-            .as_ref()
-            .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
-        {
+        if self.has_active_flow() {
             return Err(WorkerError::FlowAlreadyActive);
         }
 

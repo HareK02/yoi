@@ -3015,6 +3015,7 @@ async fn controller_loop<C, St>(
             continue;
         }
 
+        let idle_only = matches!(&method, Method::SubmitIfIdle { .. });
         match method {
             Method::Submit {
                 submission_request_id,
@@ -3060,12 +3061,23 @@ async fn controller_loop<C, St>(
                 let request_id = submission_request_id.clone();
                 let (source_namespace, provenance) =
                     resolved_input_source(&pending_submissions, &source);
-                let acceptance_result = pending_submissions.accept_from_source(
+                use crate::worker::SubmissionAdmission;
+                let admission =
+                    if idle_only && worker.idle_submit_conflicts_with_active_flow(&input) {
+                        SubmissionAdmission::RejectBeforeCommit(
+                            protocol::SubmissionFailureReason::ActiveFlow,
+                        )
+                    } else if shared_state.catalog_status() == WorkerStatus::Idle {
+                        SubmissionAdmission::Activate
+                    } else {
+                        SubmissionAdmission::Queue
+                    };
+                let acceptance_result = pending_submissions.record_submission(
                     submission_request_id,
                     input,
                     source_namespace,
                     provenance,
-                    shared_state.catalog_status() == WorkerStatus::Idle,
+                    admission,
                 );
                 if let Some(reply) = submission_reply.take() {
                     #[cfg(test)]

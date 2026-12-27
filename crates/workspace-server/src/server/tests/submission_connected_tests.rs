@@ -150,19 +150,80 @@ async fn observed(
         tokio::task::yield_now().await;
     }
 }
+async fn observe_completed_turn(
+    client: Arc<dyn worker::WorkspaceClient>,
+    target: &RuntimeWorkerRef,
+    count: usize,
+) -> protocol::SessionSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = capture(client.clone(), target).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let snapshot: server_api::WorkerObservationCaptureResponse =
+            serde_json::from_str(&response.body).unwrap();
+        let recorded = snapshot.session.entries.iter().filter(|entry| matches!(&entry.data,
+            protocol::SessionSnapshotEntryData::Message { role: protocol::SessionMessageRole::Assistant, content }
+                if content.iter().any(|part| matches!(part, protocol::SessionContentPart::Text { text } if text == "Recorded."))
+        )).count();
+        if recorded == count {
+            return snapshot.session;
+        }
+        assert!(Instant::now() < deadline, "missing committed model result");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn send(
     tool: &Arc<dyn Tool>,
     target: &RuntimeWorkerRef,
     request: &str,
     segments: Vec<protocol::Segment>,
+    expect_active_refusal: bool,
 ) -> runtime_api::WorkerSubmissionAck {
-    let output=tool.execute(&json!({"target":{"kind":"runtime_worker","runtime_id":target.runtime_id,"worker_id":target.worker_id},"content":"submission marker","segments":segments,"submission_request_id":request}).to_string(),ToolExecutionContext::new(request,"submit-caller",0)).await.unwrap();
-    let result: server_api::RuntimeWorkerInputResult =
-        serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        result.disposition,
-        server_api::WorkerInputDisposition::Accepted
-    );
+    use agen::tool::ToolError;
+    let result = tool.execute(
+        &json!({
+            "target":{"kind":"runtime_worker","runtime_id":target.runtime_id,"worker_id":target.worker_id},
+            "content":"submission marker",
+            "segments":(!segments.is_empty()).then_some(segments),
+            "submission_request_id":request,
+        }).to_string(),
+        ToolExecutionContext::new(request,"submit-caller",0),
+    ).await;
+    let result: server_api::RuntimeWorkerInputResult = if expect_active_refusal {
+        let ToolError::ExecutionFailure(output) =
+            result.expect_err("active Flow must be refused in the first tool response")
+        else {
+            panic!("expected structured refusal");
+        };
+        let text = output.content.as_deref().unwrap();
+        assert!(!text.contains("submission marker"));
+        assert!(!text.contains("workspace:example"));
+        let failure: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(failure["boundary"], "execution");
+        let result: server_api::RuntimeWorkerInputResult =
+            serde_json::from_value(failure["result"].clone()).unwrap();
+        assert_eq!(
+            result.disposition,
+            server_api::WorkerInputDisposition::Rejected
+        );
+        assert_eq!(result.state, server_api::WorkerOperationState::Rejected);
+        assert_eq!(result.diagnostics.len(), 1);
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(diagnostic.code, "active_flow");
+        assert!(diagnostic.message.contains("ordinary text message"));
+        assert!(diagnostic.message.len() < 256);
+        result
+    } else {
+        let output = result.unwrap();
+        let result: server_api::RuntimeWorkerInputResult =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result.disposition,
+            server_api::WorkerInputDisposition::Accepted
+        );
+        result
+    };
     let receipt = result
         .submission
         .expect("public caller must receive correlation");
@@ -248,15 +309,22 @@ async fn exercise(remote: bool) {
         vec![protocol::Segment::Flow {
             selector: "workspace:example".into(),
         }],
+        false,
     )
     .await;
-    observed(
+    assert_eq!(start.outcome, protocol::SubmissionOutcome::Accepted);
+    assert_eq!(start.disposition, protocol::SubmissionDisposition::Started);
+    let started = observed(
         sender.clone(),
         &active,
         &start,
         protocol::SubmissionOutcome::InputCommitted,
     )
     .await;
+    // An accepted receipt is not model completion. Observe the committed model
+    // response separately before sending the active-Flow contrast.
+    let completed = observe_completed_turn(sender.clone(), &active, 1).await;
+    assert!(completed.entries.starts_with(&started.entries));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     for (target, selector, reason) in [
         (
@@ -278,14 +346,24 @@ async fn exercise(remote: bool) {
         assert_eq!(before.status, 200, "{}", before.body);
         let before: server_api::WorkerObservationCaptureResponse =
             serde_json::from_str(&before.body).unwrap();
+        let active_refusal = reason == protocol::SubmissionFailureReason::ActiveFlow;
         let receipt = send(
             &tools["WorkerSendInput"],
             target,
             &request,
             segments.clone(),
+            active_refusal,
         )
         .await;
         let expected = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+        assert_eq!(
+            receipt.outcome,
+            if active_refusal {
+                expected
+            } else {
+                protocol::SubmissionOutcome::Accepted
+            }
+        );
         let after = observed(sender.clone(), target, &receipt, expected).await;
         assert_eq!(
             after.entries, before.session.entries,
@@ -305,7 +383,14 @@ async fn exercise(remote: bool) {
             reconnected.clone(),
         )
         .await;
-        let replay = send(&new_tools["WorkerSendInput"], target, &request, segments).await;
+        let replay = send(
+            &new_tools["WorkerSendInput"],
+            target,
+            &request,
+            segments,
+            active_refusal,
+        )
+        .await;
         assert_eq!(replay.submission_request_id, receipt.submission_request_id);
         assert_eq!(replay.submission_id, receipt.submission_id);
         assert_eq!(replay.disposition, receipt.disposition);
@@ -321,6 +406,24 @@ async fn exercise(remote: bool) {
             "retry must never execute failed input"
         );
     }
+    let continued = send(
+        &tools["WorkerSendInput"],
+        &active,
+        "ordinary-continuation",
+        vec![],
+        false,
+    )
+    .await;
+    assert_eq!(continued.outcome, protocol::SubmissionOutcome::Accepted);
+    observed(
+        sender.clone(),
+        &active,
+        &continued,
+        protocol::SubmissionOutcome::InputCommitted,
+    )
+    .await;
+    observe_completed_turn(sender.clone(), &active, 2).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     api.store
         .revoke_worker_control_grant(
             TEST_WORKSPACE_ID,
