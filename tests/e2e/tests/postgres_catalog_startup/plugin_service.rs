@@ -364,15 +364,34 @@ async fn rejection(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
-    assert_product_service(false).await;
+    assert_product_service(ServiceScenario::Delivery).await;
 }
 
 #[tokio::test]
 async fn product_signed_plugin_service_accepts_gap_without_discarding_retained_attempt() {
-    assert_product_service(true).await;
+    assert_product_service(ServiceScenario::RetentionGap).await;
 }
 
-async fn assert_product_service(changed_only: bool) {
+#[tokio::test]
+async fn product_signed_plugin_service_accepts_gap_without_resuming_pressure_stop() {
+    assert_product_service(ServiceScenario::PressureThenGap).await;
+}
+
+#[tokio::test]
+async fn product_signed_plugin_service_skips_exact_migrated_gap_collision() {
+    assert_product_service(ServiceScenario::MigratedGap).await;
+}
+
+#[derive(Clone, Copy)]
+enum ServiceScenario {
+    Delivery,
+    RetentionGap,
+    PressureThenGap,
+    MigratedGap,
+}
+
+async fn assert_product_service(scenario: ServiceScenario) {
+    let changed_only = !matches!(scenario, ServiceScenario::Delivery);
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let product = Product::with_selector(CatalogSelector::Product);
@@ -486,7 +505,16 @@ async fn assert_product_service(changed_only: bool) {
     .await
     .unwrap();
     if changed_only {
-        assert_retention_gap_recovery(&service, account, token).await;
+        match scenario {
+            ServiceScenario::RetentionGap => {
+                assert_retention_gap_recovery(&service, account, token).await
+            }
+            ServiceScenario::PressureThenGap | ServiceScenario::MigratedGap => {
+                assert_secondary_gap_recovery(&service, account, token, member_token, scenario)
+                    .await
+            }
+            ServiceScenario::Delivery => unreachable!(),
+        }
         server.shutdown().unwrap();
         drop(db);
         driver.abort();
@@ -2258,4 +2286,354 @@ async fn assert_retention_gap_recovery(service: &ServiceOwner<'_>, account: &str
         );
     }
     assert_eq!(service.invocations().await, invocations);
+}
+
+async fn assert_secondary_gap_recovery(
+    service: &ServiceOwner<'_>,
+    account: &str,
+    owner: &str,
+    member: &str,
+    scenario: ServiceScenario,
+) {
+    let db = service.db;
+    let w = service.workspace;
+    let base = format!("{}/api/w/{w}", service.audience);
+    let create_ticket = |title| {
+        service
+            .http
+            .post(format!("{base}/tickets"))
+            .bearer_auth(owner)
+            .json(&json!({
+                "title": title, "body": "retention fixture", "kind": "task", "priority": "P2",
+                "workflow_state": "open", "labels": [], "risk_flags": [], "targets": [],
+            }))
+    };
+    let recover = |lease: &PluginServiceLease, expected: &str, action: Value, operation: &str| {
+        service
+            .http
+            .post(format!("{base}/plugins/service-consumers/recover"))
+            .bearer_auth(owner)
+            .json(&json!({
+                "consumer_id": lease.consumer_id, "expected_pause": expected, "action": action,
+                "operation_key": operation, "reason": "retention fixture owner disposition",
+            }))
+    };
+    let owner_diag = |lease: &PluginServiceLease, bearer: &str| {
+        service
+            .http
+            .get(format!(
+                "{base}/plugins/service-consumers/{}",
+                lease.consumer_id
+            ))
+            .bearer_auth(bearer)
+    };
+    let poll = |lease: &PluginServiceLease| PluginServiceRequest::Poll {
+        lease: lease.clone(),
+    };
+    let release = |lease: &PluginServiceLease| PluginServiceRequest::Release {
+        lease: lease.clone(),
+    };
+    let complete =
+        |lease: &PluginServiceLease, event: &str, result| PluginServiceRequest::Complete {
+            lease: lease.clone(),
+            event_id: event.into(),
+            result,
+            failure: None,
+        };
+    let head_state = async |lease: &PluginServiceLease| {
+        db.query_one("SELECT jsonb_build_array(current_sequence,current_event_id,invocation_id,
+            attempt,retry_base,next_attempt_ms,drain_through,blocked_sequence,blocked_event_id)::text
+            FROM plugin_service_consumers WHERE workspace_id=$1 AND consumer_id=$2",
+            &[&w,&lease.consumer_id]).await.unwrap().get::<_, String>(0)
+    };
+    let history = async |lease: &PluginServiceLease| {
+        db.query(
+            "SELECT attempt,invocation_id,disposition FROM plugin_service_delivery_attempts
+            WHERE workspace_id=$1 AND consumer_id=$2 ORDER BY attempt",
+            &[&w, &lease.consumer_id],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<_, i32>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+
+    let worker = service.seed_worker(account, true).await;
+    let lease = service.acquire(&worker).await;
+    assert_eq!(service.cursor(&lease).await, (0, None));
+    let floor: i64 = db.query_one("INSERT INTO typed_ticket_service_outbox
+        (event_id,workspace_id,ticket_id,event_type,occurred_at,domain_event_ref,content_digest,correlation_id,causation_id)
+        VALUES (repeat('a',32),$1,'fixture-deleted-ticket','deleted',$2,'fixture:delete',repeat('b',64),'fixture','fixture') RETURNING sequence",
+        &[&w,&chrono::Utc::now().to_rfc3339()]).await.unwrap().get(0);
+    workspace_json(create_ticket("Retained head"), StatusCode::OK).await;
+    workspace_json(create_ticket("Later head"), StatusCode::OK).await;
+    let events = db
+        .query(
+            "SELECT sequence,event_id,ticket_id FROM typed_ticket_service_outbox
+        WHERE workspace_id=$1 AND sequence>$2 ORDER BY sequence",
+            &[&w, &floor],
+        )
+        .await
+        .unwrap();
+    let sequence: i64 = events[0].get(0);
+    let event: &str = events[0].get(1);
+    let ticket: &str = events[0].get(2);
+    let later: &str = events[1].get(1);
+    assert_eq!((floor, sequence), (1, 2));
+
+    let pressure_invocation = if matches!(scenario, ServiceScenario::PressureThenGap) {
+        let PluginServiceResponse::Delivery {
+            envelope,
+            invocation_id,
+            ..
+        } = ok(service.signed(&worker, poll(&lease))).await
+        else {
+            panic!("expected delivered head");
+        };
+        assert_eq!((envelope.event_id.as_str(), envelope.attempt), (event, 1));
+        assert_eq!(
+            ok(service.signed(
+                &worker,
+                complete(
+                    &lease,
+                    event,
+                    PluginServiceEventResult::RetryAfter { delay_ms: 0 }
+                )
+            ))
+            .await,
+            PluginServiceResponse::Completed
+        );
+        // Staged depth only; head, attempt and stops use production HTTP.
+        assert_eq!(db.execute("INSERT INTO typed_ticket_service_outbox
+            (workspace_id,event_id,ticket_id,event_type,occurred_at,domain_event_ref,content_digest,correlation_id,causation_id)
+            SELECT $1,lpad(to_hex(n),32,'0'),$2,'changed',$3,'pressure:'||n,repeat('b',64),'fixture','fixture'
+            FROM generate_series(10000,10253) n ORDER BY n",
+            &[&w,&ticket,&chrono::Utc::now().to_rfc3339()]).await.unwrap(),254);
+        rejected_without_disclosure(
+            service.signed(&worker, poll(&lease)),
+            StatusCode::CONFLICT,
+            PluginHostErrorCode::Conflict,
+            &[event, ticket],
+        )
+        .await;
+        assert_eq!(
+            ok(service.signed(&worker, release(&lease))).await,
+            PluginServiceResponse::Released
+        );
+        let stopped = workspace_json(owner_diag(&lease, owner), StatusCode::OK).await;
+        assert_eq!(stopped["pause_reason"], "queue_full");
+        assert_eq!(stopped["current_event_id"], event);
+        Some(invocation_id)
+    } else {
+        None
+    };
+    let pruner = service.seed_worker(account, true).await;
+    let pruner_lease = service.acquire(&pruner).await;
+    db.execute("UPDATE typed_ticket_service_outbox SET occurred_at=(clock_timestamp()-interval '31 days')::text
+        WHERE workspace_id=$1 AND sequence=$2", &[&w,&floor]).await.unwrap();
+    assert_eq!(
+        ok(service.signed(&pruner, poll(&pruner_lease))).await,
+        PluginServiceResponse::Idle
+    );
+    assert_eq!(
+        db.query_one("SELECT plugin_service_floor($1)", &[&w])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        floor
+    );
+
+    if let Some(invocation_id) = pressure_invocation {
+        let before = head_state(&lease).await;
+        let resume = || {
+            recover(
+                &lease,
+                "queue_full",
+                json!({"kind":"resume"}),
+                "pressure-resume",
+            )
+        };
+        assert_eq!(
+            resume().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let gap = workspace_json(
+            recover(
+                &lease,
+                "queue_full",
+                json!({"kind":"accept_gap"}),
+                "pressure-gap",
+            ),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(gap["pause_reason"], "queue_full");
+        assert_eq!(gap["current_event_id"], event);
+        assert_eq!(service.cursor(&lease).await, (floor, None));
+        assert_eq!(head_state(&lease).await, before);
+        assert_eq!(
+            history(&lease).await,
+            vec![(1, invocation_id.clone(), "retry_after".into())]
+        );
+        // The same explicit Resume is now admissible; AcceptGap did not resume it.
+        assert!(workspace_json(resume(), StatusCode::OK).await["pause_reason"].is_null());
+        let successor = service.acquire(&worker).await;
+        let PluginServiceResponse::Delivery {
+            envelope,
+            invocation_id: retried,
+            ..
+        } = ok(service.signed(&worker, poll(&successor))).await
+        else {
+            panic!("expected separate Resume");
+        };
+        assert_eq!(
+            (envelope.event_id.as_str(), envelope.attempt, retried),
+            (event, 2, invocation_id.clone())
+        );
+        assert_eq!(
+            ok(service.signed(
+                &worker,
+                complete(&successor, event, PluginServiceEventResult::Ack)
+            ))
+            .await,
+            PluginServiceResponse::Completed
+        );
+        assert_eq!(service.cursor(&lease).await, (sequence, Some(event.into())));
+        assert_eq!(
+            history(&lease).await,
+            vec![
+                (1, invocation_id.clone(), "retry_after".into()),
+                (2, invocation_id, "ack".into())
+            ]
+        );
+    } else {
+        // Project pre-v24 AcceptGap followed by import: no current or native
+        // attempt, but the ledger still owns this consumer/event identity.
+        let consumer = PluginConsumer::Consumer {
+            consumer_id: lease.consumer_id.clone(),
+            event_id: event.into(),
+            export_name: SERVICE.into(),
+        };
+        let key = serde_json::to_string(&["consumer", lease.consumer_id.as_str(), event]).unwrap();
+        let runtime = &service.runtime.identity_id;
+        let execution = serde_json::to_string(&HostExecutionIdentity {
+            runtime_id: runtime.clone(),
+            worker_id: worker.id.clone(),
+            principal_id: format!("worker:{runtime}/{}", worker.id),
+            delegation_id: None,
+        })
+        .unwrap();
+        assert_eq!(db.execute("INSERT INTO plugin_invocations(workspace_id,invocation_id,plan_id,plan_fingerprint,
+            installation_id,runtime_id,worker_id,execution_json,consumer_key,consumer_json,created_at_ms,expires_at_ms)
+            SELECT workspace_id,gen_random_uuid()::text,plan_id,p.fingerprint,c.installation_id,c.runtime_id,c.worker_id,$3,$4,$5,
+              plugin_service_now_ms()-60000,plugin_service_now_ms()+2500000000
+            FROM plugin_service_consumers c JOIN plugin_execution_plans p USING(workspace_id,plan_id)
+            WHERE workspace_id=$1 AND consumer_id=$2",
+            &[&w,&lease.consumer_id,&execution,&key,&serde_json::to_string(&consumer).unwrap()]).await.unwrap(),1);
+        db.execute("UPDATE plugin_service_consumers SET cursor=$3 WHERE workspace_id=$1 AND consumer_id=$2", &[&w,&lease.consumer_id,&floor]).await.unwrap();
+        let archived = service.invocations().await;
+        assert_eq!(archived.len(), 1);
+        rejected_without_disclosure(
+            service.signed(&worker, poll(&lease)),
+            StatusCode::CONFLICT,
+            PluginHostErrorCode::Conflict,
+            &[event, ticket, archived[0].0.as_str()],
+        )
+        .await;
+        let PluginServiceResponse::Diagnostics { diagnostics } = ok(service.signed(
+            &worker,
+            PluginServiceRequest::Diagnostics {
+                consumer_id: lease.consumer_id.clone(),
+            },
+        ))
+        .await
+        else {
+            panic!("expected worker diagnostics");
+        };
+        assert!(diagnostics.current_event_id.is_none());
+        assert_eq!(
+            ok(service.signed(&worker, release(&lease))).await,
+            PluginServiceResponse::Released
+        );
+        let stopped = workspace_json(owner_diag(&lease, owner), StatusCode::OK).await;
+        assert_eq!(stopped["pause_reason"], "indeterminate");
+        assert_eq!(stopped["current_event_id"], event);
+        assert!(
+            workspace_json(owner_diag(&lease, member), StatusCode::OK).await["current_event_id"]
+                .is_null()
+        );
+        for action in [
+            json!({"kind":"resume"}),
+            json!({"kind":"accept_gap"}),
+            json!({"kind":"skip","event_id":later}),
+        ] {
+            assert_eq!(
+                recover(&lease, "indeterminate", action, "invalid-disposition")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(service.cursor(&lease).await, (floor, None));
+        assert!(history(&lease).await.is_empty());
+        assert_eq!(service.invocations().await, archived);
+        workspace_json(
+            recover(
+                &lease,
+                "indeterminate",
+                json!({"kind":"skip","event_id":event}),
+                "archive-skip",
+            ),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(service.cursor(&lease).await, (sequence, None));
+        assert!(history(&lease).await.is_empty());
+        let successor = service.acquire(&worker).await;
+        let PluginServiceResponse::Delivery {
+            envelope,
+            invocation_id,
+            ..
+        } = ok(service.signed(&worker, poll(&successor))).await
+        else {
+            panic!("expected following event");
+        };
+        assert_eq!((envelope.event_id.as_str(), envelope.attempt), (later, 1));
+        assert_ne!(invocation_id, archived[0].0);
+        assert_eq!(
+            ok(service.signed(
+                &worker,
+                complete(&successor, later, PluginServiceEventResult::Ack)
+            ))
+            .await,
+            PluginServiceResponse::Completed
+        );
+        assert!(service.invocations().await.contains(&archived[0]));
+    }
+    let audit: String = db
+        .query_one(
+            "SELECT jsonb_agg(action_json::jsonb ORDER BY operation_key)::text
+        FROM plugin_service_recovery_audit WHERE workspace_id=$1 AND consumer_id=$2",
+            &[&w, &lease.consumer_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit).unwrap(),
+        if matches!(scenario, ServiceScenario::PressureThenGap) {
+            json!([{"kind":"accept_gap"},{"kind":"resume"}])
+        } else {
+            json!([{"kind":"skip","event_id":event}])
+        }
+    );
 }

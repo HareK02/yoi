@@ -518,7 +518,10 @@ pub(in super::super) async fn poll(
             )
             .await?
         else {
-            return pause(tx, &c, Pause::Indeterminate).await;
+            // The ledger may outlive a pre-migration cursor disposition. An
+            // existing invocation is not delivery provenance. Keep the exact
+            // undisclosed head for manager recovery without attaching it.
+            return pause_on_head(tx, &c, Pause::Indeterminate, Some(&h)).await;
         };
         record
     };

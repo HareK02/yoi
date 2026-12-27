@@ -324,7 +324,7 @@ async fn diagnostics(
         .query_opt(
             "SELECT c.pause_reason, c.attempt,
             CASE WHEN $4 THEN COALESCE(c.blocked_event_id,c.current_event_id)
-                 WHEN c.pause_reason IN ('queue_full','authorization') THEN NULL
+                 WHEN c.blocked_event_id IS NOT NULL OR c.pause_reason IN ('queue_full','authorization') THEN NULL
                  ELSE c.current_event_id END,
             c.lease_token IS NOT NULL AND c.lease_until_ms > plugin_service_now_ms(),
             CASE WHEN octet_length(c.last_outcome_json) > $3 THEN '' ELSE c.last_outcome_json END,

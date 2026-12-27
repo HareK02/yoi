@@ -36,7 +36,7 @@ CREATE TABLE plugin_service_consumers (
         OR (current_sequence IS NOT NULL AND current_event_id IS NOT NULL)),
     CHECK ((blocked_event_id IS NULL AND blocked_sequence IS NULL)
         OR (blocked_event_id IS NOT NULL AND blocked_sequence IS NOT NULL AND blocked_sequence > cursor
-            AND pause_reason IS NOT NULL AND pause_reason IN ('authorization','queue_full')
+            AND pause_reason IS NOT NULL AND pause_reason IN ('authorization','queue_full','indeterminate')
             AND current_event_id IS NULL))
 );
 
@@ -295,6 +295,7 @@ DECLARE new_drain bigint;
 DECLARE now_ms bigint;
 DECLARE inv record;
 DECLARE restart_budget boolean := false;
+DECLARE keep_head boolean := false;
 BEGIN
     PERFORM plugin_service_lock_outbox(w);
     SELECT a.fingerprint INTO saved FROM plugin_service_recovery_audit a WHERE a.workspace_id = w AND a.operation_key = key;
@@ -357,7 +358,7 @@ BEGIN
     WHEN 'skip' THEN
         IF skip_event IS NOT NULL AND c.current_event_id = skip_event THEN
             new_cursor := c.current_sequence;
-        ELSIF expected IN ('authorization','queue_full') AND c.blocked_event_id = skip_event THEN
+        ELSIF c.blocked_event_id = skip_event THEN
             -- Poll retained the exact head under the outbox/consumer fence.
             -- If it has since been pruned, a later Poll still detects any gap
             -- beyond this event; never jump to a newly exposed head here.
@@ -368,12 +369,11 @@ BEGIN
         END IF;
     WHEN 'accept_gap' THEN
         new_cursor := plugin_service_floor(w);
-        -- Another consumer may prune while this one is paused for pressure or
-        -- authorization. An explicit AcceptGap can abandon the lost prefix,
-        -- never a stopped event that is still retained above the floor.
-        IF new_cursor <= c.cursor OR NOT (expected = 'retention_gap'
-            OR expected IN ('queue_full','authorization')
-                AND COALESCE(c.current_sequence,c.blocked_sequence,c.cursor) <= new_cursor) THEN
+        -- Another consumer can prune while this one is already paused.
+        -- Accept only the lost prefix, not a disposition of a retained head.
+        keep_head := COALESCE(c.current_sequence,c.blocked_sequence,c.cursor) > new_cursor;
+        IF new_cursor <= c.cursor
+           OR (NOT keep_head AND expected NOT IN ('retention_gap','queue_full','authorization')) THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service has no matching retention gap';
         END IF;
     ELSE
@@ -387,11 +387,11 @@ BEGIN
             retry_base = CASE WHEN restart_budget THEN c.attempt ELSE 0 END,
             next_attempt_ms = 0, drain_through = new_drain
           WHERE workspace_id = w AND consumer_id = id;
-    ELSIF kind = 'accept_gap' AND c.current_sequence > new_cursor THEN
-        -- Prune removes a prefix. The head beyond that prefix still owns its
-        -- invocation and retry state. Poll must reconcile that same attempt,
-        -- not start a fresh invocation or treat AcceptGap as Resume.
-        UPDATE plugin_service_consumers SET cursor = new_cursor, pause_reason = NULL
+    ELSIF kind = 'accept_gap' AND keep_head THEN
+        -- Clear only the gap stop. Any independent stop on the retained head
+        -- still needs its own disposition; keep all delivery/retry evidence.
+        UPDATE plugin_service_consumers SET cursor = new_cursor,
+            pause_reason = CASE WHEN expected = 'retention_gap' THEN NULL ELSE c.pause_reason END
           WHERE workspace_id = w AND consumer_id = id;
     ELSE
         UPDATE plugin_service_consumers SET cursor = new_cursor, pause_reason = NULL, current_sequence = NULL,
