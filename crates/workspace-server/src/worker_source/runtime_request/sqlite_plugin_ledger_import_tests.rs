@@ -28,6 +28,18 @@ fn seed(db: &Connection) {
     // The old installation and plan are already retired; their historical
     // invocation rows have no dependency on a surviving artifact file.
     db.execute("INSERT INTO plugin_installations VALUES ('workspace','installation','alias','package','operation',1)", []).unwrap();
+    let saved = server_api::PluginOperationResponse {
+        operation_id: "operation".into(),
+        kind: server_api::PluginOperationKind::Uninstall,
+        installation: crate::plugin_catalog::load_installation(db, "workspace", "installation")
+            .unwrap(),
+    };
+    db.execute(
+        "INSERT INTO plugin_operations VALUES ('workspace','operation','[\"fixture-account\",\"fixture-user\"]',
+            'uninstall','uninstall-key',?1,?2)",
+        rusqlite::params!["a".repeat(64), serde_json::to_string(&saved).unwrap()],
+    )
+    .unwrap();
     db.execute("INSERT INTO plugin_execution_plans VALUES ('workspace','plan','fixture','operation',?1,?2,'released')",
         rusqlite::params![plan.fingerprint, plan.plan.canonical_json().unwrap()]).unwrap();
     let tx = db.unchecked_transaction().unwrap();
