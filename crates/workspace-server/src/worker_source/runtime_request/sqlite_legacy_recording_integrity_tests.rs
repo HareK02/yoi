@@ -45,8 +45,8 @@ fn nonempty_recording() -> PreparedInput {
     let cut = body.len() / 2;
     let chunks = [(0, &body[..cut]), (cut, &body[cut..])].map(|(offset, text)| {
         SessionCapture::from_entries(
-            "session".into(),
-            SEGMENT.into(),
+            "session",
+            SEGMENT,
             1,
             vec![CaptureEntryDto {
                 entry_id: "1".into(),
