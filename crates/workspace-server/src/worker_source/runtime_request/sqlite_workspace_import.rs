@@ -201,6 +201,11 @@ macro_rules! table {
     };
 }
 
+#[path = "sqlite_legacy_job_recovery.rs"]
+mod job_recovery_history;
+#[path = "sqlite_legacy_notification_history.rs"]
+mod notification_history;
+
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
 const TABLES: &[Table] = &[
@@ -326,6 +331,13 @@ const TABLES: &[Table] = &[
     table!(user_notification_changes: sequence Int, notification_id Int, workspace_id Text, account_id Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
 ];
+
+fn imported_tables() -> impl Iterator<Item = &'static Table> {
+    TABLES
+        .iter()
+        .chain(job_recovery_history::TABLES)
+        .chain(notification_history::TABLES)
+}
 
 // These receipts are independent of the live links and may describe removed
 // membership or a superseded parent. Preserve the original replay input and
@@ -472,6 +484,8 @@ impl Table {
                 | USER_NOTIFICATIONS
                 | USER_NOTIFICATION_CHANGES
                 | mr_import::SOURCE_OBSERVATIONS
+                | "legacy_notification_failures"
+                | "legacy_notification_source_preparation_failures"
         ) {
             " OVERRIDING SYSTEM VALUE"
         } else {
@@ -954,6 +968,8 @@ struct Snapshot {
     ticket_operations: Vec<Rows>,
     outbox_next: i64,
     notification_next: i64,
+    notification_failure_next: i64,
+    notification_preparation_failure_next: i64,
     user_notification_next: i64,
     user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
@@ -978,8 +994,7 @@ impl Snapshot {
         data_root: Option<&Path>,
     ) -> Result<Self> {
         let conn = open_archive(path)?;
-        let mapped = TABLES
-            .iter()
+        let mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) | Source::TableWithRowid(name) => Some(name),
@@ -993,6 +1008,8 @@ impl Snapshot {
                 OUTBOX,
                 DRIVE_GRANTS,
                 NOTIFICATION_SOURCE,
+                notification_history::FAILURES,
+                notification_history::PREPARATION_FAILURES,
                 USER_NOTIFICATIONS,
                 USER_NOTIFICATION_CHANGES,
                 mr_import::SOURCE_OBSERVATIONS,
@@ -1076,8 +1093,8 @@ impl Snapshot {
             ));
         }
         job_import::validate(&conn)?;
-        let tables = TABLES
-            .iter()
+        job_recovery_history::validate(&conn)?;
+        let tables = imported_tables()
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
         mr_import::validate(&conn)?;
@@ -1110,6 +1127,12 @@ impl Snapshot {
                 .collect::<Result<_>>()?,
             outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
             notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
+            notification_failure_next: watermark(notification_history::FAILURES)?.unwrap_or(0) + 1,
+            notification_preparation_failure_next: watermark(
+                notification_history::PREPARATION_FAILURES,
+            )?
+            .unwrap_or(0)
+                + 1,
             user_notification_next: watermark(USER_NOTIFICATIONS)?.unwrap_or(0) + 1,
             user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
@@ -1130,13 +1153,13 @@ impl Snapshot {
                 self.validate_ticket_read_shapes(tx).await?;
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
-                let has_mr_events = TABLES.iter().zip(&self.tables).any(|(table, rows)| {
+                let has_mr_events = imported_tables().zip(&self.tables).any(|(table, rows)| {
                     table.name == mr_import::THREAD_EVENTS && !rows.is_empty()
                 });
                 if has_mr_events {
                     mr_import::defer_thread_fk(tx).await?;
                 }
-                for (table, rows) in TABLES.iter().zip(&self.tables) {
+                for (table, rows) in imported_tables().zip(&self.tables) {
                     // On the fresh, uncommitted catalog, preserve saved dependent
                     // rows instead of creating notification changes or key references.
                     let trigger = match table.name {
@@ -1254,7 +1277,7 @@ impl Snapshot {
     async fn reconcile(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
         check_catalog(tx, id).await?;
         job_import::reconcile_native_columns(tx).await?;
-        for (table, rows) in TABLES.iter().zip(&self.tables) {
+        for (table, rows) in imported_tables().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }
         if self.check_ticket_operation_destination(tx).await? {
@@ -1293,13 +1316,23 @@ impl Snapshot {
         Ok(())
     }
 
-    fn allocators(&self) -> [(&'static str, i64, &'static str); 5] {
+    fn allocators(&self) -> [(&'static str, i64, &'static str); 7] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
             (
                 NOTIFICATION_SEQUENCE,
                 self.notification_next,
                 "notification source",
+            ),
+            (
+                notification_history::FAILURE_SEQUENCE,
+                self.notification_failure_next,
+                "legacy notification failure",
+            ),
+            (
+                notification_history::PREPARATION_FAILURE_SEQUENCE,
+                self.notification_preparation_failure_next,
+                "legacy notification preparation failure",
             ),
             (
                 USER_NOTIFICATION_SEQUENCE,

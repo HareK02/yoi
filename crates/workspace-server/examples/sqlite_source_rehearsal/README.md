@@ -33,6 +33,23 @@ Provide distinct fresh output names in a private directory with no other actor c
 
 Use the same verified readonly SQLite snapshot as the mapping input and reconciliation baseline. For **each** known source domain, explicitly account for mapped, transformed or SQLite-only records. Preserve stable IDs, reference scope and meaning, history order, permission/grant and revocation state, request/operation receipts, outstanding reservations/recovery records, and remaining replay records. Compare row counts and mapped content by logical keys with typed value equality (including nullability, timestamp precision, exact fingerprint/receipt encodings, and byte payloads); then verify relationships, representative authorization denial, and already-processed/uncertain-operation behavior. Compare the stored next resource counter **per Workspace/kind** and AUTOINCREMENT high-water state with the target's actual next allocations, including deleted high IDs; rebuilding from current `MAX(id)` is not sufficient. Changes in mapped semantics, missing/unknown tables or records, or differences not intentionally accounted for stop the handoff. Rehearse validation, failure and restart against the *formal* PG schema and product path from T-1093 before any cutover. This example does not create a placeholder schema or supply a PG importer.
 
+### Existing PostgreSQL catalog upgrade boundary
+
+Do not relabel an existing PostgreSQL catalog to use a new Server. The retained
+Job graph needs durable provenance that is not represented by any v18 Job state;
+for example, `reserved` must remain history without authorizing dispatch. The v19
+catalog adds that boundary without reclassifying existing native v18 Jobs.
+
+v19 accepts adopted v17/v18 catalogs and a current v19 catalog. A v16 catalog
+must first be opened by the preceding v18 release on an isolated, verified copy,
+with ingress and execution fenced and the original backup retained. Observe
+successful v18 adoption with the same catalog identity, saved rows, references
+and allocators, and stop that Server before the v19 stage. Rehearse recovery on
+copies; do not keep two listeners open or downgrade a catalog by editing its
+marker. A direct v16 open under v19 is refused before changes. This is a staged
+use of two releases' ordinary catalog migration paths, not a v16 compatibility
+branch in the v19 Server.
+
 ### Replay and rollback fence
 
 The replay table is keyed by Workspace, Runtime and JTI, not by binding ID, proof family or key fingerprint. Carry the surviving rows, including their expiry and consumption time, without change. The following boundaries are part of the current contract, not migration policy:

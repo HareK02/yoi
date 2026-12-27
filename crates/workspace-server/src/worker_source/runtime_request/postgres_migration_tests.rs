@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 16 | 17));
+    assert!(matches!(version, 17 | 18));
     seed_v13_catalog(db).await;
     for schema in [
         include_str!("postgres_catalog_v14.sql"),
@@ -79,11 +79,14 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 17 {
-        for schema in [
-            include_str!("postgres_external_workdir_schema.sql"),
-            include_str!("postgres_external_grant_audit.sql"),
-        ] {
+    for schema in [
+        include_str!("postgres_external_workdir_schema.sql"),
+        include_str!("postgres_external_grant_audit.sql"),
+    ] {
+        db.batch_execute(schema).await.unwrap();
+    }
+    if version == 18 {
+        for schema in crate::worker_source::runtime_request::postgres::catalog::V18_FIXTURE_STORES {
             db.batch_execute(schema).await.unwrap();
         }
     }
@@ -156,7 +159,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(16), Some(17)] {
+    for source in [None, Some(17), Some(18)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -554,15 +557,16 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v16_and_v17_upgrade_rolls_back_all_ddl_on_late_notification_conflict() {
-    for version in [16_i32, 17] {
+async fn adopted_v17_and_v18_upgrade_rolls_back_on_late_job_history_conflict() {
+    for version in [17_i32, 18] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let db = PgSession::connect(&config).await.unwrap();
         seed_supported_catalog(&db.client, version).await;
         db.client
             .batch_execute(
-                "CREATE INDEX notification_job_identity ON notification_sources (workspace_id)",
+                "CREATE TABLE legacy_backend_job_history (foreign_marker TEXT PRIMARY KEY);
+                 INSERT INTO legacy_backend_job_history VALUES ('unchanged')",
             )
             .await
             .unwrap();
@@ -585,10 +589,24 @@ async fn adopted_v16_and_v17_upgrade_rolls_back_all_ddl_on_late_notification_con
                 failed.get::<_, bool>(3),
                 failed.get::<_, &str>(4)
             ),
-            (version, version == 17, false, false, "NO")
+            (
+                version,
+                true,
+                version == 18,
+                version == 18,
+                if version == 18 { "YES" } else { "NO" }
+            )
+        );
+        assert_eq!(
+            db.client
+                .query_one("SELECT foreign_marker FROM legacy_backend_job_history", &[])
+                .await
+                .unwrap()
+                .get::<_, &str>(0),
+            "unchanged"
         );
         db.client
-            .batch_execute("DROP INDEX notification_job_identity")
+            .batch_execute("DROP TABLE legacy_backend_job_history")
             .await
             .unwrap();
         drop(open().await.unwrap());
@@ -606,4 +624,73 @@ async fn adopted_v16_and_v17_upgrade_rolls_back_all_ddl_on_late_notification_con
         );
         fixture.stop();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn adopted_v18_job_stays_native_and_can_take_its_original_claim() {
+    use crate::backend_job::{BackendJobAttemptState, BackendJobRequest};
+
+    const AT: &str = "2026-01-02T03:04:05+00:00";
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let db = PgSession::connect(&config).await.unwrap();
+    seed_supported_catalog(&db.client, 18).await;
+    seed_linked_mr(&db.client).await;
+    let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
+        "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
+        "input": {"fixture": true}, "instruction": "fixture only", "profile": "builtin:backend-job"
+    }))
+    .unwrap();
+    let attempt_id = crate::backend_job::attempt_id(&request.job_id, 1);
+    let digest = request.input_digest().unwrap();
+    let fingerprint = request.fingerprint().unwrap();
+    let raw = serde_json::to_string(&request).unwrap();
+    db.client
+        .batch_execute("BEGIN; SET CONSTRAINTS ALL DEFERRED")
+        .await
+        .unwrap();
+    db.client.execute(
+        "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+            intent_fingerprint,state,current_attempt,created_at,updated_at)
+         VALUES ('existing',$1,$2,$3,$4,$5,$6,'pending',1,$7,$7)",
+        &[&request.job_id, &request.purpose, &digest, &request.input_ref, &raw, &fingerprint, &AT],
+    ).await.unwrap();
+    db.client.execute(
+        "INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+            deadline_at,created_at,updated_at) VALUES ('existing',$1,$2,1,$3,'reserved',$4,$4,$4)",
+        &[&request.job_id,&attempt_id,&digest,&AT],
+    ).await.unwrap();
+    db.client.batch_execute("COMMIT").await.unwrap();
+
+    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let match_row = db
+        .client
+        .query_one(
+            "SELECT NOT is_legacy_backend_job(workspace_id,job_id), state FROM backend_job_attempts
+         WHERE workspace_id='existing' AND job_id=$1 AND attempt_id=$2",
+            &[&request.job_id, &attempt_id],
+        )
+        .await
+        .unwrap();
+    assert!(match_row.get::<_, bool>(0));
+    assert_eq!(match_row.get::<_, &str>(1), "reserved");
+    let observed = catalog
+        .reserve_generic_job("existing", &request, AT)
+        .await
+        .unwrap();
+    assert!(observed.replayed);
+    assert_eq!(observed.attempt.attempt_id, attempt_id);
+    let observed = catalog
+        .claim_generic_job("existing", observed, AT)
+        .await
+        .unwrap();
+    assert!(observed.1);
+    assert_eq!(
+        observed.0.attempt.state,
+        BackendJobAttemptState::Dispatching
+    );
+    fixture.stop();
 }

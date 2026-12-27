@@ -633,7 +633,7 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
             "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,
              request_json,intent_fingerprint,state,current_attempt,created_at,updated_at)
              VALUES ('workspace','retained-job','fixture','digest','input','{}','intent','pending',1,'t0','t0')",
-            "unsupported nonempty SQLite table: backend_jobs",
+            "SQLite Backend Job current attempt or recording Host does not match its history",
         ),
         (
             "UPDATE workspace_runtime_bindings SET authentication_mode='workspace_identity'",
@@ -1155,11 +1155,26 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
          INSERT INTO backend_job_recording_inputs VALUES ('workspace','host','{}',printf('%064d', 0),0,0,NULL);
          INSERT INTO notification_sources VALUES (6,'workspace',NULL,'fixed-delivery','backend_job','','backend_job_result',NULL,NULL,
          '{\"backend_job\":{\"job_id\":\"kept\",\"attempt_id\":\"exact-second-id\",\"delivery_id\":\"fixed-delivery\"},\"result_digest\":\"result\"}');
-         UPDATE sqlite_sequence SET seq=19 WHERE name='notification_sources';",
+         INSERT INTO backend_job_reconciliation VALUES ('workspace','uncertain','exact-unknown-id','uncertain_runtime','original receipt unknown','operator_inspection','t2');
+         INSERT INTO backend_job_recovery_probes VALUES ('workspace','uncertain','exact-unknown-id',4);
+         INSERT INTO backend_job_reference_migration_targets VALUES ('workspace','prior-physical-id'),('also-rehearsal',NULL);
+         INSERT INTO backend_job_reference_migration_jobs VALUES ('workspace','retired-job-id'),('also-rehearsal','another-retired-job-id');
+         INSERT INTO notification_decisions VALUES (6,'workspace','fixed-delivery','deliver','result','result',5);
+         INSERT INTO notification_requests VALUES ('workspace','fixed-delivery','saved body','{\"runtime_id\":\"old\",\"worker_id\":\"old-worker\"}');
+         INSERT INTO notification_job_targets VALUES ('workspace','fixed-delivery','{ \"runtime_id\":\"old\", \"worker_id\":\"old-worker\", \"binding_id\":\"old-binding\" }');
+         INSERT INTO notification_acknowledgements SELECT * FROM notification_job_targets;
+         INSERT INTO notification_failures VALUES (9,'workspace','fixed-delivery','transport_failure','t1');
+         INSERT INTO notification_source_offers VALUES (6,8);
+         INSERT INTO notification_source_preparation_failures VALUES (12,6,'source_lookup_failed','t1');
+         UPDATE sqlite_sequence SET seq=19 WHERE name='notification_sources';
+         UPDATE sqlite_sequence SET seq=25 WHERE name='notification_failures';
+         UPDATE sqlite_sequence SET seq=32 WHERE name='notification_source_preparation_failures';",
     );
     let snapshot = Snapshot::read(&path).expect("source archive");
     assert_eq!(snapshot.notification_next, 20);
-    let mut fixture = pg_fixture::PgFixture::start().await;
+    assert_eq!(snapshot.notification_failure_next, 26);
+    assert_eq!(snapshot.notification_preparation_failure_next, 33);
+    let fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
@@ -1168,18 +1183,17 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
     // Neither the schema nor an allocator or a row may escape the transaction.
     let error = snapshot
         .import(endpoint(&config), async |tx| {
-            tx.execute(
-                "DELETE FROM yoi_catalog.notification_sources WHERE sequence=6",
-                &[],
-            )
-            .await
-            .map_err(unavailable)?;
+            tx.batch_execute("ALTER SEQUENCE yoi_catalog.legacy_notification_failures_sequence_seq RESTART WITH 10")
+                .await
+                .map_err(unavailable)?;
             Ok(())
         })
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("notification_sources"),
+        error
+            .to_string()
+            .contains("legacy notification failure allocator"),
         "{error}"
     );
     assert!(

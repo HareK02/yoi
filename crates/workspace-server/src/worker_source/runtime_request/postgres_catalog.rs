@@ -31,7 +31,13 @@ use crate::{
 
 // v18 owns native Jobs; v19 adds a retained-history boundary for imported Jobs.
 pub(in crate::worker_source::runtime_request) const VERSION: i32 = 19;
-const LEGACY_JOB_HISTORY_SCHEMA: &str = include_str!("postgres_legacy_job_history.sql");
+const SQLITE_HISTORY_SCHEMA: &str = concat!(
+    include_str!("postgres_legacy_job_history.sql"),
+    "\n",
+    include_str!("postgres_legacy_job_recovery.sql"),
+    "\n",
+    include_str!("postgres_legacy_notification_history.sql")
+);
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -538,6 +544,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         17 | 18 | VERSION => (),
+        // Do not adopt an out-of-window catalog by rewriting its marker. The
+        // preceding release owns the v16 -> v18 transition and its checks.
+        16 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 must be upgraded with a v18 Server before starting this version".into(),
+        )),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
@@ -553,13 +564,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 )
                 AND to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL
                 AND to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL
-                AND ($1 < 17 OR (
-                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
-                    AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
-                ))
+                AND to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+                AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
                 AND ($1 < 18 OR (
                     to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
                     AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
@@ -568,6 +577,8 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 AND ($1 < 19 OR (
                     to_regclass('yoi_catalog.legacy_backend_job_history') IS NOT NULL
                     AND to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL
+                    AND to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL
+                    AND to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL
                 ))",
             &[&version],
         )
@@ -584,7 +595,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if version < 18 {
         install_v18(tx).await?;
     }
-    tx.batch_execute(LEGACY_JOB_HISTORY_SCHEMA)
+    tx.batch_execute(SQLITE_HISTORY_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -595,6 +606,13 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .map_err(unavailable)?;
     Ok(())
 }
+
+#[cfg(test)]
+pub(in crate::worker_source::runtime_request) const V18_FIXTURE_STORES: [&str; 3] = [
+    LOCAL_SHARED_STORES,
+    BACKEND_JOB_SCHEMA,
+    JOB_SETTLEMENT_SCHEMA,
+];
 
 async fn install_v18(tx: &Transaction<'_>) -> Result<()> {
     tx.batch_execute(LOCAL_SHARED_STORES)
@@ -729,7 +747,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     install_v18(tx).await?;
-    tx.batch_execute(LEGACY_JOB_HISTORY_SCHEMA)
+    tx.batch_execute(SQLITE_HISTORY_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
