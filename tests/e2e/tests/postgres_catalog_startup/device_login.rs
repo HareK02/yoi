@@ -22,23 +22,25 @@ async fn product_device_login_survives_pg_and_server_restart_and_exchanges_once(
     let driver = tokio::spawn(connection);
     let session = "synthetic-device-browser-session";
     db.execute("INSERT INTO yoi_catalog.browser_sessions VALUES ('device-session',$1,$2,'fixture','2099-01-01T00:00:00Z',NULL)", &[&token_hash(session), &admin["user"]["user_id"].as_str().unwrap()]).await.unwrap();
-    let start = async |url: &str| -> DeviceLoginStartResponse {
-        let response = http
+    let user_cookie = format!("yoi_workspace_session={session}");
+    let start = async |url: &str, browser_auth: bool| -> DeviceLoginStartResponse {
+        let mut request = http
             .post(format!("{url}/api/auth/device-login/start"))
-            .json(&serde_json::json!({"client_name":"device migration test"}))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+            .json(&serde_json::json!({"client_name":"device migration test"}));
+        if browser_auth {
+            request = request
+                .header(reqwest::header::COOKIE, &user_cookie)
+                .header(reqwest::header::ORIGIN, browser);
+        }
+        let response = request.send().await.unwrap().error_for_status().unwrap();
         assert_eq!(
             response.headers()[reqwest::header::CACHE_CONTROL],
             "no-store"
         );
         response.json().await.unwrap()
     };
-    let flow = start(&url).await;
-    let expiring = start(&url).await;
+    let flow = start(&url, false).await;
+    let expiring = start(&url, true).await;
     assert_eq!(flow.verification_uri, format!("{browser}/login/device"));
     let poll = async |url: &str, device_code: &str| -> DeviceLoginPollResponse {
         http.post(format!("{url}/api/auth/device-login/poll"))
@@ -60,7 +62,63 @@ async fn product_device_login_survives_pg_and_server_restart_and_exchanges_once(
         http.post(format!("{url}/api/auth/device-login/approve"))
             .json(&serde_json::json!({"user_code":code}))
     };
-    let user_cookie = format!("yoi_workspace_session={session}");
+    let check_cookie_origin = |operation: &str, body: serde_json::Value| {
+        http.post(format!("{url}/api/auth/device-login/{operation}"))
+            .header(reqwest::header::COOKIE, &user_cookie)
+            .json(&body)
+    };
+    for origin in [None, Some("https://untrusted.example.test")] {
+        for (operation, body) in [
+            ("start", serde_json::json!({"client_name":"rejected"})),
+            ("approve", serde_json::json!({"user_code":flow.user_code})),
+            // The Origin gate must run before the JSON extractor.
+            ("approve", serde_json::json!({})),
+            ("poll", serde_json::json!({"device_code":flow.device_code})),
+        ] {
+            let mut request = check_cookie_origin(operation, body);
+            if let Some(origin) = origin {
+                request = request.header(reqwest::header::ORIGIN, origin);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{operation}");
+            assert_eq!(
+                response.headers()[reqwest::header::CACHE_CONTROL],
+                "no-store"
+            );
+        }
+    }
+    // Neither an unusable bearer nor a cookie by itself can choose bearer admission.
+    let poll_body = serde_json::json!({"device_code":flow.device_code});
+    assert_eq!(
+        check_cookie_origin("poll", poll_body.clone())
+            .bearer_auth("unrecognized-fixture-bearer")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let pending = check_cookie_origin("poll", poll_body.clone())
+        .bearer_auth(admin["access_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<DeviceLoginPollResponse>()
+        .await
+        .unwrap();
+    assert_eq!(pending.status, DeviceLoginPollStatus::Pending);
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.device_authorizations",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        2
+    );
     assert_eq!(
         approve(&url, &flow.user_code)
             .send()
@@ -69,15 +127,17 @@ async fn product_device_login_survives_pg_and_server_restart_and_exchanges_once(
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        approve(&url, &flow.user_code)
-            .header(reqwest::header::COOKIE, &user_cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    let pending = check_cookie_origin("poll", poll_body.clone())
+        .header(reqwest::header::ORIGIN, browser)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<DeviceLoginPollResponse>()
+        .await
+        .unwrap();
+    assert_eq!(pending.status, DeviceLoginPollStatus::Pending);
     assert_eq!(
         approve(&url, &flow.user_code)
             .header(reqwest::header::ORIGIN, browser)
@@ -87,6 +147,20 @@ async fn product_device_login_survives_pg_and_server_restart_and_exchanges_once(
             .unwrap()
             .status(),
         StatusCode::OK
+    );
+    // Reject a browser poll even when it could otherwise consume the approved
+    // flow. The PG row and the digest-only issuance record must stay untouched.
+    let response = check_cookie_origin("poll", poll_body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.api_tokens WHERE label='device migration test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
     );
     let row = db.query_one("SELECT approved_user_id, consumed FROM yoi_catalog.device_authorizations WHERE device_digest=$1", &[&token_hash(&flow.device_code)]).await.unwrap();
     assert_eq!(

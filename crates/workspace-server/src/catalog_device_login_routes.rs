@@ -35,15 +35,50 @@ struct DeviceLogin {
 }
 
 pub(super) fn router(catalog: Arc<PostgresCatalog>, browser_origins: Arc<[String]>) -> Router {
+    let state = DeviceLogin {
+        catalog,
+        browser_origins,
+    };
     Router::new()
         .route(AuthDeviceLoginStart::METADATA.path, post(start))
         .route(AuthDeviceLoginApprove::METADATA.path, post(approve))
         .route(AuthDeviceLoginPoll::METADATA.path, post(poll))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_cookie_origin,
+        ))
         .layer(middleware::from_fn(no_store))
-        .with_state(DeviceLogin {
-            catalog,
-            browser_origins,
-        })
+        .with_state(state)
+}
+
+async fn enforce_cookie_origin(
+    State(state): State<DeviceLogin>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    // Match the shared auth router's admission before the body is extracted.
+    // Credential resolution (not the presence of a cookie) selects this policy:
+    // a live bearer takes precedence; unauthenticated devices can start/poll.
+    let headers = request.headers();
+    let bearer = crate::auth::parse_bearer(headers);
+    let session = parse_cookie(headers, crate::config::DEFAULT_AUTH_COOKIE_NAME);
+    if !request.method().is_safe() && (bearer.is_some() || session.is_some()) {
+        match state.catalog.resolve_request_actor(bearer, session).await {
+            Ok(Some(actor))
+                if actor.auth_method == ActorAuthMethod::BrowserSession
+                    && !allowed_request_origin_from(&state.browser_origins, headers) =>
+            {
+                return forbidden_server_response(
+                    "cookie-authenticated mutations require an allowed Browser origin",
+                );
+            }
+            Err(error) => return DeviceLoginError(error).into_response(),
+            _ => {}
+        }
+    }
+    // Approval still rechecks live credentials and Origin in its transaction;
+    // this middleware's observation is not an authorization for that write.
+    next.run(request).await
 }
 
 async fn no_store(request: Request, next: middleware::Next) -> Response {
