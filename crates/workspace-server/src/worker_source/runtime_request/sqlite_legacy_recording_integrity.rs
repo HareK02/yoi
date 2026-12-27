@@ -6,9 +6,10 @@ use session_store::capture::SessionCapture;
 use super::reject;
 use crate::{
     Result,
+    backend_job::BackendJobRequest,
     store::backend_job_recording_input::{
         BackendJobRecordingScope, MAX_RECORDING_CHUNK_BYTES, MAX_RECORDING_CHUNKS,
-        MAX_RECORDING_INPUT_BYTES, digest, prepare,
+        MAX_RECORDING_INPUT_BYTES, digest, prepare, scope_digest_input,
     },
 };
 
@@ -22,7 +23,8 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                 r.scope_json,r.scope_digest,r.chunk_count,r.total_bytes,
                 CASE WHEN j.input_disposition='erased'
                      THEN json_type(j.request_json,'$.input') IS 'null'
-                     ELSE 0 END
+                     ELSE 0 END,
+                CASE WHEN j.input_disposition='available' THEN j.request_json END
          FROM main.backend_job_recording_inputs r JOIN main.backend_jobs j USING(workspace_id,job_id)",
     )?;
     let mut chunks = conn.prepare(
@@ -123,6 +125,16 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                 .any(|(value, saved_digest)| digest(value.as_bytes()) != saved_digest)
         {
             return Err(reject("SQLite recording input digest or encoding mismatch"));
+        }
+        // Validate the original Host request against the verified payload,
+        // not just the agreement of the separate chunks and metadata tables.
+        let saved_request: String = input.get(8)?;
+        let request: BackendJobRequest = serde_json::from_str(&saved_request)
+            .map_err(|_| reject("invalid SQLite recording Host request encoding"))?;
+        if request.input != scope_digest_input(&prepared.digest) {
+            return Err(reject(
+                "SQLite recording Host request disagrees with its input scope digest",
+            ));
         }
     }
     Ok(())

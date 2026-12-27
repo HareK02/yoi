@@ -103,11 +103,20 @@ fn insert_chunk(db: &Connection, job: &str, index: usize, value: &str, hash: &st
 }
 
 fn seed_recording_host(db: &Connection, job: &str, prepared: &PreparedInput) {
+    seed_recording_host_with_input(db, job, prepared, &prepared.digest);
+}
+
+fn seed_recording_host_with_input(
+    db: &Connection,
+    job: &str,
+    prepared: &PreparedInput,
+    request_scope_digest: &str,
+) {
     let request = BackendJobRequest {
         job_id: job.into(),
         purpose: "finite_recording".into(),
         input_ref: "saved:recording".into(),
-        input: scope_digest_input(&prepared.digest),
+        input: scope_digest_input(request_scope_digest),
         instruction: "Use the saved recording".into(),
         profile: "builtin:backend-job".into(),
         limits: Default::default(),
@@ -317,6 +326,20 @@ fn legacy_job_recording_accepts_explicit_erasure_without_restoring_payload() {
             mark_erased(db);
         },
         "erased recording still has input payload",
+    );
+}
+
+#[test]
+fn legacy_job_recording_rejects_request_bound_to_different_finite_input() {
+    let actual_scope = scope(RecordingPosition::default());
+    let mut other_scope = actual_scope.clone();
+    other_scope.session_id = "another-session".into();
+    let actual = prepare(&actual_scope, &[]).unwrap();
+    let other = prepare(&other_scope, &[]).unwrap();
+    assert_ne!(actual.digest, other.digest);
+    assert_rejected(
+        |db| seed_recording_host_with_input(db, HOST, &actual, &other.digest),
+        "recording Host request disagrees with its input scope digest",
     );
 }
 

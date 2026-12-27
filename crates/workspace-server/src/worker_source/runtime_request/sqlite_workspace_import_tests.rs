@@ -1174,7 +1174,9 @@ fn legacy_job_import_refuses_missing_first_or_middle_attempt() {
 async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
     let source_sql = r#"INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
                  intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
-         VALUES ('workspace','kept','fixture','input','ref','{}','intent','completed',2,'{"value":1}','result','t0','t3','t3'),
+         VALUES ('workspace','kept','fixture','input','ref',
+                '{"job_id":"kept","purpose":"fixture","input_ref":"ref","input":{},"instruction":"saved job","profile":"builtin:backend-job","notification_target":{"runtime_id":"old","worker_id":"old-worker"}}',
+                'intent','completed',2,'{"value":1}','result','t0','t3','t3'),
                 ('workspace','uncertain','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
                 ('workspace','queued','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL);
          INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
@@ -1188,9 +1190,9 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
          INSERT INTO backend_job_result_handling VALUES ('workspace','kept','exact-second-id','completed',NULL,'t3'),
                 ('workspace','kept','exact-first-id','completed',NULL,'t1');
          INSERT INTO notification_sources VALUES (6,'workspace',NULL,'fixed-delivery','backend_job','','backend_job_result',NULL,NULL,
-         '{"backend_job":{"job_id":"kept","attempt_id":"exact-second-id","delivery_id":"fixed-delivery"},"result_digest":"result"}');
+         '{"runtime_id":"old","worker_id":"old-worker","backend_job":{"job_id":"kept","attempt_id":"exact-second-id","delivery_id":"fixed-delivery"},"result_digest":"result"}');
          INSERT INTO notification_sources VALUES (7,'workspace',NULL,'saved-failure','backend_job','','backend_job_result',NULL,NULL,
-         '{"backend_job":{"job_id":"kept","attempt_id":"exact-first-id","delivery_id":"saved-failure"},"result_digest":null}');
+         '{"runtime_id":"old","worker_id":"old-worker","backend_job":{"job_id":"kept","attempt_id":"exact-first-id","delivery_id":"saved-failure"},"result_digest":null}');
          INSERT INTO backend_job_reconciliation VALUES ('workspace','uncertain','exact-unknown-id','uncertain_runtime','original receipt unknown','operator_inspection','t2');
          INSERT INTO backend_job_recovery_probes VALUES ('workspace','uncertain','exact-unknown-id',4);
          INSERT INTO backend_job_reference_migration_targets VALUES ('workspace','prior-physical-id'),('also-rehearsal',NULL);
@@ -1242,7 +1244,42 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
         let (_pending_dir, pending_path) = archive(&sql);
         assert!(Snapshot::read(&pending_path).is_ok());
     }
+    // Change only the request and downstream records; leave the Job and
+    // captured source naming the original Worker. ACK follows the new bytes.
+    let substituted_request = source_sql
+        .lines()
+        .map(|line| {
+            if line
+                .trim_start()
+                .starts_with("INSERT INTO notification_requests ")
+                || line
+                    .trim_start()
+                    .starts_with("INSERT INTO notification_job_targets ")
+            {
+                line.replace("old-worker", "another-worker")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     for (sql, diagnostic) in [
+        (
+            substituted_request,
+            "notification request disagrees with its fixed recipient",
+        ),
+        (
+            source_sql.replace(
+                r#""runtime_id":"old","worker_id":"old-worker","backend_job""#,
+                r#""runtime_id":"other-runtime","worker_id":"old-worker","backend_job""#,
+            ),
+            "notification request disagrees with its fixed recipient",
+        ),
+        (
+            source_sql.replace(r#""notification_target":{"runtime_id":"old","worker_id":"old-worker"}"#,
+                r#""notification_target":{"runtime_id":"old","worker_id":"other-worker"}"#),
+            "notification request disagrees with its fixed recipient",
+        ),
         (
             format!("{source_sql} INSERT INTO notification_decisions VALUES (7,'workspace','saved-failure','deliver','result','result',0);"),
             "notification decision disagrees with saved request",

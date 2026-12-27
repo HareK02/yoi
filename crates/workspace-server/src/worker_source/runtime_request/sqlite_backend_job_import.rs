@@ -78,16 +78,20 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
 }
 
 fn validate_delivery_evidence(conn: &Connection) -> Result<()> {
-    use crate::store::TicketWorkerNotificationTarget;
+    use crate::{backend_job::BackendJobRequest, store::TicketWorkerNotificationTarget};
     use worker_runtime::identity::RuntimeWorkerRef;
 
     // Preparation may stop before a decision; a request may stop before send
     // authorization or ACK. Read existing evidence without consulting current
     // Worker or binding authority, which may legitimately have disappeared.
     let mut stmt = conn.prepare(
-        "SELECT d.disposition, r.content, r.target_json, t.target_json, a.target_json
+        "SELECT d.disposition, r.content, r.target_json, t.target_json, a.target_json,
+                j.request_json, json_extract(s.facts_json,'$.runtime_id'),
+                json_extract(s.facts_json,'$.worker_id')
          FROM main.notification_sources s
          JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+         JOIN main.backend_jobs j ON j.workspace_id=s.workspace_id
+              AND j.job_id=json_extract(s.facts_json,'$.backend_job.job_id')
          LEFT JOIN main.notification_requests r ON (r.workspace_id,r.delivery_id)=(d.workspace_id,d.delivery_id)
          LEFT JOIN main.notification_job_targets t ON (t.workspace_id,t.delivery_id)=(d.workspace_id,d.delivery_id)
          LEFT JOIN main.notification_acknowledgements a ON (a.workspace_id,a.delivery_id)=(d.workspace_id,d.delivery_id)
@@ -108,6 +112,21 @@ fn validate_delivery_evidence(conn: &Connection) -> Result<()> {
         let Some(request) = request else { continue };
         let worker: RuntimeWorkerRef = serde_json::from_str(&request)
             .map_err(|_| reject("invalid saved SQLite Backend Job notification request target"))?;
+        // The Job and captured source name the same fixed recipient as the
+        // request; an internally consistent ACK chain cannot substitute it.
+        let job_request: String = row.get(5)?;
+        let job: BackendJobRequest = serde_json::from_str(&job_request)
+            .map_err(|_| reject("invalid saved SQLite Backend Job request for notification"))?;
+        let source_runtime: Option<String> = row.get(6)?;
+        let source_worker: Option<String> = row.get(7)?;
+        if job.notification_target.as_ref() != Some(&worker)
+            || source_runtime.as_deref() != Some(worker.runtime_id.as_str())
+            || source_worker.as_deref() != Some(worker.worker_id.as_str())
+        {
+            return Err(reject(
+                "SQLite Backend Job notification request disagrees with its fixed recipient",
+            ));
+        }
         if content.is_none_or(|body| body.is_empty() || body.contains('\0')) {
             return Err(reject(
                 "invalid saved SQLite Backend Job notification request content",
