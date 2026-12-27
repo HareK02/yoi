@@ -855,12 +855,12 @@ async fn seed_v13_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v20_upgrade_preserves_ticket_receipts() {
+async fn adopted_v21_upgrade_preserves_ticket_receipts() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 20).await;
+    migrations::seed_supported_catalog(db, 21).await;
     db.batch_execute(
         "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
@@ -1178,7 +1178,7 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
 }
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v20_upgrade_preserves_external_workdir_authority() {
+async fn adopted_v21_upgrade_preserves_external_workdir_authority() {
     use super::{activation::wait_in_statement, pid};
     use tokio_postgres::error::SqlState;
 
@@ -1186,7 +1186,7 @@ async fn adopted_v20_upgrade_preserves_external_workdir_authority() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 20).await;
+    migrations::seed_supported_catalog(db, 21).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     db.execute(
         "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
@@ -1195,7 +1195,7 @@ async fn adopted_v20_upgrade_preserves_external_workdir_authority() {
     .await
     .unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
-    db.batch_execute("UPDATE catalog_identity SET schema_version=20 WHERE singleton")
+    db.batch_execute("UPDATE catalog_identity SET schema_version=21 WHERE singleton")
         .await
         .unwrap();
     drop(open().await.unwrap());
@@ -1473,7 +1473,7 @@ async fn product_flow_sources_preserve_existing_routes_and_pinned_content() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    migrations::seed_supported_catalog(&db.client, 20).await;
+    migrations::seed_supported_catalog(&db.client, 21).await;
     db.client
         .batch_execute(
             "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),

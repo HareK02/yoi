@@ -400,21 +400,28 @@ async fn invocation(
     if record.execution != *admitted.plan.plan.execution() {
         return Err(denied());
     }
+    require_live_invocation(&record).map_err(policy::map_error)?;
+    Ok((record, admitted))
+}
+
+fn require_live_invocation(record: &receipt::InvocationRecord) -> crate::Result<()> {
     if record.cancelled {
         return Err(PluginHostError {
             code: PluginHostErrorCode::Cancelled,
             effect: PluginEffectObservation::Indeterminate,
             diagnostic_id: uuid::Uuid::now_v7().to_string(),
-        });
+        }
+        .into());
     }
     if record.expired || record.expires_at_ms <= now_ms() {
         return Err(PluginHostError {
             code: PluginHostErrorCode::ReceiptExpired,
             effect: PluginEffectObservation::Indeterminate,
             diagnostic_id: uuid::Uuid::now_v7().to_string(),
-        });
+        }
+        .into());
     }
-    Ok((record, admitted))
+    Ok(())
 }
 
 /// An Embedded transport retains this context only after the ordinary Runtime
@@ -1148,6 +1155,119 @@ pub(super) async fn execute_postgres(
                 .await
                 .map_err(policy::map_error)?;
             Ok(PluginHostResponse::Authorized)
+        }
+        PluginHostRequest::Begin {
+            plan_id,
+            installation_id,
+            consumer,
+        } => {
+            let PluginConsumer::ToolCall { tool_name, .. } = &consumer else {
+                return Err(denied());
+            };
+            let tools = vec![tool_name.clone()];
+            let record = catalog
+                .with_plugin_tool_authority(
+                    workspace,
+                    source,
+                    crate::worker_source::PluginToolAdmission {
+                        plan_id,
+                        installation_id: installation_id.clone(),
+                        tools,
+                        operation: PluginHostOperation::Admit,
+                    },
+                    false,
+                    move |tx, admitted| {
+                        Box::pin(async move {
+                            receipt::postgres::InvocationLedger::new(tx)
+                                .await?
+                                .begin(
+                                    &admitted.plan,
+                                    &installation_id,
+                                    &consumer,
+                                    now_ms(),
+                                    RECEIPT_RETENTION_MS,
+                                )
+                                .await
+                        })
+                    },
+                )
+                .await
+                .map_err(policy::map_error)?;
+            require_live_invocation(&record).map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Invocation {
+                invocation_id: record.invocation_id,
+                expires_at_ms: record.expires_at_ms,
+            })
+        }
+        PluginHostRequest::Cancel { invocation_id } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    PluginHostOperation::Admit,
+                    |tx, record, _| {
+                        Box::pin(async move {
+                            receipt::postgres::InvocationLedger::new(tx)
+                                .await?
+                                .cancel(&record)
+                                .await
+                        })
+                    },
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        PluginHostRequest::Authorize {
+            invocation_id,
+            operation,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    operation,
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        PluginHostRequest::Open {
+            invocation_id,
+            slot,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    PluginHostOperation::Open { slot },
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Opened)
+        }
+        PluginHostRequest::Log {
+            invocation_id,
+            entry,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id.clone(),
+                    PluginHostOperation::Log,
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            validate_log_entry(&entry)?;
+            tracing::debug!(invocation = %invocation_id, "plugin log event admitted");
+            Ok(PluginHostResponse::Logged)
         }
         // Do not expose admission for later effects before the durable receipt
         // storage and the execution owners are connected to this transaction.

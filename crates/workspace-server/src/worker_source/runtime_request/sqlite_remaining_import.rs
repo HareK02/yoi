@@ -107,6 +107,9 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
 
 fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
     plugin_management::validate(conn, data_root)?;
+    crate::plugin_receipt::archive::validate(conn).map_err(|_| {
+        reject("inconsistent SQLite Plugin invocation ledger or HTTPS effect receipt")
+    })?;
     let invalid = || reject("inconsistent SQLite Plugin plan or retained references");
     let mut actual = BTreeSet::new();
     let mut references = conn.prepare(

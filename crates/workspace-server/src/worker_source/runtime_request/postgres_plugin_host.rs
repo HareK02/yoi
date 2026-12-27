@@ -9,7 +9,7 @@ use std::{
 };
 
 use server_api::{
-    PluginHostErrorCode, PluginHostOperation, ServerRuntimeSource,
+    PluginConsumer, PluginHostErrorCode, PluginHostOperation, ServerRuntimeSource,
     authorization::{OperationAuthorizationRequest, PermissionResource},
 };
 use tokio_postgres::Transaction;
@@ -22,6 +22,7 @@ use crate::{
     Error, Result,
     plugin_catalog::{ArtifactManifestCache, permissions::plugin_feature_id},
     plugin_host::{self as policy, AdmittedPluginOperation, failure},
+    plugin_receipt::{InvocationRecord, postgres::InvocationLedger},
 };
 
 static MANIFESTS: LazyLock<ArtifactManifestCache> = LazyLock::new(ArtifactManifestCache::default);
@@ -67,6 +68,64 @@ impl PostgresCatalog {
                     let origin = origin.bind(tx, denied).await?;
                     let admitted = admit(tx, &origin, &catalog, selection).await?;
                     effect(tx, admitted).await
+                })
+            },
+        )
+        .await
+    }
+    /// Resolve the consumer from the canonical ledger. Neither a caller-provided
+    /// Tool name nor an invocation ID alone carries execution authority.
+    pub(crate) async fn with_plugin_invocation_authority<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        invocation_id: String,
+        operation: PluginHostOperation,
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            InvocationRecord,
+            AdmittedPluginOperation,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        let catalog = self.clone();
+        self.with_worker_policy_effect_for(
+            workspace,
+            source,
+            true,
+            false,
+            denied,
+            move |tx, origin| {
+                Box::pin(async move {
+                    let origin = origin.bind(tx, denied).await?;
+                    let ledger = InvocationLedger::new(tx).await?;
+                    let record = ledger.lookup(origin.workspace(), &invocation_id).await?;
+                    let worker = origin.worker();
+                    if record.execution.runtime_id != worker.runtime_id
+                        || record.execution.worker_id != worker.worker_id
+                    {
+                        return Err(denied());
+                    }
+                    let PluginConsumer::ToolCall { tool_name, .. } = &record.consumer else {
+                        // Service operations have a distinct retained lease authority.
+                        return Err(denied());
+                    };
+                    let selection = PluginToolAdmission {
+                        plan_id: record.plan_id.clone(),
+                        installation_id: record.installation_id.clone(),
+                        tools: vec![tool_name.clone()],
+                        operation,
+                    };
+                    let admitted = admit(tx, &origin, &catalog, selection).await?;
+                    if record.execution != *admitted.plan.plan.execution() {
+                        return Err(denied());
+                    }
+                    // Lock invocation after Worker, config, pinned artifact and
+                    // reference. All ledger/Data effects must use this order.
+                    let current = ledger.lock_record(&record).await?;
+                    effect(tx, current, admitted).await
                 })
             },
         )

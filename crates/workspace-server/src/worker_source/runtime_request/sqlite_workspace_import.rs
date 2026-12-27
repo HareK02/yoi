@@ -176,9 +176,11 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 enum Kind {
     Text,
     Bytes,
+    NullableBytes,
     Utf8Bytes,
     Int,
     Int32,
+    NullableInt32,
     Flag,
     Bool,
     ReviewCapability,
@@ -280,6 +282,8 @@ const TABLES: &[Table] = &[
     table!(plugin_operations: workspace_id Text, operation_id Text, actor Text, kind Text, operation_key Text, fingerprint Text, result_json Text),
     table!(plugin_references: workspace_id Text, kind Text, owner Text, installation_id Text, artifact_digest Text),
     table!(plugin_execution_plans: workspace_id Text, plan_id Text, actor Text, operation_key Text, fingerprint Text, plan_json Text, pin_state Text),
+    table!(plugin_invocations: workspace_id Text, invocation_id Text, plan_id Text, plan_fingerprint Text, installation_id Text, runtime_id Text, worker_id Text, execution_json Text, consumer_key Text, consumer_json Text, created_at_ms Int, expires_at_ms Int, cancelled Bool, expired Bool),
+    table!(plugin_effect_receipts: workspace_id Text, invocation_id Text, effect_key Text, fingerprint Text, admitted_at_ms Int, state Text, response_status NullableInt32, response_headers Text, response_body NullableBytes, error_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
@@ -368,8 +372,10 @@ const TICKET_OPERATION_TABLES: &[Table] = &[
 enum Cell {
     Text(Option<String>),
     Bytes(Vec<u8>),
+    NullableBytes(Option<Vec<u8>>),
     Int(Option<i64>),
     Int32(i32),
+    NullableInt32(Option<i32>),
     Flag(i32),
     Bool(Option<bool>),
 }
@@ -379,8 +385,10 @@ impl Cell {
         match self {
             Self::Text(v) => v,
             Self::Bytes(v) => v,
+            Self::NullableBytes(v) => v,
             Self::Int(v) => v,
             Self::Int32(v) => v,
+            Self::NullableInt32(v) => v,
             Self::Flag(v) => v,
             Self::Bool(v) => v,
         }
@@ -468,6 +476,10 @@ impl Table {
                             Cell::Text(Some(crate::auth::token_hash(token)))
                         }
                         (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
+                        (Kind::NullableBytes, ValueRef::Blob(bytes)) => {
+                            Cell::NullableBytes(Some(bytes.to_vec()))
+                        }
+                        (Kind::NullableBytes, ValueRef::Null) => Cell::NullableBytes(None),
                         (Kind::Utf8Bytes, ValueRef::Text(bytes)) => {
                             std::str::from_utf8(bytes).map_err(|_| invalid())?;
                             Cell::Bytes(bytes.to_vec())
@@ -478,6 +490,10 @@ impl Table {
                         (Kind::Int32, ValueRef::Integer(n)) => {
                             Cell::Int32(i32::try_from(n).map_err(|_| invalid())?)
                         }
+                        (Kind::NullableInt32, ValueRef::Integer(n)) => {
+                            Cell::NullableInt32(Some(i32::try_from(n).map_err(|_| invalid())?))
+                        }
+                        (Kind::NullableInt32, ValueRef::Null) => Cell::NullableInt32(None),
                         (Kind::Flag, ValueRef::Integer(n @ (0 | 1))) => Cell::Flag(n as i32),
                         (Kind::Bool, ValueRef::Integer(n @ (0 | 1))) => Cell::Bool(Some(n == 1)),
                         (Kind::Bool, ValueRef::Null) => Cell::Bool(None),
@@ -550,8 +566,10 @@ impl Table {
                     Ok(match kind {
                         Kind::Text | Kind::ReviewCapability => Cell::Text(row.try_get(i)?),
                         Kind::Bytes | Kind::Utf8Bytes => Cell::Bytes(row.try_get(i)?),
+                        Kind::NullableBytes => Cell::NullableBytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
                         Kind::Int32 => Cell::Int32(row.try_get(i)?),
+                        Kind::NullableInt32 => Cell::NullableInt32(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
                     })

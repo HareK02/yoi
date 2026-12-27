@@ -6,14 +6,14 @@
 //! replay. Consumer identities come from durable Host Tool-call/event records,
 //! never the guest. A saved invocation or receipt confers no execution authority.
 //!
-//! Use an IMMEDIATE owner transaction. Commit `begin` and `effect_admit` before
-//! dispatching any network request; a returned `Dispatch` from an uncommitted or
+//! SQLite uses an IMMEDIATE owner transaction. Commit `begin` and `effect_admit`
+//! before dispatching any network request; a returned `Dispatch` from an uncommitted or
 //! failed commit is NOT permission to send. No transaction is held across I/O.
 //! Every inserted receipt starts with a durable indeterminate error. Losing the
 //! dispatch opportunity (even before sending) sacrifices availability, never
 //! safety: no existing receipt is dispatchable, for ANY HTTP method.
 //!
-//! The parent owns migration registration and Workspace deletion. This module
+//! The catalog owns migration registration and Workspace deletion. This module
 //! neither registers a schema at runtime nor creates pins/grants/catalog state.
 use crate::{
     Error, Result,
@@ -24,6 +24,14 @@ use server_api::{
     PluginConsumer, PluginEffectObservation, PluginHostError, PluginHostErrorCode,
     PluginHttpResponse,
 };
+
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+pub(crate) mod archive;
+#[allow(
+    dead_code,
+    reason = "PostgreSQL runtime authority is not attached in the ledger cut"
+)]
+pub(crate) mod postgres;
 
 pub const SCHEMA_SQL: &str = include_str!("plugin_receipt/schema.sql");
 /// Buffered body ceiling; encoded allowed headers have their separate finite bound.
@@ -136,19 +144,13 @@ fn consumer_key(consumer: &PluginConsumer) -> Result<String> {
     }
 }
 
-/// Establish/recover a Host UUID for a durable consumer under the stored plan.
-/// The first receipt-retention deadline is fixed; retries do not extend it.
-/// Replay returns the identity even after cancellation/expiry, not new execution
-/// authority. `effect_admit` refuses expired invocations, including unused keys.
-/// A new Tool-call/event identity must represent an explicit new request.
-pub fn begin(
-    tx: &Transaction<'_>,
+fn begin_input(
     stored: &StoredPluginPlan,
     installation_id: &str,
     consumer: &PluginConsumer,
     now_ms: i64,
     retention_ms: i64,
-) -> Result<InvocationRecord> {
+) -> Result<(String, i64)> {
     let Some(expires_at_ms) = now_ms.checked_add(retention_ms) else {
         return invalid();
     };
@@ -167,9 +169,42 @@ pub fn begin(
     {
         return invalid();
     }
+    Ok((consumer_key(consumer)?, expires_at_ms))
+}
+
+fn verify_begin_replay(
+    record: &InvocationRecord,
+    stored: &StoredPluginPlan,
+    consumer: &PluginConsumer,
+    fingerprint: &str,
+) -> Result<()> {
+    if record.plan_id != stored.plan_id
+        || fingerprint != stored.fingerprint
+        || record.execution != *stored.plan.execution()
+        || record.consumer != *consumer
+    {
+        return conflict();
+    }
+    Ok(())
+}
+
+/// Establish/recover a Host UUID for a durable consumer under the stored plan.
+/// The first receipt-retention deadline is fixed; retries do not extend it.
+/// Replay returns the identity even after cancellation/expiry, not new execution
+/// authority. `effect_admit` refuses expired invocations, including unused keys.
+/// A new Tool-call/event identity must represent an explicit new request.
+pub fn begin(
+    tx: &Transaction<'_>,
+    stored: &StoredPluginPlan,
+    installation_id: &str,
+    consumer: &PluginConsumer,
+    now_ms: i64,
+    retention_ms: i64,
+) -> Result<InvocationRecord> {
+    let (key, expires_at_ms) =
+        begin_input(stored, installation_id, consumer, now_ms, retention_ms)?;
     let workspace = stored.plan.workspace_id();
     let execution = stored.plan.execution();
-    let key = consumer_key(consumer)?;
     let execution_json = encode(execution)?;
     let consumer_json = encode(consumer)?;
     let saved = tx.query_row(
@@ -179,13 +214,7 @@ pub fn begin(
     ).optional()?;
     if let Some((id, fingerprint)) = saved {
         let record = lookup(tx, workspace, &id)?;
-        if record.plan_id != stored.plan_id
-            || fingerprint != stored.fingerprint
-            || record.execution != *execution
-            || record.consumer != *consumer
-        {
-            return conflict();
-        }
+        verify_begin_replay(&record, stored, consumer, &fingerprint)?;
         return Ok(record);
     }
     let invocation_id = uuid::Uuid::now_v7().to_string();
@@ -228,13 +257,7 @@ pub fn lookup(conn: &Connection, workspace: &str, invocation_id: &str) -> Result
     })
 }
 
-// Never trust a passed record's mutable flags/deadline or accept a fabricated
-// plan/execution/consumer. Records may be stale only in monotonic terminal flags.
-pub(crate) fn verify_record(
-    conn: &Connection,
-    supplied: &InvocationRecord,
-) -> Result<InvocationRecord> {
-    let mut saved = lookup(conn, &supplied.workspace_id, &supplied.invocation_id)?;
+fn verify_identity(supplied: &InvocationRecord, saved: &InvocationRecord) -> Result<()> {
     if supplied.plan_id != saved.plan_id
         || supplied.installation_id != saved.installation_id
         || supplied.execution != saved.execution
@@ -243,6 +266,17 @@ pub(crate) fn verify_record(
     {
         return conflict();
     }
+    Ok(())
+}
+
+// Never trust a passed record's mutable flags/deadline or accept a fabricated
+// plan/execution/consumer. Records may be stale only in monotonic terminal flags.
+pub(crate) fn verify_record(
+    conn: &Connection,
+    supplied: &InvocationRecord,
+) -> Result<InvocationRecord> {
+    let mut saved = lookup(conn, &supplied.workspace_id, &supplied.invocation_id)?;
+    verify_identity(supplied, &saved)?;
     crate::plugin_service::fence_invocation(
         conn,
         supplied,
@@ -355,43 +389,15 @@ pub fn effect_admit(
     Ok(EffectAdmission::Dispatch)
 }
 
-/// Save one bounded observed outcome. This records an already-admitted effect;
-/// it does not authorize dispatch or publication. An in-flight outcome may be
-/// recorded after cancellation. Once pruned, payloads can never be restored.
-/// Exact completion replay is harmless; different/completed results conflict.
-/// On invalid/oversized completion the original indeterminate receipt survives.
-pub fn effect_complete(
-    tx: &Transaction<'_>,
-    record: &InvocationRecord,
-    effect_key: &str,
-    fingerprint: &str,
-    result: &std::result::Result<PluginHttpResponse, PluginHostError>,
-) -> Result<()> {
-    validate_key(effect_key, fingerprint)?;
-    let record = verify_record(tx, record)?;
-    if is_expired(tx, &record)? {
-        return expired();
-    }
-    let Some(saved) = saved_effect(tx, &record, effect_key)? else {
-        return fail(
-            PluginHostErrorCode::NotFound,
-            PluginEffectObservation::NotDispatched,
-        );
-    };
-    if saved.fingerprint != fingerprint {
-        return conflict();
-    }
-    if saved.state == "expired" {
-        return expired();
-    }
-    if saved.state == "completed" {
-        return if saved.result()? == *result {
-            Ok(())
-        } else {
-            conflict()
-        };
-    }
-    let (status, headers, body, error) = match result {
+type EncodedOutcome<'a> = (
+    Option<u16>,
+    Option<String>,
+    Option<&'a [u8]>,
+    Option<String>,
+);
+
+fn bounded_outcome(result: &HttpResult) -> Result<EncodedOutcome<'_>> {
+    Ok(match result {
         Ok(response) => {
             if !(100..=599).contains(&response.status) {
                 return fail(
@@ -436,7 +442,46 @@ pub fn effect_complete(
             }
             (None, None, None, Some(json))
         }
+    })
+}
+
+/// Save one bounded observed outcome. This records an already-admitted effect;
+/// it does not authorize dispatch or publication. An in-flight outcome may be
+/// recorded after cancellation. Once pruned, payloads can never be restored.
+/// Exact completion replay is harmless; different/completed results conflict.
+/// On invalid/oversized completion the original indeterminate receipt survives.
+pub fn effect_complete(
+    tx: &Transaction<'_>,
+    record: &InvocationRecord,
+    effect_key: &str,
+    fingerprint: &str,
+    result: &std::result::Result<PluginHttpResponse, PluginHostError>,
+) -> Result<()> {
+    validate_key(effect_key, fingerprint)?;
+    let record = verify_record(tx, record)?;
+    if is_expired(tx, &record)? {
+        return expired();
+    }
+    let Some(saved) = saved_effect(tx, &record, effect_key)? else {
+        return fail(
+            PluginHostErrorCode::NotFound,
+            PluginEffectObservation::NotDispatched,
+        );
     };
+    if saved.fingerprint != fingerprint {
+        return conflict();
+    }
+    if saved.state == "expired" {
+        return expired();
+    }
+    if saved.state == "completed" {
+        return if saved.result()? == *result {
+            Ok(())
+        } else {
+            conflict()
+        };
+    }
+    let (status, headers, body, error) = bounded_outcome(result)?;
     let changed = tx.execute(
         "UPDATE plugin_effect_receipts SET state='completed',response_status=?4,response_headers=?5,response_body=?6,error_json=?7 WHERE workspace_id=?1 AND invocation_id=?2 AND effect_key=?3 AND state='pending' AND fingerprint=?8",
         params![record.workspace_id, record.invocation_id, effect_key, status, headers, body, error, fingerprint],
@@ -492,4 +537,4 @@ pub fn prune(tx: &Transaction<'_>, workspace: &str, now_ms: i64) -> Result<usize
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

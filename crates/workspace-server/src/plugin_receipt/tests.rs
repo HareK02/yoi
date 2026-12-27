@@ -111,7 +111,7 @@ impl Fixture {
         self.write(|tx| effect_admit(tx, record, key, &fingerprint(seed), now))
     }
 }
-fn make_plan(
+pub(crate) fn make_plan(
     id: &str,
     config: &str,
     workspace: &str,
@@ -988,3 +988,6 @@ fn pruning_one_workspace_does_not_remove_another_workspaces_saved_result() {
         0
     );
 }
+
+#[path = "postgres_tests.rs"]
+mod postgres_tests;
