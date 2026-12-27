@@ -289,6 +289,26 @@ pub(crate) fn decode_catalog_artifact(
     result.revocation_reason = reason;
     Ok(result)
 }
+/// Normalized catalog columns and the immutable metadata describe one artifact.
+pub(crate) fn validate_catalog_artifact_identity(
+    artifact: &PluginArtifact,
+    installation_package_id: &str,
+    artifact_digest: &str,
+    package_digest: &str,
+    version: &str,
+    size: i64,
+) -> Result<()> {
+    if artifact.package_id != installation_package_id
+        || artifact.artifact_digest != artifact_digest
+        || artifact.package_digest != package_digest
+        || artifact.version != version
+        || i64::from(artifact.artifact_size) != size
+    {
+        return fail(PluginCatalogError::Unavailable);
+    }
+    Ok(())
+}
+
 pub(crate) fn load_installation(
     conn: &Connection,
     workspace: &str,

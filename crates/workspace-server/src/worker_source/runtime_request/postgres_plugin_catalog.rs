@@ -18,8 +18,8 @@ use crate::plugin_catalog::{
     ACTOR_UPLOAD_BYTES, MAX_ACTOR_UPLOADS, MAX_ARTIFACTS, MAX_INSTALLATIONS, MAX_UPLOADS,
     PluginCatalogError, WORKSPACE_BYTES, bounded, check_installation_epoch, compare_data_schemas,
     decode, decode_catalog_artifact, encode, fail, id, kind_name, operation_fingerprint,
-    prepare_upload, publish_blob, validate_alias, validate_identity, validate_revocation,
-    verify_saved_upload_bytes,
+    prepare_upload, publish_blob, validate_alias, validate_catalog_artifact_identity,
+    validate_identity, validate_revocation, verify_saved_upload_bytes,
 };
 use crate::{Error, Result};
 
@@ -657,14 +657,9 @@ async fn load_artifacts(
         let artifact = decode_catalog_artifact(
             row.try_get(0).map_err(unavailable)?, row.try_get(1).map_err(unavailable)?, row.try_get(2).map_err(unavailable)?,
         )?;
-        if artifact.package_id != current.package_id
-            || artifact.artifact_digest != row.try_get::<_, &str>(3).map_err(unavailable)?
-            || artifact.package_digest != row.try_get::<_, &str>(4).map_err(unavailable)?
-            || artifact.version != row.try_get::<_, &str>(5).map_err(unavailable)?
-            || i64::from(artifact.artifact_size) != row.try_get::<_, i64>(6).map_err(unavailable)?
-        {
-            return fail(PluginCatalogError::Unavailable);
-        }
+        validate_catalog_artifact_identity(&artifact, &current.package_id,
+            row.try_get(3).map_err(unavailable)?, row.try_get(4).map_err(unavailable)?,
+            row.try_get(5).map_err(unavailable)?, row.try_get(6).map_err(unavailable)?)?;
         Ok(artifact)
     }).collect()
 }

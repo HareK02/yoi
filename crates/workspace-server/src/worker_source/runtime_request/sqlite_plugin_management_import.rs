@@ -64,7 +64,36 @@ pub(super) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
             )?;
         }
     }
+    validate_artifacts(conn)?;
     validate_operations(conn)
+}
+
+fn validate_artifacts(conn: &Connection) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT a.metadata_json,a.revoked,a.revocation_reason,i.package_id,
+                a.artifact_digest,a.package_digest,a.version,a.artifact_size
+         FROM main.plugin_artifacts a LEFT JOIN main.plugin_installations i
+           USING(workspace_id,installation_id)",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let invalid =
+            || reject("SQLite Plugin artifact metadata disagrees with its catalog columns");
+        let artifact =
+            catalog::decode_catalog_artifact(&row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)
+                .map_err(|_| invalid())?;
+        let installation_package = row.get::<_, Option<String>>(3)?.ok_or_else(invalid)?;
+        catalog::validate_catalog_artifact_identity(
+            &artifact,
+            &installation_package,
+            &row.get::<_, String>(4)?,
+            &row.get::<_, String>(5)?,
+            &row.get::<_, String>(6)?,
+            row.get(7)?,
+        )
+        .map_err(|_| invalid())?;
+    }
+    Ok(())
 }
 
 fn validate_operations(conn: &Connection) -> Result<()> {
