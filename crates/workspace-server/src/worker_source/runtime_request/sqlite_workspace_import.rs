@@ -213,6 +213,10 @@ macro_rules! table {
 
 #[path = "sqlite_configuration_import.rs"]
 mod configuration;
+#[path = "sqlite_external_workdir_import.rs"]
+mod external_workdir;
+#[path = "sqlite_feature_create_import.rs"]
+mod feature_create;
 #[path = "sqlite_flow_source_import.rs"]
 mod flow_sources;
 #[path = "sqlite_legacy_job_recovery.rs"]
@@ -370,6 +374,8 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(plugin_data::TABLES)
         .chain(repository_access::TABLES)
         .chain(configuration::TABLES)
+        .chain(external_workdir::TABLES)
+        .chain(feature_create::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -608,7 +614,8 @@ impl Table {
     }
 }
 
-// Limit admission to the ordinary bound Core Worker lifecycle. Registry and
+// Beyond the independently validated Subject Body Start aliases, limit admission
+// to the ordinary bound Core Worker lifecycle. Registry and
 // allocator rows never decide whether a reservation is completed: compensation
 // may leave gaps and an unresolved reservation may have a registry projection.
 fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
@@ -617,7 +624,10 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM main.worker_create_reservations r
                 WHERE NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
                     WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
-                          (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id)))",
+                          (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id))
+                  AND NOT EXISTS (SELECT 1 FROM main.worker_create_operation_bindings b
+                    WHERE (b.workspace_id,b.allocation_key)=(r.workspace_id,r.allocation_key)
+                      AND 'manual:' || b.operation_id=r.allocation_key))",
             "unsupported SQLite Worker reservation without a matching legacy launch",
         ),
         (
@@ -1035,6 +1045,7 @@ struct Snapshot {
     user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
     mr_source_next: i64,
+    external_workdir_observation_next: i64,
 }
 
 impl Snapshot {
@@ -1079,6 +1090,7 @@ impl Snapshot {
             ],
         )?;
         configuration::validate(&conn)?;
+        external_workdir::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;
         runtime_enrollment::validate(&conn)?;
@@ -1168,7 +1180,8 @@ impl Snapshot {
             .collect::<Result<_>>()?;
         mr_import::validate(&conn)?;
         implementation_results::validate(&conn)?;
-        subject_import::validate(&conn, native_subjects)?;
+        let active_start_subjects = feature_create::validate(&conn)?;
+        subject_import::validate(&conn, native_subjects, &active_start_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
         validate_related_workers(&conn)?;
@@ -1210,6 +1223,7 @@ impl Snapshot {
             user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
             mr_source_next: watermark(mr_import::SOURCE_OBSERVATIONS)?.unwrap_or(0) + 1,
+            external_workdir_observation_next: external_workdir::next_observation(&conn)?,
         })
     }
 
@@ -1232,12 +1246,22 @@ impl Snapshot {
                 if has_mr_events {
                     mr_import::defer_thread_fk(tx).await?;
                 }
+                let has_external_grants =
+                    imported_tables().zip(&self.tables).any(|(table, rows)| {
+                        table.name == external_workdir::GRANTS && !rows.is_empty()
+                    });
                 for (table, rows) in imported_tables().zip(&self.tables) {
                     // On the fresh, uncommitted catalog, preserve saved dependent
                     // rows instead of creating notification changes or key references.
                     let trigger = match table.name {
                         USER_NOTIFICATIONS => Some("user_notification_created"),
                         "passkey_credentials" => Some("passkey_metadata_insert"),
+                        // This is a copy of the source ledger, not a new attach.
+                        // Preflight checked the saved owner including terminal
+                        // grants already fenced while an attachment still exists.
+                        "worker_workdir_links" if has_external_grants => {
+                            Some("external_workdir_attach_fence_and_owner")
+                        }
                         // Preserve existing pre-allocation rejection proof,
                         // validated against the old transition's invariant.
                         "backend_job_attempts" => Some("backend_job_attempt_evidence"),
@@ -1406,9 +1430,14 @@ impl Snapshot {
         Ok(())
     }
 
-    fn allocators(&self) -> [(&'static str, i64, &'static str); 8] {
+    fn allocators(&self) -> [(&'static str, i64, &'static str); 9] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
+            (
+                external_workdir::OBSERVATION_SEQUENCE,
+                self.external_workdir_observation_next,
+                external_workdir::OBSERVATIONS,
+            ),
             (
                 NOTIFICATION_SEQUENCE,
                 self.notification_next,
