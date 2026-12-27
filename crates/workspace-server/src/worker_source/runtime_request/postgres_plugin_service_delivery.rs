@@ -269,6 +269,49 @@ fn consumer(c: &service::Consumer, event: &str) -> PluginConsumer {
     }
 }
 
+/// Bind a finite nested Host operation to the presently executing native
+/// attempt. The retained consumer and invocation rows alone are insufficient.
+pub(in super::super) async fn lock_host_invocation(
+    tx: &Transaction<'_>,
+    admitted: &AdmittedPluginOperation,
+    name: &str,
+    kinds: &[PluginTicketEventType],
+    lease: &PluginServiceLease,
+    invocation_id: &str,
+) -> Result<InvocationRecord> {
+    let c = fence(tx, admitted, name, kinds, lease).await?.consumer;
+    let event = c.current_event_id.as_deref().ok_or_else(denied)?;
+    if c.pause.is_some()
+        || c.current_sequence.is_none()
+        || c.invocation_id.as_deref() != Some(invocation_id)
+    {
+        return Err(denied());
+    }
+    let attempt = prior_attempt(tx, &c, lease, event)
+        .await?
+        .ok_or_else(denied)?;
+    if !attempt.same_lease || attempt.completion.is_some() || attempt.invocation != invocation_id {
+        return Err(denied());
+    }
+    let mut record = InvocationLedger::new(tx)
+        .await?
+        .lock_service_delivery(
+            &admitted.plan,
+            &c.installation,
+            &consumer(&c, event),
+            invocation_id,
+        )
+        .await?;
+    let now_ms = now(tx).await?;
+    ensure_live(&c, now_ms)?;
+    if c.next_attempt_ms <= now_ms {
+        return Err(conflict());
+    }
+    crate::plugin_data::active(&record, now_ms)?;
+    record.service_lease = Some(lease.clone());
+    Ok(record)
+}
+
 /// None is an intentionally opaque committed pause (or an already paused
 /// consumer). Never expose human diagnostics from the Worker Poll response.
 pub(in super::super) async fn poll(

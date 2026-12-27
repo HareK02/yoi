@@ -271,11 +271,58 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         &self,
         supplied: &InvocationRecord,
     ) -> Result<InvocationRecord> {
-        let saved = self
+        // The public authority wrapper binds the current plan, declarations
+        // and Worker policy before calling the effect. The ledger itself also
+        // requires the exact live attempt, not merely a supplied lease field.
+        if let Some(lease) = &supplied.service_lease {
+            let PluginConsumer::Consumer {
+                consumer_id,
+                event_id,
+                export_name,
+            } = &supplied.consumer
+            else {
+                return fail(
+                    PluginHostErrorCode::Denied,
+                    PluginEffectObservation::NotDispatched,
+                );
+            };
+            if consumer_id != &lease.consumer_id {
+                return conflict();
+            }
+            let denied = || {
+                host_error(
+                    PluginHostErrorCode::Denied,
+                    PluginEffectObservation::NotDispatched,
+                )
+            };
+            let row = self.tx.query_opt(
+                "SELECT attempt FROM plugin_service_consumers
+                 WHERE (workspace_id,consumer_id,runtime_id,worker_id,plan_id,installation_id,service_name)=
+                       ($1,$2,$3,$4,$5,$6,$7)
+                   AND current_event_id=$8 AND invocation_id=$9 AND lease_token=$10
+                   AND pause_reason IS NULL AND current_sequence IS NOT NULL FOR UPDATE",
+                &[&supplied.workspace_id, consumer_id, &supplied.execution.runtime_id, &supplied.execution.worker_id,
+                  &supplied.plan_id, &supplied.installation_id, export_name, event_id, &supplied.invocation_id, &lease.lease_token],
+            ).await.map_err(unavailable)?.ok_or_else(denied)?;
+            let attempt: i32 = row.try_get(0).map_err(unavailable)?;
+            // Use a fresh snapshot after the consumer lock, including after
+            // waiting for the concurrent Complete that may have closed it.
+            self.tx.query_opt(
+                "SELECT 1 FROM plugin_service_delivery_attempts a JOIN plugin_service_consumers c
+                   USING (workspace_id,consumer_id)
+                 WHERE (a.workspace_id,a.consumer_id,a.event_id,a.invocation_id,a.attempt)=($1,$2,$3,$4,$5)
+                   AND a.lease_digest=sha256(convert_to($6,'UTF8')) AND a.completion_fingerprint IS NULL
+                   AND LEAST(c.lease_until_ms,c.next_attempt_ms)>plugin_service_now_ms()",
+                &[&supplied.workspace_id, consumer_id, event_id, &supplied.invocation_id, &attempt, &lease.lease_token],
+            ).await.map_err(unavailable)?.ok_or_else(denied)?;
+        } else {
+            require_tool_call(&supplied.consumer, false)?;
+        }
+        let mut saved = self
             .read_invocation(&supplied.workspace_id, &supplied.invocation_id, true)
             .await?;
         verify_identity(supplied, &saved)?;
-        require_tool_call(&saved.consumer, supplied.service_lease.is_some())?;
+        saved.service_lease.clone_from(&supplied.service_lease);
         Ok(saved)
     }
 
@@ -370,9 +417,15 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
                 PluginEffectObservation::Indeterminate,
             );
         }
-        if let Some((saved, _)) = self.saved_effect(&record, key).await? {
+        if let Some((saved, native_admission)) = self.saved_effect(&record, key).await? {
             if saved.fingerprint != fingerprint {
                 return conflict();
+            }
+            if record.service_lease.is_some() && !native_admission {
+                return fail(
+                    PluginHostErrorCode::Indeterminate,
+                    PluginEffectObservation::Indeterminate,
+                );
             }
             return Ok(EffectAdmission::Replay(saved.result()?));
         }
@@ -458,6 +511,7 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
     }
 
     pub(crate) async fn cancel(&self, supplied: &InvocationRecord) -> Result<()> {
+        require_tool_call(&supplied.consumer, supplied.service_lease.is_some())?;
         let record = self.lock_record(supplied).await?;
         if !record.cancelled {
             self.tx.execute(

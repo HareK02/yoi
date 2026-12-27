@@ -122,6 +122,7 @@ impl PostgresCatalog {
         workspace: String,
         source: ServerRuntimeSource,
         invocation_id: String,
+        service_lease: Option<PluginServiceLease>,
         ticket: (String, PluginTicketAccess),
         effect: impl for<'a, 'client> FnOnce(
             &'a Transaction<'client>,
@@ -137,12 +138,13 @@ impl PostgresCatalog {
             workspace,
             source,
             invocation_id,
+            service_lease,
             PluginHostOperation::Admit,
             false,
-            move |tx, origin, record, admitted| {
+            Some(ticket),
+            move |tx, record, admitted, ticket_id| {
                 Box::pin(async move {
-                    let ticket_id = authorize_ticket(tx, &origin, &ticket.0, ticket.1).await?;
-                    effect(tx, record, admitted, ticket_id).await
+                    effect(tx, record, admitted, ticket_id.ok_or_else(denied)?).await
                 })
             },
         )
@@ -338,6 +340,7 @@ impl PostgresCatalog {
         workspace: String,
         source: ServerRuntimeSource,
         invocation_id: String,
+        service_lease: Option<PluginServiceLease>,
         operation: PluginHostOperation,
         require_publish: bool,
         effect: impl for<'a, 'client> FnOnce(
@@ -353,9 +356,11 @@ impl PostgresCatalog {
             workspace,
             source,
             invocation_id,
+            service_lease,
             operation,
             require_publish,
-            move |tx, _, record, admitted| effect(tx, record, admitted),
+            None,
+            move |tx, record, admitted, _| effect(tx, record, admitted),
         )
         .await
     }
@@ -365,13 +370,15 @@ impl PostgresCatalog {
         workspace: String,
         source: ServerRuntimeSource,
         invocation_id: String,
+        service_lease: Option<PluginServiceLease>,
         operation: PluginHostOperation,
         require_publish: bool,
+        ticket: Option<(String, PluginTicketAccess)>,
         effect: impl for<'a, 'client> FnOnce(
             &'a Transaction<'client>,
-            BoundWorkerPolicyEffect<'a, 'client>,
             InvocationRecord,
             AdmittedPluginOperation,
+            Option<String>,
         )
             -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
         + Send
@@ -387,6 +394,44 @@ impl PostgresCatalog {
             move |tx, origin| {
                 Box::pin(async move {
                     let origin = origin.bind(tx, denied).await?;
+                    if let Some(lease) = service_lease {
+                        let (plan_id, installation_id, name) =
+                            plugin_service::selection(&origin, &lease.consumer_id).await?;
+                        let selection = PluginToolAdmission {
+                            plan_id,
+                            installation_id,
+                            tools: vec![],
+                            operation,
+                        };
+                        let admitted = admit(
+                            tx,
+                            &origin,
+                            &catalog,
+                            selection,
+                            require_publish,
+                            Some(&name),
+                        )
+                        .await?;
+                        let kinds = service_subscriptions(&admitted, &name)?;
+                        // Poll locks the Ticket before the consumer and ledger.
+                        // A Data effect must not invert that order.
+                        let ticket_id = match &ticket {
+                            Some((selector, access)) => {
+                                Some(authorize_ticket(tx, &origin, selector, *access).await?)
+                            }
+                            None => None,
+                        };
+                        let record = plugin_service::lock_host_invocation(
+                            tx,
+                            &admitted,
+                            &name,
+                            &kinds,
+                            &lease,
+                            &invocation_id,
+                        )
+                        .await?;
+                        return effect(tx, record, admitted, ticket_id).await;
+                    }
                     let ledger = InvocationLedger::new(tx).await?;
                     let record = ledger.lookup(origin.workspace(), &invocation_id).await?;
                     let worker = origin.worker();
@@ -413,7 +458,13 @@ impl PostgresCatalog {
                     // Lock invocation after Worker, config, pinned artifact and
                     // reference. All ledger/Data effects must use this order.
                     let current = ledger.lock_record(&record).await?;
-                    effect(tx, origin, current, admitted).await
+                    let ticket_id = match &ticket {
+                        Some((selector, access)) => {
+                            Some(authorize_ticket(tx, &origin, selector, *access).await?)
+                        }
+                        None => None,
+                    };
+                    effect(tx, current, admitted, ticket_id).await
                 })
             },
         )
@@ -526,6 +577,23 @@ async fn admit(
     // Match Config adoption's lock order: config first, then installation and
     // artifact. Keep the loaded snapshot through binding digest verification.
     let config = workspace_bootstrap::read_config(tx, workspace).await?;
+    if service.is_some() {
+        // A retained plan may still be readable after it stops being the
+        // Worker's selected plan. Do not admit or replay under it.
+        tx.query_opt(
+            "SELECT 1 FROM worker_plugin_launches
+             WHERE (workspace_id,runtime_id,worker_id,plan_id)=($1,$2,$3,$4) FOR SHARE",
+            &[
+                &workspace,
+                &execution.runtime_id,
+                &execution.worker_id,
+                &plan_id,
+            ],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(denied)?;
+    }
     let plan = subject_plugin_read::lock_plugin_plan(tx, workspace, &plan_id).await?;
     let pin = policy::select_pin(&plan, &execution, &installation_id, &tools, service)?;
     let reference_kind = policy::retained_reference_kind(&plan)?;

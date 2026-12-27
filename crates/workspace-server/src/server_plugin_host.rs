@@ -1256,11 +1256,13 @@ pub(super) async fn execute_postgres(
                     .run_plugin_service_delivery(workspace, source, request)
                     .await
                     .map_err(policy::map_error)?,
-                // Nested Host effects need an additional invocation/attempt/receipt fence.
-                _ => {
-                    return Err(policy::map_error(policy::failure(
-                        PluginHostErrorCode::Unsupported,
-                    )));
+                PluginServiceRequest::Host { lease, request } => {
+                    let response =
+                        execute_postgres_invocation(host, workspace, source, *request, Some(lease))
+                            .await?;
+                    PluginServiceResponse::Host {
+                        response: Box::new(response.try_into().map_err(|_| denied())?),
+                    }
                 }
             };
             Ok(PluginHostResponse::Service { response })
@@ -1336,6 +1338,7 @@ pub(super) async fn execute_postgres(
                     workspace,
                     source,
                     invocation_id,
+                    None,
                     PluginHostOperation::Admit,
                     false,
                     |tx, record, _| {
@@ -1351,7 +1354,24 @@ pub(super) async fn execute_postgres(
                 .map_err(policy::map_error)?;
             Ok(PluginHostResponse::Authorized)
         }
-        PluginHostRequest::Authorize {
+        request => {
+            let invocation = request.try_into().map_err(|_| denied())?;
+            execute_postgres_invocation(host, workspace, source, invocation, None).await
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn execute_postgres_invocation(
+    host: &PostgresPluginHost,
+    workspace: String,
+    source: ServerRuntimeSource,
+    request: PluginInvocationRequest,
+    service_lease: Option<PluginServiceLease>,
+) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let catalog = &host.catalog;
+    match request {
+        PluginInvocationRequest::Authorize {
             invocation_id,
             operation,
         } => {
@@ -1360,6 +1380,7 @@ pub(super) async fn execute_postgres(
                     workspace,
                     source,
                     invocation_id,
+                    service_lease,
                     operation,
                     false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
@@ -1368,7 +1389,7 @@ pub(super) async fn execute_postgres(
                 .map_err(policy::map_error)?;
             Ok(PluginHostResponse::Authorized)
         }
-        PluginHostRequest::Open {
+        PluginInvocationRequest::Open {
             invocation_id,
             slot,
         } => {
@@ -1377,6 +1398,7 @@ pub(super) async fn execute_postgres(
                     workspace,
                     source,
                     invocation_id,
+                    service_lease,
                     PluginHostOperation::Open { slot },
                     false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
@@ -1385,7 +1407,7 @@ pub(super) async fn execute_postgres(
                 .map_err(policy::map_error)?;
             Ok(PluginHostResponse::Opened)
         }
-        PluginHostRequest::Log {
+        PluginInvocationRequest::Log {
             invocation_id,
             entry,
         } => {
@@ -1394,6 +1416,7 @@ pub(super) async fn execute_postgres(
                     workspace,
                     source,
                     invocation_id.clone(),
+                    service_lease,
                     PluginHostOperation::Log,
                     false,
                     |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
@@ -1404,29 +1427,28 @@ pub(super) async fn execute_postgres(
             tracing::debug!(invocation = %invocation_id, "plugin log event admitted");
             Ok(PluginHostResponse::Logged)
         }
-        PluginHostRequest::Send {
+        PluginInvocationRequest::Send {
             invocation_id,
             slot,
             request,
         } => {
-            host.send(workspace, source, invocation_id, slot, request)
-                .await
+            host.send(
+                workspace,
+                source,
+                invocation_id,
+                service_lease,
+                slot,
+                request,
+            )
+            .await
         }
-        request @ (PluginHostRequest::ResolveTicket { .. }
-        | PluginHostRequest::ReadTicket { .. }
-        | PluginHostRequest::DataGet { .. }
-        | PluginHostRequest::DataMutate { .. }
-        | PluginHostRequest::DataList { .. }
-        | PluginHostRequest::DataLookupMutation { .. }) => {
-            if service_lease().is_some() {
-                return Err(denied());
-            }
-            data::execute_postgres(catalog, source, workspace, request).await
+        request @ (PluginInvocationRequest::ResolveTicket { .. }
+        | PluginInvocationRequest::ReadTicket { .. }
+        | PluginInvocationRequest::DataGet { .. }
+        | PluginInvocationRequest::DataMutate { .. }
+        | PluginInvocationRequest::DataList { .. }
+        | PluginInvocationRequest::DataLookupMutation { .. }) => {
+            data::execute_postgres(catalog, source, workspace, request.into(), service_lease).await
         }
-        // Do not expose admission for later effects before the durable receipt
-        // storage and the execution owners are connected to this transaction.
-        _ => Err(policy::map_error(policy::failure(
-            PluginHostErrorCode::Unsupported,
-        ))),
     }
 }

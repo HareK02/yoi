@@ -1,4 +1,4 @@
-//! Product adapter for ToolCall Ticket and Data operations. The shared Plugin
+//! Product adapter for ToolCall and Service Ticket and Data operations. The shared Plugin
 //! invocation owner retains Worker, pin and ledger authority through commit.
 use super::*;
 use crate::{
@@ -13,6 +13,7 @@ pub(in crate::server::plugin_host) async fn execute(
     source: ServerRuntimeSource,
     workspace: String,
     request: PluginHostRequest,
+    service_lease: Option<server_api::PluginServiceLease>,
 ) -> std::result::Result<PluginHostResponse, PluginHostError> {
     let (invocation_id, selector, action) = data_request(request)?;
     let settles_write = matches!(action, Action::Mutate(..) | Action::List(..));
@@ -21,6 +22,7 @@ pub(in crate::server::plugin_host) async fn execute(
             workspace,
             source,
             invocation_id,
+            service_lease,
             (selector, action.access()),
             move |tx, record, admitted, ticket_id| {
                 Box::pin(async move { apply(tx, record, admitted, ticket_id, action).await })

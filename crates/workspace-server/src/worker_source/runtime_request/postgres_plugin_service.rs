@@ -20,7 +20,7 @@ use crate::{
 
 #[path = "postgres_plugin_service_delivery.rs"]
 mod delivery;
-pub(super) use delivery::{complete, poll, selection};
+pub(super) use delivery::{complete, lock_host_invocation, poll, selection};
 
 impl PostgresCatalog {
     pub(crate) async fn release_plugin_service(

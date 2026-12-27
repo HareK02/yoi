@@ -6,20 +6,24 @@ use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
 use server_api::{
-    PluginConsumer, PluginEffectObservation, PluginHostError, PluginHostErrorCode,
-    PluginHostRequest, PluginHostResponse, PluginInstallation, PluginInvocationRequest,
-    PluginLogEntry, PluginLogLevel, PluginOperationResponse, PluginServiceEventResult,
-    PluginServiceInvocationIdentity, PluginServiceLease, PluginServiceLifecycleDiagnostic,
-    PluginServiceLifecycleObservation, PluginServiceLifecycleOperation, PluginServiceRequest,
-    PluginServiceResponse, PluginTicketEventType, PluginUploadResponse,
+    PluginConsumer, PluginDataAddress, PluginDataCollection, PluginDataExpectation,
+    PluginDataMutation, PluginEffectObservation, PluginHostError, PluginHostErrorCode,
+    PluginHostRequest, PluginHostResponse, PluginHttpMethod, PluginHttpRequest, PluginInstallation,
+    PluginInvocationRequest, PluginInvocationResponse, PluginLogEntry, PluginLogLevel,
+    PluginOperationResponse, PluginServiceEventResult, PluginServiceInvocationIdentity,
+    PluginServiceLease, PluginServiceLifecycleDiagnostic, PluginServiceLifecycleObservation,
+    PluginServiceLifecycleOperation, PluginServiceRequest, PluginServiceResponse,
+    PluginTicketEventType, PluginUploadResponse,
 };
 use worker_runtime::auth::{
     RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial, RuntimeRequestSourceSigner,
     WORKSPACE_REQUEST_PERMISSION,
 };
+use yoi_workspace_server::plugin_binding::PluginConnectionBinding;
 use yoi_workspace_server::plugin_plan::{
-    ConfigProvenance, HostExecutionIdentity, PluginGrant, PluginPinProjection, PluginSurface,
-    ProfileProvenance, WorkerPluginExecutionPlan, WorkerPluginPin, WorkerPluginPlanInput,
+    BindingPolicyReference, ConfigProvenance, HostExecutionIdentity, PluginGrant,
+    PluginPinProjection, PluginSurface, ProfileProvenance, WorkerPluginExecutionPlan,
+    WorkerPluginPin, WorkerPluginPlanInput,
 };
 
 use super::*;
@@ -64,6 +68,7 @@ struct ServiceOwner<'a> {
     workspace: &'a str,
     runtime: &'a RuntimeIdentityMaterial,
     installation: &'a PluginInstallation,
+    binding: &'a PluginConnectionBinding,
 }
 
 struct Worker {
@@ -82,13 +87,15 @@ impl ServiceOwner<'_> {
             "plugin.service.consume",
             "plugin.log",
             "plugin.publish",
+            "plugin.connection.open",
+            "plugin.http.send",
         ];
         let mut grants = vec![json!({"kind":"namespace", "value":{
             "namespace":"plugin", "keys":plugin_keys,
         }})];
         if ticket_read {
             grants.push(json!({"kind":"namespace", "value":{
-                "namespace":"ticket", "keys":["ticket.read"],
+                "namespace":"ticket", "keys":["ticket.read", "ticket.extension.write"],
             }}));
         }
         let grant = CoreWorkerExecutionGrant {
@@ -109,7 +116,10 @@ impl ServiceOwner<'_> {
                 "plugin.service.consume",
                 "plugin.log",
                 "plugin.publish",
+                "plugin.connection.open",
+                "plugin.http.send",
                 "ticket.read",
+                "ticket.extension.write",
             ]))
             .unwrap(),
             source: CoreWorkerGrantSource::Account {
@@ -143,8 +153,18 @@ impl ServiceOwner<'_> {
                     PluginGrant::TicketEvents,
                     PluginGrant::TicketRead,
                     PluginGrant::Logging,
+                    PluginGrant::Https { slot: "api".into() },
+                    PluginGrant::TicketDataWrite {
+                        collection: "notes".into(),
+                        schema_id: "note".into(),
+                        schema_version: "1".into(),
+                    },
                 ],
-                bindings: vec![],
+                bindings: vec![BindingPolicyReference {
+                    slot: "api".into(),
+                    binding_id: "remote".into(),
+                    policy_digest: self.binding.digest(),
+                }],
             },
         )
         .unwrap();
@@ -214,8 +234,12 @@ impl ServiceOwner<'_> {
     }
 
     fn signed(&self, worker: &Worker, request: PluginServiceRequest) -> RequestBuilder {
+        self.signed_host(worker, PluginHostRequest::Service { request })
+    }
+
+    fn signed_host(&self, worker: &Worker, request: PluginHostRequest) -> RequestBuilder {
         let path = format!("/api/w/{}/plugin-host", self.workspace);
-        let bytes = serde_json::to_vec(&PluginHostRequest::Service { request }).unwrap();
+        let bytes = serde_json::to_vec(&request).unwrap();
         let proof = RuntimeRequestSourceSigner::from_identity(self.runtime)
             .issue(
                 self.audience,
@@ -304,6 +328,20 @@ async fn rejected_without_disclosure(
     code: PluginHostErrorCode,
     secrets: &[&str],
 ) {
+    let error = rejection(request, status, code, secrets).await;
+    assert_eq!(
+        error.effect,
+        PluginEffectObservation::NotDispatched,
+        "{error:?}"
+    );
+}
+
+async fn rejection(
+    request: RequestBuilder,
+    status: StatusCode,
+    code: PluginHostErrorCode,
+    secrets: &[&str],
+) -> PluginHostError {
     let response = request.send().await.unwrap();
     let actual = response.status();
     let body = response.text().await.unwrap();
@@ -313,7 +351,7 @@ async fn rejected_without_disclosure(
     }
     let error: PluginHostError = serde_json::from_str(&body).unwrap();
     assert_eq!(error.code, code);
-    assert_eq!(error.effect, PluginEffectObservation::NotDispatched);
+    error
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,6 +412,34 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         post("/plugins").json(&json!({"upload_id":upload.upload_id,"operation_key":"install-service","alias":"service"})),
         StatusCode::OK,
     ).await).unwrap();
+    // Admit an HTTPS binding with an intentionally absent fixture secret.
+    // Send exercises native receipt admission but must not call a provider.
+    let binding: PluginConnectionBinding = serde_json::from_value(json!({
+        "origin":"https://example.com", "methods":["POST"], "path_prefixes":["/events"],
+        "secret_ref":"service-fixture-missing", "limits": {
+            "timeout_ms":1000, "max_request_bytes":1024, "max_response_bytes":1024, "max_header_bytes":1024,
+        },
+    })).unwrap();
+    let config_text = r#"{ plugins = { enabled = {}; bindings = { remote = {
+        origin = "https://example.com"; methods = ["POST"]; path_prefixes = ["/events"];
+        secret_ref = "service-fixture-missing"; limits = {
+            timeout_ms = 1000; max_request_bytes = 1024; max_response_bytes = 1024; max_header_bytes = 1024;
+        };
+    }; }; }; }"#;
+    let config = workspace_json(
+        http.get(format!("{base}/config/adoption"))
+            .bearer_auth(token),
+        StatusCode::OK,
+    )
+    .await;
+    let main = yoi_workspace_server::config_source::MAIN_CONFIG_ENTRYPOINT;
+    workspace_json(post("/config/adoption/commit").json(&json!({
+        "operation_id":"service-host-config", "expected_head":config["history_head"],
+        "expected_catalog_digest":config["catalog_digest"], "source": {
+            "base_digest":config["state"]["snapshot"]["digest"], "entrypoints":config["state"]["contract"]["entrypoints"],
+            "changes":[{"kind":"update", "path":main, "expected_digest":config["state"]["snapshot"]["entries"][main]["content_digest"], "content":config_text}],
+        },
+    })), StatusCode::OK).await;
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     db.batch_execute("SET statement_timeout = '5s'")
@@ -386,6 +452,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         workspace,
         runtime: &runtime,
         installation: &installed.installation,
+        binding: &binding,
     };
     let account = owner["user"]["account_id"].as_str().unwrap();
     let worker = service.seed_worker(account, true).await;
@@ -533,21 +600,92 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     )];
     assert_eq!(service.invocations().await, invocations);
 
-    rejected(
-        service.signed(
-            &worker,
-            PluginServiceRequest::Host {
-                lease: lease.clone(),
-                request: Box::new(PluginInvocationRequest::ReadTicket {
-                    invocation_id,
-                    ticket_id: ticket_id.into(),
-                }),
+    let host = |lease: &PluginServiceLease, request| PluginServiceRequest::Host {
+        lease: lease.clone(),
+        request: Box::new(request),
+    };
+    let read = |invocation_id: &str| PluginInvocationRequest::ReadTicket {
+        invocation_id: invocation_id.into(),
+        ticket_id: ticket_id.into(),
+    };
+    let mutate = |invocation_id: &str, operation_key: &str| PluginInvocationRequest::DataMutate {
+        invocation_id: invocation_id.into(),
+        ticket_id: ticket_id.into(),
+        operation_key: operation_key.into(),
+        address: PluginDataAddress {
+            collection: PluginDataCollection {
+                collection: "notes".into(),
+                schema_id: "note".into(),
+                schema_version: "1".into(),
             },
-        ),
-        StatusCode::BAD_REQUEST,
-        PluginHostErrorCode::Unsupported,
+            key: "one".into(),
+        },
+        mutation: PluginDataMutation::Put {
+            expected: PluginDataExpectation::NeverWritten,
+            value_json: r#""first""#.into(),
+        },
+    };
+    let PluginServiceResponse::Host { response } =
+        ok(service.signed(&worker, host(&lease, read(&invocation_id)))).await
+    else {
+        panic!("expected nested Ticket result");
+    };
+    assert!(matches!(
+        *response,
+        PluginInvocationResponse::TicketRead { .. }
+    ));
+    rejected(
+        service.signed_host(&worker, read(&invocation_id).into()),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
     )
     .await;
+    rejected(
+        service.signed(&withheld, host(&lease, read(&invocation_id))),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    rejected(
+        service.signed(&worker, host(&lease, read("mismatched-invocation"))),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    let first = ok(service.signed(&worker, host(&lease, mutate(&invocation_id, "write")))).await;
+    assert!(
+        matches!(&first, PluginServiceResponse::Host { response } if matches!(**response, PluginInvocationResponse::DataMutated { .. }))
+    );
+    assert_eq!(
+        ok(service.signed(&worker, host(&lease, mutate(&invocation_id, "write")))).await,
+        first
+    );
+    // A saved receipt does not survive loss of the exact current launch selection.
+    let set_plan = |plan: Option<&str>| {
+        let plan = plan.map(str::to_owned);
+        let db = &db;
+        let id = worker.id.as_str();
+        async move {
+            assert_eq!(
+                db.execute(
+                    "UPDATE yoi_catalog.worker_plugin_launches SET plan_id=$3
+                WHERE workspace_id=$1 AND worker_id=$2",
+                    &[&workspace, &id, &plan]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        }
+    };
+    set_plan(None).await;
+    rejected(
+        service.signed(&worker, host(&lease, mutate(&invocation_id, "write"))),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    set_plan(Some(&worker.plan_id)).await;
     let complete = |lease: &PluginServiceLease| PluginServiceRequest::Complete {
         lease: lease.clone(),
         event_id: event_id.clone(),
@@ -587,6 +725,12 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         PluginHostErrorCode::Conflict,
     )
     .await;
+    rejected(
+        service.signed(&worker, host(&lease, mutate(&invocation_id, "write"))),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
     assert_eq!(service.cursor(&successor).await, acked);
     assert_eq!(
         ok(service.signed(&worker, poll(&successor))).await,
@@ -612,7 +756,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         result,
         failure: None,
     };
-    let retry = PluginServiceEventResult::RetryAfter { delay_ms: 0 };
+    let retry = PluginServiceEventResult::RetryAfter { delay_ms: 300_000 };
     for _ in 0..2 {
         assert_eq!(
             ok(service.signed(&worker, finish(&successor, retry.clone()))).await,
@@ -625,6 +769,18 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         PluginHostErrorCode::Conflict,
     )
     .await;
+    assert_eq!(
+        ok(service.signed(&worker, poll(&successor))).await,
+        PluginServiceResponse::Idle
+    );
+    // Advance the isolated fixture's due time without sleeping.
+    db.execute(
+        "UPDATE yoi_catalog.plugin_service_consumers SET next_attempt_ms=0
+        WHERE workspace_id=$1 AND consumer_id=$2",
+        &[&workspace, &successor.consumer_id],
+    )
+    .await
+    .unwrap();
     rejected(
         service.signed(&worker, poll(&successor)),
         StatusCode::CONFLICT,
@@ -711,7 +867,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         (
             second_attempt.event_id,
             second_attempt.attempt,
-            again,
+            again.clone(),
             expiry
         ),
         (retry_id.clone(), 2, retry_invocation.clone(), retry_expiry)
@@ -722,21 +878,75 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         PluginHostErrorCode::Conflict,
     )
     .await;
-    // An already-present indeterminate effect is history, not a receipt that
-    // Complete can convert into an Ack or Poll can turn into a fresh invocation.
-    db.execute(
-        "INSERT INTO yoi_catalog.plugin_effect_receipts
-        (workspace_id,invocation_id,effect_key,fingerprint,admitted_at_ms,state,error_json)
-        VALUES($1,$2,'fixture-pending',$3,1,'pending',$4)",
-        &[
-            &workspace,
-            &retry_invocation,
-            &format!("sha256:{}", "a".repeat(64)),
-            &r#"{"code":"indeterminate","effect":"indeterminate","diagnostic_id":"synthetic"}"#,
-        ],
+    rejected(
+        service.signed(&worker, host(&successor, read(&again))),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
     )
-    .await
-    .unwrap();
+    .await;
+    let open = PluginInvocationRequest::Open {
+        invocation_id: again.clone(),
+        slot: "api".into(),
+    };
+    assert!(
+        matches!(ok(service.signed(&worker, host(&retry_lease, open))).await,
+        PluginServiceResponse::Host { response } if *response == PluginInvocationResponse::Opened)
+    );
+    let send = || PluginInvocationRequest::Send {
+        invocation_id: again.clone(),
+        slot: "api".into(),
+        request: PluginHttpRequest {
+            method: PluginHttpMethod::Post,
+            path: "/events".into(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+            timeout_ms: 500,
+            effect_key: "fixture-pending".into(),
+        },
+    };
+    rejected(
+        service.signed(&worker, host(&successor, send())),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    rejected(
+        service.signed(&worker, host(&retry_lease, send())),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    assert!(
+        db.query_one(
+            "SELECT native_admission AND state='pending' FROM yoi_catalog.plugin_effect_receipts
+        WHERE workspace_id=$1 AND invocation_id=$2 AND effect_key='fixture-pending'",
+            &[&workspace, &again]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    let replay = rejection(
+        service.signed(&worker, host(&retry_lease, send())),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Indeterminate,
+        &[],
+    )
+    .await;
+    assert_eq!(replay.effect, PluginEffectObservation::Indeterminate);
+    let collision = rejection(
+        service.signed(
+            &worker,
+            host(&retry_lease, mutate(&again, "fixture-pending")),
+        ),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+        &[],
+    )
+    .await;
+    assert_eq!(collision.effect, PluginEffectObservation::Indeterminate);
+    // An unsettled effect cannot be converted into an Ack or a fresh invocation.
     assert_eq!(
         ok(service.signed(&worker, finish(&retry_lease, PluginServiceEventResult::Ack))).await,
         PluginServiceResponse::Completed
@@ -792,6 +1002,12 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     )
     .await
     .unwrap();
+    rejected(
+        service.signed(&archived, host(&archived_lease, read(archived_invocation))),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
     let blocked = PluginServiceRequest::Complete {
         lease: archived_lease.clone(),
         event_id: hidden_id.clone(),

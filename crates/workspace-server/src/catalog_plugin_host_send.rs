@@ -51,6 +51,7 @@ impl PostgresPluginHost {
         workspace: String,
         source: ServerRuntimeSource,
         invocation_id: String,
+        service_lease: Option<PluginServiceLease>,
         slot: String,
         request: PluginHttpRequest,
     ) -> std::result::Result<PluginHostResponse, PluginHostError> {
@@ -62,6 +63,7 @@ impl PostgresPluginHost {
                 workspace.clone(),
                 source.clone(),
                 invocation_id.clone(),
+                service_lease.clone(),
                 operation.clone(),
                 false,
                 move |tx, record, admitted| {
@@ -94,6 +96,7 @@ impl PostgresPluginHost {
                 &workspace,
                 &source,
                 &invocation_id,
+                service_lease.as_ref(),
                 operation.clone(),
                 &binding,
                 false,
@@ -117,6 +120,7 @@ impl PostgresPluginHost {
                         workspace.clone(),
                         source.clone(),
                         invocation_id.clone(),
+                        service_lease.clone(),
                         operation.clone(),
                         false,
                         move |tx, record, _| {
@@ -153,6 +157,7 @@ impl PostgresPluginHost {
             &workspace,
             &source,
             &invocation_id,
+            service_lease.as_ref(),
             operation,
             &binding,
             true,
@@ -170,6 +175,7 @@ impl PostgresPluginHost {
         workspace: &str,
         source: &ServerRuntimeSource,
         invocation_id: &str,
+        service_lease: Option<&PluginServiceLease>,
         operation: PluginHostOperation,
         binding: &PluginConnectionBinding,
         require_publish: bool,
@@ -180,6 +186,7 @@ impl PostgresPluginHost {
                 workspace.into(),
                 source.clone(),
                 invocation_id.into(),
+                service_lease.cloned(),
                 operation,
                 require_publish,
                 move |_, record, admitted| {
