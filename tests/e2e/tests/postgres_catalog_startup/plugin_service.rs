@@ -1123,7 +1123,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         service.cursor(&after_resume).await,
         (recovery_sequence, Some(recovery_id.clone()))
     );
-    let attempts = db.query("SELECT attempt,invocation_id,completion_fingerprint IS NOT NULL,retry
+    let attempts = db.query("SELECT attempt,invocation_id,completion_fingerprint IS NOT NULL,disposition
         FROM yoi_catalog.plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2 ORDER BY attempt",
         &[&workspace,&exhausted_lease.consumer_id]).await.unwrap();
     assert_eq!(attempts.len(), 6);
@@ -1131,7 +1131,10 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         assert_eq!(row.get::<_, i32>(0), i as i32 + 1);
         assert_eq!(row.get::<_, String>(1), exhausted_invocation);
         assert!(row.get::<_, bool>(2));
-        assert_eq!(row.get::<_, bool>(3), i < 5);
+        assert_eq!(
+            row.get::<_, String>(3),
+            if i < 5 { "retry_after" } else { "ack" }
+        );
     }
 
     let PluginServiceResponse::Delivery {
@@ -1206,7 +1209,7 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     assert_eq!(stopped["attempt"], 1);
     assert_eq!(service.cursor(&stopped_lease).await, (retry_sequence, None));
     let row = db.query_one("SELECT invocation_id,lease_digest=sha256(convert_to($3,'UTF8')),
-        completion_lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint IS NOT NULL, NOT retry
+        completion_lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint IS NOT NULL, disposition = 'indeterminate'
         FROM yoi_catalog.plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2",
         &[&workspace, &stopped_lease.consumer_id, &initial_uncertain.lease_token, &control_lease.lease_token]).await.unwrap();
     assert_eq!(row.get::<_, String>(0), uncertain_invocation);
@@ -1232,8 +1235,8 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     ];
     rejected_without_disclosure(
         service.signed(&withheld, poll(&withheld_lease)),
-        StatusCode::FORBIDDEN,
-        PluginHostErrorCode::Denied,
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
         &secrets,
     )
     .await;
@@ -1296,6 +1299,31 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     assert_eq!(saved.get::<_, i32>(2), 2);
     assert_eq!(saved.get::<_, String>(3), historical);
     assert_eq!(saved.get::<_, String>(4), "indeterminate");
+    assert_eq!(service.invocations().await, retained);
+
+    // Withdraw the Ticket table only in this private fixture to fail the
+    // storage read without changing grants or the retained delivery head.
+    db.batch_execute("ALTER TABLE typed_tickets RENAME TO fixture_unavailable_tickets")
+        .await
+        .unwrap();
+    rejected_without_disclosure(
+        service.signed(&missing, poll(&missing_lease)),
+        StatusCode::SERVICE_UNAVAILABLE,
+        PluginHostErrorCode::Unavailable,
+        &secrets,
+    )
+    .await;
+    db.batch_execute("ALTER TABLE fixture_unavailable_tickets RENAME TO typed_tickets")
+        .await
+        .unwrap();
+    let after_failure =
+        workspace_json(admin_diagnostics(token, &missing_lease), StatusCode::OK).await;
+    assert!(after_failure["pause_reason"].is_null());
+    assert!(after_failure["current_event_id"].is_null());
+    assert_eq!(
+        service.cursor(&missing_lease).await,
+        (recovery_sequence, None)
+    );
     assert_eq!(service.invocations().await, retained);
 
     // Leave the actual committed changed event in the outbox but remove its
@@ -1407,8 +1435,8 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
     assert_eq!(service.invocations().await, retained);
     rejected_without_disclosure(
         service.signed(&denied_deleted, poll(&denied_deleted_lease)),
-        StatusCode::FORBIDDEN,
-        PluginHostErrorCode::Denied,
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
         &[ticket_id, deleted_id, &hidden_ref, &hidden_digest],
     )
     .await;
@@ -1465,9 +1493,413 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         (deleted_sequence, Some(deleted_id.into()))
     );
 
+    assert_eq!(
+        ok(service.signed(&denied_deleted, release(&denied_deleted_lease))).await,
+        PluginServiceResponse::Released
+    );
+    let PluginServiceResponse::Diagnostics {
+        diagnostics: denied,
+    } = ok(service.signed(&denied_deleted, diagnostics(&denied_deleted_lease))).await
+    else {
+        panic!("expected a durable pause");
+    };
+    assert_eq!(
+        denied.pause_reason,
+        Some(server_api::PluginServicePauseReason::Authorization)
+    );
+    assert!(!denied.lease_active);
+    assert_eq!(denied.current_event_id, None);
+    let denied_owner = workspace_json(
+        admin_diagnostics(token, &denied_deleted_lease),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied_owner["current_event_id"], deleted_id);
+    workspace_json(
+        manage(
+            token,
+            &denied_deleted_lease,
+            "authorization",
+            json!({"kind":"skip", "event_id": deleted_id}),
+            "skip-denied-deleted",
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let denied_audit = db
+        .query_one(
+            "SELECT action_json::json->>'event_id' FROM plugin_service_recovery_audit
+        WHERE workspace_id=$1 AND consumer_id=$2 AND operation_key='skip-denied-deleted'",
+            &[&workspace, &denied_deleted_lease.consumer_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_audit.get::<_, String>(0), deleted_id);
+
+    assert_queue_pressure_recovery(&service, account, token, member_token).await;
+
     server.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();
     product.finish();
+}
+
+/// Use the same signed product path for both a native attempt that hits
+/// pressure and a not-yet-delivered head protected by that pressure stop.
+async fn assert_queue_pressure_recovery(
+    service: &ServiceOwner<'_>,
+    account: &str,
+    owner: &str,
+    member: &str,
+) {
+    use server_api::PluginServicePauseReason as Pause;
+    let db = service.db;
+    let w = service.workspace;
+    let base = format!("{}/api/w/{w}", service.audience);
+    let create_ticket = |title: &str| {
+        service
+            .http
+            .post(format!("{base}/tickets"))
+            .bearer_auth(owner)
+            .json(&json!({
+                "title": title, "body": "pressure fixture", "kind": "task", "priority": "P2",
+                "workflow_state": "open", "labels": [], "risk_flags": [], "targets": [],
+            }))
+    };
+    let owner_diagnostics = |bearer: &str, lease: &PluginServiceLease| {
+        service
+            .http
+            .get(format!(
+                "{base}/plugins/service-consumers/{}",
+                lease.consumer_id
+            ))
+            .bearer_auth(bearer)
+    };
+    let recover = |lease: &PluginServiceLease, expected: &str, action: Value, operation: &str| {
+        service
+            .http
+            .post(format!("{base}/plugins/service-consumers/recover"))
+            .bearer_auth(owner)
+            .json(&json!({
+                "consumer_id": lease.consumer_id, "expected_pause": expected, "action": action,
+                "operation_key": operation, "reason": "queue pressure fixture",
+            }))
+    };
+    let poll = |lease: &PluginServiceLease| PluginServiceRequest::Poll {
+        lease: lease.clone(),
+    };
+    let release = |lease: &PluginServiceLease| PluginServiceRequest::Release {
+        lease: lease.clone(),
+    };
+    let complete =
+        |lease: &PluginServiceLease, event: &str, result| PluginServiceRequest::Complete {
+            lease: lease.clone(),
+            event_id: event.into(),
+            result,
+            failure: None,
+        };
+
+    let retry_worker = service.seed_worker(account, true).await;
+    let initial = service.acquire(&retry_worker).await;
+    let live_ticket = workspace_json(create_ticket("Retry fixture Ticket"), StatusCode::OK).await;
+    let live_id = live_ticket["id"].as_str().unwrap();
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id,
+        ..
+    } = ok(service.signed(&retry_worker, poll(&initial))).await
+    else {
+        panic!("expected delivery before pressure");
+    };
+    let event = envelope.event_id;
+    assert_eq!(envelope.attempt, 1);
+    assert_eq!(
+        ok(service.signed(
+            &retry_worker,
+            complete(&initial, &event, PluginServiceEventResult::Reject)
+        ))
+        .await,
+        PluginServiceResponse::Completed
+    );
+    assert_eq!(
+        ok(service.signed(&retry_worker, release(&initial))).await,
+        PluginServiceResponse::Released
+    );
+    let rejected_diag = workspace_json(owner_diagnostics(owner, &initial), StatusCode::OK).await;
+    assert_eq!(rejected_diag["pause_reason"], "rejected");
+    workspace_json(
+        recover(
+            &initial,
+            "rejected",
+            json!({"kind":"resume"}),
+            "pressure-resume-rejected",
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let second = service.acquire(&retry_worker).await;
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id: again,
+        ..
+    } = ok(service.signed(&retry_worker, poll(&second))).await
+    else {
+        panic!("expected audited Resume of Reject");
+    };
+    assert_eq!(
+        (envelope.event_id.as_str(), envelope.attempt, again.as_str()),
+        (event.as_str(), 2, invocation_id.as_str())
+    );
+    assert_eq!(
+        ok(service.signed(
+            &retry_worker,
+            complete(
+                &second,
+                &event,
+                PluginServiceEventResult::RetryAfter { delay_ms: 300_000 }
+            )
+        ))
+        .await,
+        PluginServiceResponse::Completed
+    );
+
+    let full_worker = service.seed_worker(account, true).await;
+    let full = service.acquire(&full_worker).await;
+    let full_start = service.cursor(&full).await;
+    let gone_ticket = workspace_json(create_ticket("Undelivered Ticket"), StatusCode::OK).await;
+    let gone_id = gone_ticket["id"].as_str().unwrap();
+    let head = db
+        .query_one(
+            "SELECT sequence,event_id,domain_event_ref,content_digest
+        FROM typed_ticket_service_outbox WHERE workspace_id=$1 AND ticket_id=$2",
+            &[&w, &gone_id],
+        )
+        .await
+        .unwrap();
+    let stopped_sequence: i64 = head.get(0);
+    let stopped_id: String = head.get(1);
+    let secrets = [
+        gone_id,
+        stopped_id.as_str(),
+        head.get::<_, &str>(2),
+        head.get::<_, &str>(3),
+    ];
+    assert_eq!(
+        db.execute(
+            "DELETE FROM typed_tickets WHERE workspace_id=$1 AND ticket_id=$2",
+            &[&w, &gone_id]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    // Only the backlog size is staged. The stopped head and first attempt
+    // come from real Ticket/Service routes, not fabricated consumer state.
+    assert_eq!(db.execute("INSERT INTO typed_ticket_service_outbox
+        (workspace_id,event_id,ticket_id,event_type,occurred_at,domain_event_ref,content_digest,correlation_id,causation_id)
+        SELECT $1,lpad(to_hex(n),32,'0'),$2,'changed',$3,'pressure:'||n,repeat('b',64),'fixture','fixture'
+        FROM generate_series(10000,10254) n ORDER BY n",
+        &[&w,&live_id,&chrono::Utc::now().to_rfc3339()]).await.unwrap(),255);
+    let after_head = db
+        .query(
+            "SELECT sequence,event_id FROM typed_ticket_service_outbox
+        WHERE workspace_id=$1 AND sequence>$2 ORDER BY sequence LIMIT 2",
+            &[&w, &stopped_sequence],
+        )
+        .await
+        .unwrap();
+    let next_floor: i64 = after_head[0].get(0);
+    let retained_sequence: i64 = after_head[1].get(0);
+    let retained_id: String = after_head[1].get(1);
+
+    rejected_without_disclosure(
+        service.signed(&full_worker, poll(&full)),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+        &secrets,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(&full_worker, release(&full))).await,
+        PluginServiceResponse::Released
+    );
+    let diag = service.signed(
+        &full_worker,
+        PluginServiceRequest::Diagnostics {
+            consumer_id: full.consumer_id.clone(),
+        },
+    );
+    let PluginServiceResponse::Diagnostics { diagnostics } = ok(diag).await else {
+        panic!("expected Worker diagnostics");
+    };
+    assert_eq!(diagnostics.pause_reason, Some(Pause::QueueFull));
+    assert_eq!(diagnostics.queued, 256);
+    assert_eq!(diagnostics.current_event_id, None);
+    let redacted = workspace_json(owner_diagnostics(member, &full), StatusCode::OK).await;
+    assert!(redacted["current_event_id"].is_null());
+    let admin = workspace_json(owner_diagnostics(owner, &full), StatusCode::OK).await;
+    assert_eq!(admin["current_event_id"], stopped_id);
+    assert_eq!(service.cursor(&full).await, full_start);
+    let no_gap = recover(
+        &full,
+        "queue_full",
+        json!({"kind":"accept_gap"}),
+        "pressure-no-gap",
+    );
+    assert_eq!(no_gap.send().await.unwrap().status(), StatusCode::CONFLICT);
+
+    rejected(
+        service.signed(&retry_worker, poll(&second)),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(&retry_worker, release(&second))).await,
+        PluginServiceResponse::Released
+    );
+    let pressure = workspace_json(owner_diagnostics(owner, &second), StatusCode::OK).await;
+    assert_eq!(pressure["pause_reason"], "queue_full");
+    assert_eq!(pressure["current_event_id"], event);
+    workspace_json(
+        recover(
+            &second,
+            "queue_full",
+            json!({"kind":"resume"}),
+            "pressure-resume-retry",
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let third = service.acquire(&retry_worker).await;
+    let PluginServiceResponse::Delivery {
+        envelope,
+        invocation_id: again,
+        ..
+    } = ok(service.signed(&retry_worker, poll(&third))).await
+    else {
+        panic!("expected drained queue with retained invocation");
+    };
+    assert_eq!(
+        (envelope.event_id.as_str(), envelope.attempt, again.as_str()),
+        (event.as_str(), 3, invocation_id.as_str())
+    );
+    rejected(
+        service.signed(
+            &retry_worker,
+            complete(&second, &event, PluginServiceEventResult::Ack),
+        ),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(
+            &retry_worker,
+            complete(&third, &event, PluginServiceEventResult::Ack)
+        ))
+        .await,
+        PluginServiceResponse::Completed
+    );
+    let receipts = db
+        .query(
+            "SELECT invocation_id,disposition FROM plugin_service_delivery_attempts
+        WHERE workspace_id=$1 AND consumer_id=$2 ORDER BY attempt",
+            &[&w, &third.consumer_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|row| (row.get::<_, &str>(0), row.get::<_, &str>(1)))
+            .collect::<Vec<_>>(),
+        vec![
+            (invocation_id.as_str(), "reject"),
+            (invocation_id.as_str(), "retry_after"),
+            (invocation_id.as_str(), "ack")
+        ]
+    );
+
+    db.execute("UPDATE typed_ticket_service_outbox SET occurred_at=(clock_timestamp()-interval '31 days')::text
+        WHERE workspace_id=$1 AND sequence <= $2", &[&w,&next_floor]).await.unwrap();
+    let pruner = service.seed_worker(account, true).await;
+    let prune_lease = service.acquire(&pruner).await;
+    assert_eq!(
+        ok(service.signed(&pruner, poll(&prune_lease))).await,
+        PluginServiceResponse::Idle
+    );
+    let floor: i64 = db
+        .query_one("SELECT plugin_service_floor($1)", &[&w])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(floor, next_floor);
+    let after_prune = workspace_json(owner_diagnostics(owner, &full), StatusCode::OK).await;
+    assert_eq!(after_prune["current_event_id"], stopped_id);
+    let later = recover(
+        &full,
+        "queue_full",
+        json!({"kind":"skip","event_id":retained_id}),
+        "pressure-skip-later",
+    );
+    assert_eq!(later.send().await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(service.cursor(&full).await, full_start);
+    workspace_json(
+        recover(
+            &full,
+            "queue_full",
+            json!({"kind":"skip","event_id":stopped_id}),
+            "pressure-skip-original",
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(service.cursor(&full).await, (stopped_sequence, None));
+    let gap = service.acquire(&full_worker).await;
+    rejected(
+        service.signed(&full_worker, poll(&gap)),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    assert_eq!(
+        ok(service.signed(&full_worker, release(&gap))).await,
+        PluginServiceResponse::Released
+    );
+    let gap_diag = workspace_json(owner_diagnostics(owner, &gap), StatusCode::OK).await;
+    assert_eq!(gap_diag["pause_reason"], "retention_gap");
+    workspace_json(
+        recover(
+            &gap,
+            "retention_gap",
+            json!({"kind":"accept_gap"}),
+            "pressure-accept-gap",
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(service.cursor(&gap).await, (next_floor, None));
+    let recovered = service.acquire(&full_worker).await;
+    let PluginServiceResponse::Delivery { envelope, .. } =
+        ok(service.signed(&full_worker, poll(&recovered))).await
+    else {
+        panic!("expected first retained event");
+    };
+    assert_eq!(envelope.event_id, retained_id);
+    assert_eq!(service.cursor(&gap).await, (next_floor, None));
+    assert!(retained_sequence > next_floor);
+    let audit = db
+        .query(
+            "SELECT operation_key,action_json::json->>'event_id' FROM plugin_service_recovery_audit
+        WHERE workspace_id=$1 AND consumer_id=$2 ORDER BY operation_key",
+            &[&w, &full.consumer_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0].get::<_, &str>(0), "pressure-accept-gap");
+    assert_eq!(audit[1].get::<_, &str>(0), "pressure-skip-original");
+    assert_eq!(audit[1].get::<_, &str>(1), stopped_id);
 }

@@ -8,12 +8,15 @@ CREATE TABLE plugin_service_delivery_attempts (
     invocation_id TEXT NOT NULL,
     lease_digest BYTEA NOT NULL CHECK (octet_length(lease_digest) = 32),
     completion_fingerprint BYTEA CHECK (octet_length(completion_fingerprint) = 32),
+    -- Record the effective result (not just the requested one) with the
+    -- completion fingerprint. A known rejection is not an unknown effect.
+    disposition TEXT CHECK (disposition IN ('ack','retry_after','reject','indeterminate')),
+    CHECK ((completion_fingerprint IS NULL) = (disposition IS NULL)),
     -- A successor can only reconcile an uncertain stop, not assume the
     -- delivery lease. Keep both proof identities for exact replay and audit.
     completion_lease_digest BYTEA CHECK (completion_lease_digest IS NULL OR
         (octet_length(completion_lease_digest) = 32 AND completion_fingerprint IS NOT NULL
-            AND completion_lease_digest <> lease_digest AND NOT retry)),
-    retry BOOLEAN NOT NULL DEFAULT FALSE CHECK (NOT retry OR completion_fingerprint IS NOT NULL),
+            AND completion_lease_digest <> lease_digest AND disposition = 'indeterminate')),
     PRIMARY KEY (workspace_id, consumer_id, event_id, attempt),
     -- Complete names the event and lease but carries no separate attempt proof.
     UNIQUE (workspace_id, consumer_id, event_id, lease_digest),

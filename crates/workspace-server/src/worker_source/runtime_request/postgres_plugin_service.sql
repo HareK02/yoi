@@ -36,7 +36,8 @@ CREATE TABLE plugin_service_consumers (
         OR (current_sequence IS NOT NULL AND current_event_id IS NOT NULL)),
     CHECK ((blocked_event_id IS NULL AND blocked_sequence IS NULL)
         OR (blocked_event_id IS NOT NULL AND blocked_sequence IS NOT NULL AND blocked_sequence > cursor
-            AND pause_reason IS NOT DISTINCT FROM 'authorization' AND current_event_id IS NULL))
+            AND pause_reason IS NOT NULL AND pause_reason IN ('authorization','queue_full')
+            AND current_event_id IS NULL))
 );
 
 CREATE TABLE plugin_service_retention (
@@ -320,14 +321,22 @@ BEGIN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service requires explicit abandonment or a different recovery';
         END IF;
         IF expected = 'attempts_exhausted' OR c.current_event_id IS NOT NULL OR c.invocation_id IS NOT NULL THEN
-            -- Only a completed native retry at the limit can start another
-            -- budget. Imported or unfinished attempts are not positive evidence.
-            IF expected <> 'attempts_exhausted' OR c.attempt - c.retry_base <> 5
-               OR c.attempt > 2147483642
+            -- Only a matching, committed native disposition can start another
+            -- budget. Neither a pause nor an imported outcome proves completion.
+            IF c.attempt > 2147483642
                OR NOT EXISTS (SELECT 1 FROM plugin_service_delivery_attempts a
                    WHERE (a.workspace_id,a.consumer_id,a.event_id,a.attempt,a.invocation_id)
                      = (w,id,c.current_event_id,c.attempt,c.invocation_id)
-                     AND a.retry AND a.completion_fingerprint IS NOT NULL)
+                     AND a.completion_fingerprint IS NOT NULL
+                     AND CASE expected
+                         WHEN 'attempts_exhausted' THEN a.disposition='retry_after'
+                            AND c.attempt - c.retry_base = 5
+                         WHEN 'rejected' THEN a.disposition='reject'
+                         WHEN 'queue_full' THEN a.disposition='retry_after'
+                            OR (a.disposition='reject' AND c.attempt=c.retry_base)
+                         WHEN 'authorization' THEN a.disposition='retry_after'
+                            OR (a.disposition='reject' AND c.attempt=c.retry_base)
+                         ELSE false END)
                OR NOT COALESCE((SELECT (q.sequence,q.event_id) = (c.current_sequence,c.current_event_id)
                    FROM plugin_service_queue(w,c.cursor,c.subscriptions_json::jsonb) q
                    ORDER BY q.sequence LIMIT 1), false) THEN
@@ -348,25 +357,23 @@ BEGIN
     WHEN 'skip' THEN
         IF skip_event IS NOT NULL AND c.current_event_id = skip_event THEN
             new_cursor := c.current_sequence;
-        ELSIF expected = 'authorization' AND c.blocked_event_id = skip_event THEN
+        ELSIF expected IN ('authorization','queue_full') AND c.blocked_event_id = skip_event THEN
             -- Poll retained the exact head under the outbox/consumer fence.
             -- If it has since been pruned, a later Poll still detects any gap
             -- beyond this event; never jump to a newly exposed head here.
             new_cursor := c.blocked_sequence;
-        ELSIF c.current_event_id IS NULL AND expected = 'queue_full' THEN
-            SELECT q.sequence INTO new_cursor FROM plugin_service_queue(w, c.cursor, c.subscriptions_json::jsonb) q
-              ORDER BY q.sequence LIMIT 1;
-            IF NOT EXISTS (SELECT 1 FROM typed_ticket_service_outbox o
-                WHERE o.workspace_id = w AND o.sequence = new_cursor AND o.event_id = skip_event) THEN
-                RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service recovery must name the exact queue head';
-            END IF;
         END IF;
         IF new_cursor IS NULL OR new_cursor <= c.cursor THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service recovery must name the exact blocked event';
         END IF;
     WHEN 'accept_gap' THEN
         new_cursor := plugin_service_floor(w);
-        IF expected <> 'retention_gap' OR new_cursor < c.cursor THEN
+        -- Another consumer may prune while this one is paused for pressure or
+        -- authorization. An explicit AcceptGap can abandon the lost prefix,
+        -- never a stopped event that is still retained above the floor.
+        IF NOT (expected = 'retention_gap' AND new_cursor >= c.cursor
+            OR expected IN ('queue_full','authorization') AND new_cursor > c.cursor
+                AND COALESCE(c.current_sequence,c.blocked_sequence,c.cursor) <= new_cursor) THEN
             RAISE SQLSTATE 'YS409' USING MESSAGE = 'Service has no matching retention gap';
         END IF;
     ELSE

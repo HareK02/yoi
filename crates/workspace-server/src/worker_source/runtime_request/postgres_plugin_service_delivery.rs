@@ -178,9 +178,18 @@ async fn head(tx: &Transaction<'_>, workspace: &str, consumer: &str) -> Result<O
         .transpose()
 }
 
+enum TicketAdmission {
+    Allowed,
+    Missing,
+    Denied,
+}
+
 /// Authorize the exact canonical Ticket before the outbox/consumer locks;
 /// Ticket producers take their row before allocating an outbox sequence.
-async fn lock_ticket(origin: &BoundWorkerPolicyEffect<'_, '_>, head: &Head) -> Result<bool> {
+async fn lock_ticket(
+    origin: &BoundWorkerPolicyEffect<'_, '_>,
+    head: &Head,
+) -> Result<TicketAdmission> {
     let ticket = &head.envelope.ticket_id;
     let read = OperationAuthorizationRequest {
         operation: "ticket.read".into(),
@@ -189,14 +198,22 @@ async fn lock_ticket(origin: &BoundWorkerPolicyEffect<'_, '_>, head: &Head) -> R
             ticket_id: ticket.clone(),
         },
     };
-    read.validate().map_err(|_| denied())?;
-    origin.require_validated(&[read]).await?;
+    read.validate()
+        .map_err(|_| fail(PluginHostErrorCode::Unavailable))?;
+    match origin.require_validated(&[read]).await {
+        Ok(_) => (),
+        Err(crate::Error::PluginHost(e)) if e.code == PluginHostErrorCode::Denied => {
+            return Ok(TicketAdmission::Denied);
+        }
+        Err(crate::Error::WorkspacePermissionDenied(_)) => return Ok(TicketAdmission::Denied),
+        Err(e) => return Err(e),
+    }
     if head.envelope.event_type == PluginTicketEventType::Deleted {
         // Authorize only the retained metadata. Nested Ticket/Data requests
         // still need their own live Ticket/resource authorization.
-        return Ok(true);
+        return Ok(TicketAdmission::Allowed);
     }
-    Ok(origin
+    let exists = origin
         .transaction()
         .query_opt(
             "SELECT 1 FROM typed_tickets WHERE workspace_id=$1 AND ticket_id=$2 FOR SHARE",
@@ -204,7 +221,12 @@ async fn lock_ticket(origin: &BoundWorkerPolicyEffect<'_, '_>, head: &Head) -> R
         )
         .await
         .map_err(unavailable)?
-        .is_some())
+        .is_some();
+    Ok(if exists {
+        TicketAdmission::Allowed
+    } else {
+        TicketAdmission::Missing
+    })
 }
 
 async fn pause(
@@ -212,13 +234,27 @@ async fn pause(
     c: &service::Consumer,
     reason: Pause,
 ) -> Result<Option<PluginServiceResponse>> {
+    pause_on_head(tx, c, reason, None).await
+}
+
+/// Keep the unfetched head as owner-only recovery evidence, not a delivery.
+async fn pause_on_head(
+    tx: &Transaction<'_>,
+    c: &service::Consumer,
+    reason: Pause,
+    head: Option<&Head>,
+) -> Result<Option<PluginServiceResponse>> {
     let encoded =
         serde_json::to_value(reason).map_err(|_| fail(PluginHostErrorCode::Unavailable))?;
     let reason = encoded
         .as_str()
         .ok_or_else(|| fail(PluginHostErrorCode::Unavailable))?;
-    tx.execute("UPDATE plugin_service_consumers SET pause_reason=$3 WHERE workspace_id=$1 AND consumer_id=$2",
-        &[&c.workspace,&c.consumer_id,&reason]).await.map_err(unavailable)?;
+    let unfetched = head.filter(|_| c.current_event_id.is_none());
+    let event = unfetched.map(|h| h.envelope.event_id.as_str());
+    let sequence = unfetched.map(|h| h.sequence);
+    tx.execute("UPDATE plugin_service_consumers SET pause_reason=$3,blocked_event_id=$4,blocked_sequence=$5
+        WHERE workspace_id=$1 AND consumer_id=$2", &[&c.workspace,&c.consumer_id,&reason,&event,&sequence])
+        .await.map_err(unavailable)?;
     Ok(None)
 }
 
@@ -240,7 +276,16 @@ struct Attempt {
     invocation: String,
     same_lease: bool,
     completion: Option<Vec<u8>>,
-    retry: bool,
+    disposition: Option<AttemptDisposition>,
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AttemptDisposition {
+    Ack,
+    RetryAfter,
+    Reject,
+    Indeterminate,
 }
 
 fn attempt_row(row: Row) -> Result<Attempt> {
@@ -249,7 +294,12 @@ fn attempt_row(row: Row) -> Result<Attempt> {
         invocation: row.try_get(1).map_err(unavailable)?,
         same_lease: row.try_get(2).map_err(unavailable)?,
         completion: row.try_get(3).map_err(unavailable)?,
-        retry: row.try_get(4).map_err(unavailable)?,
+        disposition: row
+            .try_get::<_, Option<String>>(4)
+            .map_err(unavailable)?
+            .map(|kind| serde_json::from_value(serde_json::Value::String(kind)))
+            .transpose()
+            .map_err(|_| fail(PluginHostErrorCode::Unavailable))?,
     })
 }
 
@@ -260,7 +310,7 @@ async fn prior_attempt(
     event: &str,
 ) -> Result<Option<Attempt>> {
     tx.query_opt(
-        "SELECT attempt,invocation_id,lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint,retry
+        "SELECT attempt,invocation_id,lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint,disposition
          FROM plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2 AND event_id=$3 AND attempt=$5",
         &[&c.workspace,&c.consumer_id,&event,&lease.lease_token,&(c.attempt as i32)],
     ).await.map_err(unavailable)?.map(attempt_row).transpose()
@@ -329,9 +379,9 @@ pub(in super::super) async fn poll(
     let tx = origin.transaction();
     let w = origin.workspace();
     let candidate = head(tx, w, &lease.consumer_id).await?;
-    let ticket_locked = match &candidate {
-        Some(h) => lock_ticket(origin, h).await?,
-        None => false,
+    let ticket_admission = match &candidate {
+        Some(h) => Some(lock_ticket(origin, h).await?),
+        None => None,
     };
     tx.query_one("SELECT plugin_service_lock_outbox($1)", &[&w])
         .await
@@ -356,14 +406,12 @@ pub(in super::super) async fn poll(
     ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
     let now_ms = now(tx).await?;
     ensure_live(&c, now_ms)?;
-    if let Some(pressure) = pressure.as_deref() {
-        let reason = match pressure {
-            "retention_gap" => Pause::RetentionGap,
-            "queue_full" => Pause::QueueFull,
-            _ => return Err(fail(PluginHostErrorCode::Unavailable)),
-        };
-        return pause(tx, &c, reason).await;
-    }
+    let queue_full = match pressure.as_deref() {
+        Some("retention_gap") => return pause(tx, &c, Pause::RetentionGap).await,
+        Some("queue_full") => true,
+        None => false,
+        _ => return Err(fail(PluginHostErrorCode::Unavailable)),
+    };
     let selected = head(tx, w, &c.consumer_id).await?;
     if let Some(event) = &c.current_event_id
         && !selected.as_ref().is_some_and(|h| {
@@ -380,16 +428,17 @@ pub(in super::super) async fn poll(
         renew(tx, &c, now_ms).await?;
         return Ok(Some(PluginServiceResponse::Idle));
     };
-    if !ticket_locked {
-        if c.current_event_id.is_none() {
-            tx.execute(
-                "UPDATE plugin_service_consumers SET pause_reason='authorization',blocked_event_id=$3,blocked_sequence=$4
-                 WHERE workspace_id=$1 AND consumer_id=$2",
-                &[&w, &c.consumer_id, &h.envelope.event_id, &h.sequence],
-            ).await.map_err(unavailable)?;
-            return Ok(None);
-        }
-        return pause(tx, &c, Pause::Authorization).await;
+    let reason = match ticket_admission {
+        // Persist a definite policy refusal, but never turn a storage failure
+        // into a decision. The policy result is for this exact fenced head.
+        Some(TicketAdmission::Denied) => Some(Pause::Authorization),
+        _ if queue_full => Some(Pause::QueueFull),
+        Some(TicketAdmission::Missing) => Some(Pause::Authorization),
+        Some(TicketAdmission::Allowed) => None,
+        None => return Err(conflict()),
+    };
+    if let Some(reason) = reason {
+        return pause_on_head(tx, &c, reason, Some(&h)).await;
     }
     let event = &h.envelope.event_id;
     let ledger = InvocationLedger::new(tx).await?;
@@ -419,8 +468,12 @@ pub(in super::super) async fn poll(
             renew(tx, &c, now_ms).await?;
             return Ok(Some(PluginServiceResponse::Idle));
         }
-        if !last.retry {
-            return Err(conflict());
+        match last.disposition {
+            Some(AttemptDisposition::RetryAfter) => (),
+            // Only an audited Resume can cross a completed Reject. A retry
+            // budget reset identifies the previously completed attempt.
+            Some(AttemptDisposition::Reject) if retry_base == c.attempt => (),
+            _ => return Err(conflict()),
         }
         if c.attempt - retry_base >= service::MAX_ATTEMPTS {
             return pause(tx, &c, Pause::AttemptsExhausted).await;
@@ -524,7 +577,7 @@ pub(in super::super) async fn complete(
     // Ordinary dispositions and their replays require the delivery lease.
     // A successor's stop receipt is looked up independently of that proof.
     let exact = tx.query_opt(
-        "SELECT attempt,invocation_id,lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint,retry
+        "SELECT attempt,invocation_id,lease_digest=sha256(convert_to($4,'UTF8')),completion_fingerprint,disposition
          FROM plugin_service_delivery_attempts WHERE workspace_id=$1 AND consumer_id=$2 AND event_id=$3
            AND (lease_digest=sha256(convert_to($4,'UTF8')) OR
               ($5 AND completion_lease_digest=sha256(convert_to($4,'UTF8'))))",
@@ -583,16 +636,24 @@ pub(in super::super) async fn complete(
         cause
     };
     let evidence = service::encode_invocation_outcome(evidence, &c, &result, cause)?;
-    let (ack, retry, pause, next) = match result {
-        Disposition::Ack => (true, false, None, 0),
+    let (ack, disposition, pause, next) = match result {
+        Disposition::Ack => (true, "ack", None, 0),
         Disposition::RetryAfter { delay_ms } if c.attempt - retry_base < service::MAX_ATTEMPTS => {
-            (false, true, None, now_ms + i64::from(delay_ms))
+            (false, "retry_after", None, now_ms + i64::from(delay_ms))
         }
-        Disposition::RetryAfter { .. } => {
-            (false, true, Some("attempts_exhausted"), c.next_attempt_ms)
-        }
-        Disposition::Reject => (false, false, Some("rejected"), c.next_attempt_ms),
-        Disposition::Indeterminate => (false, false, Some("indeterminate"), c.next_attempt_ms),
+        Disposition::RetryAfter { .. } => (
+            false,
+            "retry_after",
+            Some("attempts_exhausted"),
+            c.next_attempt_ms,
+        ),
+        Disposition::Reject => (false, "reject", Some("rejected"), c.next_attempt_ms),
+        Disposition::Indeterminate => (
+            false,
+            "indeterminate",
+            Some("indeterminate"),
+            c.next_attempt_ms,
+        ),
     };
     tx.execute(
         "UPDATE plugin_service_consumers SET cursor=CASE WHEN $3 THEN current_sequence ELSE cursor END,
@@ -605,7 +666,7 @@ pub(in super::super) async fn complete(
         &[&c.workspace,&c.consumer_id,&ack,&pause,&next,&evidence],
     ).await.map_err(unavailable)?;
     tx.execute(
-        "UPDATE plugin_service_delivery_attempts SET completion_fingerprint=$5,retry=$6,
+        "UPDATE plugin_service_delivery_attempts SET completion_fingerprint=$5,disposition=$6,
             completion_lease_digest=sha256(convert_to($7,'UTF8'))
          WHERE workspace_id=$1 AND consumer_id=$2 AND event_id=$3 AND attempt=$4",
         &[
@@ -614,7 +675,7 @@ pub(in super::super) async fn complete(
             &event,
             &attempt.seq,
             &fp,
-            &retry,
+            &disposition,
             &reconcile.then_some(lease.lease_token.as_str()),
         ],
     )

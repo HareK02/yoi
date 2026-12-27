@@ -323,16 +323,16 @@ async fn diagnostics(
     let row = tx
         .query_opt(
             "SELECT c.pause_reason, c.attempt,
-            CASE WHEN $4 AND c.blocked_event_id IS NOT NULL THEN c.blocked_event_id
-                 WHEN c.pause_reason='queue_full' THEN COALESCE(c.current_event_id,q.head)
+            CASE WHEN $4 THEN COALESCE(c.blocked_event_id,c.current_event_id)
+                 WHEN c.pause_reason IN ('queue_full','authorization') THEN NULL
                  ELSE c.current_event_id END,
             c.lease_token IS NOT NULL AND c.lease_until_ms > plugin_service_now_ms(),
             CASE WHEN octet_length(c.last_outcome_json) > $3 THEN '' ELSE c.last_outcome_json END,
             q.depth
          FROM plugin_service_consumers c
          CROSS JOIN LATERAL (
-             SELECT count(*) AS depth, (array_agg(o.event_id ORDER BY o.sequence))[1] AS head
-             FROM plugin_service_queue(c.workspace_id,c.cursor,c.subscriptions_json::jsonb) o
+             SELECT count(*) AS depth
+             FROM plugin_service_queue(c.workspace_id,c.cursor,c.subscriptions_json::jsonb)
          ) q
          WHERE c.workspace_id=$1 AND c.consumer_id=$2",
             &[&workspace, &id, &max, &can_recover],

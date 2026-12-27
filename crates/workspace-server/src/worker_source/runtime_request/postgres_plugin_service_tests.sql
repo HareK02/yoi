@@ -184,6 +184,26 @@ BEGIN
     PERFORM pg_temp.service_event(n,'0 hours') FROM generate_series(500,765) n;
     SELECT * INTO c FROM plugin_service_consumers WHERE workspace_id=w;
     ASSERT plugin_service_backpressure(c) = 'queue_full';
+    -- Imported pressure retains the pause but not a native stopped-head
+    -- witness. Do not reconstruct it, even before retention advances.
+    UPDATE plugin_service_consumers SET pause_reason='queue_full' WHERE consumer_id=c.consumer_id;
+    SELECT q.sequence,q.event_id INTO head FROM plugin_service_queue(w,c.cursor,c.subscriptions_json::jsonb) q
+      ORDER BY q.sequence LIMIT 1;
+    BEGIN
+        PERFORM plugin_service_recover(w,c.consumer_id,'queue_full',
+          json_build_object('kind','skip','event_id',head.event_id)::text,'skip-legacy','fp',actor,'must not infer');
+        RAISE EXCEPTION 'retained pause without a witness was allowed to skip';
+    EXCEPTION WHEN SQLSTATE 'YS409' THEN NULL;
+    END;
+    UPDATE typed_ticket_service_outbox SET occurred_at=(clock_timestamp()-interval '31 days')::text
+      WHERE workspace_id=w AND sequence<=head.sequence;
+    PERFORM plugin_service_prune(w,plugin_service_tail(w));
+    ASSERT plugin_service_floor(w)=head.sequence;
+    PERFORM plugin_service_recover(w,c.consumer_id,'queue_full','{"kind":"accept_gap"}',
+      'legacy-accept-gap','fp',actor,'explicit loss disposition');
+    ASSERT (SELECT cursor=head.sequence AND pause_reason IS NULL
+        FROM plugin_service_consumers WHERE consumer_id=c.consumer_id);
+    ASSERT NOT EXISTS(SELECT 1 FROM plugin_service_recovery_audit WHERE operation_key='skip-legacy');
 END;
 $$;
 ROLLBACK;
