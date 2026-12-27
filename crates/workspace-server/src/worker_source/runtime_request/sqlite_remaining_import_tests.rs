@@ -197,6 +197,11 @@ fn plugin_management_preflight_rejects_inconsistent_live_uploads_and_receipts() 
         ("UPDATE plugin_operations SET result_json=json_set(result_json,'$.installation.alias','wrong') WHERE operation_id=?1", &add.operation_id, "inconsistent SQLite Plugin management evidence"),
         ("DELETE FROM plugin_uploads WHERE upload_id=?1", &second_upload.upload_id, "missing exact upload replay evidence"),
         ("DELETE FROM plugin_uploads WHERE upload_id=?1", &upload.upload_id, "missing exact upload replay evidence"),
+        ("UPDATE plugin_artifacts SET version='9.9.9' WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET artifact_size=artifact_size+1 WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET package_digest='sha256:' || printf('%064d',0) WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET artifact_digest='sha256:' || printf('%064d',0) WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET metadata_json=json_set(metadata_json,'$.package_id','other') WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
     ].into_iter().enumerate() {
         let case = dir.path().join(format!("case-{index}.db"));
         std::fs::copy(&initial, &case).unwrap();
