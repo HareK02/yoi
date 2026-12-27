@@ -159,7 +159,7 @@ async fn assert_runtime_cannot_manage_plugin_data(
     };
     // The registered signer can fetch Runtime config, so the rejection is not
     // caused by an unregistered identity or malformed proof fixture.
-    let config = format!("/api/w/{workspace}/runtime-config?profile=builtin%3ACoder");
+    let config = format!("/api/w/{workspace}/runtime-config?profile=builtin%3Acoder");
     assert_status(
         signed(reqwest::Method::GET, &config, vec![]),
         StatusCode::OK,
