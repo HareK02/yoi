@@ -53,11 +53,18 @@ protection and authority transitions must be validated independently.
 
 ### Existing PostgreSQL catalog upgrade boundary
 
-Do not relabel an existing PostgreSQL catalog. This release adopts v18 and v19.
-A v16 or v17 catalog must first be opened by the preceding v18 release on an
-isolated verified copy with all admissions and execution fenced. Preserve the
-original backup and check the same identity, rows, references and allocators
-before stopping the preceding Server and starting the current one.
+Do not relabel an existing PostgreSQL catalog. Check the supported generations
+in the [catalog owner](../../src/worker_source/runtime_request/postgres_catalog.rs).
+The product applies supported upgrades in order and advances the version only
+when the whole transaction commits. For an older catalog, stop and rehearse
+the required intermediate releases on an isolated verified copy with all
+admissions and execution fenced. Preserve the original backup and compare
+identity, rows, references and allocators before admitting any work.
+
+The SQLite importer preserves Service consumer and recovery evidence, including
+outbox allocation high-water positions. Imported evidence is not proof of a
+native PostgreSQL delivery attempt. Do not infer that an unresolved delivery
+never ran, or allow an old lease to dispatch it on that basis.
 
 Device approvals that already minted an undelivered token must be drained or
 expired before an offline rehearsal can admit their saved rows. The new
