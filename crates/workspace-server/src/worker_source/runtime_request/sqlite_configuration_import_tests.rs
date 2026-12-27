@@ -166,6 +166,122 @@ fn configuration_archive_rejects_inconsistent_content_scope_and_receipts() {
     }
 }
 
+#[test]
+fn configuration_archive_rejects_contradictory_source_evaluation_and_publication() {
+    let (_dir, archive, _, _, _, _) = configuration_archive();
+    for (fault, expected) in [
+        (
+            "DELETE FROM workspace_config_entries WHERE workspace_id='workspace' AND path='fixture.txt';
+             UPDATE workspace_config_trees SET (content_digest,projection_digest) =
+                 (SELECT content_digest,projection_digest FROM workspace_config_tree_history
+                   WHERE workspace_id='workspace' AND created_at='t0') WHERE workspace_id='workspace'",
+            "current configuration source differs",
+        ),
+        (
+            "DELETE FROM workspace_config_tree_history WHERE workspace_id='workspace' AND created_at<>'t0'",
+            "receipt lacks matching evaluation evidence",
+        ),
+        (
+            "UPDATE workspace_config_tree_history SET manifest_json='{}' WHERE workspace_id='workspace' AND created_at<>'t0'",
+            "receipt lacks matching evaluation evidence",
+        ),
+        (
+            "INSERT INTO workspace_configuration_publication_observations VALUES
+              ('workspace','adopt-follow','projection','','p1','observed',NULL),
+              ('workspace','adopt-follow','runtime','embedded-worker-runtime','p2','observed',NULL)",
+            "contradictory configuration publication observations",
+        ),
+        (
+            "INSERT INTO workspace_configuration_publication_observations VALUES
+              ('workspace','adopt-follow','projection','',NULL,'unconfirmed','failure'),
+              ('workspace','adopt-follow','runtime','embedded-worker-runtime','p1','observed',NULL)",
+            "contradictory configuration publication observations",
+        ),
+        (
+            "INSERT INTO workspace_configuration_publication_observations VALUES
+              ('workspace','adopt-follow','dispatch','',NULL,'unconfirmed','failure'),
+              ('workspace','adopt-follow','projection','','p1','observed',NULL)",
+            "contradictory configuration publication observations",
+        ),
+        (
+            "INSERT INTO workspace_configuration_publication_observations VALUES
+              ('workspace','adopt-follow','runtime','embedded-worker-runtime','p1','observed',NULL),
+              ('workspace','adopt-follow','runtime','other-runtime','p2','unconfirmed','failure')",
+            "contradictory configuration publication observations",
+        ),
+    ] {
+        let altered = archive.with_extension("altered");
+        fs::copy(&archive, &altered).unwrap();
+        let copy = Connection::open(&altered).unwrap();
+        copy.execute_batch("PRAGMA foreign_keys=ON; BEGIN").unwrap();
+        copy.execute_batch(fault).unwrap();
+        copy.execute_batch("COMMIT").unwrap();
+        let integrity: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+        assert!(copy.query_row("SELECT NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)", [], |r| r.get::<_, bool>(0)).unwrap());
+        drop(copy);
+        let error = Snapshot::read(&altered).err().expect("archive must be refused").to_string();
+        assert!(error.contains(expected), "{error}");
+        fs::remove_file(altered).unwrap();
+    }
+}
+
+#[test]
+fn configuration_archive_accepts_reevaluation_and_partial_publication_evidence() {
+    let (dir, archive, owner, request, first, latest) = configuration_archive();
+    let store = SqliteWorkspaceStore::open(dir.path().join("source.db")).unwrap();
+    let mut contributions = latest.state.contract.schema_bundle.contributions.clone();
+    contributions.push(
+        config_source::ConfigSchemaContribution::new(
+            "builtin:test",
+            "cutover_fixture",
+            "1",
+            r#"{ cutover_fixture = { value = String default "reevaluated"; }; }"#,
+        )
+        .unwrap(),
+    );
+    let schema = config_source::WorkspaceConfigSchemaBundle::compose(contributions).unwrap();
+    let refreshed = store
+        .ensure_workspace_config_materialized_with_schema(WORKSPACE, "after-evaluation", schema)
+        .unwrap();
+    assert_ne!(refreshed.contract, latest.state.contract);
+    assert_eq!(refreshed.snapshot, latest.state.snapshot);
+    assert_eq!(
+        store
+            .configuration_head(WORKSPACE, &owner)
+            .unwrap()
+            .as_deref(),
+        Some(latest.history_head.as_str())
+    );
+    store
+        .record_configuration_publication(
+            &PublicationIdentity {
+                request_fingerprint: config_adoption::request_fingerprint(
+                    WORKSPACE, &owner, &request,
+                )
+                .unwrap(),
+                receipt: first,
+            },
+            Stage::Runtime,
+            Some("embedded-worker-runtime"),
+            Some("runtime-projection"),
+            Outcome::Observed,
+            None,
+        )
+        .unwrap();
+    // An independently lost projection observation does not invalidate a
+    // retained Runtime observation. The old operation's history stays valid
+    // even though its current evaluation contract is different.
+    fs::remove_file(&archive).unwrap();
+    store
+        .with_conn(|conn| {
+            conn.execute("VACUUM main INTO ?1", [archive.to_str().unwrap()])?;
+            Ok(())
+        })
+        .unwrap();
+    Snapshot::read(&archive).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn configuration_archive_retains_history_and_admission_after_postgres_restart() {

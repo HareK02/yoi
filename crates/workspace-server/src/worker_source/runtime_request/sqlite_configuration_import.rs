@@ -3,10 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use config_source::{ConfigEntry, VirtualPath, WorkspaceConfigSchemaBundle};
 use content_history::{BlobId, HistoryId, Object, ObjectId, TreeId};
 
+use rusqlite::{OptionalExtension, params};
+
 use super::{Connection, Kind, Result, Source, Table, reject};
-use crate::config_adoption::{self, ConfigurationAdoptionResult};
+use crate::{
+    config_adoption::{self, ConfigurationAdoptionResult},
+    config_source::{WorkspaceConfigState, load_state},
+};
 
 pub(super) const TABLES: &[Table] = &[
     table!(content_objects: kind Int16, hash Bytes, bytes Bytes),
@@ -106,13 +112,10 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         // A globally deduplicated object is not proof of access. The reachable
         // set must be exactly the closure of the saved head in THIS scope.
         // Unadopted preparation stays private and need not form a complete tree.
-        let mut pending = head
-            .map(|head| object_id(3, head))
-            .transpose()?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let head = head.map(|head| object_id(3, head)).transpose()?;
+        let mut pending: Vec<_> = head.into_iter().collect();
         let mut visited = BTreeSet::new();
-        let histories = adopted.entry(workspace).or_insert_with(BTreeMap::new);
+        let mut histories = BTreeMap::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
                 continue;
@@ -141,6 +144,23 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                 "configuration reachable objects differ from the saved history",
             ));
         }
+        if let Some(head) = head {
+            let Some(Edges::History { root, .. }) = objects.get(&head) else {
+                return Err(reject("configuration editing head is not a history object"));
+            };
+            // System reevaluation can change the contract and projection without
+            // changing source or editing identity. Compare only the source here.
+            let invalid = || reject("current configuration source differs from its editing head");
+            let current = load_state(conn, &workspace)
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            let prepared = content_history_adapters::settings::prepare(&current.snapshot)
+                .map_err(|_| invalid())?;
+            if prepared.root != *root {
+                return Err(invalid());
+            }
+        }
+        adopted.insert(workspace, histories);
     }
 
     let mut stmt = conn.prepare("SELECT workspace_id,operation_id,request_fingerprint,result_json FROM main.workspace_configuration_receipts")?;
@@ -174,12 +194,70 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         if prepared.root != root {
             return Err(invalid());
         }
+        validate_evaluation(conn, &workspace, &receipt.state)?;
     }
     // SQLite appends each configuration history and its operation receipt in one
     // transaction. A missing receipt would allow the accepted operation again.
     if adopted.values().any(|histories| !histories.is_empty()) {
         return Err(reject(
             "configuration history lacks a matching operation receipt",
+        ));
+    }
+    validate_publication(conn)
+}
+
+fn validate_evaluation(
+    conn: &Connection,
+    workspace: &str,
+    state: &WorkspaceConfigState,
+) -> Result<()> {
+    // Multiple edits with the same source and evaluation share a single
+    // materialization record. Receipt matching never consumes that record.
+    let invalid = || reject("configuration receipt lacks matching evaluation evidence");
+    let (manifest, schema): (String, String) = conn
+        .query_row(
+            "SELECT manifest_json,schema_bundle_json FROM main.workspace_config_tree_history
+         WHERE workspace_id=?1 AND content_digest=?2 AND toolchain_fingerprint=?3
+             AND projection_digest=?4",
+            params![
+                workspace,
+                state.snapshot.digest,
+                state.contract.fingerprint,
+                state.projection_digest
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(invalid)?;
+    let entries: BTreeMap<VirtualPath, ConfigEntry> =
+        serde_json::from_str(&manifest).map_err(|_| invalid())?;
+    let schema: WorkspaceConfigSchemaBundle =
+        serde_json::from_str(&schema).map_err(|_| invalid())?;
+    if entries != state.snapshot.entries || schema != state.contract.schema_bundle {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_publication(conn: &Connection) -> Result<()> {
+    // A queued continuation computes one projection and sends exactly that
+    // projection to each Runtime. Failure to record a stage does not stop
+    // later stages, so only contradictory observations, not missing ones,
+    // make a publication inconsistent.
+    let inconsistent: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.workspace_configuration_publication_observations
+          GROUP BY workspace_id,operation_id
+          HAVING COUNT(DISTINCT projection_digest)>1
+              OR (COUNT(CASE WHEN stage='projection' AND outcome='unconfirmed' THEN 1 END)>0
+                  AND COUNT(CASE WHEN stage='runtime' THEN 1 END)>0)
+              OR (COUNT(CASE WHEN stage='dispatch' AND outcome='unconfirmed' THEN 1 END)>0
+                  AND COUNT(CASE WHEN stage<>'dispatch' THEN 1 END)>0))",
+        [],
+        |row| row.get(0),
+    )?;
+    if inconsistent {
+        return Err(reject(
+            "contradictory configuration publication observations",
         ));
     }
     Ok(())
