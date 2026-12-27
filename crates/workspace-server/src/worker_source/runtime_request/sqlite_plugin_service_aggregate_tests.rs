@@ -4,17 +4,7 @@ use crate::plugin_receipt::{self as ledger, EffectAdmission};
 use server_api::{PluginConsumer, PluginServiceLease};
 
 fn seed_service(db: &Connection) {
-    let plan = ledger::tests::make_plan(
-        "plan",
-        "config",
-        "workspace",
-        "runtime",
-        "worker",
-        "principal",
-    );
-    db.execute("INSERT INTO plugin_installations VALUES ('workspace','installation','alias','package','operation',1)", []).unwrap();
-    db.execute("INSERT INTO plugin_execution_plans VALUES ('workspace','plan','fixture','operation',?1,?2,'released')",
-        rusqlite::params![plan.fingerprint, plan.plan.canonical_json().unwrap()]).unwrap();
+    let plan = plugin_ledger::seed_retired_plugin(db);
     let tx = db.unchecked_transaction().unwrap();
     let event_id = "a".repeat(32);
     let mut invocation = ledger::begin(

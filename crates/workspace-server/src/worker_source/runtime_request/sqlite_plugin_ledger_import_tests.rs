@@ -16,7 +16,7 @@ fn consumer(call: &str) -> PluginConsumer {
     }
 }
 
-fn seed(db: &Connection) {
+pub(super) fn seed_retired_plugin(db: &Connection) -> crate::plugin_plan::StoredPluginPlan {
     let plan = ledger::tests::make_plan(
         "plan",
         "config",
@@ -42,6 +42,11 @@ fn seed(db: &Connection) {
     .unwrap();
     db.execute("INSERT INTO plugin_execution_plans VALUES ('workspace','plan','fixture','operation',?1,?2,'released')",
         rusqlite::params![plan.fingerprint, plan.plan.canonical_json().unwrap()]).unwrap();
+    plan
+}
+
+fn seed(db: &Connection) {
+    let plan = seed_retired_plugin(db);
     let tx = db.unchecked_transaction().unwrap();
     let expired = ledger::begin(
         &tx,
