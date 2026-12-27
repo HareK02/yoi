@@ -1133,43 +1133,95 @@ mod remaining_tests;
 #[path = "sqlite_mr_import_tests.rs"]
 mod mr_import_tests;
 
+#[test]
+fn legacy_job_import_refuses_missing_first_or_middle_attempt() {
+    for surviving in [[2, 3], [1, 3]] {
+        let (_dir, path) = archive_with(|db| {
+            db.execute(
+                "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,
+                    request_json,intent_fingerprint,state,current_attempt,created_at,updated_at)
+                 VALUES ('workspace','retry-job','fixture','input','ref','{}','intent','pending',3,'t0','t2')",
+                [],
+            )
+            .unwrap();
+            for attempt in surviving {
+                db.execute(
+                    "INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+                        deadline_at,created_at,updated_at)
+                     VALUES ('workspace','retry-job','attempt-' || ?1,?1,'input','reserved','t4','t0','t2')",
+                    [attempt],
+                )
+                .unwrap();
+            }
+        });
+        let error = Snapshot::read(&path)
+            .err()
+            .expect("missing historical attempt");
+        assert!(
+            error
+                .to_string()
+                .contains("Backend Job attempt history is incomplete"),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
-    let (_dir, path) = archive(
-        "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+    let source_sql = r#"INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
                  intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
-         VALUES ('workspace','kept','fixture','input','ref','{}','intent','completed',2,'{\"value\":1}','result','t0','t3','t3'),
+         VALUES ('workspace','kept','fixture','input','ref','{}','intent','completed',2,'{"value":1}','result','t0','t3','t3'),
                 ('workspace','uncertain','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
                 ('workspace','queued','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
                 ('workspace','host','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL);
          INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
                  deadline_at,created_at,updated_at,result_json,result_digest,completed_at)
          VALUES ('workspace','kept','exact-first-id',1,'input','reserved','t5','t0','t0',NULL,NULL,NULL),
-                ('workspace','kept','exact-second-id',2,'input','completed','t5','t2','t3','{\"value\":1}','result','t3'),
+                ('workspace','kept','exact-second-id',2,'input','completed','t5','t2','t3','{"value":1}','result','t3'),
                 ('workspace','uncertain','exact-unknown-id',1,'input','dispatching','t5','t0','t2',NULL,NULL,NULL),
                 ('workspace','queued','exact-reserved-id',1,'input','reserved','t5','t0','t2',NULL,NULL,NULL);
          UPDATE backend_job_attempts SET state='failed', failure_category='allocation_rejected',
                  completed_at='t1', allocation_precluded_at='t1', updated_at='t1' WHERE attempt_id='exact-first-id';
-         INSERT INTO backend_job_result_handling VALUES ('workspace','kept','exact-second-id','completed',NULL,'t3');
+         INSERT INTO backend_job_result_handling VALUES ('workspace','kept','exact-second-id','completed',NULL,'t3'),
+                ('workspace','kept','exact-first-id','completed',NULL,'t1');
          INSERT INTO backend_job_recording_inputs VALUES ('workspace','host','{}',printf('%064d', 0),0,0,NULL);
          INSERT INTO notification_sources VALUES (6,'workspace',NULL,'fixed-delivery','backend_job','','backend_job_result',NULL,NULL,
-         '{\"backend_job\":{\"job_id\":\"kept\",\"attempt_id\":\"exact-second-id\",\"delivery_id\":\"fixed-delivery\"},\"result_digest\":\"result\"}');
+         '{"backend_job":{"job_id":"kept","attempt_id":"exact-second-id","delivery_id":"fixed-delivery"},"result_digest":"result"}');
+         INSERT INTO notification_sources VALUES (7,'workspace',NULL,'saved-failure','backend_job','','backend_job_result',NULL,NULL,
+         '{"backend_job":{"job_id":"kept","attempt_id":"exact-first-id","delivery_id":"saved-failure"},"result_digest":null}');
          INSERT INTO backend_job_reconciliation VALUES ('workspace','uncertain','exact-unknown-id','uncertain_runtime','original receipt unknown','operator_inspection','t2');
          INSERT INTO backend_job_recovery_probes VALUES ('workspace','uncertain','exact-unknown-id',4);
          INSERT INTO backend_job_reference_migration_targets VALUES ('workspace','prior-physical-id'),('also-rehearsal',NULL);
          INSERT INTO backend_job_reference_migration_jobs VALUES ('workspace','retired-job-id'),('also-rehearsal','another-retired-job-id');
          INSERT INTO notification_decisions VALUES (6,'workspace','fixed-delivery','deliver','result','result',5);
-         INSERT INTO notification_requests VALUES ('workspace','fixed-delivery','saved body','{\"runtime_id\":\"old\",\"worker_id\":\"old-worker\"}');
-         INSERT INTO notification_job_targets VALUES ('workspace','fixed-delivery','{ \"runtime_id\":\"old\", \"worker_id\":\"old-worker\", \"binding_id\":\"old-binding\" }');
+         INSERT INTO notification_requests VALUES ('workspace','fixed-delivery','saved body','{"runtime_id":"old","worker_id":"old-worker"}');
+         INSERT INTO notification_job_targets VALUES ('workspace','fixed-delivery','{ "runtime_id":"old", "worker_id":"old-worker", "binding_id":"old-binding" }');
          INSERT INTO notification_acknowledgements SELECT * FROM notification_job_targets;
          INSERT INTO notification_failures VALUES (9,'workspace','fixed-delivery','transport_failure','t1');
          INSERT INTO notification_source_offers VALUES (6,8);
-         INSERT INTO notification_source_preparation_failures VALUES (12,6,'source_lookup_failed','t1');
+         INSERT INTO notification_source_preparation_failures VALUES (12,7,'source_lookup_failed','t1');
          UPDATE sqlite_sequence SET seq=19 WHERE name='notification_sources';
          UPDATE sqlite_sequence SET seq=25 WHERE name='notification_failures';
-         UPDATE sqlite_sequence SET seq=32 WHERE name='notification_source_preparation_failures';",
+         UPDATE sqlite_sequence SET seq=32 WHERE name='notification_source_preparation_failures';"#;
+    // A decision and its request may satisfy local FKs even when the decision
+    // names a different delivery ID than its source.
+    let (_bad_dir, bad_path) = archive(&format!(
+        r#"{source_sql}
+         INSERT INTO notification_decisions VALUES (7,'workspace','mismatched-delivery','deliver','result','result',0);
+         INSERT INTO notification_requests VALUES ('workspace','mismatched-delivery','saved body','{{}}');"#
+    ));
+    let error = Snapshot::read(&bad_path)
+        .err()
+        .expect("conflicting delivery IDs");
+    assert!(
+        error
+            .to_string()
+            .contains("notification decision delivery ID does not match its source"),
+        "{error}"
     );
+
+    let (_dir, path) = archive(source_sql);
     let snapshot = Snapshot::read(&path).expect("source archive");
     assert_eq!(snapshot.notification_next, 20);
     assert_eq!(snapshot.notification_failure_next, 26);
@@ -1246,5 +1298,22 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
     PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
         .await
         .unwrap();
+    let failed = observer
+        .query_one(
+            "SELECT a.state, a.result_digest, p.code, d.delivery_id
+             FROM yoi_catalog.notification_sources s
+             JOIN yoi_catalog.backend_job_attempts a ON a.workspace_id=s.workspace_id
+                AND a.job_id='kept' AND a.attempt_id='exact-first-id'
+             JOIN yoi_catalog.legacy_notification_source_preparation_failures p ON p.source_sequence=s.sequence
+             LEFT JOIN yoi_catalog.notification_decisions d ON d.source_sequence=s.sequence
+             WHERE s.input_event_id='saved-failure'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.get::<_, &str>(0), "failed");
+    assert_eq!(failed.get::<_, Option<&str>>(1), None);
+    assert_eq!(failed.get::<_, &str>(2), "source_lookup_failed");
+    assert_eq!(failed.get::<_, Option<&str>>(3), None);
     driver.abort();
 }

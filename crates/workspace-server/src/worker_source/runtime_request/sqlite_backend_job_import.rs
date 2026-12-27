@@ -19,6 +19,17 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
             "SQLite Backend Job current attempt or recording Host does not match its history",
         ),
         (
+            // The source enforces a unique, positive attempt number per Job.
+            // Count the complete original prefix, not just the surviving head.
+            "SELECT EXISTS (SELECT 1 FROM main.backend_jobs j
+              LEFT JOIN main.backend_job_recording_inputs r USING (workspace_id,job_id)
+              WHERE r.job_id IS NULL AND j.current_attempt <> (
+                  SELECT count(*) FROM main.backend_job_attempts a
+                  WHERE (a.workspace_id,a.job_id)=(j.workspace_id,j.job_id)
+                    AND a.attempt BETWEEN 1 AND j.current_attempt))",
+            "SQLite Backend Job attempt history is incomplete",
+        ),
+        (
             "SELECT EXISTS (SELECT 1 FROM main.backend_job_attempts a JOIN main.backend_jobs j USING(workspace_id,job_id)
                 WHERE a.attempt > j.current_attempt OR a.input_digest<>j.input_digest
                     OR (a.attempt=j.current_attempt AND j.state='completed'
@@ -37,18 +48,26 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
             "invalid saved SQLite Backend Job allocation preclusion",
         ),
         (
+            // The terminal attempt owns the result, even after a retry. A
+            // decision may not exist yet if delivery preparation failed.
             "SELECT EXISTS (SELECT 1 FROM main.notification_sources s
               WHERE s.role='backend_job' AND (s.kind<>'backend_job_result' OR s.mr_owner_operation_id<>''
                 OR s.actor IS NOT NULL OR s.event_index IS NOT NULL
                 OR s.input_event_id IS NOT json_extract(s.facts_json,'$.backend_job.delivery_id')
-                OR NOT EXISTS (SELECT 1 FROM main.backend_jobs j JOIN main.backend_job_attempts a USING(workspace_id,job_id)
+                OR NOT EXISTS (SELECT 1 FROM main.backend_job_attempts a
                     JOIN main.backend_job_result_handling h USING(workspace_id,job_id,attempt_id)
-                    WHERE j.workspace_id=s.workspace_id
-                      AND j.job_id=json_extract(s.facts_json,'$.backend_job.job_id')
+                    WHERE a.workspace_id=s.workspace_id
+                      AND a.job_id=json_extract(s.facts_json,'$.backend_job.job_id')
                       AND a.attempt_id=json_extract(s.facts_json,'$.backend_job.attempt_id')
-                      AND j.state='completed' AND a.state='completed' AND a.attempt=j.current_attempt
+                      AND a.state IN ('completed','failed')
                       AND a.result_digest IS json_extract(s.facts_json,'$.result_digest'))))",
             "SQLite Backend Job notification source does not bind its saved outcome",
+        ),
+        (
+            "SELECT EXISTS (SELECT 1 FROM main.notification_sources s
+                JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+                WHERE s.role='backend_job' AND d.delivery_id IS NOT s.input_event_id)",
+            "SQLite Backend Job notification decision delivery ID does not match its source",
         ),
     ] {
         if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
