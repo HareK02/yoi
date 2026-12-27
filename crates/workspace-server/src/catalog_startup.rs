@@ -409,6 +409,10 @@ impl CatalogLaunch {
                         listen,
                     ),
                 );
+                let router = router.merge(super::plugin_host::postgres_router(
+                    postgres.clone(),
+                    listen,
+                ));
                 let router = router.merge(super::catalog_flow_routes::router(
                     workspace_routes.clone(),
                     postgres.clone(),

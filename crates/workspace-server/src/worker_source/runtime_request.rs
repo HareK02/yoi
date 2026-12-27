@@ -668,6 +668,7 @@ pub(crate) use postgres::{
 #[cfg(unix)]
 pub(crate) use postgres::{
     backend_job_allocation::JobWorkerReservation, classification_authorization_pair,
+    plugin_host::PluginToolAdmission,
 };
 
 #[cfg(all(test, unix))]

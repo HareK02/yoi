@@ -867,6 +867,74 @@ impl BoundWorkerPolicyEffect<'_, '_> {
             .await
     }
 
+    /// The caller pins the current Plugin declarations, including their exact
+    /// target namespace owner. Account roots must evaluate those declarations,
+    /// rather than consulting the built-in-only catalog used by Drive.
+    pub(super) async fn require_plugin_entries(
+        &self,
+        requests: &[OperationAuthorizationRequest],
+        registry: &worker::feature::permissions::FeaturePermissionRegistry,
+    ) -> Result<()> {
+        let WorkerPolicyOrigin::Account(grant) = &self.origin else {
+            return self.require_validated(requests).await.map(drop);
+        };
+        let workspace = self.workspace();
+        let host = subject_policy::configured_host(self.tx, workspace, registry.host()).await?;
+        let assignment = grant.effective_assignment();
+        for request in requests {
+            let key = feature_permissions::PermissionKey::parse(&request.operation)
+                .map_err(Error::InvalidInput)?;
+            if !grant.bounds_operation(&key)
+                || !crate::subject_policy::key_allowed_with_host(
+                    workspace,
+                    registry,
+                    &host,
+                    &request.operation,
+                    Some(&assignment),
+                )?
+            {
+                return Err((self.denied)());
+            }
+        }
+        Ok(())
+    }
+
+    /// Derive only from the already authorized current origin. Core grants
+    /// (including core delegation) keep a Worker principal as on SQLite.
+    pub(super) fn plugin_identity(
+        &self,
+        validated_subject: Option<&str>,
+    ) -> Result<crate::plugin_plan::HostExecutionIdentity> {
+        let worker = self.worker();
+        let worker_principal = || format!("worker:{}/{}", worker.runtime_id, worker.worker_id);
+        let (principal_id, delegation_id) = match &self.origin {
+            WorkerPolicyOrigin::Account(_) | WorkerPolicyOrigin::Delegation { .. } => {
+                (worker_principal(), None)
+            }
+            WorkerPolicyOrigin::WithoutCore(_) => {
+                let subject = validated_subject.ok_or_else(self.denied)?;
+                let native = self.effect.native.ok_or_else(self.denied)?;
+                let grant = saved_scoped_grant(native, worker, self.denied)?;
+                if grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.subject_id != subject)
+                {
+                    return Err((self.denied)());
+                }
+                (
+                    format!("subject:{subject}"),
+                    grant.map(|grant| grant.source_change_id),
+                )
+            }
+        };
+        Ok(crate::plugin_plan::HostExecutionIdentity {
+            runtime_id: worker.runtime_id.clone(),
+            worker_id: worker.worker_id.clone(),
+            principal_id,
+            delegation_id,
+        })
+    }
+
     /// Check liveness for an owner-only route with no operation key. Ownership
     /// is separate and the caller must verify it under the resource lock.
     pub(super) async fn require_current_origin(&self) -> Result<()> {

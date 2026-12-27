@@ -13,7 +13,7 @@ pub(crate) struct ArtifactManifestCache {
 }
 
 impl ArtifactManifestCache {
-    pub(super) fn read(
+    pub(crate) fn read(
         &self,
         root: &Path,
         digest: &str,

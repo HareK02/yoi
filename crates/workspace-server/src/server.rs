@@ -2451,6 +2451,8 @@ enum ServerApiContractService {
     PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
     PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresPluginHost(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2468,6 +2470,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
             | Self::PostgresPluginManagement(_) => {
                 return Err(Self::unavailable_contract());
             }
@@ -2496,6 +2499,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
@@ -2516,6 +2520,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
@@ -15987,6 +15992,10 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::PluginHostRequest,
     ) -> std::result::Result<server_api::PluginHostResponse, server_api::PluginHostError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginHost(catalog) = self {
+            return plugin_host::execute_postgres(catalog, context, workspace_id, request).await;
+        }
         let api = self
             .workspace_api()
             .map_err(|_| server_api::PluginHostError {

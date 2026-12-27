@@ -2,7 +2,10 @@
 //! It does not trust human catalog credentials or accept execution identities in
 //! JSON. Network dispatch is single-attempt and follows durable effect admission.
 use super::*;
-use crate::{plugin_host as policy, plugin_https as https, plugin_receipt as receipt};
+use crate::{
+    plugin_host::{self as policy, operation_name},
+    plugin_https as https, plugin_receipt as receipt,
+};
 use rusqlite::OptionalExtension;
 use server_api::*;
 #[path = "server_plugin_data.rs"]
@@ -123,15 +126,6 @@ fn validate_log_entry(entry: &PluginLogEntry) -> std::result::Result<(), PluginH
 }
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-fn operation_name(op: &PluginHostOperation) -> &'static str {
-    match op {
-        PluginHostOperation::Admit => "plugin.admit",
-        PluginHostOperation::Publish => "plugin.publish",
-        PluginHostOperation::Open { .. } => "plugin.connection.open",
-        PluginHostOperation::Send { .. } => "plugin.http.send",
-        PluginHostOperation::Log => "plugin.log",
-    }
 }
 
 /// Retain the physical Subject database only for this synchronous check. Each
@@ -1112,5 +1106,53 @@ fn transport_error(error: https::TransportError) -> PluginHostError {
         code,
         effect: PluginEffectObservation::NotDispatched,
         diagnostic_id: uuid::Uuid::now_v7().to_string(),
+    }
+}
+
+#[cfg(unix)]
+#[path = "catalog_plugin_host_route.rs"]
+mod postgres_route;
+#[cfg(unix)]
+pub(super) use postgres_route::router as postgres_router;
+
+#[cfg(unix)]
+pub(super) async fn execute_postgres(
+    catalog: &Arc<crate::worker_source::PostgresCatalog>,
+    context: ServerRequestContext,
+    workspace: String,
+    request: PluginHostRequest,
+) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let source = context
+        .runtime_source
+        .filter(|source| source.worker_id.is_some())
+        .ok_or_else(denied)?;
+    match request {
+        PluginHostRequest::Prepare {
+            plan_id,
+            installation_id,
+            tools,
+        } => {
+            catalog
+                .with_plugin_tool_authority(
+                    workspace,
+                    source,
+                    crate::worker_source::PluginToolAdmission {
+                        plan_id,
+                        installation_id,
+                        tools,
+                        operation: PluginHostOperation::Admit,
+                    },
+                    true,
+                    |_, _| Box::pin(async { Ok(()) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        // Do not expose admission for later effects before the durable receipt
+        // storage and the execution owners are connected to this transaction.
+        _ => Err(policy::map_error(policy::failure(
+            PluginHostErrorCode::Unsupported,
+        ))),
     }
 }

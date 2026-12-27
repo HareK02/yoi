@@ -82,6 +82,64 @@ fn authorize_selected(
     operation: &PluginHostOperation,
 ) -> Result<AdmittedPluginOperation> {
     let plan = plugin_plan_load(tx, workspace, plan_id)?;
+    let pin = select_pin(&plan, execution, installation, tools, service)?;
+    let expected_kind = retained_reference_kind(&plan)?;
+    let retained: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM plugin_references WHERE workspace_id=?1 AND kind=?2 AND owner=?3 AND installation_id=?4 AND artifact_digest=?5)",
+        params![workspace, expected_kind, plan_id, installation, pin.artifact_digest()], |r| r.get(0),
+    )?;
+    if !retained {
+        return Err(failure(PluginHostErrorCode::Denied));
+    }
+    let current: Option<String> = tx.query_row(
+        "SELECT last_operation FROM plugin_installations WHERE workspace_id=?1 AND installation_id=?2 AND uninstalled=0",
+        params![workspace, installation], |r| r.get(0),
+    ).optional()?;
+    let current = current.ok_or_else(|| failure(PluginHostErrorCode::Denied))?;
+    let artifact = crate::plugin_catalog::plugin_artifact_admit(
+        tx,
+        workspace,
+        installation,
+        &current,
+        pin.package_digest(),
+        pin.artifact_digest(),
+    )?;
+    if !pin.matches_artifact(&artifact)? {
+        return Err(failure(PluginHostErrorCode::Denied));
+    }
+    let (required, selected) = binding_requirements(&pin, operation)?;
+    for reference in required {
+        live_binding(tx, workspace, reference)?;
+    }
+    let binding = selected
+        .map(|reference| live_binding(tx, workspace, reference))
+        .transpose()?;
+    Ok(AdmittedPluginOperation {
+        plan,
+        pin,
+        binding,
+        data_collections: artifact.data_collections,
+        services: artifact.services,
+    })
+}
+
+pub(crate) fn operation_name(op: &PluginHostOperation) -> &'static str {
+    match op {
+        PluginHostOperation::Admit => "plugin.admit",
+        PluginHostOperation::Publish => "plugin.publish",
+        PluginHostOperation::Open { .. } => "plugin.connection.open",
+        PluginHostOperation::Send { .. } => "plugin.http.send",
+        PluginHostOperation::Log => "plugin.log",
+    }
+}
+
+pub(crate) fn select_pin(
+    plan: &StoredPluginPlan,
+    execution: &HostExecutionIdentity,
+    installation: &str,
+    tools: &[String],
+    service: Option<&str>,
+) -> Result<WorkerPluginPin> {
     if plan.plan.execution() != execution || plan.pin_state == PlanPinState::Released {
         return Err(failure(PluginHostErrorCode::Denied));
     }
@@ -123,75 +181,51 @@ fn authorize_selected(
     {
         return Err(failure(PluginHostErrorCode::Denied));
     }
-    let expected_kind = match plan.pin_state {
+    Ok(pin)
+}
+
+pub(crate) fn retained_reference_kind(plan: &StoredPluginPlan) -> Result<&'static str> {
+    Ok(match plan.pin_state {
         PlanPinState::Pending => "pending",
         PlanPinState::Active => "active",
         PlanPinState::Restorable => "restorable",
-        PlanPinState::Released => unreachable!(),
-    };
-    let retained: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM plugin_references WHERE workspace_id=?1 AND kind=?2 AND owner=?3 AND installation_id=?4 AND artifact_digest=?5)",
-        params![workspace, expected_kind, plan_id, installation, pin.artifact_digest()], |r| r.get(0),
-    )?;
-    if !retained {
-        return Err(failure(PluginHostErrorCode::Denied));
-    }
-    let current: Option<String> = tx.query_row(
-        "SELECT last_operation FROM plugin_installations WHERE workspace_id=?1 AND installation_id=?2 AND uninstalled=0",
-        params![workspace, installation], |r| r.get(0),
-    ).optional()?;
-    let current = current.ok_or_else(|| failure(PluginHostErrorCode::Denied))?;
-    let artifact = crate::plugin_catalog::plugin_artifact_admit(
-        tx,
-        workspace,
-        installation,
-        &current,
-        pin.package_digest(),
-        pin.artifact_digest(),
-    )?;
-    if !pin.matches_artifact(&artifact)? {
-        return Err(failure(PluginHostErrorCode::Denied));
-    }
+        PlanPinState::Released => return Err(failure(PluginHostErrorCode::Denied)),
+    })
+}
+
+pub(crate) fn binding_requirements<'a>(
+    pin: &'a WorkerPluginPin,
+    operation: &PluginHostOperation,
+) -> Result<(
+    &'a [BindingPolicyReference],
+    Option<&'a BindingPolicyReference>,
+)> {
     let slot = match operation {
         PluginHostOperation::Admit | PluginHostOperation::Publish => {
-            for reference in &pin.projection().bindings {
-                live_binding(tx, workspace, reference)?;
-            }
-            None
+            return Ok((&pin.projection().bindings, None));
         }
         PluginHostOperation::Log => {
             if !pin.projection().grants.contains(&PluginGrant::Logging) {
                 return Err(failure(PluginHostErrorCode::Denied));
             }
-            None
+            return Ok((&[], None));
         }
-        PluginHostOperation::Open { slot } | PluginHostOperation::Send { slot } => Some(slot),
+        PluginHostOperation::Open { slot } | PluginHostOperation::Send { slot } => slot,
     };
-    let binding = if let Some(slot) = slot {
-        if !pin
-            .projection()
-            .grants
-            .contains(&PluginGrant::Https { slot: slot.clone() })
-        {
-            return Err(failure(PluginHostErrorCode::Denied));
-        }
-        let reference = pin
-            .projection()
-            .bindings
-            .iter()
-            .find(|r| &r.slot == slot)
-            .ok_or_else(|| failure(PluginHostErrorCode::Denied))?;
-        Some(live_binding(tx, workspace, reference)?)
-    } else {
-        None
-    };
-    Ok(AdmittedPluginOperation {
-        plan,
-        pin,
-        binding,
-        data_collections: artifact.data_collections,
-        services: artifact.services,
-    })
+    if !pin
+        .projection()
+        .grants
+        .contains(&PluginGrant::Https { slot: slot.clone() })
+    {
+        return Err(failure(PluginHostErrorCode::Denied));
+    }
+    let reference = pin
+        .projection()
+        .bindings
+        .iter()
+        .find(|r| &r.slot == slot)
+        .ok_or_else(|| failure(PluginHostErrorCode::Denied))?;
+    Ok((&[], Some(reference)))
 }
 
 pub(crate) fn live_binding(
@@ -201,6 +235,13 @@ pub(crate) fn live_binding(
 ) -> Result<PluginConnectionBinding> {
     let state = crate::config_source::load_state(tx, workspace)?
         .ok_or_else(|| failure(PluginHostErrorCode::Unavailable))?;
+    binding_from_state(state, reference)
+}
+
+pub(crate) fn binding_from_state(
+    state: crate::config_source::WorkspaceConfigState,
+    reference: &BindingPolicyReference,
+) -> Result<PluginConnectionBinding> {
     let evaluation = config_source::SnapshotEnvironment::new(state.snapshot)
         .evaluate_contract(&state.contract)
         .map_err(|_| failure(PluginHostErrorCode::Unavailable))?;
