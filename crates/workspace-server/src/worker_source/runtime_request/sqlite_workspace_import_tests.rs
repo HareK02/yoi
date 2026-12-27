@@ -1428,6 +1428,17 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
         )
         .unwrap();
         db.execute(
+            "INSERT INTO api_tokens (token_id,token_hash,user_id,label,created_at)
+             SELECT 'consumed-token-id',?1,user_id,'fixture-token','2026-01-01T12:00:01Z' FROM users",
+            [&token_hash("synthetic-consumed-token")],
+        ).unwrap();
+        db.execute_batch(
+            "INSERT INTO device_login_flows
+             SELECT 'linked-consumed','LINKED','https://fixture.test/login/device',NULL,
+                    user_id,'consumed-token-id',NULL,'2026-01-01T12:00:00Z',
+                    '2099-01-01T00:00:00Z','2026-01-01T12:00:01Z','2026-01-01T12:00:02Z' FROM users",
+        ).unwrap();
+        db.execute(
             "INSERT INTO device_login_flows
              SELECT 'undelivered-device','UNDELIVERED','https://fixture.test/login/device',NULL,
                     user_id,'undelivered-token-id','synthetic-undelivered-token','2025-01-01T00:00:00Z',
@@ -1463,6 +1474,45 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
     PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
         .await
         .unwrap();
+    let changed_source = tempfile::tempdir().unwrap();
+    // Change only history in a copy. Both tokens remain valid references to
+    // the same source user, and the old boolean projection does not change.
+    for (index, (device, alteration)) in [
+        ("linked-consumed", "api_token_id='undelivered-token-id'"),
+        ("linked-consumed", "created_at='2026-01-01T11:00:00Z'"),
+        ("linked-consumed", "approved_at='2026-01-01T12:00:00Z'"),
+        ("linked-consumed", "consumed_at='2026-01-01T12:00:03Z'"),
+        (
+            "pending-device",
+            "expires_at='2099-01-01T00:00:00.123456780Z'",
+        ),
+        ("undelivered-device", "approved_at='2025-01-01T00:00:02Z'"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let changed = changed_source.path().join(format!("changed-{index}.db"));
+        std::fs::copy(&archive, &changed).unwrap();
+        let db = Connection::open(&changed).unwrap();
+        assert_eq!(
+            db.execute(
+                &format!("UPDATE device_login_flows SET {alteration} WHERE device_code=?1"),
+                [device]
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&changed, endpoint(&config))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("comparison mismatch in legacy device authorization history"),
+            "{alteration}: {error}"
+        );
+    }
     let retained_token = observer.query_one("SELECT token_hash,revoked_at FROM yoi_catalog.api_tokens WHERE token_id='undelivered-token-id'", &[]).await.unwrap();
     assert_eq!(
         retained_token.get::<_, &str>(0),
@@ -1475,12 +1525,27 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
     for (code, status) in [
         ("pending-device", DeviceLoginPollStatus::Pending),
         ("erased-account", DeviceLoginPollStatus::Consumed),
+        ("linked-consumed", DeviceLoginPollStatus::Consumed),
         ("undelivered-device", DeviceLoginPollStatus::Expired),
     ] {
         let poll = catalog.poll_device_login(code).await.unwrap();
         assert_eq!(poll.status, status);
         assert!(poll.access_token.is_none());
     }
+    let old_decision = observer
+        .query_one(
+            "SELECT h.api_token_id, h.approved_at, h.consumed_at, a.consumed
+         FROM yoi_catalog.legacy_device_authorization_history h
+         JOIN yoi_catalog.device_authorizations a USING (device_digest)
+         WHERE device_digest=$1",
+            &[&token_hash("undelivered-device")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_decision.get::<_, &str>(0), "undelivered-token-id");
+    assert_eq!(old_decision.get::<_, &str>(1), "2025-01-01T00:00:01Z");
+    assert_eq!(old_decision.get::<_, Option<&str>>(2), None);
+    assert!(old_decision.get::<_, bool>(3));
     drop(catalog);
     drop(observer);
     driver.abort();

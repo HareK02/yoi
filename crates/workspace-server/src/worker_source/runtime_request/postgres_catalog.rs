@@ -581,7 +581,10 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                     AND to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL
                     AND to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL
                 ))
-                AND ($1 < 20 OR to_regclass('yoi_catalog.device_authorizations') IS NOT NULL)",
+                AND ($1 < 20 OR (
+                    to_regclass('yoi_catalog.device_authorizations') IS NOT NULL
+                    AND to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL
+                ))",
             &[&version],
         )
         .await

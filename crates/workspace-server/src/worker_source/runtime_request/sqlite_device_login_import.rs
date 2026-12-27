@@ -1,6 +1,6 @@
-//! Translate only the live decision and one-time exchange fence. An old
-//! approval that created a token but did not deliver it is not a new approval
-//! to issue another token. Retain the opaque code digest, not the old secret.
+//! Translate the live one-time exchange fence separately from import history.
+//! An old approval that created a token but did not deliver it is not a new
+//! approval to issue another token. Retain the code digest, not either secret.
 
 use chrono::DateTime;
 use rusqlite::Connection;
@@ -21,8 +21,19 @@ struct Authorization {
     consumed: bool,
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct History {
+    digest: String,
+    created_at: String,
+    expires_at: String,
+    approved_at: Option<String>,
+    consumed_at: Option<String>,
+    api_token_id: Option<String>,
+}
+
 pub(super) struct Authorizations {
     rows: Vec<Authorization>,
+    history: Vec<History>,
     must_be_expired: Vec<String>,
 }
 
@@ -30,12 +41,13 @@ impl Authorizations {
     pub(super) fn read(conn: &Connection) -> Result<Self> {
         let mut stmt = conn.prepare(
             "SELECT f.device_code,f.user_code,f.client_name,f.expires_at,f.user_id,
-                    f.approved_at IS NOT NULL,f.consumed_at IS NOT NULL,
-                    f.issued_access_token,f.api_token_id,t.token_hash,t.user_id
+                    f.approved_at,f.consumed_at,
+                    f.issued_access_token,f.api_token_id,t.token_hash,t.user_id,f.created_at
              FROM main.device_login_flows f LEFT JOIN main.api_tokens t ON t.token_id=f.api_token_id",
         )?;
         let mut records = stmt.query([])?;
         let mut rows = Vec::new();
+        let mut history = Vec::new();
         let mut must_be_expired = Vec::new();
         while let Some(row) = records.next()? {
             let invalid = || reject("inconsistent SQLite device authorization");
@@ -44,12 +56,15 @@ impl Authorizations {
             let client_name: Option<String> = row.get(2)?;
             let expiry: String = row.get(3)?;
             let user: Option<String> = row.get(4)?;
-            let approved: bool = row.get(5)?;
-            let consumed: bool = row.get(6)?;
+            let approved_at: Option<String> = row.get(5)?;
+            let consumed_at: Option<String> = row.get(6)?;
+            let approved = approved_at.is_some();
+            let consumed = consumed_at.is_some();
             let undelivered_token: Option<String> = row.get(7)?;
             let token_id: Option<String> = row.get(8)?;
             let saved_token_hash: Option<String> = row.get(9)?;
             let saved_token_user: Option<String> = row.get(10)?;
+            let created_at: String = row.get(11)?;
             if device_code.is_empty()
                 || approval_code.is_empty()
                 || approval_code.contains('\0')
@@ -83,6 +98,14 @@ impl Authorizations {
             if approved && !consumed {
                 must_be_expired.push(digest.clone());
             }
+            history.push(History {
+                digest: digest.clone(),
+                created_at,
+                expires_at: expiry,
+                approved_at,
+                consumed_at,
+                api_token_id: token_id,
+            });
             rows.push(Authorization {
                 digest,
                 approval_code,
@@ -95,8 +118,10 @@ impl Authorizations {
             });
         }
         rows.sort_unstable();
+        history.sort_unstable();
         Ok(Self {
             rows,
+            history,
             must_be_expired,
         })
     }
@@ -117,6 +142,23 @@ impl Authorizations {
                     &expiry,
                     &row.approved_user,
                     &row.consumed,
+                ],
+            )
+            .await
+            .map_err(unavailable)?;
+        }
+        for row in &self.history {
+            tx.execute(
+                "INSERT INTO legacy_device_authorization_history
+                   (device_digest,created_at,expires_at,approved_at,consumed_at,api_token_id)
+                 VALUES ($1,$2,$3,$4,$5,$6)",
+                &[
+                    &row.digest,
+                    &row.created_at,
+                    &row.expires_at,
+                    &row.approved_at,
+                    &row.consumed_at,
+                    &row.api_token_id,
                 ],
             )
             .await
@@ -163,6 +205,32 @@ impl Authorizations {
         if saved != self.rows {
             return Err(reject(
                 "PostgreSQL comparison mismatch in device authorization fences",
+            ));
+        }
+        let mut history = tx
+            .query(
+                "SELECT device_digest,created_at,expires_at,approved_at,consumed_at,api_token_id
+             FROM legacy_device_authorization_history",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|row| {
+                Ok(History {
+                    digest: row.try_get(0).map_err(unavailable)?,
+                    created_at: row.try_get(1).map_err(unavailable)?,
+                    expires_at: row.try_get(2).map_err(unavailable)?,
+                    approved_at: row.try_get(3).map_err(unavailable)?,
+                    consumed_at: row.try_get(4).map_err(unavailable)?,
+                    api_token_id: row.try_get(5).map_err(unavailable)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        history.sort_unstable();
+        if history != self.history {
+            return Err(reject(
+                "PostgreSQL comparison mismatch in legacy device authorization history",
             ));
         }
         Ok(())
