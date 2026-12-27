@@ -9,14 +9,19 @@ use std::{
 };
 
 use server_api::{
-    PluginConsumer, PluginHostErrorCode, PluginHostOperation, ServerRuntimeSource,
+    PluginConsumer, PluginHostErrorCode, PluginHostOperation, PluginTicketAccess,
+    ServerRuntimeSource,
     authorization::{OperationAuthorizationRequest, PermissionResource},
 };
 use tokio_postgres::Transaction;
 
 use super::{
-    catalog::PostgresCatalog, config_plugins, drive::BoundWorkerPolicyEffect, subject_plugin_read,
-    subject_policy, unavailable, workspace_bootstrap,
+    catalog::PostgresCatalog,
+    config_plugins,
+    drive::BoundWorkerPolicyEffect,
+    subject_plugin_read, subject_policy,
+    ticket_store::{AmbiguousReference, resolve_ticket_id},
+    unavailable, workspace_bootstrap,
 };
 use crate::{
     Error, Result,
@@ -100,6 +105,40 @@ impl PostgresCatalog {
         )
         .await
     }
+    /// Ticket Data must authorize the resolved object inside the same Worker
+    /// and invocation fence, including when the operation only replays a receipt.
+    pub(crate) async fn with_plugin_ticket_invocation_authority<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        invocation_id: String,
+        ticket: (String, PluginTicketAccess),
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            InvocationRecord,
+            AdmittedPluginOperation,
+            String,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        self.with_bound_plugin_invocation(
+            workspace,
+            source,
+            invocation_id,
+            PluginHostOperation::Admit,
+            false,
+            move |tx, origin, record, admitted| {
+                Box::pin(async move {
+                    let ticket_id = authorize_ticket(tx, &origin, &ticket.0, ticket.1).await?;
+                    effect(tx, record, admitted, ticket_id).await
+                })
+            },
+        )
+        .await
+    }
+
     /// Resolve the consumer from the canonical ledger. Neither a caller-provided
     /// Tool name nor an invocation ID alone carries execution authority.
     pub(crate) async fn with_plugin_invocation_authority<T: Send + 'static>(
@@ -111,6 +150,34 @@ impl PostgresCatalog {
         require_publish: bool,
         effect: impl for<'a, 'client> FnOnce(
             &'a Transaction<'client>,
+            InvocationRecord,
+            AdmittedPluginOperation,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        self.with_bound_plugin_invocation(
+            workspace,
+            source,
+            invocation_id,
+            operation,
+            require_publish,
+            move |tx, _, record, admitted| effect(tx, record, admitted),
+        )
+        .await
+    }
+
+    async fn with_bound_plugin_invocation<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        invocation_id: String,
+        operation: PluginHostOperation,
+        require_publish: bool,
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            BoundWorkerPolicyEffect<'a, 'client>,
             InvocationRecord,
             AdmittedPluginOperation,
         )
@@ -153,12 +220,71 @@ impl PostgresCatalog {
                     // Lock invocation after Worker, config, pinned artifact and
                     // reference. All ledger/Data effects must use this order.
                     let current = ledger.lock_record(&record).await?;
-                    effect(tx, current, admitted).await
+                    effect(tx, origin, current, admitted).await
                 })
             },
         )
         .await
     }
+}
+
+async fn authorize_ticket(
+    tx: &Transaction<'_>,
+    origin: &BoundWorkerPolicyEffect<'_, '_>,
+    selector: &str,
+    access: PluginTicketAccess,
+) -> Result<String> {
+    let hidden = || failure(PluginHostErrorCode::NotFound);
+    if !crate::plugin_data::valid(selector, 512) {
+        return Err(hidden());
+    }
+    let workspace = origin.workspace();
+    let map_missing = |error| match error {
+        Error::Ticket(ticket::TicketError::NotFound(_)) => hidden(),
+        other => other,
+    };
+    let ticket_id = resolve_ticket_id(tx, workspace, selector, AmbiguousReference::HideAsNotFound)
+        .await
+        .map_err(map_missing)?;
+    let request = OperationAuthorizationRequest {
+        operation: match access {
+            PluginTicketAccess::Read => "ticket.read",
+            PluginTicketAccess::ExtensionWrite => "ticket.extension.write",
+        }
+        .into(),
+        resource: PermissionResource::Ticket {
+            workspace_id: workspace.into(),
+            ticket_id: ticket_id.clone(),
+        },
+    };
+    request.validate().map_err(|_| hidden())?;
+    origin
+        .require_validated(&[request])
+        .await
+        .map_err(|error| match error {
+            Error::WorkspacePermissionDenied(_) => hidden(),
+            Error::PluginHost(ref denial) if denial.code == PluginHostErrorCode::Denied => hidden(),
+            other => other,
+        })?;
+    // Editors take a conflicting lock on this row before changing the title,
+    // initial post or targets; data operations share the row with one another.
+    if tx
+        .query_opt(
+            "SELECT 1 FROM typed_tickets t JOIN workspaces w USING(workspace_id)
+         WHERE t.workspace_id=$1 AND t.ticket_id=$2 AND w.state='active' FOR SHARE OF t,w",
+            &[&workspace, &ticket_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_none()
+        || resolve_ticket_id(tx, workspace, selector, AmbiguousReference::HideAsNotFound)
+            .await
+            .map_err(map_missing)?
+            != ticket_id
+    {
+        return Err(hidden());
+    }
+    Ok(ticket_id)
 }
 
 async fn admit(

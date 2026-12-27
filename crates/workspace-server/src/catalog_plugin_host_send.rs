@@ -38,7 +38,8 @@ impl PostgresPluginHost {
             self.control_plane_endpoints
                 .iter()
                 .chain(&bindings)
-                .map(String::as_str),
+                .cloned()
+                .collect(),
             resolve_control_plane,
         )
         .await?;
@@ -173,7 +174,7 @@ impl PostgresPluginHost {
         binding: &PluginConnectionBinding,
         require_publish: bool,
     ) -> std::result::Result<(), PluginHostError> {
-        let binding = binding.cloned();
+        let binding = binding.clone();
         self.catalog
             .with_plugin_invocation_authority(
                 workspace.into(),

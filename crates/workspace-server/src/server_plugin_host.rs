@@ -1034,14 +1034,15 @@ where
             .plugin_control_plane_endpoints()
             .iter()
             .chain(registered.iter())
-            .map(String::as_str),
+            .cloned()
+            .collect(),
         resolve,
     )
     .await
 }
 
-async fn control_plane_policy<'a, F, Fut>(
-    endpoints: impl IntoIterator<Item = &'a str>,
+async fn control_plane_policy<F, Fut>(
+    endpoints: Vec<String>,
     resolve: F,
 ) -> std::result::Result<https::TransportPolicy, PluginHostError>
 where
@@ -1053,7 +1054,7 @@ where
     let mut hosts = std::collections::BTreeSet::new();
     let mut ips = std::collections::BTreeSet::new();
     for address in endpoints {
-        if let Ok(url) = url::Url::parse(address) {
+        if let Ok(url) = url::Url::parse(&address) {
             if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
                 continue;
             }
@@ -1308,6 +1309,17 @@ pub(super) async fn execute_postgres(
         } => {
             host.send(workspace, source, invocation_id, slot, request)
                 .await
+        }
+        request @ (PluginHostRequest::ResolveTicket { .. }
+        | PluginHostRequest::ReadTicket { .. }
+        | PluginHostRequest::DataGet { .. }
+        | PluginHostRequest::DataMutate { .. }
+        | PluginHostRequest::DataList { .. }
+        | PluginHostRequest::DataLookupMutation { .. }) => {
+            if service_lease().is_some() {
+                return Err(denied());
+            }
+            data::execute_postgres(catalog, source, workspace, request).await
         }
         // Do not expose admission for later effects before the durable receipt
         // storage and the execution owners are connected to this transaction.

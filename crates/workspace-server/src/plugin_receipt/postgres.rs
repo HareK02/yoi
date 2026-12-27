@@ -203,6 +203,25 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         .transpose()
     }
 
+    /// Check the shared Data/HTTPS key namespace under the invocation lock.
+    /// Pending and expired keys are spent even when no response is retained.
+    pub(crate) async fn has_effect_key(
+        &self,
+        record: &InvocationRecord,
+        key: &str,
+    ) -> Result<bool> {
+        let record = self.lock_record(record).await?;
+        self.tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM plugin_effect_receipts
+                 WHERE workspace_id=$1 AND invocation_id=$2 AND effect_key=$3)",
+                &[&record.workspace_id, &record.invocation_id, &key],
+            )
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(unavailable)
+    }
+
     // Call under the invocation lock. A missing Data table is unavailable,
     // not an empty namespace.
     async fn require_http_key(&self, record: &InvocationRecord, key: &str) -> Result<()> {

@@ -387,7 +387,7 @@ impl CatalogLaunch {
                     .merge(workspace_routes.clone().router())
                     .merge(super::catalog_device_login_routes::router(
                         postgres.clone(),
-                        browser_origins,
+                        browser_origins.clone(),
                     ))
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(super::catalog_repository_access_routes::router(

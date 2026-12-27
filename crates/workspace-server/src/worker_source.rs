@@ -26,6 +26,10 @@ use crate::server::{ServerConfig, WorkspaceApi};
 mod runtime_request;
 #[cfg(unix)]
 pub(crate) use runtime_request::EnrollmentReader;
+#[cfg(all(test, unix, feature = "postgres-catalog-validation"))]
+pub(crate) use runtime_request::PgFixture;
+#[cfg(unix)]
+pub(crate) use runtime_request::postgres_plugin_data;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 #[cfg(unix)]
 pub(crate) use runtime_request::{

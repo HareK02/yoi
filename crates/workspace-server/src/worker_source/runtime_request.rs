@@ -657,6 +657,8 @@ mod postgres;
 #[cfg(unix)]
 pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 #[cfg(unix)]
+pub(crate) use postgres::plugin_data as postgres_plugin_data;
+#[cfg(unix)]
 pub(crate) use postgres::runtime_enrollment::EnrollmentReader;
 #[cfg(unix)]
 pub(crate) use postgres::{
@@ -673,6 +675,8 @@ pub(crate) use postgres::{
 
 #[cfg(all(test, unix))]
 mod postgres_tests;
+#[cfg(all(test, unix, feature = "postgres-catalog-validation"))]
+pub(crate) use postgres_tests::pg_fixture::PgFixture;
 
 #[cfg(test)]
 mod tests {
