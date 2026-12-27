@@ -57,7 +57,7 @@ pub(super) struct OrdinaryUser {
 
 // Same public store setup as the Worker restore E2E, only while the product is
 // stopped. Do not use hosting-admin for these two ordinary Workspace actors.
-fn ordinary_user(store: &SqliteWorkspaceStore, handle: &str) -> OrdinaryUser {
+pub(super) fn ordinary_user(store: &SqliteWorkspaceStore, handle: &str) -> OrdinaryUser {
     let now = chrono::Utc::now().to_rfc3339();
     let account = new_id("acct-user");
     let user = new_id("user");

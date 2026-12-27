@@ -2398,6 +2398,9 @@ async fn product_workspace_membership_over_http_without_shared_sqlite() {
 }
 
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[path = "postgres_catalog_startup/flow_source_import.rs"]
+mod flow_source_import;
+#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/recovery.rs"]
 mod recovery;
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]

@@ -1399,3 +1399,6 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
     assert_eq!(failed.get::<_, Option<&str>>(3), None);
     driver.abort();
 }
+
+#[path = "sqlite_flow_source_import_tests.rs"]
+mod flow_source_import_tests;

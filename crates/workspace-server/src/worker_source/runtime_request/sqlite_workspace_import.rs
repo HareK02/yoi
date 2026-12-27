@@ -173,6 +173,7 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 enum Kind {
     Text,
     Bytes,
+    Utf8Bytes,
     Int,
     Int32,
     Flag,
@@ -204,6 +205,8 @@ macro_rules! table {
     };
 }
 
+#[path = "sqlite_flow_source_import.rs"]
+mod flow_sources;
 #[path = "sqlite_legacy_job_recovery.rs"]
 mod job_recovery_history;
 #[path = "sqlite_legacy_notification_history.rs"]
@@ -338,6 +341,7 @@ const TABLES: &[Table] = &[
 fn imported_tables() -> impl Iterator<Item = &'static Table> {
     TABLES
         .iter()
+        .chain(flow_sources::TABLES)
         .chain(job_recovery_history::TABLES)
         .chain(notification_history::TABLES)
 }
@@ -401,6 +405,7 @@ impl Table {
                     .iter()
                     .map(|(name, _)| source_column(name))
                     .filter(|column| *column != "_rowid_")
+                    .chain(flow_sources::source_only_columns(name).iter().copied())
                     .collect::<BTreeSet<_>>();
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
@@ -453,6 +458,10 @@ impl Table {
                             Cell::Text(Some(crate::auth::token_hash(token)))
                         }
                         (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
+                        (Kind::Utf8Bytes, ValueRef::Text(bytes)) => {
+                            std::str::from_utf8(bytes).map_err(|_| invalid())?;
+                            Cell::Bytes(bytes.to_vec())
+                        }
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
@@ -530,7 +539,7 @@ impl Table {
                 .map(|(i, (_, kind))| {
                     Ok(match kind {
                         Kind::Text | Kind::ReviewCapability => Cell::Text(row.try_get(i)?),
-                        Kind::Bytes => Cell::Bytes(row.try_get(i)?),
+                        Kind::Bytes | Kind::Utf8Bytes => Cell::Bytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
                         Kind::Int32 => Cell::Int32(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
@@ -1018,6 +1027,7 @@ impl Snapshot {
                 mr_import::SOURCE_OBSERVATIONS,
             ],
         )?;
+        flow_sources::validate(&conn)?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",

@@ -11475,7 +11475,7 @@ pub(crate) fn latest_workdir_worker_link_on(
     ).optional().map_err(Error::from)
 }
 
-fn flow_source_name(path: &str) -> Result<String> {
+pub(crate) fn flow_source_name(path: &str) -> Result<String> {
     let file_name = path
         .rsplit('/')
         .next()
