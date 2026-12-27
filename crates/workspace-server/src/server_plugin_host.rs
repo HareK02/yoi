@@ -1165,6 +1165,61 @@ pub(super) async fn execute_postgres(
     match request {
         PluginHostRequest::Service { request } => {
             let response = match request {
+                PluginServiceRequest::Prepare {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                    operation,
+                } => {
+                    let operation = match operation {
+                        server_api::PluginServiceLifecycleOperation::Admit => {
+                            PluginHostOperation::Admit
+                        }
+                        server_api::PluginServiceLifecycleOperation::Publish => {
+                            PluginHostOperation::Publish
+                        }
+                    };
+                    catalog
+                        .check_plugin_service_lifecycle(
+                            workspace,
+                            source,
+                            plan_id,
+                            installation_id,
+                            service_name,
+                            operation,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Prepared
+                }
+                PluginServiceRequest::LifecycleLog {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                    entry,
+                } => {
+                    catalog
+                        .check_plugin_service_lifecycle(
+                            workspace,
+                            source,
+                            plan_id.clone(),
+                            installation_id,
+                            service_name,
+                            PluginHostOperation::Log,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    validate_log_entry(&entry)?;
+                    tracing::debug!(plan = %plan_id, "plugin service lifecycle log admitted");
+                    PluginServiceResponse::Logged
+                }
+                PluginServiceRequest::Diagnostics { consumer_id } => {
+                    let diagnostics = catalog
+                        .worker_plugin_service_diagnostics(workspace, source, consumer_id)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Diagnostics { diagnostics }
+                }
                 PluginServiceRequest::Acquire {
                     plan_id,
                     installation_id,
@@ -1188,6 +1243,13 @@ pub(super) async fn execute_postgres(
                         .await
                         .map_err(policy::map_error)?;
                     PluginServiceResponse::Released
+                }
+                PluginServiceRequest::ObserveLifecycle { lease, observation } => {
+                    catalog
+                        .observe_plugin_service_lifecycle(&workspace, &source, &lease, &observation)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::LifecycleObserved
                 }
                 request @ (PluginServiceRequest::Poll { .. }
                 | PluginServiceRequest::Complete { .. }) => catalog

@@ -51,7 +51,7 @@ enum ServiceSelection {
         installation_id: String,
         service_name: String,
     },
-    Leased(PluginServiceLease),
+    Retained(String),
 }
 
 impl PostgresCatalog {
@@ -165,11 +165,58 @@ impl PostgresCatalog {
                 installation_id,
                 service_name,
             },
+            PluginHostOperation::Admit,
+            false,
             |tx, _origin, admitted, name, subscriptions| {
                 Box::pin(async move {
                     // Only the opaque lease is returned. Neither current nor queued
                     // Ticket evidence is part of Acquire, including on archive restore.
                     plugin_service::acquire(tx, &admitted, &name, &subscriptions).await
+                })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn check_plugin_service_lifecycle(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        plan_id: String,
+        installation_id: String,
+        service_name: String,
+        operation: PluginHostOperation,
+    ) -> Result<()> {
+        self.with_plugin_service_authority(
+            workspace,
+            source,
+            ServiceSelection::Named {
+                plan_id,
+                installation_id,
+                service_name,
+            },
+            operation,
+            true,
+            |_, _, _, _, _| Box::pin(async { Ok(()) }),
+        )
+        .await
+    }
+
+    pub(crate) async fn worker_plugin_service_diagnostics(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        id: String,
+    ) -> Result<server_api::PluginServiceDiagnostics> {
+        self.with_plugin_service_authority(
+            workspace,
+            source,
+            ServiceSelection::Retained(id.clone()),
+            PluginHostOperation::Admit,
+            false,
+            move |tx, _, admitted, name, kinds| {
+                Box::pin(async move {
+                    plugin_service::worker_diagnostics(tx, &admitted, &name, &kinds, &id).await
                 })
             },
         )
@@ -191,7 +238,9 @@ impl PostgresCatalog {
         self.with_plugin_service_authority(
             workspace,
             source,
-            ServiceSelection::Leased(lease),
+            ServiceSelection::Retained(lease.consumer_id),
+            PluginHostOperation::Admit,
+            false,
             move |tx, origin, admitted, name, kinds| {
                 Box::pin(async move {
                     match request {
@@ -233,6 +282,8 @@ impl PostgresCatalog {
         workspace: String,
         source: ServerRuntimeSource,
         service: ServiceSelection,
+        operation: PluginHostOperation,
+        preparing: bool,
         effect: impl for<'a, 'client> FnOnce(
             &'a Transaction<'client>,
             BoundWorkerPolicyEffect<'a, 'client>,
@@ -249,7 +300,7 @@ impl PostgresCatalog {
             workspace,
             source,
             true,
-            false,
+            preparing,
             denied,
             move |tx, origin| {
                 Box::pin(async move {
@@ -260,15 +311,15 @@ impl PostgresCatalog {
                             installation_id,
                             service_name,
                         } => (plan_id, installation_id, service_name),
-                        ServiceSelection::Leased(lease) => {
-                            plugin_service::selection(&origin, &lease).await?
+                        ServiceSelection::Retained(id) => {
+                            plugin_service::selection(&origin, &id).await?
                         }
                     };
                     let selection = PluginToolAdmission {
                         plan_id,
                         installation_id,
                         tools: Vec::new(),
-                        operation: PluginHostOperation::Admit,
+                        operation,
                     };
                     let admitted =
                         admit(tx, &origin, &catalog, selection, false, Some(&service_name)).await?;

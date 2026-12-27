@@ -8,7 +8,9 @@ use server_api::authorization::{
 use server_api::{
     PluginConsumer, PluginEffectObservation, PluginHostError, PluginHostErrorCode,
     PluginHostRequest, PluginHostResponse, PluginInstallation, PluginInvocationRequest,
-    PluginOperationResponse, PluginServiceEventResult, PluginServiceLease, PluginServiceRequest,
+    PluginLogEntry, PluginLogLevel, PluginOperationResponse, PluginServiceEventResult,
+    PluginServiceInvocationIdentity, PluginServiceLease, PluginServiceLifecycleDiagnostic,
+    PluginServiceLifecycleObservation, PluginServiceLifecycleOperation, PluginServiceRequest,
     PluginServiceResponse, PluginTicketEventType, PluginUploadResponse,
 };
 use worker_runtime::auth::{
@@ -75,7 +77,12 @@ impl ServiceOwner<'_> {
         let plan_id = uuid::Uuid::now_v7().to_string();
         let runtime = &self.runtime.identity_id;
         let workspace = self.workspace;
-        let plugin_keys = ["plugin.admit", "plugin.service.consume"];
+        let plugin_keys = [
+            "plugin.admit",
+            "plugin.service.consume",
+            "plugin.log",
+            "plugin.publish",
+        ];
         let mut grants = vec![json!({"kind":"namespace", "value":{
             "namespace":"plugin", "keys":plugin_keys,
         }})];
@@ -100,6 +107,8 @@ impl ServiceOwner<'_> {
             issuance_ceiling: serde_json::from_value(json!([
                 "plugin.admit",
                 "plugin.service.consume",
+                "plugin.log",
+                "plugin.publish",
                 "ticket.read",
             ]))
             .unwrap(),
@@ -130,7 +139,11 @@ impl ServiceOwner<'_> {
                 services: vec![SERVICE.into()],
                 // Keep this plan identical for both Workers: the negative is
                 // withheld by live Worker policy, not the plan's upper bound.
-                grants: vec![PluginGrant::TicketEvents, PluginGrant::TicketRead],
+                grants: vec![
+                    PluginGrant::TicketEvents,
+                    PluginGrant::TicketRead,
+                    PluginGrant::Logging,
+                ],
                 bindings: vec![],
             },
         )
@@ -406,6 +419,67 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
             )
         }
     };
+    let prepare = |operation| PluginServiceRequest::Prepare {
+        plan_id: worker.plan_id.clone(),
+        installation_id: service.installation.installation_id.clone(),
+        service_name: SERVICE.into(),
+        operation,
+    };
+    for operation in [
+        PluginServiceLifecycleOperation::Admit,
+        PluginServiceLifecycleOperation::Publish,
+    ] {
+        assert_eq!(
+            ok(service.signed(&worker, prepare(operation))).await,
+            PluginServiceResponse::Prepared
+        );
+    }
+    rejected(
+        service.signed(&withheld, prepare(PluginServiceLifecycleOperation::Admit)),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    let lifecycle_log = |event_code: &str| PluginServiceRequest::LifecycleLog {
+        plan_id: worker.plan_id.clone(),
+        installation_id: service.installation.installation_id.clone(),
+        service_name: SERVICE.into(),
+        entry: PluginLogEntry {
+            level: PluginLogLevel::Info,
+            event_code: event_code.into(),
+            message: "fixture".into(),
+            fields: vec![],
+        },
+    };
+    assert_eq!(
+        ok(service.signed(&worker, lifecycle_log("fixture"))).await,
+        PluginServiceResponse::Logged
+    );
+    rejected(
+        service.signed(&worker, lifecycle_log("\n")),
+        StatusCode::TOO_MANY_REQUESTS,
+        PluginHostErrorCode::QuotaExceeded,
+    )
+    .await;
+    assert_eq!(
+        db.query_one(
+            "SELECT count(*) FROM yoi_catalog.plugin_service_consumers WHERE workspace_id=$1",
+            &[&workspace]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
+    assert!(service.invocations().await.is_empty());
+    let diagnostics = |lease: &PluginServiceLease| PluginServiceRequest::Diagnostics {
+        consumer_id: lease.consumer_id.clone(),
+    };
+    let observe =
+        |lease: &PluginServiceLease, observation| PluginServiceRequest::ObserveLifecycle {
+            lease: lease.clone(),
+            observation,
+        };
     let lease = service.acquire(&worker).await;
     let before = service.cursor(&lease).await;
     assert!(
@@ -557,11 +631,74 @@ async fn product_signed_plugin_service_delivers_and_acks_under_live_lease() {
         PluginHostErrorCode::Conflict,
     )
     .await;
+    // Follow the parked driver's path. The due Poll fences the old lease
+    // without waiting for expiry or requiring manual recovery.
+    let PluginServiceResponse::Diagnostics {
+        diagnostics: parked,
+    } = ok(service.signed(&worker, diagnostics(&successor))).await
+    else {
+        panic!("missing diagnostics");
+    };
+    assert!(!parked.lease_active);
+    assert_eq!(parked.pause_reason, None);
+    assert_eq!(parked.current_event_id.as_deref(), Some(retry_id.as_str()));
+    assert_eq!(parked.attempt, 1);
+    rejected(
+        service.signed(&withheld, diagnostics(&successor)),
+        StatusCode::FORBIDDEN,
+        PluginHostErrorCode::Denied,
+    )
+    .await;
+    let uncertain_completion = PluginServiceLifecycleObservation::CompletionUnconfirmed {
+        invocation: PluginServiceInvocationIdentity {
+            event_id: retry_id.clone(),
+            invocation_id: retry_invocation.clone(),
+            attempt: 1,
+        },
+    };
+    assert_eq!(
+        ok(service.signed(&worker, observe(&successor, uncertain_completion.clone()))).await,
+        PluginServiceResponse::LifecycleObserved
+    );
+    let PluginServiceResponse::Diagnostics {
+        diagnostics: observed,
+    } = ok(service.signed(&worker, diagnostics(&successor))).await
+    else {
+        panic!("missing diagnostics");
+    };
+    assert!(
+        matches!(observed.last_lifecycle, Some(PluginServiceLifecycleDiagnostic::Known { observations })
+        if observations.len() == 1 && observations[0].invocation.as_ref() == uncertain_completion.invocation())
+    );
+    assert_eq!(observed.last_outcome, parked.last_outcome);
+    let mut fake = successor.clone();
+    fake.lease_token.push_str("-not-issued");
+    rejected(
+        service.signed(
+            &worker,
+            observe(&fake, PluginServiceLifecycleObservation::ReleaseUnconfirmed),
+        ),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    let retry_lease = service.acquire(&worker).await;
     assert_eq!(
         ok(service.signed(&worker, release(&successor))).await,
         PluginServiceResponse::Released
     );
-    let retry_lease = service.acquire(&worker).await;
+    rejected(
+        service.signed(&worker, observe(&successor, uncertain_completion.clone())),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
+    rejected(
+        service.signed(&worker, observe(&retry_lease, uncertain_completion)),
+        StatusCode::CONFLICT,
+        PluginHostErrorCode::Conflict,
+    )
+    .await;
     let PluginServiceResponse::Delivery {
         envelope: second_attempt,
         invocation_id: again,

@@ -268,12 +268,6 @@ fn decode_evidence(json: Option<String>) -> Result<StoredEvidence> {
     }
     Ok(evidence)
 }
-fn write_evidence(tx: &Transaction<'_>, c: &Consumer, evidence: &StoredEvidence) -> Result<()> {
-    let json = encode_evidence(evidence)?;
-    tx.execute("UPDATE plugin_service_consumers SET last_outcome_json=?3 WHERE workspace_id=?1 AND consumer_id=?2",
-        params![c.workspace, c.consumer_id, json])?;
-    Ok(())
-}
 fn encode_evidence(evidence: &StoredEvidence) -> Result<String> {
     let json = if evidence.lifecycle.is_empty() {
         evidence
@@ -354,11 +348,32 @@ pub fn observe_lifecycle(
         }
         _ => return Err(failure(PluginHostErrorCode::Conflict)),
     }
-    let mut evidence = decode_evidence(evidence_json(tx, &c)?)?;
+    let current = c
+        .current_event_id
+        .as_ref()
+        .zip(c.invocation_id.as_ref())
+        .map(
+            |(event, invocation)| server_api::PluginServiceInvocationIdentity {
+                event_id: event.clone(),
+                invocation_id: invocation.clone(),
+                attempt: c.attempt,
+            },
+        );
+    let json =
+        encode_lifecycle_observation(evidence_json(tx, &c)?, current.as_ref(), lease, observation)?;
+    tx.execute("UPDATE plugin_service_consumers SET last_outcome_json=?3 WHERE workspace_id=?1 AND consumer_id=?2",
+        params![workspace, c.consumer_id, json])?;
+    Ok(())
+}
+
+pub(crate) fn encode_lifecycle_observation(
+    prior: Option<String>,
+    current: Option<&server_api::PluginServiceInvocationIdentity>,
+    lease: &PluginServiceLease,
+    observation: &PluginServiceLifecycleObservation,
+) -> Result<String> {
+    let mut evidence = decode_evidence(prior)?;
     if let Some(identity) = observation.invocation() {
-        let current_matches = c.current_event_id.as_ref() == Some(&identity.event_id)
-            && c.invocation_id.as_ref() == Some(&identity.invocation_id)
-            && c.attempt == identity.attempt;
         let retained_matches = evidence
             .invocation
             .as_ref()
@@ -372,7 +387,7 @@ pub fn observe_lifecycle(
         if !valid(&identity.event_id, 1024)
             || !valid(&identity.invocation_id, 1024)
             || identity.attempt == 0
-            || (!current_matches && !retained_matches)
+            || (current != Some(identity) && !retained_matches)
         {
             return Err(failure(PluginHostErrorCode::Conflict));
         }
@@ -395,7 +410,7 @@ pub fn observe_lifecycle(
     } else {
         evidence.lifecycle.push(saved);
     }
-    write_evidence(tx, &c, &evidence)
+    encode_evidence(&evidence)
 }
 
 fn decode_lifecycle_diagnostic(json: Option<String>) -> Option<PluginServiceLifecycleDiagnostic> {

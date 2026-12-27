@@ -27,9 +27,11 @@ fn denied() -> crate::Error {
 /// authority decision. The consumer must be fenced after Plugin admission.
 pub(in super::super) async fn selection(
     origin: &BoundWorkerPolicyEffect<'_, '_>,
-    lease: &PluginServiceLease,
+    id: &str,
 ) -> Result<(String, String, String)> {
-    validate_lease(lease)?;
+    if !service::valid(id, 512) {
+        return Err(fail(PluginHostErrorCode::InvalidInput));
+    }
     let worker = origin.worker();
     let row = origin
         .transaction()
@@ -38,7 +40,7 @@ pub(in super::super) async fn selection(
          WHERE workspace_id=$1 AND consumer_id=$2 AND runtime_id=$3 AND worker_id=$4",
             &[
                 &origin.workspace(),
-                &lease.consumer_id,
+                &id,
                 &worker.runtime_id,
                 &worker.worker_id,
             ],
@@ -73,6 +75,7 @@ async fn fence(
     kinds: &[PluginTicketEventType],
     lease: &PluginServiceLease,
 ) -> Result<Fenced> {
+    validate_lease(lease)?;
     let w = admitted.plan.plan.workspace_id();
     let row = tx.query_one(
         "SELECT consumer_id,runtime_id,worker_id,installation_id,plan_id,service_name,subscriptions_json,
@@ -371,10 +374,24 @@ pub(in super::super) async fn poll(
         }
         // Complete does not carry an attempt number. A new attempt for this
         // event requires a different lease, not merely a new signed request.
-        if last.same_lease {
-            return Err(conflict());
-        }
         service::require_known_evidence_for_delivery(evidence)?;
+        if last.same_lease {
+            // Commit exact release evidence before the parked driver stops this
+            // lifetime and observes diagnostics. Unknown attempts never get here.
+            tx.execute(
+                "INSERT INTO plugin_service_released_proofs (workspace_id,consumer_id,lease_token,released_at_ms)
+                 VALUES($1,$2,$3,$4)",
+                &[&w, &c.consumer_id, &lease.lease_token, &now_ms],
+            ).await.map_err(unavailable)?;
+            tx.execute(
+                "UPDATE plugin_service_consumers SET lease_token=NULL, lease_until_ms=0
+                 WHERE workspace_id=$1 AND consumer_id=$2",
+                &[&w, &c.consumer_id],
+            )
+            .await
+            .map_err(unavailable)?;
+            return Ok(None);
+        }
         record
     } else {
         if c.attempt != 0 || c.invocation_id.is_some() {
