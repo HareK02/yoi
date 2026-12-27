@@ -383,6 +383,70 @@ async fn accepted_precommit_failures_survive_disconnect_exact_retry_and_real_res
 }
 
 #[tokio::test]
+async fn idle_submit_reports_saved_active_flow_rejection_to_caller() {
+    let temp = tempfile::tempdir().unwrap();
+    let _runtime =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let (worker, _store, provider) = fixture(&temp, Some(false)).await;
+    let (handle, stopped, task) =
+        WorkerController::spawn_owned(worker, &temp.path().join("runtime"))
+            .await
+            .unwrap();
+    let flow = handle.shared_state.snapshot().flow;
+    let source = protocol::AuthenticatedInputSource::UntrustedWire;
+    let expected = SubmissionOutcome::FailedBeforeCommit {
+        reason: SubmissionFailureReason::ActiveFlow,
+    };
+    for selector in ["workspace:example", "workspace:other"] {
+        let request = format!("rejected-{selector}");
+        let input = vec![Segment::Flow {
+            selector: selector.into(),
+        }];
+        let receipt =
+            bounded(handle.submit_if_idle(request.clone(), input.clone(), source.clone()))
+                .await
+                .unwrap();
+        assert_eq!(receipt.outcome, expected, "immediate caller receipt");
+        let saved = handle
+            .reconcile_submission(&request, &input, &source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, receipt);
+        let Event::Snapshot { session, .. } = handle.snapshot_event() else {
+            panic!("snapshot")
+        };
+        assert!(session.pending_submissions.outcomes.iter().any(|outcome| {
+            outcome.submission_request_id == request
+                && outcome.submission_id == receipt.submission_id
+                && outcome.outcome == expected
+        }));
+        assert_eq!(handle.shared_state.snapshot().flow, flow);
+        assert_eq!(
+            handle.shared_state.snapshot().state,
+            protocol::WorkerState::Idle
+        );
+    }
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        submit(
+            &handle,
+            "text-continuation",
+            vec![Segment::text("continue")]
+        )
+        .await,
+        SubmissionOutcome::InputCommitted
+    );
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.shared_state.snapshot().flow, flow);
+    handle
+        .send_host_command(protocol::WorkerCommandKind::Shutdown)
+        .await
+        .unwrap();
+    bounded(stopped).await.unwrap();
+    bounded(task).await.unwrap();
+}
+
+#[tokio::test]
 async fn terminal_flow_allows_new_start_with_input_commit_not_model_result_claim() {
     let temp = tempfile::tempdir().unwrap();
     let _runtime =
