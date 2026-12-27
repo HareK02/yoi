@@ -1551,3 +1551,130 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
     driver.abort();
     fixture.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn plugin_management_cutover_replays_expired_upload_without_reinstalling() {
+    use crate::plugin_settings::tests::package_with_schema;
+    use server_api::{ActorAuthMethod, PluginInstallRequest, PluginUninstallRequest, RequestActor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let fixture_archive = archive_at(&dir, &source, |_| {});
+    std::fs::remove_file(&fixture_archive).unwrap();
+    let store = SqliteWorkspaceStore::open(&source).unwrap();
+    let actor = store
+        .with_conn(|db| {
+            Ok(db.query_row(
+                "SELECT account_id,user_id,handle,display_name FROM users",
+                [],
+                |row| {
+                    Ok(RequestActor {
+                        account_id: row.get(0)?,
+                        user_id: row.get(1)?,
+                        handle: row.get(2)?,
+                        display_name: row.get(3)?,
+                        auth_method: ActorAuthMethod::BrowserSession,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    let caller = serde_json::to_string(&(&actor.account_id, &actor.user_id)).unwrap();
+    let blob_root = dir.path().join("plugin-artifacts");
+    let upload = store
+        .plugin_upload(
+            &blob_root,
+            "workspace",
+            &caller,
+            &package_with_schema("0.1.0", "{ mode = String; }"),
+        )
+        .unwrap();
+    let install = PluginInstallRequest {
+        upload_id: upload.upload_id,
+        alias: "fixture".into(),
+        operation_key: "install-from-sqlite".into(),
+    };
+    let installed = store
+        .plugin_install("workspace", &caller, &install)
+        .unwrap();
+    let installation = &installed.installation.installation_id;
+    let removal = PluginUninstallRequest {
+        operation_key: "uninstall-from-sqlite".into(),
+        expected_last_operation: installed.operation_id.clone(),
+    };
+    let removed = store
+        .plugin_uninstall("workspace", &caller, installation, &removal)
+        .unwrap();
+    drop(store);
+    let db = Connection::open(&source).unwrap();
+    let vacuum = || {
+        db.execute("VACUUM main INTO ?1", [fixture_archive.to_str().unwrap()])
+            .unwrap()
+    };
+    // Live upload bytes cannot be imported without the original Host placement.
+    vacuum();
+    assert!(
+        Snapshot::read(&fixture_archive)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("require verified original Host bytes")
+    );
+    std::fs::remove_file(&fixture_archive).unwrap();
+    db.execute("UPDATE plugin_uploads SET expires_at=0", [])
+        .unwrap();
+    // Preserve noncanonical whitespace; the history is transferred, not regenerated.
+    db.execute(
+        "UPDATE plugin_operations SET result_json=' ' || result_json || ' '",
+        [],
+    )
+    .unwrap();
+    vacuum();
+    let bytes = std::fs::read(&fixture_archive).unwrap();
+    drop(db);
+
+    let pg = pg_fixture::PgFixture::start().await;
+    let config = pg.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&fixture_archive, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&fixture_archive, endpoint(&config))
+        .await
+        .unwrap();
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .plugin_install("workspace", &actor, &install)
+            .await
+            .unwrap(),
+        installed
+    );
+    assert_eq!(
+        catalog
+            .plugin_uninstall("workspace", &actor, installation, &removal)
+            .await
+            .unwrap(),
+        removed
+    );
+    assert_eq!(
+        catalog
+            .plugin_show("workspace", &actor, installation)
+            .await
+            .unwrap(),
+        removed.installation
+    );
+    let forged = PluginInstallRequest {
+        alias: "other".into(),
+        ..install
+    };
+    assert!(matches!(
+        catalog.plugin_install("workspace", &actor, &forged).await,
+        Err(Error::PluginCatalog(
+            crate::plugin_catalog::PluginCatalogError::Conflict
+        ))
+    ));
+    assert_eq!(std::fs::read(&fixture_archive).unwrap(), bytes);
+}

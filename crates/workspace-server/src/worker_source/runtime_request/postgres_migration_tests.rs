@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 19 | 20));
+    assert!(matches!(version, 20 | 21));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -78,10 +78,16 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 20 {
-        db.batch_execute(include_str!("postgres_device_login.sql"))
-            .await
-            .unwrap();
+    db.batch_execute(include_str!("postgres_device_login.sql"))
+        .await
+        .unwrap();
+    if version == 21 {
+        db.batch_execute(
+            "ALTER TABLE worker_removal_operations
+            DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint",
+        )
+        .await
+        .unwrap();
     }
     db.execute(
         "UPDATE catalog_identity SET schema_version = $1",
@@ -173,7 +179,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(19), Some(20)] {
+    for source in [None, Some(20), Some(21)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -571,77 +577,14 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn dogfooding_v19_upgrade_is_atomic_and_keeps_the_removal_contract() {
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let db = PgSession::connect(&config).await.unwrap();
-    let client = &db.client;
-    seed_catalog_before_removal_cutover(client).await;
-    client
-        .batch_execute(
-            "ALTER TABLE worker_removal_operations
-        DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint;
-        UPDATE catalog_identity SET schema_version = 19;",
-        )
-        .await
-        .unwrap();
-    seed_linked_mr(client).await;
-    let before = retained_mr(client).await;
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    client
-        .batch_execute(
-            "CREATE TABLE legacy_notification_requests (fixture TEXT);
-        INSERT INTO legacy_notification_requests VALUES ('retained')",
-        )
-        .await
-        .unwrap();
-    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(catalog_shape(client).await.0, 19);
-    let shape = async || {
-        client.query_one("SELECT
-        to_regclass('legacy_backend_job_history') IS NOT NULL,
-        to_regclass('device_authorizations') IS NOT NULL,
-        (SELECT count(*) FROM pg_attribute WHERE attrelid='worker_removal_operations'::regclass
-         AND attname IN ('worker_observation_fingerprint','completion_fingerprint') AND NOT attisdropped)", &[]).await.unwrap()
-    };
-    let rolled_back = shape().await;
-    assert!(!rolled_back.get::<_, bool>(0));
-    assert!(!rolled_back.get::<_, bool>(1));
-    assert_eq!(rolled_back.get::<_, i64>(2), 0);
-    assert_eq!(retained_mr(client).await, before);
-    assert_eq!(
-        client
-            .query_one("SELECT fixture FROM legacy_notification_requests", &[])
-            .await
-            .unwrap()
-            .get::<_, &str>(0),
-        "retained"
-    );
-    client
-        .batch_execute("DROP TABLE legacy_notification_requests")
-        .await
-        .unwrap();
-    drop(open().await.unwrap());
-    drop(open().await.unwrap());
-    let settled = shape().await;
-    assert_eq!(catalog_shape(client).await.0, VERSION);
-    assert!(settled.get::<_, bool>(0));
-    assert!(settled.get::<_, bool>(1));
-    assert_eq!(settled.get::<_, i64>(2), 0);
-    assert_eq!(retained_mr(client).await, before);
-    fixture.stop();
-}
-
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v19_job_stays_native_and_can_take_its_original_claim() {
+async fn adopted_v20_job_stays_native_and_can_take_its_original_claim() {
     use crate::backend_job::{BackendJobAttemptState, BackendJobRequest};
 
     const AT: &str = "2026-01-02T03:04:05+00:00";
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 19).await;
+    seed_supported_catalog(&db.client, 20).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",

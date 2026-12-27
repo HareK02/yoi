@@ -274,6 +274,10 @@ const TABLES: &[Table] = &[
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
     table!(plugin_installations: workspace_id Text, installation_id Text, alias Text, package_id Text, last_operation Text, uninstalled Bool),
     table!(plugin_artifacts: workspace_id Text, installation_id Text, artifact_digest Text, package_digest Text, version Text, artifact_size Int, metadata_json Text, revoked Bool, revocation_reason Text),
+    // Expired uploads are still inputs to exact install/add replay. Historical
+    // receipt bytes are copied, not regenerated from the current installation.
+    table!(plugin_uploads: workspace_id Text, upload_id Text, actor Text, expires_at Int, artifact_digest Text, artifact_size Int, metadata_json Text),
+    table!(plugin_operations: workspace_id Text, operation_id Text, actor Text, kind Text, operation_key Text, fingerprint Text, result_json Text),
     table!(plugin_references: workspace_id Text, kind Text, owner Text, installation_id Text, artifact_digest Text),
     table!(plugin_execution_plans: workspace_id Text, plan_id Text, actor Text, operation_key Text, fingerprint Text, plan_json Text, pin_state Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),

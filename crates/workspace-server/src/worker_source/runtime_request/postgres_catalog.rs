@@ -29,8 +29,9 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v21 replaces Worker deletion fingerprints with source-absence reconciliation.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 21;
+// v22 connects Plugin catalog administration and its operation receipts.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 22;
+const PLUGIN_CATALOG_SCHEMA: &str = include_str!("postgres_plugin_catalog.sql");
 const REMOVE_WORKER_DELETION_FINGERPRINTS: &str =
     "ALTER TABLE yoi_catalog.worker_removal_operations
     DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint";
@@ -547,14 +548,17 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        19 | 20 | VERSION => (),
+        20 | 21 | VERSION => (),
         // Do not adopt an out-of-window catalog by rewriting its marker. The
-        // v18 release owns the legacy transition and its checks.
+        // Each staged release owns its legacy transition and shape checks.
         16 | 17 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
         )),
         18 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v18 must be upgraded with a v20 Server before starting this version".into(),
+        )),
+        19 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v19 must be upgraded with a v21 Server before starting this version".into(),
         )),
         _ => return Err(unsupported_version()),
     }
@@ -588,7 +592,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL,
                 to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL,
                 to_regclass('yoi_catalog.device_authorizations') IS NOT NULL,
-                to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL",
+                to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_uploads') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_operations') IS NOT NULL",
             &[],
         )
         .await
@@ -605,31 +611,26 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         shape.try_get(6).map_err(unavailable)?,
         shape.try_get(7).map_err(unavailable)?,
     ];
-    if !baseline {
+    let plugin_management = [
+        shape.try_get(8).map_err(unavailable)?,
+        shape.try_get(9).map_err(unavailable)?,
+    ];
+    if !baseline || history != [true; 4] || device_login != [true; 2] {
         return Err(unsupported_version());
     }
-    match (version, deletion_columns, history, device_login) {
-        (VERSION, 0, [true, true, true, true], [true, true]) => return Ok(()),
-        (20, 2, [true, true, true, true], [true, true])
-        | (19, 2, [true, true, true, true], [false, false]) => (),
-        // Operational dogfooding used v19 for deletion, not retained Job history.
-        (19, 0, [false, false, false, false], [false, false]) => {
-            tx.batch_execute(SQLITE_HISTORY_SCHEMA)
-                .await
-                .map_err(unavailable)?;
-        }
+    match (version, deletion_columns, plugin_management) {
+        (VERSION, 0, [true, true]) => return Ok(()),
+        (20, 2, [false, false]) | (21, 0, [false, false]) => (),
         _ => return Err(unsupported_version()),
     }
-    if version == 19 {
-        tx.batch_execute(DEVICE_LOGIN_SCHEMA)
-            .await
-            .map_err(unavailable)?;
-    }
-    if deletion_columns == 2 {
+    if version == 20 {
         tx.batch_execute(REMOVE_WORKER_DELETION_FINGERPRINTS)
             .await
             .map_err(unavailable)?;
     }
+    tx.batch_execute(PLUGIN_CATALOG_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -786,6 +787,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(REMOVE_WORKER_DELETION_FINGERPRINTS)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_CATALOG_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

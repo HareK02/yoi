@@ -394,6 +394,10 @@ impl CatalogLaunch {
                         workspace_routes.clone(),
                         postgres.clone(),
                     ))
+                    .merge(super::plugin::postgres_management_router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                    ))
                     .merge(workspace_routes.postgres_external_workdir_inspection())
                     .merge(external.router(workspace_routes.clone()));
                 let listen = listen.ok_or_else(|| {

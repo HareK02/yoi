@@ -60,12 +60,12 @@ impl PluginCatalogError {
 mod manifest_cache;
 pub(crate) use manifest_cache::ArtifactManifestCache;
 
-const WORKSPACE_BYTES: i64 = 1024 * 1024 * 1024;
-const ACTOR_UPLOAD_BYTES: i64 = 256 * 1024 * 1024;
-const MAX_UPLOADS: i64 = 128;
-const MAX_ACTOR_UPLOADS: i64 = 32;
-const MAX_INSTALLATIONS: i64 = 128;
-const MAX_ARTIFACTS: i64 = 64;
+pub(crate) const WORKSPACE_BYTES: i64 = 1024 * 1024 * 1024;
+pub(crate) const ACTOR_UPLOAD_BYTES: i64 = 256 * 1024 * 1024;
+pub(crate) const MAX_UPLOADS: i64 = 128;
+pub(crate) const MAX_ACTOR_UPLOADS: i64 = 32;
+pub(crate) const MAX_INSTALLATIONS: i64 = 128;
+pub(crate) const MAX_ARTIFACTS: i64 = 64;
 
 pub(crate) const MIGRATION_NAME: &str =
     "Workspace Plugin catalog and immutable artifact references";
@@ -102,13 +102,13 @@ fn verify_catalog_schema(conn: &Connection, with_data: bool) -> Result<()> {
     }
     Ok(())
 }
-fn fail<T>(error: PluginCatalogError) -> Result<T> {
+pub(crate) fn fail<T>(error: PluginCatalogError) -> Result<T> {
     Err(Error::PluginCatalog(error))
 }
-fn encode<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|_| PluginCatalogError::Unavailable.into())
 }
-fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|_| PluginCatalogError::Unavailable.into())
 }
 fn hash(bytes: &[u8]) -> String {
@@ -117,13 +117,13 @@ fn hash(bytes: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
-fn id(prefix: &str) -> String {
+pub(crate) fn id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::now_v7())
 }
-fn bounded(value: &str, max: usize) -> bool {
+pub(crate) fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
-fn digest(value: &str) -> bool {
+pub(crate) fn digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(hex_digest)
 }
 fn hex_digest(value: &str) -> bool {
@@ -142,7 +142,7 @@ fn workspace_exists(conn: &Connection, workspace: &str) -> Result<()> {
     }
     Ok(())
 }
-fn validate_identity(actor: &str, key: &str) -> Result<()> {
+pub(crate) fn validate_identity(actor: &str, key: &str) -> Result<()> {
     if !bounded(actor, 512) || !bounded(key, 128) {
         return fail(PluginCatalogError::Invalid);
     }
@@ -180,9 +180,9 @@ pub(crate) fn read_blob(root: &Path, artifact: &str, size: u64) -> Result<Vec<u8
     }
     Ok(bytes)
 }
-// Caller holds SQLite write ownership until the upload reference commits. GC
-// cannot unlink a candidate between publication and the first durable reference.
-fn publish_blob(root: &Path, artifact: &str, bytes: &[u8]) -> Result<()> {
+// The caller must exclude GC until the first reference commits. An interrupted
+// upload can leave an unreferenced blob, never a receipt for unpublished bytes.
+pub(crate) fn publish_blob(root: &Path, artifact: &str, bytes: &[u8]) -> Result<()> {
     let path = blob_path(root, artifact)?;
     storage(fs::create_dir_all(root.join("blobs")))?;
     if path.exists() {
@@ -349,7 +349,7 @@ fn load_upload(
     };
     Ok((decode(&json)?, expires))
 }
-fn kind_name(kind: PluginOperationKind) -> &'static str {
+pub(crate) fn kind_name(kind: PluginOperationKind) -> &'static str {
     match kind {
         PluginOperationKind::Install => "install",
         PluginOperationKind::AddArtifact => "add_artifact",
@@ -414,18 +414,16 @@ fn canonical_schema(value: &serde_json::Value) -> Result<String> {
     }
     encode(&sorted(value))
 }
-fn compare_data_schemas(
-    tx: &Transaction<'_>,
-    workspace: &str,
-    installation: &str,
+pub(crate) fn compare_data_schemas<'a>(
     artifact: &PluginArtifact,
+    registered: impl IntoIterator<Item = &'a PluginArtifact>,
 ) -> Result<()> {
     let mut incoming = std::collections::BTreeMap::new();
     for schema in &artifact.data_collections {
         let address = (
-            schema.collection.clone(),
-            schema.schema_id.clone(),
-            schema.schema_version.clone(),
+            &schema.collection,
+            &schema.schema_id,
+            &schema.schema_version,
         );
         let canonical = canonical_schema(&schema.schema)?;
         if let Some(previous) = incoming.insert(address, canonical.clone()) {
@@ -437,18 +435,12 @@ fn compare_data_schemas(
     if incoming.is_empty() {
         return Ok(());
     }
-    // No revoked filter: the schema identity outlives execution authority.
-    let mut statement = tx.prepare(
-        "SELECT metadata_json FROM plugin_artifacts WHERE workspace_id=?1 AND installation_id=?2",
-    )?;
-    let mut rows = statement.query(params![workspace, installation])?;
-    while let Some(row) = rows.next()? {
-        let registered: PluginArtifact = decode(&row.get::<_, String>(0)?)?;
-        for schema in registered.data_collections {
+    for artifact in registered {
+        for schema in &artifact.data_collections {
             let address = (
-                schema.collection.clone(),
-                schema.schema_id.clone(),
-                schema.schema_version.clone(),
+                &schema.collection,
+                &schema.schema_id,
+                &schema.schema_version,
             );
             if let Some(candidate) = incoming.get(&address) {
                 if *candidate != canonical_schema(&schema.schema)? {
@@ -459,13 +451,25 @@ fn compare_data_schemas(
     }
     Ok(())
 }
+
 fn add_artifact(
     tx: &Transaction<'_>,
     workspace: &str,
     installation: &str,
     artifact: &PluginArtifact,
 ) -> Result<()> {
-    compare_data_schemas(tx, workspace, installation, artifact)?;
+    if !artifact.data_collections.is_empty() {
+        // No revoked filter: the schema identity outlives execution authority.
+        let mut statement = tx.prepare(
+            "SELECT metadata_json FROM plugin_artifacts WHERE workspace_id=?1 AND installation_id=?2",
+        )?;
+        let mut rows = statement.query(params![workspace, installation])?;
+        let mut registered = Vec::new();
+        while let Some(row) = rows.next()? {
+            registered.push(decode(&row.get::<_, String>(0)?)?);
+        }
+        compare_data_schemas(artifact, &registered)?;
+    }
     let existing=tx.query_row("SELECT artifact_digest,package_digest,revoked FROM plugin_artifacts WHERE workspace_id=?1 AND installation_id=?2 AND version=?3",params![workspace,installation,artifact.version],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
     if let Some((old, package, revoked)) = existing {
         if old != artifact.artifact_digest || package != artifact.package_digest || revoked {
@@ -493,6 +497,45 @@ fn check_workspace_bytes(conn: &Connection, workspace: &str, additional: i64) ->
     Ok(())
 }
 
+pub(crate) fn prepare_upload(
+    bytes: &[u8],
+) -> Result<(PluginArtifact, plugin::CanonicalPluginArtifact)> {
+    let limits = PluginPackageLimits::default();
+    if bytes.len() as u64 > limits.max_package_size_bytes {
+        return fail(PluginCatalogError::TooLarge);
+    }
+    let package = plugin::read_plugin_package_bytes(bytes, PluginSourceKind::Explicit, &limits)
+        .map_err(|e| {
+            if e.kind == plugin::PluginDiagnosticKind::Bounds {
+                PluginCatalogError::TooLarge
+            } else {
+                PluginCatalogError::Invalid
+            }
+        })?;
+    let canonical =
+        plugin::pack_plugin_package(&package, &limits).map_err(|_| PluginCatalogError::Invalid)?;
+    let artifact = artifact_metadata(&package, &canonical)?;
+    Ok((artifact, canonical))
+}
+
+pub(crate) fn operation_fingerprint(input: &impl Serialize) -> Result<String> {
+    Ok(hash(encode(input)?.as_bytes()))
+}
+
+pub(crate) fn validate_alias(alias: &str) -> Result<()> {
+    if !bounded(alias, 128) || alias.trim() != alias {
+        return fail(PluginCatalogError::Invalid);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_revocation(request: &PluginRevokeRequest) -> Result<()> {
+    if !digest(&request.artifact_digest) || !bounded(&request.reason, 1024) {
+        return fail(PluginCatalogError::Invalid);
+    }
+    Ok(())
+}
+
 impl SqliteWorkspaceStore {
     pub fn plugin_upload(
         &self,
@@ -504,21 +547,7 @@ impl SqliteWorkspaceStore {
         if !bounded(actor, 512) {
             return fail(PluginCatalogError::Invalid);
         }
-        let limits = PluginPackageLimits::default();
-        if bytes.len() as u64 > limits.max_package_size_bytes {
-            return fail(PluginCatalogError::TooLarge);
-        }
-        let package = plugin::read_plugin_package_bytes(bytes, PluginSourceKind::Explicit, &limits)
-            .map_err(|e| {
-                if e.kind == plugin::PluginDiagnosticKind::Bounds {
-                    PluginCatalogError::TooLarge
-                } else {
-                    PluginCatalogError::Invalid
-                }
-            })?;
-        let canonical = plugin::pack_plugin_package(&package, &limits)
-            .map_err(|_| PluginCatalogError::Invalid)?;
-        let artifact = artifact_metadata(&package, &canonical)?;
+        let (artifact, canonical) = prepare_upload(bytes)?;
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             workspace_exists(&tx,workspace)?;
@@ -540,13 +569,11 @@ impl SqliteWorkspaceStore {
         request: &PluginInstallRequest,
     ) -> Result<PluginOperationResponse> {
         validate_identity(actor, &request.operation_key)?;
-        if !bounded(&request.alias, 128) || request.alias.trim() != request.alias {
-            return fail(PluginCatalogError::Invalid);
-        }
+        validate_alias(&request.alias)?;
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (artifact,expires)=load_upload(&tx,workspace,actor,&request.upload_id)?;
-            let fingerprint=hash(encode(&(request,&artifact.package_digest,&artifact.artifact_digest))?.as_bytes());
+            let fingerprint=operation_fingerprint(&(request,&artifact.package_digest,&artifact.artifact_digest))?;
             if let Some(saved)=replay(&tx,workspace,actor,PluginOperationKind::Install,&request.operation_key,&fingerprint)? {return Ok(saved);}
             if expires<=Utc::now().timestamp() {return fail(PluginCatalogError::NotFound);}
             let (count,alias):(i64,bool)=tx.query_row("SELECT count(*),coalesce(max(alias=?2),0) FROM plugin_installations WHERE workspace_id=?1 AND uninstalled=0",params![workspace,request.alias],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -570,15 +597,12 @@ impl SqliteWorkspaceStore {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (artifact, expires) = load_upload(&tx, workspace, actor, &request.upload_id)?;
-            let fingerprint = hash(
-                encode(&(
-                    installation,
-                    request,
-                    &artifact.package_digest,
-                    &artifact.artifact_digest,
-                ))?
-                .as_bytes(),
-            );
+            let fingerprint = operation_fingerprint(&(
+                installation,
+                request,
+                &artifact.package_digest,
+                &artifact.artifact_digest,
+            ))?;
             if let Some(saved) = replay(
                 &tx,
                 workspace,
@@ -624,12 +648,10 @@ impl SqliteWorkspaceStore {
         request: &PluginRevokeRequest,
     ) -> Result<PluginOperationResponse> {
         validate_identity(actor, &request.operation_key)?;
-        if !digest(&request.artifact_digest) || !bounded(&request.reason, 1024) {
-            return fail(PluginCatalogError::Invalid);
-        }
+        validate_revocation(request)?;
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let fingerprint=hash(encode(&(installation,request))?.as_bytes());
+            let fingerprint=operation_fingerprint(&(installation,request))?;
             if let Some(saved)=replay(&tx,workspace,actor,PluginOperationKind::Revoke,&request.operation_key,&fingerprint)? {return Ok(saved);}
             compare_installation(&tx,workspace,installation,&request.expected_last_operation)?;
             let artifact=load_artifact(&tx,workspace,installation,&request.artifact_digest)?;
@@ -649,7 +671,7 @@ impl SqliteWorkspaceStore {
         validate_identity(actor, &request.operation_key)?;
         self.with_conn_mut(|conn| {
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let fingerprint=hash(encode(&(installation,request))?.as_bytes());
+            let fingerprint=operation_fingerprint(&(installation,request))?;
             if let Some(saved)=replay(&tx,workspace,actor,PluginOperationKind::Uninstall,&request.operation_key,&fingerprint)? {return Ok(saved);}
             compare_installation(&tx,workspace,installation,&request.expected_last_operation)?;
             let referenced:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM plugin_references WHERE workspace_id=?1 AND installation_id=?2)",params![workspace,installation],|r|r.get(0))?;

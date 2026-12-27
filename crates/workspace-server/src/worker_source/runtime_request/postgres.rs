@@ -75,6 +75,12 @@ pub(crate) use mr_source::{
 mod mr_review;
 #[path = "postgres_mr_write.rs"]
 mod mr_write;
+#[allow(
+    dead_code,
+    reason = "storage-only candidate; the service is not wired yet"
+)]
+#[path = "postgres_plugin_catalog.rs"]
+mod plugin_catalog;
 #[path = "postgres_repository_access.rs"]
 mod repository_access;
 #[path = "postgres_runtime_enrollment.rs"]

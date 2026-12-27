@@ -2449,6 +2449,8 @@ enum ServerApiContractService {
     PostgresRuntimeEnrollment(Arc<runtime_enrollment::PostgresRuntimeEnrollment>),
     #[cfg(unix)]
     PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2465,7 +2467,8 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => {
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginManagement(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2492,7 +2495,8 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2511,7 +2515,8 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -16019,6 +16024,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         body: server_api::BinaryBody,
     ) -> std::result::Result<server_api::PluginUploadResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_upload(&workspace_id, &actor, body.as_ref().to_vec())
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::upload(api, actor, workspace_id, body).await
     }
@@ -16030,6 +16042,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginInstallRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_install(&workspace_id, &actor, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::install(api, actor, workspace_id, request).await
     }
@@ -16040,6 +16059,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         query: server_api::PluginListRequest,
     ) -> std::result::Result<server_api::PluginListResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_list(&workspace_id, &actor, &query)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::list(api, actor, workspace_id, query).await
     }
@@ -16092,6 +16118,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         installation_id: String,
     ) -> std::result::Result<server_api::PluginInstallation, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_show(&workspace_id, &actor, &installation_id)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::show(api, actor, workspace_id, installation_id).await
     }
@@ -16104,6 +16137,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginAddArtifactRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_add_artifact(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::artifact_add(api, actor, workspace_id, installation_id, request).await
     }
@@ -16116,6 +16156,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginRevokeRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_revoke(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::revoke(api, actor, workspace_id, installation_id, request).await
     }
@@ -16128,6 +16175,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginUninstallRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_uninstall(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::uninstall(api, actor, workspace_id, installation_id, request).await
     }
@@ -16166,6 +16220,13 @@ impl server_api::ServerApi for ServerApiContractService {
         operation_id: String,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_operation(&workspace_id, &actor, &operation_id)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::operation(api, actor, workspace_id, operation_id).await
     }
