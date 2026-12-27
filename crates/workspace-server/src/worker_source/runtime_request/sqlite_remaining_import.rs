@@ -7,10 +7,7 @@ use std::{
 };
 
 use rusqlite::Connection;
-use server_api::{
-    PluginArtifact, PluginOperationResponse, WorkspaceDeletionBlocker,
-    WorkspaceDeletionResourceCounts,
-};
+use server_api::{WorkspaceDeletionBlocker, WorkspaceDeletionResourceCounts};
 
 use super::{decode_worker_json as decode, reject};
 use crate::{
@@ -22,6 +19,9 @@ use crate::{
     workdir_create_operations::read_workdir_create_operation,
     workspace_drive_host::reject_symlink_ancestors,
 };
+
+#[path = "sqlite_plugin_management_import.rs"]
+mod plugin_management;
 
 pub(super) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
     for (sql, reason) in [
@@ -106,7 +106,7 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
 }
 
 fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
-    validate_plugin_management(conn)?;
+    plugin_management::validate(conn, data_root)?;
     let invalid = || reject("inconsistent SQLite Plugin plan or retained references");
     let mut actual = BTreeSet::new();
     let mut references = conn.prepare(
@@ -165,15 +165,13 @@ fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
         FROM plugin_artifacts a JOIN plugin_installations i USING(workspace_id,installation_id)
         WHERE NOT i.uninstalled OR EXISTS(SELECT 1 FROM plugin_references r
            WHERE (r.workspace_id,r.installation_id,r.artifact_digest)=(a.workspace_id,a.installation_id,a.artifact_digest))
-        UNION SELECT artifact_digest,artifact_size FROM plugin_uploads WHERE expires_at>?1")?;
-    let mut rows = artifacts.query([chrono::Utc::now().timestamp()])?;
+")?;
+    let mut rows = artifacts.query([])?;
     let Some(mut row) = rows.next()? else {
         return Ok(());
     };
     let missing = || reject("SQLite Plugin artifacts require verified original Host bytes");
-    let root = ServerConfig::server_data_root_for_data_dir(data_root.ok_or_else(missing)?)
-        .join("plugin-artifacts");
-    reject_symlink_ancestors(&root.join("blobs")).map_err(|_| missing())?;
+    let root = plugin_blob_root(data_root)?;
     loop {
         let size = u64::try_from(row.get::<_, i64>(1)?).map_err(|_| missing())?;
         plugin_catalog::read_blob(&root, &row.get::<_, String>(0)?, size).map_err(|_| missing())?;
@@ -203,54 +201,10 @@ fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-// Never reserialize history or infer an operation fingerprint from current state.
-fn validate_plugin_management(conn: &Connection) -> Result<()> {
-    let invalid = || reject("inconsistent SQLite Plugin management evidence");
-    let actor_valid = |actor: &str| {
-        plugin_catalog::bounded(actor, 512)
-            && serde_json::from_str::<(String, String)>(actor).is_ok_and(|identity| {
-                !identity.0.is_empty()
-                    && !identity.1.is_empty()
-                    && serde_json::to_string(&identity).is_ok_and(|canonical| canonical == actor)
-            })
-    };
-    let mut uploads = conn.prepare(
-        "SELECT actor,artifact_digest,artifact_size,metadata_json FROM main.plugin_uploads",
-    )?;
-    let mut rows = uploads.query([])?;
-    while let Some(row) = rows.next()? {
-        let artifact: PluginArtifact =
-            plugin_catalog::decode(&row.get::<_, String>(3)?).map_err(|_| invalid())?;
-        if !actor_valid(&row.get::<_, String>(0)?)
-            || artifact.artifact_digest != row.get::<_, String>(1)?
-            || !plugin_catalog::digest(&artifact.package_digest)
-            || i64::from(artifact.artifact_size) != row.get::<_, i64>(2)?
-            || artifact.revoked
-            || artifact.revocation_reason.is_some()
-        {
-            return Err(invalid());
-        }
-    }
-    let mut operations = conn.prepare(
-        "SELECT o.operation_id,o.actor,o.kind,o.operation_key,o.result_json,i.package_id
-         FROM main.plugin_operations o LEFT JOIN main.plugin_installations i
-            ON i.workspace_id=o.workspace_id
-            AND i.installation_id=json_extract(o.result_json,'$.installation.installation_id')",
-    )?;
-    let mut rows = operations.query([])?;
-    while let Some(row) = rows.next()? {
-        let operation: String = row.get(0)?;
-        let receipt: PluginOperationResponse =
-            plugin_catalog::decode(&row.get::<_, String>(4)?).map_err(|_| invalid())?;
-        if operation != receipt.operation_id
-            || operation != receipt.installation.last_operation
-            || !actor_valid(&row.get::<_, String>(1)?)
-            || plugin_catalog::kind_name(receipt.kind) != row.get::<_, String>(2)?
-            || !plugin_catalog::bounded(&row.get::<_, String>(3)?, 128)
-            || row.get::<_, Option<String>>(5)?.as_deref() != Some(&receipt.installation.package_id)
-        {
-            return Err(invalid());
-        }
-    }
-    Ok(())
+pub(super) fn plugin_blob_root(data_root: Option<&Path>) -> Result<std::path::PathBuf> {
+    let missing = || reject("SQLite Plugin artifacts require verified original Host bytes");
+    let root = ServerConfig::server_data_root_for_data_dir(data_root.ok_or_else(missing)?)
+        .join("plugin-artifacts");
+    reject_symlink_ancestors(&root.join("blobs")).map_err(|_| missing())?;
+    Ok(root)
 }
