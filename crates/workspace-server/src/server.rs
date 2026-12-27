@@ -9700,7 +9700,10 @@ fn worker_input_result_to_api(
 ) -> server_api::RuntimeWorkerInputResult {
     // Runtime acknowledged a durable receipt, but its terminal outcome says no
     // turn started. Preserve that evidence in the public rejection envelope.
-    if has_active_flow_refusal(result.submission.as_ref()) {
+    if result.state == InternalWorkerOperationState::Accepted
+        && result.disposition == WorkerInputDisposition::Accepted
+        && has_active_flow_refusal(result.submission.as_ref())
+    {
         result.state = InternalWorkerOperationState::Rejected;
         result.disposition = WorkerInputDisposition::Rejected;
         let mut diagnostic = RuntimeDiagnostic::new(
@@ -27955,12 +27958,11 @@ async fn send_known_worker_input(
     let request = worker_input_request_from_api(request)?;
     let idle_only = request.kind == WorkerInputKind::User;
     let result = worker.input(&context, request).await?;
-    let outcome_unknown = result.disposition == WorkerInputDisposition::Unknown;
     let result = worker_input_result_to_api(result);
     // Return the structured, correlated refusal rather than flattening it to the
     // legacy non-Idle error. The tool treats the rejected disposition as failure.
     if result.state != server_api::WorkerOperationState::Accepted
-        && !outcome_unknown
+        && result.disposition != WorkerInputDisposition::Unknown
         && !has_active_flow_refusal(result.submission.as_ref())
     {
         let detail = result
@@ -44109,6 +44111,7 @@ mod tests {
             >,
         >,
         input_requests: Arc<Mutex<Vec<WorkerInputRequest>>>,
+        next_input_result: Arc<Mutex<Option<WorkerInputResult>>>,
         workers: Arc<Mutex<Vec<InternalWorkerSummary>>>,
         spawn_requests: Arc<Mutex<Vec<WorkerSpawnRequest>>>,
         reject_next_spawn: Arc<Mutex<bool>>,
@@ -44303,6 +44306,9 @@ mod tests {
         ) -> crate::hosts::WorkerInputResult {
             let idle_only = request.kind == WorkerInputKind::UserIfIdle;
             self.input_requests.lock().unwrap().push(request);
+            if let Some(result) = self.next_input_result.lock().unwrap().take() {
+                return result;
+            }
             crate::hosts::WorkerInputResult {
                 submission: None,
                 command: None,

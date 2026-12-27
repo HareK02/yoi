@@ -453,3 +453,103 @@ async fn exercise(remote: bool) {
     }
     shutdown_workspace_feature_storage(api).await.unwrap();
 }
+
+// The real Server route and Tool must keep two observations separate: the
+// saved precommit failure and the uncertain outcome of the surrounding call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_flow_receipt_preserves_unknown_input_outcome_through_tool() {
+    use agen::tool::ToolError;
+    use protocol::control_failure::RuntimeControlCause as Cause;
+
+    crate::restore_test_environment::require_restore_test_environment();
+    let mut fixture = guarded_spawn_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    fixture.api.config.backend_base_url = Some(base.clone());
+    seed_test_delivery_binding(&fixture.api);
+    let response = post_guarded_spawn(
+        &fixture,
+        guarded_spawn_payload(&fixture, "active-flow-unknown-control"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+    let created: BrowserCreateWorkerResponse = serde_json::from_slice(&bytes).unwrap();
+    let target = RuntimeWorkerRef::new(&created.runtime_id, &created.worker_id);
+    let _server = AuthorizationCallbackServer::start(listener, build_router(fixture.api.clone()));
+    let caller = client(
+        &base,
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        &fixture.controller,
+    );
+    let root = tempfile::tempdir().unwrap();
+    let tools = super::super::restored_parent_control_tests::tools_for_restored_client(
+        root.path(),
+        caller.clone(),
+    )
+    .await;
+
+    for (i, cause) in [Cause::ResultUnavailable, Cause::StateUnavailable]
+        .into_iter()
+        .enumerate()
+    {
+        let request = format!("unknown-flow-{i}");
+        let receipt = runtime_api::WorkerSubmissionAck {
+            submission_request_id: format!("public-submit:{request}"),
+            submission_id: format!("saved-submission-{i}"),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome: protocol::SubmissionOutcome::FailedBeforeCommit {
+                reason: protocol::SubmissionFailureReason::ActiveFlow,
+            },
+        };
+        let mut diagnostic = RuntimeDiagnostic::new(cause.reason(), "error", cause.explanation());
+        diagnostic.control = Some(cause);
+        *fixture.runtime.next_input_result.lock().unwrap() = Some(WorkerInputResult {
+            submission: Some(receipt.clone()),
+            command: None,
+            state: InternalWorkerOperationState::Rejected,
+            disposition: WorkerInputDisposition::Unknown,
+            worker: target.clone(),
+            runtime_run_id: None,
+            diagnostics: vec![diagnostic.clone()],
+        });
+        let error = tools["WorkerSendInput"]
+            .execute(
+                &json!({
+                    "target": {"kind":"runtime_worker", "runtime_id":target.runtime_id, "worker_id":target.worker_id},
+                    "content":"start",
+                    "segments":[{"kind":"flow", "selector":"builtin:coder-review"}],
+                    "submission_request_id":request,
+                }).to_string(),
+                ToolExecutionContext::new(&request, "unknown-flow", 0),
+            )
+            .await
+            .unwrap_err();
+        let ToolError::ExecutionFailure(output) = error else {
+            panic!("expected structured Tool error, got {error:?}");
+        };
+        let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(report["boundary"], "observation");
+        assert_eq!(report["failure"]["reason"], cause.reason(), "{report}");
+        let result: server_api::RuntimeWorkerInputResult =
+            serde_json::from_value(report["result"].clone()).unwrap();
+        assert_eq!(
+            result.disposition,
+            server_api::WorkerInputDisposition::Unknown
+        );
+        assert_eq!(result.control, Some(cause));
+        assert_eq!(result.submission, Some(receipt));
+        assert_eq!(result.diagnostics, vec![diagnostic.into()]);
+
+        let requests = fixture.runtime.input_requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            i + 1,
+            "no automatic redispatch on uncertainty"
+        );
+        assert_eq!(requests[i].kind, WorkerInputKind::UserIfIdle);
+    }
+    shutdown_workspace_feature_storage(&fixture.api)
+        .await
+        .unwrap();
+}
