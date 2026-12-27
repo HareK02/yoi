@@ -86,8 +86,7 @@ use worker_runtime::interaction::{
 use worker_runtime::management::{RuntimeOptions as EmbeddedRuntimeOptions, RuntimeStatus};
 use worker_runtime::profile_archive::ProfileSourceArchive;
 use worker_runtime::retention::{
-    WorkerRemovalFreeze, WorkerRetentionExecutionRequest, WorkerRetentionExecutionResult,
-    WorkerRetentionInventory,
+    WorkerRetentionExecutionRequest, WorkerRetentionExecutionResult, WorkerRetentionInventory,
 };
 use worker_runtime::ssh_host_key_probe::{
     SSH_HOST_KEY_PROBE_OPERATION, SSH_HOST_KEY_PROBE_PATH, SshHostKeyProbeRequest,
@@ -141,6 +140,7 @@ const REMOTE_WORKER_CREATE_TIMEOUT: Duration = Duration::from_secs(80);
 // Repository materialization can spend up to 300s in Git. Keep the HTTP
 // caller alive long enough for Runtime to return its bounded result.
 const REMOTE_WORKING_DIRECTORY_CREATE_TIMEOUT: Duration = Duration::from_secs(330);
+const REMOTE_WORKER_RETENTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HOST_SCAN: usize = 256;
 const MAX_IDENTIFIER_LEN: usize = 120;
 const ID_DIGEST_HEX_LEN: usize = 16;
@@ -1941,7 +1941,8 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn freeze_worker_removal(
         &self,
         _request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerRemovalFreeze, RuntimeDiagnostic> {
+        _query: runtime_api::WorkerRemovalFreezeQuery,
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeDiagnostic> {
         Err(diagnostic(
             "worker_removal_freeze_unsupported",
             HostDiagnosticSeverity::Error,
@@ -3373,7 +3374,30 @@ impl RuntimeRegistry {
         &self,
         worker: &RuntimeWorkerRef,
         request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerRemovalFreeze, RuntimeRegistryError> {
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeRegistryError> {
+        self.freeze_worker_removal_with_view(worker, request, Default::default())
+    }
+
+    pub(crate) fn freeze_worker_removal_for_recording(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: WorkerRetentionExecutionRequest,
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeRegistryError> {
+        self.freeze_worker_removal_with_view(
+            worker,
+            request,
+            runtime_api::WorkerRemovalFreezeQuery {
+                recording_boundaries: true,
+            },
+        )
+    }
+
+    fn freeze_worker_removal_with_view(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: WorkerRetentionExecutionRequest,
+        query: runtime_api::WorkerRemovalFreezeQuery,
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeRegistryError> {
         validate_backend_identifier("runtime_id", &worker.runtime_id)?;
         validate_backend_identifier("worker_id", &worker.worker_id)?;
         if request.worker_id.to_string() != worker.worker_id
@@ -3388,7 +3412,7 @@ impl RuntimeRegistry {
         let expected = request.clone();
         let freeze = self
             .runtime(&worker.runtime_id)?
-            .freeze_worker_removal(request)
+            .freeze_worker_removal(request, query)
             .map_err(|cause| RuntimeRegistryError::RuntimeOperationFailed {
                 runtime_id: worker.runtime_id.clone(),
                 code: cause.code,
@@ -3399,6 +3423,11 @@ impl RuntimeRegistry {
             || freeze.workspace_id != expected.workspace_id
             || freeze.source_runtime_id != expected.source_runtime_id
             || freeze.worker_id != expected.worker_id
+            || freeze.recording_boundaries.is_some() != query.recording_boundaries
+            || freeze
+                .recording_boundaries
+                .as_ref()
+                .is_some_and(|members| members.len() != freeze.session_count.get())
         {
             return Err(RuntimeRegistryError::RuntimeOperationFailed {
                 runtime_id: worker.runtime_id.clone(),
@@ -4987,7 +5016,8 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
     fn freeze_worker_removal(
         &self,
         request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerRemovalFreeze, RuntimeDiagnostic> {
+        query: runtime_api::WorkerRemovalFreezeQuery,
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeDiagnostic> {
         if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
         {
             return Err(diagnostic(
@@ -4998,7 +5028,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         }
         let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
         self.runtime
-            .freeze_worker_removal_scoped(&scope, &request)
+            .confirm_worker_removal_scoped(&scope, &request, query)
             .map_err(|error| embedded_runtime_diagnostic(&error))
     }
 
@@ -8577,7 +8607,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     ) -> Result<WorkerRetentionInventory, String> {
         let worker_id = worker_id.to_string();
         self.run_runtime_api(
-            self.request_timeout,
+            REMOTE_WORKER_RETENTION_TIMEOUT,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.retention_inventory(worker_id).await },
         )
@@ -8593,7 +8623,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         let request = runtime_contract_convert(request).map_err(|diagnostic| diagnostic.message)?;
         let worker_id = worker_id.to_string();
         self.run_runtime_api(
-            self.request_timeout,
+            REMOTE_WORKER_RETENTION_TIMEOUT,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.execute_retention(worker_id, request).await },
         )
@@ -8619,7 +8649,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         };
         // An older Runtime rejects this route. Never fall back to execute.
         let outcome = self.run_runtime_api_with_diagnostic(
-            self.request_timeout,
+            REMOTE_WORKER_RETENTION_TIMEOUT,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move {
                 client
@@ -8638,7 +8668,8 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn freeze_worker_removal(
         &self,
         request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerRemovalFreeze, RuntimeDiagnostic> {
+        query: runtime_api::WorkerRemovalFreezeQuery,
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, RuntimeDiagnostic> {
         if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
         {
             return Err(diagnostic(
@@ -8650,9 +8681,13 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         let worker_id = request.worker_id.to_string();
         let request = runtime_contract_convert(request)?;
         self.run_runtime_api_with_diagnostic(
-            self.request_timeout,
+            REMOTE_WORKER_RETENTION_TIMEOUT,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
-            move |client| async move { client.freeze_worker_removal(worker_id, request).await },
+            move |client| async move {
+                client
+                    .freeze_worker_removal(worker_id, query, request)
+                    .await
+            },
             runtime_removal_api_diagnostic,
         )
     }
@@ -14112,19 +14147,14 @@ mod tests {
         let worker_id = EmbeddedWorkerId::now_v7().to_string();
         let worker = RuntimeWorkerRef::new("remote:removal", &worker_id);
         let request = removal_request("remote:removal", &worker_id);
-        let freeze = WorkerRemovalFreeze {
+        let freeze = runtime_api::WorkerRemovalFreezeConfirmation {
             operation_id: request.operation_id.clone(),
             input_fingerprint: request.input_fingerprint.clone(),
             workspace_id: request.workspace_id.clone(),
             source_runtime_id: request.source_runtime_id.clone(),
             worker_id: request.worker_id,
-            members: vec![runtime_api::WorkerRemovalSessionMember {
-                session_id: session_store::SessionId::new_v4(),
-                active_segment_id: Some(session_store::SegmentId::new_v4()),
-                materialized: true,
-                end: Default::default(),
-                descriptors: Vec::new(),
-            }],
+            session_count: std::num::NonZeroUsize::MIN,
+            recording_boundaries: None,
         };
         // Inflate metadata at the wire boundary only; this test does not attest
         // a Runtime source enumeration or actual Worker quiescence.

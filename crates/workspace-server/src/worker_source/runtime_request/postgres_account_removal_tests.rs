@@ -6,7 +6,7 @@ use crate::store::{WorkerRegistryRecord, WorkspaceRuntimeAuthenticationMode};
 use crate::worker_source::{CatalogEndpoint, OpenCatalog};
 use axum::{body::to_bytes, extract::Request, http::Method};
 use runtime_api::{
-    WorkerRemovalFreeze, WorkerRemovalSessionMember, WorkerRetentionExecutionRequest,
+    WorkerRemovalFreezeConfirmation, WorkerRetentionExecutionRequest,
     WorkerRetentionExecutionResult, WorkerRetentionReconciliationRequest,
     WorkerRetentionReconciliationResponse, WorkerSessionArchiveManifest,
 };
@@ -34,7 +34,7 @@ enum Fault {
 struct Peer {
     fault: Fault,
     freezes: Vec<WorkerRetentionExecutionRequest>,
-    freeze: Option<WorkerRemovalFreeze>,
+    freeze: Option<WorkerRemovalFreezeConfirmation>,
     completed: Option<WorkerRetentionExecutionResult>,
     retry_barrier: Option<Arc<tokio::sync::Barrier>>,
     hide_receipt: bool,
@@ -110,19 +110,16 @@ impl Peer {
                             )
                         }
                         fault => {
-                            let freeze = peer.freeze.get_or_insert_with(|| WorkerRemovalFreeze {
-                                operation_id: input.operation_id,
-                                input_fingerprint: input.input_fingerprint,
-                                workspace_id: input.workspace_id,
-                                source_runtime_id: input.source_runtime_id,
-                                worker_id: input.worker_id,
-                                members: vec![WorkerRemovalSessionMember {
-                                    session_id: session_store::new_session_id(),
-                                    active_segment_id: None,
-                                    materialized: false,
-                                    end: Default::default(),
-                                    descriptors: vec![],
-                                }],
+                            let freeze = peer.freeze.get_or_insert_with(|| {
+                                WorkerRemovalFreezeConfirmation {
+                                    operation_id: input.operation_id,
+                                    input_fingerprint: input.input_fingerprint,
+                                    workspace_id: input.workspace_id,
+                                    source_runtime_id: input.source_runtime_id,
+                                    worker_id: input.worker_id,
+                                    session_count: std::num::NonZeroUsize::MIN,
+                                    recording_boundaries: None,
+                                }
                             });
                             match fault {
                                 Fault::AfterFreeze => None,

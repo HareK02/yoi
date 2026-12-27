@@ -2056,6 +2056,7 @@ mod tests {
                 byte_offset: 0,
             },
             descriptors,
+            recording_end: None,
         }
     }
 
@@ -2243,6 +2244,24 @@ mod tests {
                 .freeze_worker_input_handoff(&prepared, &next, &members)
                 .unwrap(),
             next
+        );
+        let mut boundaries = members
+            .iter()
+            .map(|member| {
+                crate::store::WorkerInputHandoffMember::from(&member.removal_boundary().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reopened
+                .freeze_worker_input_handoff(&prepared, &next, &boundaries)
+                .unwrap(),
+            next
+        );
+        boundaries[0].recording_end.as_mut().unwrap().catalog_sha256 = "0".repeat(64);
+        assert!(
+            reopened
+                .freeze_worker_input_handoff(&prepared, &next, &boundaries)
+                .is_err()
         );
         let json = serde_json::to_value(&next).unwrap();
         assert_eq!(

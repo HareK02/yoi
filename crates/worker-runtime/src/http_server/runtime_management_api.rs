@@ -1375,8 +1375,9 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
     async fn freeze_worker_removal(
         &self,
         worker_id: String,
+        query: runtime_api::WorkerRemovalFreezeQuery,
         value: runtime_api::WorkerRetentionExecutionRequest,
-    ) -> Result<runtime_api::WorkerRemovalFreeze, runtime_api::RuntimeApiError> {
+    ) -> Result<runtime_api::WorkerRemovalFreezeConfirmation, runtime_api::RuntimeApiError> {
         let scope = material_scope(&self.state, &value.workspace_id)?;
         let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
         if value.worker_id != worker_ref.worker_id {
@@ -1391,13 +1392,13 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
             let request: WorkerRetentionExecutionRequest = request(value)?;
             self.state
                 .runtime
-                .freeze_worker_removal_scoped(&scope, &request)
+                .confirm_worker_removal_scoped(&scope, &request, query)
                 .map_err(RuntimeHttpRestError::runtime)
                 .map_err(api_error)
         }
         #[cfg(not(feature = "fs-store"))]
         {
-            let _ = (scope, value);
+            let _ = (scope, value, query);
             Err(runtime_api::RuntimeApiError::new(
                 503,
                 "worker_retention_unavailable",

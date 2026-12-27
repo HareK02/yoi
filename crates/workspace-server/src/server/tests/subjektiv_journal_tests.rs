@@ -4139,10 +4139,11 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
     let freeze = f
         .api
         .runtime
-        .freeze_worker_removal(&f.target, prepared.runtime_request.clone())
+        .freeze_worker_removal_for_recording(&f.target, prepared.runtime_request.clone())
         .unwrap();
     let members: Vec<_> = freeze
-        .members
+        .recording_boundaries
+        .unwrap()
         .iter()
         .map(WorkerInputHandoffMember::from)
         .collect();
@@ -8630,6 +8631,7 @@ async fn legacy_release_import_respects_deletion_for_incomplete_and_completed_ro
             byte_offset: 0,
         },
         descriptors: vec![],
+        recording_end: None,
     }];
     let database = feature_storage::DatabaseIdentity {
         scope: "workspace".into(),

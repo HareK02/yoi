@@ -8,7 +8,8 @@ use crate::store::{
     InputHandoffStatus, WorkerInputHandoffBinding, WorkerInputHandoffCause as Cause,
     WorkerInputHandoffMember, WorkerInputHandoffPhase as Phase, WorkerInputHandoffProgress,
 };
-use worker_runtime::retention::{WorkerRemovalFreeze, WorkerRemovalSessionMember};
+use runtime_api::{WorkerRemovalFreezeConfirmation, WorkerRemovalRecordingBoundary};
+use worker_runtime::retention::WorkerRemovalSessionMember;
 
 fn existing_database(api: &WorkspaceApi) -> Result<crate::FeatureDatabase> {
     let identity = api
@@ -118,7 +119,7 @@ fn member_attribution(
     store: &crate::subjektiv::SubjektivStore,
     prepared: &PreparedWorkerRemoval,
     subject: &str,
-    member: &WorkerRemovalSessionMember,
+    member: &WorkerRemovalRecordingBoundary,
 ) -> Result<crate::subjektiv::SubjectSessionAttribution> {
     store
         .session_attribution(&member.session_id.to_string())
@@ -216,32 +217,50 @@ pub(super) fn validate_capture(
 
 fn verified_freeze_members(
     prepared: &PreparedWorkerRemoval,
-    freeze: &WorkerRemovalFreeze,
+    freeze: &WorkerRemovalFreezeConfirmation,
 ) -> Result<Vec<WorkerInputHandoffMember>> {
     let request = &prepared.runtime_request;
+    let members = freeze.recording_boundaries.as_deref().ok_or_else(|| {
+        Error::RepositoryConflict("Runtime freeze has no recording boundaries".into())
+    })?;
     if freeze.operation_id != request.operation_id
         || freeze.input_fingerprint != request.input_fingerprint
         || freeze.workspace_id != request.workspace_id
         || freeze.source_runtime_id != request.source_runtime_id
         || freeze.worker_id != request.worker_id
-        || freeze.members.is_empty()
+        || members.len() != freeze.session_count.get()
     {
         return Err(Error::RepositoryConflict(
             "Runtime freeze does not match the canonical removal intent".into(),
         ));
     }
-    verify_members(&freeze.members)?;
-    Ok(freeze
-        .members
-        .iter()
-        .map(|member| WorkerInputHandoffMember {
-            session_id: member.session_id.to_string(),
-            end: member.end,
-            active_segment_id: member.active_segment_id,
-            materialized: member.materialized,
-            descriptors: member.descriptors.clone(),
+    verify_recording_boundaries(members)?;
+    Ok(members.iter().map(WorkerInputHandoffMember::from).collect())
+}
+
+pub(super) fn verify_recording_boundaries(
+    members: &[WorkerRemovalRecordingBoundary],
+) -> Result<()> {
+    let mut sessions = std::collections::HashSet::new();
+    if members.is_empty()
+        || members.iter().any(|member| {
+            !sessions.insert(member.session_id)
+                || member.end.byte_offset != 0
+                || member.materialized != member.active_segment_id.is_some()
+                || (!member.materialized && member.end.canonical_order != 0)
+                || member.end.canonical_order.checked_sub(1)
+                    != member
+                        .recording_end
+                        .last
+                        .as_ref()
+                        .map(|last| last.canonical_order)
         })
-        .collect())
+    {
+        return Err(Error::RepositoryConflict(
+            "Runtime freeze has inconsistent recording boundaries".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_members(members: &[WorkerRemovalSessionMember]) -> Result<()> {
@@ -322,7 +341,7 @@ pub(in crate::server) fn advance_worker_removal(
             // freeze before that write; an absent or unavailable source is not
             // completion evidence and must leave ordinary receipt recovery intact.
             let freeze = runtime
-                .freeze_worker_removal(target, prepared.runtime_request.clone())
+                .freeze_worker_removal_for_recording(target, prepared.runtime_request.clone())
                 .map_err(|error| {
                     tracing::warn!(operation_id=%prepared.plan.operation_id, ?error,
                         "New discard approval requires the live Runtime removal source");
@@ -331,7 +350,10 @@ pub(in crate::server) fn advance_worker_removal(
                     )
                 })?;
             let members = verified_freeze_members(prepared, &freeze)?;
-            if progress.metadata.members.as_deref() != Some(members.as_slice()) {
+            if !WorkerInputHandoffMember::same_removal_members(
+                progress.metadata.members.as_deref().unwrap_or_default(),
+                &members,
+            )? {
                 return Err(Error::RepositoryConflict(
                     "Runtime freeze does not match the saved removal scope".into(),
                 ));
@@ -452,7 +474,9 @@ pub(in crate::server) fn advance_worker_removal(
     let (freeze, members) = if let Some(confirmed) = confirmed_freeze {
         confirmed
     } else {
-        let freeze = match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
+        let freeze = match runtime
+            .freeze_worker_removal_for_recording(target, prepared.runtime_request.clone())
+        {
             Ok(freeze) => freeze,
             Err(error) => {
                 tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime quiescence/freeze unconfirmed");
@@ -471,6 +495,10 @@ pub(in crate::server) fn advance_worker_removal(
     progress = service
         .store
         .freeze_worker_input_handoff(prepared, &progress, &members)?;
+    let boundaries = freeze
+        .recording_boundaries
+        .as_deref()
+        .expect("verified recording boundaries");
     let attributed: std::collections::HashSet<_> = store
         .subject_session_attributions(&attr.subject_id)
         .map_err(subjektiv_store_error)?
@@ -502,9 +530,9 @@ pub(in crate::server) fn advance_worker_removal(
         .guard(&progress.metadata.binding.database)
         .map_err(Error::SubjektivStorage)?;
     let recording = if progress.metadata.discard_unrecorded {
-        require_removal_effects_ended(&api, &store, &attr, &freeze.members)
+        require_removal_effects_ended(&api, &store, &attr, boundaries)
     } else {
-        require_removal_recording_complete(&api, &store, &attr, &freeze.members)
+        require_removal_recording_complete(&api, &store, &attr, boundaries)
     };
     if let Err(error) = recording {
         let cause = match &error {
@@ -524,7 +552,7 @@ pub(in crate::server) fn advance_worker_removal(
         );
     }
     let release = if progress.metadata.discard_unrecorded {
-        abandon_removal_recording(&api, &store, &attr, &freeze.members)
+        abandon_removal_recording(&api, &store, &attr, boundaries)
     } else {
         store
             .release_journal_writer(&JournalWriterBinding {
@@ -551,7 +579,7 @@ pub(in crate::server) fn advance_worker_removal(
             cause,
         );
     }
-    for member in &freeze.members {
+    for member in boundaries {
         if !member.materialized {
             continue;
         }

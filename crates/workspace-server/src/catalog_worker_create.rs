@@ -1263,17 +1263,19 @@ impl AccountCleanup<'_> {
             let runtime = self.native.runtime.clone();
             let input = prepared.runtime_request.clone();
             let expected = input.clone();
-            let freeze = tokio::task::spawn_blocking(move || runtime.freeze_worker_removal(input))
-                .await
-                .map_err(|_| Error::DbExecutorUnavailable)?;
+            let freeze = tokio::task::spawn_blocking(move || {
+                runtime.freeze_worker_removal(input, Default::default())
+            })
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?;
             match freeze {
                 Ok(freeze)
-                    if !freeze.members.is_empty()
-                        && freeze.operation_id == expected.operation_id
+                    if freeze.operation_id == expected.operation_id
                         && freeze.input_fingerprint == expected.input_fingerprint
                         && freeze.workspace_id == expected.workspace_id
                         && freeze.source_runtime_id == expected.source_runtime_id
-                        && freeze.worker_id == expected.worker_id => {}
+                        && freeze.worker_id == expected.worker_id
+                        && freeze.recording_boundaries.is_none() => {}
                 Err(ref error) if error.code == "execution_unconfirmed" => {
                     // A refusal after an earlier lost response cannot
                     // exclude a delayed freeze. Keep that exact admission.

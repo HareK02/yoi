@@ -181,19 +181,14 @@ async fn exercise_removal(scenario: Scenario) {
                     let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024).await.unwrap();
                     let expected: runtime_api::WorkerRetentionExecutionRequest =
                         serde_json::from_slice(&bytes).unwrap();
-                    return Json(runtime_api::WorkerRemovalFreeze {
+                    return Json(runtime_api::WorkerRemovalFreezeConfirmation {
                         operation_id: expected.operation_id,
                         input_fingerprint: expected.input_fingerprint,
                         workspace_id: expected.workspace_id,
                         source_runtime_id: expected.source_runtime_id,
                         worker_id: expected.worker_id,
-                        members: vec![runtime_api::WorkerRemovalSessionMember {
-                            session_id: session_store::new_session_id(),
-                            active_segment_id: None,
-                            materialized: false,
-                            end: Default::default(),
-                            descriptors: Vec::new(),
-                        }],
+                        session_count: std::num::NonZeroUsize::MIN,
+                        recording_boundaries: None,
                     }).into_response();
                 }
                 if method == axum::http::Method::DELETE {

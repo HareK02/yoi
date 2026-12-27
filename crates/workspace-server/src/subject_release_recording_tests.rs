@@ -38,6 +38,7 @@ fn members() -> Vec<WorkerInputHandoffMember> {
             byte_offset: 0,
         },
         descriptors: vec![],
+        recording_end: None,
     }]
 }
 
