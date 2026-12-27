@@ -2455,6 +2455,8 @@ enum ServerApiContractService {
     PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
     PostgresPluginHost(Arc<plugin_host::PostgresPluginHost>),
+    #[cfg(unix)]
+    PostgresPluginService(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2473,6 +2475,7 @@ impl ServerApiContractService {
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
             | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => {
                 return Err(Self::unavailable_contract());
             }
@@ -2502,6 +2505,7 @@ impl ServerApiContractService {
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
             | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
@@ -2523,6 +2527,7 @@ impl ServerApiContractService {
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
             | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
@@ -5275,6 +5280,9 @@ mod catalog_device_login_routes;
 #[cfg(unix)]
 #[path = "catalog_flow_routes.rs"]
 mod catalog_flow_routes;
+#[cfg(unix)]
+#[path = "catalog_plugin_service_routes.rs"]
+mod catalog_plugin_service_routes;
 #[cfg(unix)]
 #[path = "catalog_repository_access_routes.rs"]
 mod catalog_repository_access_routes;
@@ -16088,6 +16096,13 @@ impl server_api::ServerApi for ServerApiContractService {
         consumer_id: String,
     ) -> std::result::Result<server_api::PluginServiceDiagnostics, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginService(catalog) = self {
+            return catalog
+                .plugin_service_diagnostics(&workspace_id, &actor, &consumer_id)
+                .await
+                .map_err(plugin_host::service::management_failure);
+        }
         self.workspace_api()?
             .plugin_service_diagnostics(workspace_id, actor, consumer_id)
             .await
@@ -16100,6 +16115,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginServiceRecoveryRequest,
     ) -> std::result::Result<server_api::PluginServiceDiagnostics, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginService(catalog) = self {
+            return catalog
+                .recover_plugin_service(&workspace_id, &actor, &request)
+                .await
+                .map_err(plugin_host::service::management_failure);
+        }
         self.workspace_api()?
             .recover_plugin_service(workspace_id, actor, request)
             .await

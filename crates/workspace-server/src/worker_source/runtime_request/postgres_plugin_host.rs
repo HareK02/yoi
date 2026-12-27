@@ -9,7 +9,8 @@ use std::{
 };
 
 use server_api::{
-    PluginConsumer, PluginHostErrorCode, PluginHostOperation, PluginTicketAccess,
+    PluginConsumer, PluginHostErrorCode, PluginHostOperation, PluginServiceLease,
+    PluginServiceRequest, PluginServiceResponse, PluginTicketAccess, PluginTicketEventType,
     ServerRuntimeSource,
     authorization::{OperationAuthorizationRequest, PermissionResource},
 };
@@ -19,7 +20,7 @@ use super::{
     catalog::PostgresCatalog,
     config_plugins,
     drive::BoundWorkerPolicyEffect,
-    subject_plugin_read, subject_policy,
+    plugin_service, subject_plugin_read, subject_policy,
     ticket_store::{AmbiguousReference, resolve_ticket_id},
     unavailable, workspace_bootstrap,
 };
@@ -42,6 +43,15 @@ pub(crate) struct PluginToolAdmission {
     pub(crate) installation_id: String,
     pub(crate) tools: Vec<String>,
     pub(crate) operation: PluginHostOperation,
+}
+
+enum ServiceSelection {
+    Named {
+        plan_id: String,
+        installation_id: String,
+        service_name: String,
+    },
+    Leased(PluginServiceLease),
 }
 
 impl PostgresCatalog {
@@ -98,7 +108,7 @@ impl PostgresCatalog {
             move |tx, origin| {
                 Box::pin(async move {
                     let origin = origin.bind(tx, denied).await?;
-                    let admitted = admit(tx, &origin, &catalog, selection, false).await?;
+                    let admitted = admit(tx, &origin, &catalog, selection, false, None).await?;
                     effect(tx, admitted).await
                 })
             },
@@ -133,6 +143,137 @@ impl PostgresCatalog {
                 Box::pin(async move {
                     let ticket_id = authorize_ticket(tx, &origin, &ticket.0, ticket.1).await?;
                     effect(tx, record, admitted, ticket_id).await
+                })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn acquire_plugin_service(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        plan_id: String,
+        installation_id: String,
+        service_name: String,
+    ) -> Result<PluginServiceLease> {
+        self.with_plugin_service_authority(
+            workspace,
+            source,
+            ServiceSelection::Named {
+                plan_id,
+                installation_id,
+                service_name,
+            },
+            |tx, _origin, admitted, name, subscriptions| {
+                Box::pin(async move {
+                    // Only the opaque lease is returned. Neither current nor queued
+                    // Ticket evidence is part of Acquire, including on archive restore.
+                    plugin_service::acquire(tx, &admitted, &name, &subscriptions).await
+                })
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn run_plugin_service_delivery(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        request: PluginServiceRequest,
+    ) -> Result<PluginServiceResponse> {
+        let lease = match &request {
+            PluginServiceRequest::Poll { lease } | PluginServiceRequest::Complete { lease, .. } => {
+                lease.clone()
+            }
+            _ => return Err(failure(PluginHostErrorCode::Unsupported)),
+        };
+        self.with_plugin_service_authority(
+            workspace,
+            source,
+            ServiceSelection::Leased(lease),
+            move |tx, origin, admitted, name, kinds| {
+                Box::pin(async move {
+                    match request {
+                        PluginServiceRequest::Poll { lease } => {
+                            plugin_service::poll(&origin, &admitted, &name, &kinds, &lease).await
+                        }
+                        PluginServiceRequest::Complete {
+                            lease,
+                            event_id,
+                            result,
+                            failure,
+                        } => {
+                            plugin_service::complete(
+                                tx,
+                                &admitted,
+                                &name,
+                                &kinds,
+                                &lease,
+                                &event_id,
+                                result,
+                                failure.as_ref(),
+                            )
+                            .await?;
+                            Ok(Some(PluginServiceResponse::Completed))
+                        }
+                        _ => unreachable!("delivery request selected above"),
+                    }
+                })
+            },
+        )
+        .await?
+        .ok_or_else(|| failure(PluginHostErrorCode::Conflict))
+    }
+
+    /// Bind current execution authority before touching consumer state. Leased
+    /// selection is only a lookup; delivery must still fence the live row.
+    async fn with_plugin_service_authority<T: Send + 'static>(
+        self: &Arc<Self>,
+        workspace: String,
+        source: ServerRuntimeSource,
+        service: ServiceSelection,
+        effect: impl for<'a, 'client> FnOnce(
+            &'a Transaction<'client>,
+            BoundWorkerPolicyEffect<'a, 'client>,
+            AdmittedPluginOperation,
+            String,
+            Vec<PluginTicketEventType>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        let catalog = self.clone();
+        self.with_worker_policy_effect_for(
+            workspace,
+            source,
+            true,
+            false,
+            denied,
+            move |tx, origin| {
+                Box::pin(async move {
+                    let origin = origin.bind(tx, denied).await?;
+                    let (plan_id, installation_id, service_name) = match service {
+                        ServiceSelection::Named {
+                            plan_id,
+                            installation_id,
+                            service_name,
+                        } => (plan_id, installation_id, service_name),
+                        ServiceSelection::Leased(lease) => {
+                            plugin_service::selection(&origin, &lease).await?
+                        }
+                    };
+                    let selection = PluginToolAdmission {
+                        plan_id,
+                        installation_id,
+                        tools: Vec::new(),
+                        operation: PluginHostOperation::Admit,
+                    };
+                    let admitted =
+                        admit(tx, &origin, &catalog, selection, false, Some(&service_name)).await?;
+                    let subscriptions = service_subscriptions(&admitted, &service_name)?;
+                    effect(tx, origin, admitted, service_name, subscriptions).await
                 })
             },
         )
@@ -213,7 +354,8 @@ impl PostgresCatalog {
                         tools: vec![tool_name.clone()],
                         operation,
                     };
-                    let admitted = admit(tx, &origin, &catalog, selection, require_publish).await?;
+                    let admitted =
+                        admit(tx, &origin, &catalog, selection, require_publish, None).await?;
                     if record.execution != *admitted.plan.plan.execution() {
                         return Err(denied());
                     }
@@ -293,6 +435,7 @@ async fn admit(
     catalog: &PostgresCatalog,
     selection: PluginToolAdmission,
     require_publish: bool,
+    service: Option<&str>,
 ) -> Result<AdmittedPluginOperation> {
     let PluginToolAdmission {
         plan_id,
@@ -321,6 +464,9 @@ async fn admit(
             policy::operation_name(&PluginHostOperation::Publish).into(),
         )?);
     }
+    if service.is_some() {
+        operations.push(require("plugin.service.consume".into())?);
+    }
     if plan_id.is_empty() || plan_id.len() > 512 || plan_id.chars().any(char::is_control) {
         return Err(failure(PluginHostErrorCode::InvalidInput));
     }
@@ -330,7 +476,7 @@ async fn admit(
     // artifact. Keep the loaded snapshot through binding digest verification.
     let config = workspace_bootstrap::read_config(tx, workspace).await?;
     let plan = subject_plugin_read::lock_plugin_plan(tx, workspace, &plan_id).await?;
-    let pin = policy::select_pin(&plan, &execution, &installation_id, &tools, None)?;
+    let pin = policy::select_pin(&plan, &execution, &installation_id, &tools, service)?;
     let reference_kind = policy::retained_reference_kind(&plan)?;
     let artifact = config_plugins::admit_current_artifact(
         tx,
@@ -374,18 +520,39 @@ async fn admit(
         .map_err(|_| Error::DbExecutorUnavailable)??;
     // A plan pins the catalog projection, but permissions are loaded from
     // verified bytes. Missing manifest entries must not become unkeyed tools.
-    if !tools
-        .iter()
-        .all(|tool| manifest.tools.iter().any(|entry| &entry.name == tool))
-    {
-        return Err(denied());
-    }
-    let permissions: Vec<_> = manifest
-        .tools
-        .iter()
-        .filter(|entry| tools.contains(&entry.name))
-        .filter_map(|entry| entry.permission.as_ref())
-        .collect();
+    let permissions: Vec<_> = if let Some(name) = service {
+        let mut entries = manifest.services.iter().filter(|entry| entry.name == name);
+        let entry = entries.next().ok_or_else(denied)?;
+        if entries.next().is_some() {
+            return Err(denied());
+        }
+        let metadata = artifact
+            .services
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(denied)?;
+        // Service subscriptions come from the verified Artifact, not the caller
+        // or a retained consumer. Catalog metadata must agree with those bytes.
+        let verified = serde_json::to_value(&entry.subscriptions).map_err(|_| denied())?;
+        let projected = serde_json::to_value(&metadata.subscriptions).map_err(|_| denied())?;
+        if verified != projected {
+            return Err(denied());
+        }
+        entry.permission.iter().collect()
+    } else {
+        if !tools
+            .iter()
+            .all(|tool| manifest.tools.iter().any(|entry| &entry.name == tool))
+        {
+            return Err(denied());
+        }
+        manifest
+            .tools
+            .iter()
+            .filter(|entry| tools.contains(&entry.name))
+            .filter_map(|entry| entry.permission.as_ref())
+            .collect()
+    };
     if !permissions.is_empty() {
         // The package identifies an entry key but never issues that key. An
         // obsolete declaration cannot be used merely because its plan survives.
@@ -422,4 +589,23 @@ async fn admit(
         data_collections: artifact.data_collections,
         services: artifact.services,
     })
+}
+
+fn service_subscriptions(
+    admitted: &AdmittedPluginOperation,
+    name: &str,
+) -> Result<Vec<PluginTicketEventType>> {
+    admitted
+        .services
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(denied)?
+        .subscriptions
+        .iter()
+        .map(|kind| match kind.as_str() {
+            "ticket_changed" => Ok(PluginTicketEventType::Changed),
+            "ticket_deleted" => Ok(PluginTicketEventType::Deleted),
+            _ => Err(denied()),
+        })
+        .collect()
 }

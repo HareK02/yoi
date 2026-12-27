@@ -189,7 +189,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Source {
     Table(&'static str),
-    TableWithRowid(&'static str),
+    TableWithRowid(&'static str, &'static str),
     WorkspaceIdentityBindings,
     LegacyJobKeys,
     Empty,
@@ -220,6 +220,8 @@ mod notification_history;
 mod plugin_data;
 #[path = "sqlite_runtime_enrollment_import.rs"]
 mod runtime_enrollment;
+#[path = "sqlite_plugin_service_import.rs"]
+mod service_import;
 
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
@@ -335,7 +337,7 @@ const TABLES: &[Table] = &[
     table!(merge_request_ticket_relations: workspace_id Text, merge_request_id Text, ticket_id Text, relation_kind Text, created_at Text),
     table!(merge_request_reviewer_child_sessions: workspace_id Text, child_session_id Text, parent_runtime_id Text, parent_worker_id Text, reviewer_profile Text, registered_at Text, status Text),
     table!(merge_request_review_grants: workspace_id Text, merge_request_id Text, request_event_id Text, subject_ref Text, reviewer_runtime_id Text, reviewer_worker_id Text, capability_token ReviewCapability, issued_at Text, consumed_at Text, revoked_at Text, status Text),
-    table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
+    table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS, "legacy_rowid"); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
     table!(merge_request_source_observations: sequence Int, workspace_id Text, merge_request_id Text, subject_ref Text, previous_subject_ref Text, observed_at Text),
     table!(ticket_implementation_results: workspace_id Text, ticket_id Text, operation_key Text, result_id Text, runtime_id Text, worker_id Text, request_json Text, created_at Text),
     table!(backend_jobs: workspace_id Text, job_id Text, purpose Text, input_digest Text, input_ref Text, resource_key Text, request_json Text, intent_fingerprint Text, input_disposition Text, state Text, current_attempt Int, result_json Text, result_digest Text, failure_category Text, failure_detail Text, failure_cause Text, created_at Text, updated_at Text, completed_at Text),
@@ -411,14 +413,14 @@ impl Table {
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
         let sql = match self.source {
-            Source::Table(name) | Source::TableWithRowid(name) => {
+            Source::Table(name) | Source::TableWithRowid(name, _) => {
                 let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
                 let actual = shape
                     .query_map([name], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
                 let source_column = |column: &'static str| match (self.source, name, column) {
                     (_, "merge_requests", "lifecycle") => "state",
-                    (Source::TableWithRowid(_), _, "legacy_rowid") => "_rowid_",
+                    (Source::TableWithRowid(_, target), _, column) if target == column => "_rowid_",
                     _ => column,
                 };
                 let declared = self
@@ -521,6 +523,7 @@ impl Table {
         let identity = if matches!(
             self.name,
             OUTBOX
+                | service_import::RELEASED_PROOFS
                 | NOTIFICATION_SOURCE
                 | USER_NOTIFICATIONS
                 | USER_NOTIFICATION_CHANGES
@@ -1010,6 +1013,7 @@ struct Snapshot {
     tables: Vec<Rows>,
     device_login: device_login::Authorizations,
     ticket_operations: Vec<Rows>,
+    service: service_import::ServiceState,
     outbox_next: i64,
     notification_next: i64,
     notification_failure_next: i64,
@@ -1041,11 +1045,12 @@ impl Snapshot {
         let mut mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
-                Source::Table(name) | Source::TableWithRowid(name) => Some(name),
+                Source::Table(name) | Source::TableWithRowid(name, _) => Some(name),
                 Source::WorkspaceIdentityBindings | Source::LegacyJobKeys | Source::Empty => None,
             })
             .collect::<Vec<_>>();
         mapped.extend([device_login::SOURCE, plugin_data::SQLITE_HOLDERS]);
+        mapped.extend(service_import::TABLES.iter().map(|table| table.name));
         require_supported_inventory(
             &conn,
             &mapped,
@@ -1168,14 +1173,17 @@ impl Snapshot {
                 )
                 .optional()?)
         };
+        let service = service_import::ServiceState::read(&conn)?;
+        let outbox_next = service.outbox_next(watermark(OUTBOX)?)?;
         Ok(Self {
             tables,
+            service,
             device_login: device_login::Authorizations::read(&conn)?,
             ticket_operations: TICKET_OPERATION_TABLES
                 .iter()
                 .map(|t| t.read(&conn))
                 .collect::<Result<_>>()?,
-            outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
+            outbox_next,
             notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
             notification_failure_next: watermark(notification_history::FAILURES)?.unwrap_or(0) + 1,
             notification_preparation_failure_next: watermark(
@@ -1251,6 +1259,7 @@ impl Snapshot {
                         table.insert(tx, rows).await?;
                     }
                 }
+                self.service.insert(tx).await?;
                 self.device_login.insert(tx).await?;
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
@@ -1350,6 +1359,7 @@ impl Snapshot {
                 table.reconcile(tx, rows).await?;
             }
         }
+        self.service.reconcile(tx).await?;
         for (sequence, expected_next, name) in self.allocators() {
             let row = tx
                 .query_one(&format!("SELECT last_value,is_called FROM {sequence}"), &[])
@@ -1381,7 +1391,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn allocators(&self) -> [(&'static str, i64, &'static str); 7] {
+    fn allocators(&self) -> [(&'static str, i64, &'static str); 8] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
             (
@@ -1414,6 +1424,7 @@ impl Snapshot {
                 self.mr_source_next,
                 "MR source observation",
             ),
+            self.service.allocator(),
         ]
     }
 

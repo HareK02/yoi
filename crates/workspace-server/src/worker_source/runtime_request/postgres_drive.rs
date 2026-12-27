@@ -837,7 +837,11 @@ pub(super) struct BoundWorkerPolicyEffect<'a, 'client> {
     denied: fn() -> Error,
 }
 
-impl BoundWorkerPolicyEffect<'_, '_> {
+impl<'client> BoundWorkerPolicyEffect<'_, 'client> {
+    pub(super) fn transaction(&self) -> &Transaction<'client> {
+        self.tx
+    }
+
     pub(super) fn worker(&self) -> &RuntimeWorkerRef {
         &self.worker
     }

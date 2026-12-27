@@ -1681,3 +1681,6 @@ async fn plugin_management_cutover_replays_expired_upload_without_reinstalling()
 
 #[path = "sqlite_plugin_ledger_import_tests.rs"]
 mod plugin_ledger;
+
+#[path = "sqlite_plugin_service_aggregate_tests.rs"]
+mod plugin_service_aggregate;

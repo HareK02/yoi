@@ -511,6 +511,10 @@ impl CatalogLaunch {
                     *ticket_source_runtime = creation.clone();
                 }
                 let router = router.merge(workspace_routes.postgres_ticket_routes());
+                let router = router.merge(super::catalog_plugin_service_routes::router(
+                    workspace_routes.clone(),
+                    postgres.clone(),
+                ));
                 let router = router.merge(super::configuration_adoption::postgres_routes(
                     workspace_routes.clone(),
                     postgres.clone(),

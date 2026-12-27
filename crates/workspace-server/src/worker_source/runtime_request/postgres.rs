@@ -85,6 +85,8 @@ mod mr_write;
 mod plugin_catalog;
 #[path = "postgres_plugin_host.rs"]
 pub(crate) mod plugin_host;
+#[path = "postgres_plugin_service.rs"]
+mod plugin_service;
 #[path = "postgres_repository_access.rs"]
 mod repository_access;
 #[path = "postgres_runtime_enrollment.rs"]

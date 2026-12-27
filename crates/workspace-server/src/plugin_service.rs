@@ -13,7 +13,7 @@ pub const SCHEMA_SQL: &str = include_str!("plugin_service_schema.sql");
 /// store.rs registration and the new migration SQL file (outside this scope).
 pub const FAILURE_MIGRATION_SQL: &str =
     "ALTER TABLE plugin_service_consumers ADD COLUMN last_outcome_json TEXT;";
-const MAX_OUTCOME_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_OUTCOME_BYTES: usize = 16 * 1024;
 pub const LEASE_MS: i64 = 60_000;
 pub const MAX_QUEUE: u32 = 256;
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -47,7 +47,7 @@ fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
 fn encode<T: serde::Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|_| failure(PluginHostErrorCode::InvalidInput))
 }
-fn valid(s: &str, max: usize) -> bool {
+pub(crate) fn valid(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 
@@ -269,6 +269,12 @@ fn decode_evidence(json: Option<String>) -> Result<StoredEvidence> {
     Ok(evidence)
 }
 fn write_evidence(tx: &Transaction<'_>, c: &Consumer, evidence: &StoredEvidence) -> Result<()> {
+    let json = encode_evidence(evidence)?;
+    tx.execute("UPDATE plugin_service_consumers SET last_outcome_json=?3 WHERE workspace_id=?1 AND consumer_id=?2",
+        params![c.workspace, c.consumer_id, json])?;
+    Ok(())
+}
+fn encode_evidence(evidence: &StoredEvidence) -> Result<String> {
     let json = if evidence.lifecycle.is_empty() {
         evidence
             .invocation
@@ -280,12 +286,14 @@ fn write_evidence(tx: &Transaction<'_>, c: &Consumer, evidence: &StoredEvidence)
     if json.len() > MAX_OUTCOME_BYTES {
         return Err(failure(PluginHostErrorCode::QuotaExceeded));
     }
-    tx.execute("UPDATE plugin_service_consumers SET last_outcome_json=?3 WHERE workspace_id=?1 AND consumer_id=?2",
-        params![c.workspace, c.consumer_id, json])?;
-    Ok(())
+    Ok(json)
 }
+
 fn invocation_json(conn: &Connection, c: &Consumer) -> Result<Option<String>> {
-    let json = evidence_json(conn, c)?;
+    Ok(invocation_slot(evidence_json(conn, c)?))
+}
+
+fn invocation_slot(json: Option<String>) -> Option<String> {
     if json.as_ref().is_some_and(|json| {
         matches!(
             serde_json::from_str::<EvidenceHeader>(json),
@@ -298,17 +306,17 @@ fn invocation_json(conn: &Connection, c: &Consumer) -> Result<Option<String>> {
         }
         // Decode this slot independently: damaged cleanup evidence must not hide
         // an otherwise readable owner-committed invocation result.
-        return Ok(Some(
+        return Some(
             match serde_json::from_str::<InvocationSlot>(json.as_deref().unwrap_or("")) {
                 Ok(slot) => match slot.invocation {
                     Some(invocation) => invocation,
-                    None => return Ok(None),
+                    None => return None,
                 },
                 Err(_) => String::new(),
             },
-        ));
+        );
     }
-    Ok(json)
+    json
 }
 fn same_lifecycle_slot(
     a: &PluginServiceLifecycleObservation,
@@ -390,23 +398,20 @@ pub fn observe_lifecycle(
     write_evidence(tx, &c, &evidence)
 }
 
-fn lifecycle_diagnostic(
-    conn: &Connection,
-    c: &Consumer,
-) -> Result<Option<PluginServiceLifecycleDiagnostic>> {
-    let Some(json) = evidence_json(conn, c)? else {
-        return Ok(None);
+fn decode_lifecycle_diagnostic(json: Option<String>) -> Option<PluginServiceLifecycleDiagnostic> {
+    let Some(json) = json else {
+        return None;
     };
     let evidence = match serde_json::from_str::<EvidenceHeader>(&json) {
-        Ok(EvidenceHeader { version: 1 }) => return Ok(None),
+        Ok(EvidenceHeader { version: 1 }) => return None,
         Ok(EvidenceHeader { version: 2 }) => decode_evidence(Some(json)),
         Ok(EvidenceHeader { version: 0 }) | Err(_) => {
-            return Ok(Some(PluginServiceLifecycleDiagnostic::Corrupt));
+            return Some(PluginServiceLifecycleDiagnostic::Corrupt);
         }
-        Ok(_) => return Ok(Some(PluginServiceLifecycleDiagnostic::Unsupported)),
+        Ok(_) => return Some(PluginServiceLifecycleDiagnostic::Unsupported),
     };
     let Ok(evidence) = evidence else {
-        return Ok(Some(PluginServiceLifecycleDiagnostic::Corrupt));
+        return Some(PluginServiceLifecycleDiagnostic::Corrupt);
     };
     let access = PluginServiceFailureAccess::authorized_service_observer();
     let mut observations = Vec::new();
@@ -421,9 +426,7 @@ fn lifecycle_diagnostic(
             failure,
         });
     }
-    Ok(Some(PluginServiceLifecycleDiagnostic::Known {
-        observations,
-    }))
+    Some(PluginServiceLifecycleDiagnostic::Known { observations })
 }
 
 fn save_outcome(
@@ -432,7 +435,21 @@ fn save_outcome(
     result: &PluginServiceEventResult,
     cause: Option<&PluginServiceFailureAttachment>,
 ) -> Result<()> {
-    let attachment = cause
+    let json = encode_invocation_outcome(
+        evidence_json(tx, c)?,
+        c,
+        result,
+        complete_attachment(cause)?,
+    )?;
+    tx.execute("UPDATE plugin_service_consumers SET last_outcome_json=?3 WHERE workspace_id=?1 AND consumer_id=?2",
+        params![c.workspace, c.consumer_id, json])?;
+    Ok(())
+}
+
+pub(crate) fn complete_attachment(
+    cause: Option<&PluginServiceFailureAttachment>,
+) -> Result<Option<PluginServiceFailureAttachment>> {
+    cause
         .map(|cause| {
             // Complete may attach an execution cause, not a save/cleanup observation.
             match cause.decode() {
@@ -450,7 +467,19 @@ fn save_outcome(
                 _ => Err(failure(PluginHostErrorCode::InvalidInput)),
             }
         })
-        .transpose()?;
+        .transpose()
+}
+
+pub(crate) fn require_known_evidence_for_delivery(prior: Option<String>) -> Result<()> {
+    decode_evidence(prior).map(drop)
+}
+
+pub(crate) fn encode_invocation_outcome(
+    prior: Option<String>,
+    c: &Consumer,
+    result: &PluginServiceEventResult,
+    attachment: Option<PluginServiceFailureAttachment>,
+) -> Result<String> {
     let outcome = StoredOutcome {
         version: 1,
         event_id: c
@@ -465,9 +494,9 @@ fn save_outcome(
         result: result.clone(),
         failure: attachment,
     };
-    let mut evidence = decode_evidence(evidence_json(tx, c)?)?;
+    let mut evidence = decode_evidence(prior)?;
     evidence.invocation = Some(encode(&outcome)?);
-    write_evidence(tx, c, &evidence)
+    encode_evidence(&evidence)
 }
 
 /// Owner discovery of an unknown effect must not erase an already committed
@@ -504,14 +533,7 @@ fn retained_invocation_cause(
 
 /// The calling boundary must have current Service/Workspace observation authority.
 /// Decode never turns stored presentation or an audience label into that authority.
-fn outcome_diagnostic(
-    conn: &Connection,
-    c: &Consumer,
-) -> Result<Option<PluginServiceOutcomeDiagnostic>> {
-    // Bound both the DB read and the nested invocation before decoding.
-    let Some(json) = invocation_json(conn, c)? else {
-        return Ok(None);
-    };
+fn decode_outcome_diagnostic(json: String) -> Option<PluginServiceOutcomeDiagnostic> {
     // Unknown versions are observations, not fabricated execution causes.
     #[derive(serde::Deserialize)]
     struct Header {
@@ -538,7 +560,18 @@ fn outcome_diagnostic(
         Ok(Header { version: 0 }) | Err(_) => PluginServiceOutcomeDiagnostic::Corrupt,
         Ok(_) => PluginServiceOutcomeDiagnostic::Unsupported,
     };
-    Ok(Some(result))
+    Some(result)
+}
+
+/// Call only after establishing current Service/Workspace observation authority.
+pub(crate) fn evidence_diagnostics(
+    json: Option<String>,
+) -> (
+    Option<PluginServiceOutcomeDiagnostic>,
+    Option<PluginServiceLifecycleDiagnostic>,
+) {
+    let outcome = invocation_slot(json.clone()).and_then(decode_outcome_diagnostic);
+    (outcome, decode_lifecycle_diagnostic(json))
 }
 
 pub fn diagnostics(conn: &Connection, c: &Consumer, now: i64) -> Result<PluginServiceDiagnostics> {
@@ -546,6 +579,7 @@ pub fn diagnostics(conn: &Connection, c: &Consumer, now: i64) -> Result<PluginSe
     // outcome rather than publishing an earlier checked_consumer snapshot.
     let current = load(conn, &c.workspace, &c.consumer_id)?;
     let c = &current;
+    let (last_outcome, last_lifecycle) = evidence_diagnostics(evidence_json(conn, c)?);
     Ok(PluginServiceDiagnostics {
         consumer_id: c.consumer_id.clone(),
         pause_reason: c.pause,
@@ -561,8 +595,8 @@ pub fn diagnostics(conn: &Connection, c: &Consumer, now: i64) -> Result<PluginSe
             _ => None,
         },
         lease_active: c.lease_token.is_some() && c.lease_until_ms > now,
-        last_outcome: outcome_diagnostic(conn, c)?,
-        last_lifecycle: lifecycle_diagnostic(conn, c)?,
+        last_outcome,
+        last_lifecycle,
     })
 }
 pub fn pause(tx: &Transaction<'_>, c: &Consumer, reason: PluginServicePauseReason) -> Result<()> {
@@ -819,6 +853,21 @@ pub fn release(
     Ok(())
 }
 
+/// Shared replay identity, including for exact retries of imported recovery audits.
+pub(crate) fn recovery_fingerprint(
+    id: &str,
+    expected: PluginServicePauseReason,
+    action: &PluginServiceRecoveryAction,
+    actor: &str,
+    reason: &str,
+) -> Result<String> {
+    let hex: String = Sha256::digest(encode(&(id, expected, action, actor, reason))?)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("sha256:{hex}"))
+}
+
 /// Caller supplies authenticated Workspace management authority. Audit and cursor
 /// change commit atomically; unknown external effects cannot be resumed blindly.
 pub fn recover(
@@ -835,11 +884,7 @@ pub fn recover(
     if !valid(key, 128) || !valid(actor, 512) || !valid(reason, 1024) {
         return Err(failure(PluginHostErrorCode::InvalidInput));
     }
-    let hex: String = Sha256::digest(encode(&(id, expected, action, actor, reason))?)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let fp = format!("sha256:{hex}");
+    let fp = recovery_fingerprint(id, expected, action, actor, reason)?;
     let saved:Option<String>=tx.query_row("SELECT fingerprint FROM plugin_service_recovery_audit WHERE workspace_id=?1 AND operation_key=?2",params![workspace,key],|r|r.get(0)).optional()?;
     if let Some(saved) = saved {
         return if saved == fp {

@@ -11,7 +11,7 @@ use server_api::*;
 #[path = "server_plugin_data.rs"]
 mod data;
 #[path = "server_plugin_service.rs"]
-mod service;
+pub(super) mod service;
 tokio::task_local! { static SERVICE_LEASE: PluginServiceLease; }
 fn service_lease() -> Option<PluginServiceLease> {
     SERVICE_LEASE.try_with(Clone::clone).ok()
@@ -1163,6 +1163,46 @@ pub(super) async fn execute_postgres(
         .filter(|source| source.worker_id.is_some())
         .ok_or_else(denied)?;
     match request {
+        PluginHostRequest::Service { request } => {
+            let response = match request {
+                PluginServiceRequest::Acquire {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                } => {
+                    let lease = catalog
+                        .acquire_plugin_service(
+                            workspace,
+                            source,
+                            plan_id,
+                            installation_id,
+                            service_name,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Acquired { lease }
+                }
+                PluginServiceRequest::Release { lease } => {
+                    catalog
+                        .release_plugin_service(&workspace, &source, &lease)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Released
+                }
+                request @ (PluginServiceRequest::Poll { .. }
+                | PluginServiceRequest::Complete { .. }) => catalog
+                    .run_plugin_service_delivery(workspace, source, request)
+                    .await
+                    .map_err(policy::map_error)?,
+                // Nested Host effects need an additional invocation/attempt/receipt fence.
+                _ => {
+                    return Err(policy::map_error(policy::failure(
+                        PluginHostErrorCode::Unsupported,
+                    )));
+                }
+            };
+            Ok(PluginHostResponse::Service { response })
+        }
         PluginHostRequest::Prepare {
             plan_id,
             installation_id,

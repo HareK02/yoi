@@ -29,8 +29,10 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v23 retains the Plugin invocation ledger and HTTPS effect receipts.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 23;
+// v24 adds the Plugin Service owners and native delivery-completion receipts.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 24;
+const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
+const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
 const PLUGIN_LEDGER_SCHEMA: &str = crate::plugin_receipt::postgres::SCHEMA_SQL;
 const PLUGIN_CATALOG_SCHEMA: &str = include_str!("postgres_plugin_catalog.sql");
@@ -550,9 +552,8 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        21 | 22 | VERSION => (),
-        // Do not adopt an out-of-window catalog by rewriting its marker. The
-        // Each staged release owns its legacy transition and shape checks.
+        22 | 23 | VERSION => (),
+        // Older releases own their legacy transitions; do not relabel them here.
         16 | 17 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
         )),
@@ -562,9 +563,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         19 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v19 must be upgraded with a v21 Server before starting this version".into(),
         )),
-        20 => return Err(Error::Config(
-            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v20 must be upgraded with a v22 Server before starting this version".into(),
-        )),
+        20 | 21 => return Err(Error::Config(format!(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v{version} must be upgraded with a v22 Server before starting this version"
+        ))),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
@@ -641,31 +642,28 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         shape.try_get(15).map_err(unavailable)?,
         shape.try_get(16).map_err(unavailable)?,
     ];
-    if version == VERSION
-        && plugin_management == [true; 2]
-        && plugin_ledger == [true; 2]
-        && plugin_data == [true; 5]
-    {
-        return Ok(());
-    }
-    if plugin_data != [false; 5] {
-        return Err(unsupported_version());
-    }
-    match (version, plugin_management, plugin_ledger) {
-        (22, [true, true], [false, false]) => (),
-        (21, [false, false], [false, false]) => {
-            tx.batch_execute(PLUGIN_CATALOG_SCHEMA)
-                .await
-                .map_err(unavailable)?;
+    let service = service_relations(tx).await?;
+    match (version, plugin_management, plugin_ledger, plugin_data) {
+        (VERSION, [true, true], [true, true], [true, true, true, true, true])
+            if service.iter().all(|present| *present) =>
+        {
+            return Ok(());
+        }
+        (23, [true, true], [true, true], [true, true, true, true, true])
+            if service.iter().all(|present| !present) =>
+        {
+            ()
+        }
+        (22, [true, true], [false, false], [false, false, false, false, false])
+            if service.iter().all(|present| !present) =>
+        {
+            upgrade_v22_to_v23(tx).await?;
         }
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
-        .await
-        .map_err(unavailable)?;
-    tx.batch_execute(PLUGIN_DATA_SCHEMA)
-        .await
-        .map_err(unavailable)?;
+    // v23's Plugin tables, payloads and native-admission facts are untouched.
+    // Only the new Service owners are installed before advancing the marker.
+    install_service_v24(tx).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -673,6 +671,38 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+async fn upgrade_v22_to_v23(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_DATA_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn install_service_v24(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(PLUGIN_SERVICE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_SERVICE_DELIVERY_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn service_relations(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.plugin_service_consumers') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_retention') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_released_proofs') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_released_proofs_release_sequence_seq') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_recovery_audit') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_delivery_attempts') IS NOT NULL
+        ]",
+        &[],
+    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
 }
 
 #[cfg(test)]
@@ -833,6 +863,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
     tx.batch_execute(PLUGIN_DATA_SCHEMA)
         .await
         .map_err(unavailable)?;
+    install_service_v24(tx).await?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

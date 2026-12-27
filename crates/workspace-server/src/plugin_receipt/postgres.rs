@@ -1,7 +1,7 @@
 //! PostgreSQL storage, not authorization. The Host must hold current invocation,
 //! plan and result-read authority through the caller-owned transaction and its
-//! commit. Service history is readable internally, but live Service writes stay
-//! disabled until the same-transaction lease fence exists. No method opens a
+//! commit. Service delivery uses separate methods under the consumer fence;
+//! Tool effect methods never accept a Service invocation. No method opens a
 //! connection, retries an unknown transaction outcome or dispatches external I/O.
 
 use super::{
@@ -84,13 +84,58 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
         retention_ms: i64,
     ) -> Result<InvocationRecord> {
         require_tool_call(consumer, false)?;
+        self.begin_record(
+            stored,
+            installation_id,
+            consumer,
+            now_ms,
+            retention_ms,
+            false,
+        )
+        .await?
+        .ok_or(Error::DbExecutorUnavailable)
+    }
+
+    /// Only for a newly selected Service head under its consumer fence. A
+    /// matching archived ledger row never becomes native delivery provenance.
+    pub(crate) async fn begin_fresh_service(
+        &self,
+        stored: &StoredPluginPlan,
+        installation_id: &str,
+        consumer: &PluginConsumer,
+        now_ms: i64,
+        retention_ms: i64,
+    ) -> Result<Option<InvocationRecord>> {
+        if !matches!(consumer, PluginConsumer::Consumer { .. }) {
+            return invalid();
+        }
+        self.begin_record(
+            stored,
+            installation_id,
+            consumer,
+            now_ms,
+            retention_ms,
+            true,
+        )
+        .await
+    }
+
+    async fn begin_record(
+        &self,
+        stored: &StoredPluginPlan,
+        installation_id: &str,
+        consumer: &PluginConsumer,
+        now_ms: i64,
+        retention_ms: i64,
+        fresh_only: bool,
+    ) -> Result<Option<InvocationRecord>> {
         let (key, expires_at_ms) =
             begin_input(stored, installation_id, consumer, now_ms, retention_ms)?;
         let workspace = stored.plan.workspace_id();
         let execution = stored.plan.execution();
         let invocation_id = uuid::Uuid::now_v7().to_string();
         // Do not overwrite the deadline or immutable identity on a replay.
-        self.tx.execute(
+        let inserted = self.tx.execute(
             "INSERT INTO plugin_invocations(workspace_id, invocation_id, plan_id, plan_fingerprint,
                 installation_id, runtime_id, worker_id, execution_json, consumer_key, consumer_json,
                 created_at_ms, expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
@@ -100,6 +145,9 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
               &execution.runtime_id, &execution.worker_id, &encode(execution)?, &key,
               &encode(consumer)?, &now_ms, &expires_at_ms],
         ).await.map_err(unavailable)?;
+        if fresh_only && inserted == 0 {
+            return Ok(None);
+        }
         // Separate statement so Read Committed sees a concurrent winning INSERT
         // after the uniqueness wait.
         let row = self
@@ -130,7 +178,63 @@ impl<'a, 'db> InvocationLedger<'a, 'db> {
             consumer,
             row.try_get("plan_fingerprint").map_err(unavailable)?,
         )?;
+        Ok(Some(record))
+    }
+
+    /// Lock the exact invocation named by a native delivery attempt. Does not
+    /// issue a nested effect capability or accept a Tool invocation here.
+    pub(crate) async fn lock_service_delivery(
+        &self,
+        stored: &StoredPluginPlan,
+        installation: &str,
+        consumer: &PluginConsumer,
+        id: &str,
+    ) -> Result<InvocationRecord> {
+        if !matches!(consumer, PluginConsumer::Consumer { .. }) {
+            return invalid();
+        }
+        let w = stored.plan.workspace_id();
+        let row = self.tx.query_opt(
+            "SELECT invocation_id,plan_id,installation_id,execution_json,consumer_json,
+                    expires_at_ms,cancelled,expired,plan_fingerprint,consumer_key,runtime_id,worker_id
+               FROM plugin_invocations WHERE workspace_id=$1 AND invocation_id=$2 FOR UPDATE",
+            &[&w,&id],
+        ).await.map_err(unavailable)?.ok_or(Error::DbExecutorUnavailable)?;
+        let record = invocation_record(w, &row)?;
+        verify_begin_replay(
+            &record,
+            stored,
+            consumer,
+            row.try_get("plan_fingerprint").map_err(unavailable)?,
+        )?;
+        if record.installation_id != installation
+            || row
+                .try_get::<_, &str>("consumer_key")
+                .map_err(unavailable)?
+                != super::consumer_key(consumer)?
+            || row.try_get::<_, &str>("runtime_id").map_err(unavailable)?
+                != record.execution.runtime_id
+            || row.try_get::<_, &str>("worker_id").map_err(unavailable)?
+                != record.execution.worker_id
+        {
+            return conflict();
+        }
         Ok(record)
+    }
+
+    pub(crate) async fn service_effect_uncertain(
+        &self,
+        record: &InvocationRecord,
+        now: i64,
+    ) -> Result<bool> {
+        if record.cancelled || record.expired || record.expires_at_ms <= now {
+            return Ok(true);
+        }
+        self.tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM plugin_effect_receipts WHERE workspace_id=$1 AND invocation_id=$2
+               AND (state IN ('pending','expired') OR error_json::json->>'effect'='indeterminate'))",
+            &[&record.workspace_id,&record.invocation_id],
+        ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
     }
 
     pub(crate) async fn lookup(&self, workspace: &str, id: &str) -> Result<InvocationRecord> {
