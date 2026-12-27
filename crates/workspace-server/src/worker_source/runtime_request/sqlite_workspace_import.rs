@@ -36,6 +36,9 @@ mod ticket_receipts;
 
 #[path = "sqlite_backend_job_import.rs"]
 mod job_import;
+
+#[path = "sqlite_legacy_recording_integrity.rs"]
+mod legacy_recording_integrity;
 #[path = "sqlite_remaining_import.rs"]
 mod remaining;
 
@@ -1093,6 +1096,7 @@ impl Snapshot {
             ));
         }
         job_import::validate(&conn)?;
+        legacy_recording_integrity::validate(&conn)?;
         job_recovery_history::validate(&conn)?;
         let tables = imported_tables()
             .map(|t| t.read(&conn))

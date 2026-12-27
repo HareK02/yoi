@@ -1133,6 +1133,9 @@ mod remaining_tests;
 #[path = "sqlite_mr_import_tests.rs"]
 mod mr_import_tests;
 
+#[path = "sqlite_legacy_recording_integrity_tests.rs"]
+mod legacy_recording_tests;
+
 #[test]
 fn legacy_job_import_refuses_missing_first_or_middle_attempt() {
     for surviving in [[2, 3], [1, 3]] {
@@ -1173,8 +1176,7 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
                  intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
          VALUES ('workspace','kept','fixture','input','ref','{}','intent','completed',2,'{"value":1}','result','t0','t3','t3'),
                 ('workspace','uncertain','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
-                ('workspace','queued','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
-                ('workspace','host','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL);
+                ('workspace','queued','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL);
          INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
                  deadline_at,created_at,updated_at,result_json,result_digest,completed_at)
          VALUES ('workspace','kept','exact-first-id',1,'input','reserved','t5','t0','t0',NULL,NULL,NULL),
@@ -1185,7 +1187,6 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
                  completed_at='t1', allocation_precluded_at='t1', updated_at='t1' WHERE attempt_id='exact-first-id';
          INSERT INTO backend_job_result_handling VALUES ('workspace','kept','exact-second-id','completed',NULL,'t3'),
                 ('workspace','kept','exact-first-id','completed',NULL,'t1');
-         INSERT INTO backend_job_recording_inputs VALUES ('workspace','host','{}',printf('%064d', 0),0,0,NULL);
          INSERT INTO notification_sources VALUES (6,'workspace',NULL,'fixed-delivery','backend_job','','backend_job_result',NULL,NULL,
          '{"backend_job":{"job_id":"kept","attempt_id":"exact-second-id","delivery_id":"fixed-delivery"},"result_digest":"result"}');
          INSERT INTO notification_sources VALUES (7,'workspace',NULL,'saved-failure','backend_job','','backend_job_result',NULL,NULL,
@@ -1196,7 +1197,7 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
          INSERT INTO backend_job_reference_migration_jobs VALUES ('workspace','retired-job-id'),('also-rehearsal','another-retired-job-id');
          INSERT INTO notification_decisions VALUES (6,'workspace','fixed-delivery','deliver','result','result',5);
          INSERT INTO notification_requests VALUES ('workspace','fixed-delivery','saved body','{"runtime_id":"old","worker_id":"old-worker"}');
-         INSERT INTO notification_job_targets VALUES ('workspace','fixed-delivery','{ "runtime_id":"old", "worker_id":"old-worker", "binding_id":"old-binding" }');
+         INSERT INTO notification_job_targets VALUES ('workspace','fixed-delivery','{ "worker":{"runtime_id":"old","worker_id":"old-worker"}, "authentication_binding_id":"old-binding" }');
          INSERT INTO notification_acknowledgements SELECT * FROM notification_job_targets;
          INSERT INTO notification_failures VALUES (9,'workspace','fixed-delivery','transport_failure','t1');
          INSERT INTO notification_source_offers VALUES (6,8);
@@ -1221,7 +1222,51 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
         "{error}"
     );
 
-    let (_dir, path) = archive(source_sql);
+    // The request and target may outlive their Worker; neither requires a
+    // present binding. A send without an ACK is also a valid historical state.
+    const ACK: &str =
+        "INSERT INTO notification_acknowledgements SELECT * FROM notification_job_targets;";
+    let unacknowledged = source_sql.replace(ACK, "");
+    for sql in [
+        unacknowledged.clone(),
+        unacknowledged
+            .lines()
+            .filter(|line| {
+                !line
+                    .trim_start()
+                    .starts_with("INSERT INTO notification_job_targets ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ] {
+        let (_pending_dir, pending_path) = archive(&sql);
+        assert!(Snapshot::read(&pending_path).is_ok());
+    }
+    for (sql, diagnostic) in [
+        (
+            format!("{source_sql} INSERT INTO notification_decisions VALUES (7,'workspace','saved-failure','deliver','result','result',0);"),
+            "notification decision disagrees with saved request",
+        ),
+        (
+            source_sql.replace(ACK, "INSERT INTO notification_acknowledgements SELECT workspace_id, delivery_id,
+                json_set(target_json,'$.authentication_binding_id','another-binding') FROM notification_job_targets;"),
+            "notification ACK disagrees with saved authorized target",
+        ),
+        (
+            source_sql.replace("\"worker_id\":\"old-worker\"}, \"authentication_binding_id\"", "\"worker_id\":\"another-worker\"}, \"authentication_binding_id\""),
+            "notification authorized target disagrees with saved request",
+        ),
+    ] {
+        let (_bad_dir, bad_path) = archive(&sql);
+        let error = Snapshot::read(&bad_path).err().expect("inconsistent delivery evidence");
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
+
+    let (_dir, path) = archive_with(|db| {
+        db.execute_batch(source_sql).unwrap();
+        legacy_recording_tests::seed_empty_recording_host(db, "host");
+        legacy_recording_tests::seed_recording_history(db);
+    });
     let snapshot = Snapshot::read(&path).expect("source archive");
     assert_eq!(snapshot.notification_next, 20);
     assert_eq!(snapshot.notification_failure_next, 26);

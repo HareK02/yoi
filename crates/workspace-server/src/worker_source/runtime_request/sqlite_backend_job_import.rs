@@ -74,6 +74,63 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
             return Err(reject(diagnostic));
         }
     }
+    validate_delivery_evidence(conn)
+}
+
+fn validate_delivery_evidence(conn: &Connection) -> Result<()> {
+    use crate::store::TicketWorkerNotificationTarget;
+    use worker_runtime::identity::RuntimeWorkerRef;
+
+    // Preparation may stop before a decision; a request may stop before send
+    // authorization or ACK. Read existing evidence without consulting current
+    // Worker or binding authority, which may legitimately have disappeared.
+    let mut stmt = conn.prepare(
+        "SELECT d.disposition, r.content, r.target_json, t.target_json, a.target_json
+         FROM main.notification_sources s
+         JOIN main.notification_decisions d ON d.source_sequence=s.sequence
+         LEFT JOIN main.notification_requests r ON (r.workspace_id,r.delivery_id)=(d.workspace_id,d.delivery_id)
+         LEFT JOIN main.notification_job_targets t ON (t.workspace_id,t.delivery_id)=(d.workspace_id,d.delivery_id)
+         LEFT JOIN main.notification_acknowledgements a ON (a.workspace_id,a.delivery_id)=(d.workspace_id,d.delivery_id)
+         WHERE s.role='backend_job'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let disposition: String = row.get(0)?;
+        let content: Option<String> = row.get(1)?;
+        let request: Option<String> = row.get(2)?;
+        let authorized: Option<String> = row.get(3)?;
+        let ack: Option<String> = row.get(4)?;
+        if (disposition == "deliver") != request.is_some() {
+            return Err(reject(
+                "SQLite Backend Job notification decision disagrees with saved request",
+            ));
+        }
+        let Some(request) = request else { continue };
+        let worker: RuntimeWorkerRef = serde_json::from_str(&request)
+            .map_err(|_| reject("invalid saved SQLite Backend Job notification request target"))?;
+        if content.is_none_or(|body| body.is_empty() || body.contains('\0')) {
+            return Err(reject(
+                "invalid saved SQLite Backend Job notification request content",
+            ));
+        }
+        if let Some(raw) = authorized.as_deref() {
+            let target: TicketWorkerNotificationTarget =
+                serde_json::from_str(raw).map_err(|_| {
+                    reject("invalid saved SQLite Backend Job notification authorized target")
+                })?;
+            if target.worker != worker || target.authentication_binding_id.is_empty() {
+                return Err(reject(
+                    "SQLite Backend Job notification authorized target disagrees with saved request",
+                ));
+            }
+        }
+        // The old ACK operation copies the authorization bytes verbatim.
+        if ack.is_some() && ack != authorized {
+            return Err(reject(
+                "SQLite Backend Job notification ACK disagrees with saved authorized target",
+            ));
+        }
+    }
     Ok(())
 }
 
