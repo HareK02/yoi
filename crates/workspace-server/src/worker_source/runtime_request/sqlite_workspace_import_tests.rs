@@ -621,15 +621,6 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
             "unsupported SQLite Worker retention duration",
         ),
         (
-            "INSERT INTO workspace_runtime_binding_verification_archive
-             VALUES ('workspace','embedded-worker-runtime','old-generation','verified','key','fp','trust','t0')",
-            "unsupported nonempty SQLite table: workspace_runtime_binding_verification_archive",
-        ),
-        (
-            "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
-            "unsupported allocated SQLite AUTOINCREMENT state",
-        ),
-        (
             "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,
              request_json,intent_fingerprint,state,current_attempt,created_at,updated_at)
              VALUES ('workspace','retained-job','fixture','digest','input','{}','intent','pending',1,'t0','t0')",
@@ -669,6 +660,55 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
         let error = Snapshot::read(&path).err().expect("must fail preflight");
         assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
+}
+
+#[test]
+fn each_unconfirmed_offline_disposition_blocks_workspace_import() {
+    for (name, sql) in [
+        (
+            "typed_ticket_resources",
+            "INSERT INTO typed_ticket_resources VALUES ('workspace','ticket','retired','body',NULL,'t0','t1')",
+        ),
+        (
+            "worker_lifecycle_scan_offers",
+            "INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{\"marker\":1}',NULL)",
+        ),
+        (
+            "worker_orphan_diagnostics",
+            "INSERT INTO worker_orphan_diagnostics VALUES ('orphan','workspace','gone-runtime','gone-worker','orphan','detail','t0')",
+        ),
+        (
+            "worker_registry_projection_diagnostics",
+            "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0')",
+        ),
+        (
+            "workspace_runtime_binding_verification_archive",
+            "INSERT INTO workspace_runtime_binding_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','verified',NULL,'fp','trust','t0')",
+        ),
+        (
+            "workspace_runtime_verification_archive",
+            "INSERT INTO workspace_runtime_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','key','fp','trust','runtime-fp','challenge','verified','saved',NULL,'t0')",
+        ),
+    ] {
+        let (_dir, source) = if name == "worker_lifecycle_scan_offers" {
+            worker_archive(sql)
+        } else {
+            archive(sql)
+        };
+        let original = std::fs::read(&source).unwrap();
+        let error = Snapshot::read(&source)
+            .err()
+            .expect("must reject populated archive-only table");
+        assert!(error.to_string().contains(&format!("unsupported nonempty SQLite table: {name}; offline archive disposition is not supported")), "{error}");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+    let (_dir, source) = archive(
+        "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
+    );
+    let error = Snapshot::read(&source)
+        .err()
+        .expect("must reject allocator with no surviving rows");
+    assert!(error.to_string().contains("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence (worker_registry_projection_diagnostics); offline archive disposition is not supported"), "{error}");
 }
 
 #[test]

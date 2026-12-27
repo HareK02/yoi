@@ -193,6 +193,19 @@ pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<
     initialize_catalog(tx, id).await
 }
 
+// These are candidates for offline retention, not mapped domains. A verified
+// source backup alone does not account for their omission from PostgreSQL.
+const PROJECTION_DIAGNOSTIC_ALLOCATOR: &str = "worker_registry_projection_diagnostics";
+const REJECT_IF_POPULATED_OFFLINE_TABLES: [&str; 6] = [
+    "typed_ticket_resources",
+    "worker_lifecycle_scan_offers",
+    "worker_orphan_diagnostics",
+    PROJECTION_DIAGNOSTIC_ALLOCATOR,
+    "workspace_runtime_binding_verification_archive",
+    "workspace_runtime_verification_archive",
+];
+const OFFLINE_DISPOSITION_UNSUPPORTED: &str = "; offline archive disposition is not supported";
+
 pub(super) fn require_supported_inventory(
     conn: &Connection,
     mapped: &[&str],
@@ -216,7 +229,8 @@ pub(super) fn require_supported_inventory(
     let mut names = names.query([])?;
     while let Some(row) = names.next()? {
         let name: String = row.get(0)?;
-        if mapped.contains(&name.as_str()) {
+        let offline_only = REJECT_IF_POPULATED_OFFLINE_TABLES.contains(&name.as_str());
+        if !offline_only && mapped.contains(&name.as_str()) {
             continue;
         }
         match name.as_str() {
@@ -241,8 +255,14 @@ pub(super) fn require_supported_inventory(
                 let mut rows = allocators.query([])?;
                 while let Some(row) = rows.next()? {
                     let name: String = row.get(0)?;
-                    if !mapped_allocators.contains(&name.as_str()) {
-                        unsupported.push(format!("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence ({name})"));
+                    let offline_only = name == PROJECTION_DIAGNOSTIC_ALLOCATOR;
+                    if offline_only || !mapped_allocators.contains(&name.as_str()) {
+                        let disposition = if offline_only {
+                            OFFLINE_DISPOSITION_UNSUPPORTED
+                        } else {
+                            ""
+                        };
+                        unsupported.push(format!("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence ({name}){disposition}"));
                     }
                 }
                 continue;
@@ -259,7 +279,14 @@ pub(super) fn require_supported_inventory(
             |row| row.get(0),
         )?;
         if nonempty {
-            unsupported.push(format!("unsupported nonempty SQLite table: {name}"));
+            let disposition = if offline_only {
+                OFFLINE_DISPOSITION_UNSUPPORTED
+            } else {
+                ""
+            };
+            unsupported.push(format!(
+                "unsupported nonempty SQLite table: {name}{disposition}"
+            ));
         }
     }
     if !unsupported.is_empty() {

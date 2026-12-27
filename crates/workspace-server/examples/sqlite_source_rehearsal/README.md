@@ -33,6 +33,24 @@ Provide distinct fresh output names in a private directory with no other actor c
 
 Use the same verified readonly SQLite snapshot as the mapping input and reconciliation baseline. For **each** known source domain, explicitly account for mapped, transformed or SQLite-only records. Preserve stable IDs, reference scope and meaning, history order, permission/grant and revocation state, request/operation receipts, outstanding reservations/recovery records, and remaining replay records. Compare row counts and mapped content by logical keys with typed value equality (including nullability, timestamp precision, exact fingerprint/receipt encodings, and byte payloads); then verify relationships, representative authorization denial, and already-processed/uncertain-operation behavior. Compare the stored next resource counter **per Workspace/kind** and AUTOINCREMENT high-water state with the target's actual next allocations, including deleted high IDs; rebuilding from current `MAX(id)` is not sufficient. Changes in mapped semantics, missing/unknown tables or records, or differences not intentionally accounted for stop the handoff. Rehearse validation, failure and restart against the *formal* PG schema and product path from T-1093 before any cutover. This example does not create a placeholder schema or supply a PG importer.
 
+### Candidate offline dispositions are not import mappings
+
+The offline import inventory explicitly rejects populated tables whose
+archive-only disposition is not implemented, even if their names appear in a
+mapping list. For the SQLite Worker projection diagnostic allocator, a nonzero
+`sqlite_sequence` still blocks import after every diagnostic row is gone.
+An empty table or an unallocated marker is not evidence of a retained stream.
+Keep the original verified backup; do not clear rows or reset a watermark to
+make admission succeed. A successful backup/restore comparison alone is not
+permission to omit source state from PostgreSQL.
+
+A separate, agreed archive-only mapping must reconcile a durable disposition
+against the same verified source read view before cutover. It can use the one
+complete backup already retained; no second replacement archive is needed.
+Historical observations, retired verification, and old scan cursors do not
+establish current authorization or restart a delivery. Live readers, replay
+protection and authority transitions must be validated independently.
+
 ### Existing PostgreSQL catalog upgrade boundary
 
 Do not relabel an existing PostgreSQL catalog. This release adopts v18 and v19.

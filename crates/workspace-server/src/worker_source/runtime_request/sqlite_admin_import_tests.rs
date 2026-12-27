@@ -89,6 +89,40 @@ async fn unsupported_source_stops_before_contacting_target() {
     }
 }
 
+#[test]
+fn unconfirmed_offline_table_and_allocator_do_not_become_mapped_by_name() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE hosting_settings (singleton INTEGER, self_registration_enabled INTEGER);
+         INSERT INTO hosting_settings VALUES (1, 0);
+         CREATE TABLE worker_registry_projection_diagnostics (id INTEGER PRIMARY KEY AUTOINCREMENT);",
+    )
+    .unwrap();
+    let names = ["worker_registry_projection_diagnostics"];
+    require_supported_inventory(&conn, &names, &names).unwrap();
+    conn.execute_batch("INSERT INTO worker_registry_projection_diagnostics VALUES (19)")
+        .unwrap();
+    let error = require_supported_inventory(&conn, &names, &names)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupported nonempty SQLite table: worker_registry_projection_diagnostics; offline archive disposition is not supported"), "{error}");
+    conn.execute_batch("DELETE FROM worker_registry_projection_diagnostics")
+        .unwrap();
+    let error = require_supported_inventory(&conn, &names, &names)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence (worker_registry_projection_diagnostics); offline archive disposition is not supported"), "{error}");
+    assert!(
+        !error.contains("unsupported nonempty SQLite table"),
+        "{error}"
+    );
+    conn.execute_batch(
+        "UPDATE sqlite_sequence SET seq=0 WHERE name='worker_registry_projection_diagnostics'",
+    )
+    .unwrap();
+    require_supported_inventory(&conn, &names, &names).unwrap();
+}
+
 fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
     let [Host::Unix(socket_dir)] = config.get_hosts() else {
         panic!("fixture requires a private socket");
