@@ -284,7 +284,7 @@ fn removal_freezes_real_stopped_owner_fixes_all_session_ends_and_survives_reopen
             .entries()
             .map(|entry| slice.capture.recording_text(entry.order).unwrap().0.clone())
             .collect::<Vec<_>>();
-        assert_eq!(primary.descriptors, canonical);
+        assert_eq!(primary.recording_end, runtime_api::WorkerRemovalRecordingEnd::from_catalog(&canonical));
         assert_eq!(primary.end.canonical_order, canonical.len() as u64);
         assert_eq!(
             runtime
@@ -297,7 +297,7 @@ fn removal_freezes_real_stopped_owner_fixes_all_session_ends_and_survives_reopen
             .iter()
             .find(|member| member.session_id == retained_session)
             .unwrap();
-        assert_eq!(member.descriptors.len(), 1);
+        assert_eq!(member.end.canonical_order, 1);
         let retention = crate::retention::runtime_session_retention(root.path());
         let guard = retention.lock_live(retained_session).unwrap();
         let retained_capture = session_store::capture::capture_recording_slice_fs_guarded(
@@ -313,19 +313,8 @@ fn removal_freezes_real_stopped_owner_fixes_all_session_ends_and_survives_reopen
         .unwrap();
         assert!(retained_capture.next.is_none());
         assert_eq!(
-            member.descriptors,
-            retained_capture
-                .capture
-                .entries()
-                .map(|entry| {
-                    retained_capture
-                        .capture
-                        .recording_text(entry.order)
-                        .unwrap()
-                        .0
-                        .clone()
-                })
-                .collect::<Vec<_>>()
+            member.recording_end,
+            runtime_api::WorkerRemovalRecordingEnd::from_catalog(&retained_capture.capture.entries().map(|entry| retained_capture.capture.recording_text(entry.order).unwrap().0.clone()).collect::<Vec<_>>())
         );
         drop(guard);
         assert!(
@@ -612,20 +601,7 @@ fn planned_retention_reopens_after_history_erasure_with_saved_stop() {
     let completed = reopened.execute_worker_retention(&request).unwrap();
     assert!(completed.source_removed);
     assert_eq!(completed.operation_id, request.operation_id);
-    let saved: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            root.path()
-                .join("retention/operations")
-                .join(format!("{}.json", request.operation_id)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["request"], serde_json::to_value(&request).unwrap());
-    assert_eq!(
-        saved["shutdown"]["termination"],
-        serde_json::to_value(&original).unwrap()
-    );
+    assert!(!root.path().join("retention/operations").exists());
     assert!(backend.completed_stops.lock().unwrap().is_empty());
     assert!(backend.workers.lock().unwrap().is_empty());
     assert!(!worker_root.exists());
@@ -640,7 +616,7 @@ fn pending_retention_reopens_after_history_erasure_with_original_stop_and_operat
 
 #[test]
 #[serial_test::serial(worker_allocation)]
-fn pending_retention_live_stopped_catalog_consumes_original_receipt_after_source_removal() {
+fn pending_retention_live_stopped_catalog_observes_source_removal() {
     check_pending_retention_erasure_recovery(false);
 }
 
@@ -685,8 +661,6 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
     runtime
         .freeze_worker_removal_scoped(&scope, &request)
         .unwrap();
-    // The real provider saves its pending receipt before ordinary deletion
-    // encounters the consumer pin. No receipt or completion proof is fabricated.
     let error = runtime.execute_worker_retention(&request).unwrap_err();
     assert!(error.to_string().contains("durable consumer"), "{error}");
     let provider = crate::retention::FsWorkerRetentionProvider::new(root.path());
@@ -695,13 +669,7 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
         .path()
         .join("retention/operations")
         .join(format!("{}.json", request.operation_id));
-    let pending_bytes = std::fs::read(&receipt_path).unwrap();
-    let pending: serde_json::Value = serde_json::from_slice(&pending_bytes).unwrap();
-    assert_eq!(pending["result"]["source_removed"], false);
-    assert_eq!(
-        pending["shutdown"]["termination"],
-        serde_json::to_value(&original).unwrap()
-    );
+    assert!(!receipt_path.exists());
     runtime
         .release_session_public_source_pin_scoped(&scope, &source, &sibling.to_string(), pin)
         .unwrap();
@@ -749,16 +717,12 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
     assert!(owner.worker_root().join("worker.json").exists());
     if !restart {
         // Fault boundary: deletion of the already-erased aggregate completed,
-        // but the provider's real pending receipt and live stopped catalog remain.
+        // but the live stopped catalog remains.
         std::fs::remove_dir_all(owner.worker_root()).unwrap();
         let completed = runtime.execute_worker_retention(&request).unwrap();
         assert!(completed.source_removed);
         assert_eq!(completed.operation_id, request.operation_id);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-        assert_eq!(saved["request"], pending["request"]);
-        assert_eq!(saved["shutdown"], pending["shutdown"]);
-        assert_eq!(saved["result"]["source_removed"], true);
+        assert!(!receipt_path.exists());
         assert!(runtime.worker_detail(&worker.worker_ref).is_err());
         return;
     }
@@ -784,24 +748,16 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
     changed.operation_id = "replacement-must-not-reparent".into();
     assert!(
         reopened.execute_worker_retention(&changed).is_err(),
-        "even full explicit erasure must preserve an issued original receipt"
+        "even full explicit erasure must preserve the original freeze"
     );
-    assert_eq!(
-        std::fs::read(&receipt_path).unwrap(),
-        pending_bytes,
-        "pending receipt must remain unchanged"
-    );
+    assert!(!receipt_path.exists());
     assert!(owner.worker_root().exists());
     let completed = reopened.execute_worker_retention(&request).unwrap();
     assert!(completed.source_removed);
     assert_eq!(completed.operation_id, request.operation_id);
     assert_eq!(completed.input_fingerprint, request.input_fingerprint);
     assert!(!owner.worker_root().exists());
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-    assert_eq!(saved["request"], pending["request"]);
-    assert_eq!(saved["shutdown"], pending["shutdown"]);
-    assert_eq!(saved["result"]["source_removed"], true);
+    assert!(!receipt_path.exists());
     assert!(backend.completed_stops.lock().unwrap().is_empty());
     assert!(backend.workers.lock().unwrap().is_empty());
     assert!(!no_launch.exists());
@@ -823,7 +779,7 @@ fn check_pending_retention_erasure_recovery(restart: bool) {
 fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() {
     use session_store::retention::{SessionDeletionIntent, SessionRetentionPin};
 
-    // Real Controller/Stop, producer, scoped deletion and pending provider receipt.
+    // Real Controller/Stop, producer, scoped deletion and retention freeze.
     // Only corrupt ownership/residual layout is injected, never success evidence.
     let (root, runtime, scope, worker) = stopped_source_with_queue(false);
     let owner = WorkerSessionSources::new(
@@ -865,7 +821,7 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
         .path()
         .join("retention/operations")
         .join(format!("{}.json", request.operation_id));
-    let pending = std::fs::read(&receipt).unwrap();
+    assert!(!receipt.exists());
     let primary = crate::retention::aggregate_session_id(&owner.worker_root())
         .unwrap()
         .unwrap();
@@ -963,7 +919,7 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
             runtime.execute_worker_retention(&request).is_err(),
             "{fault}"
         );
-        assert_eq!(std::fs::read(&receipt).unwrap(), pending, "{fault}");
+        assert!(!receipt.exists(), "{fault}");
         assert!(!selected_checkpoint.exists(), "{fault}");
         retention.ensure_live(selected).unwrap();
         retention.ensure_live(other).unwrap();
@@ -1032,7 +988,7 @@ fn erased_parent_sibling_cleanup_requires_ownership_and_keeps_unselected_pins() 
     // The parent's and selected sibling's fences cannot erase the other pin.
     let error = runtime.execute_worker_retention(&request).unwrap_err();
     assert!(error.to_string().contains("durable consumer"), "{error}");
-    assert_eq!(std::fs::read(&receipt).unwrap(), pending);
+    assert!(!receipt.exists());
     retention.ensure_live(other).unwrap();
     assert_eq!(retention.pins(other).unwrap(), [pin]);
     assert_eq!(

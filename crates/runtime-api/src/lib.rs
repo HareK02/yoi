@@ -1379,8 +1379,7 @@ pub struct WorkerRetentionExecutionRequest {
     pub diagnostics_disposition: DiagnosticsDisposition,
 }
 
-/// Operation-bound inventory retained at the Runtime. The complete catalogs
-/// support exact replay of the saved freeze while the API returns a confirmation.
+/// Operation-bound Session positions retained for Journal removal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerRemovalFreeze {
@@ -1389,12 +1388,47 @@ pub struct WorkerRemovalFreeze {
     pub workspace_id: String,
     pub source_runtime_id: String,
     pub worker_id: WorkerId,
-    pub members: Vec<WorkerRemovalSessionMember>,
+    #[serde(deserialize_with = "read_removal_boundaries")]
+    pub members: Vec<WorkerRemovalRecordingBoundary>,
 }
 
-/// A fixed canonical recording view for one producer-owned Session. New removal
-/// freezes use the ordinary Journal active scope; Subject release retains its
-/// active-prefix-plus-branch union. Saved views keep their original descriptors.
+// Previously frozen operations stored a full descriptor catalog per Session.
+fn read_removal_boundaries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<WorkerRemovalRecordingBoundary>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedMember {
+        Boundary(WorkerRemovalRecordingBoundary),
+        Catalog(WorkerRemovalSessionMember),
+    }
+    Vec::<SavedMember>::deserialize(deserializer)?
+        .into_iter()
+        .map(|member| match member {
+            SavedMember::Boundary(boundary) => Ok(boundary),
+            SavedMember::Catalog(member) => {
+                if member.end.canonical_order != member.descriptors.len() as u64
+                    || member
+                        .descriptors
+                        .iter()
+                        .enumerate()
+                        .any(|(i, entry)| entry.canonical_order != i as u64)
+                {
+                    return Err(serde::de::Error::custom("Invalid frozen recording catalog"));
+                }
+                Ok(WorkerRemovalRecordingBoundary {
+                    session_id: member.session_id,
+                    active_segment_id: member.active_segment_id,
+                    materialized: member.materialized,
+                    end: member.end,
+                    recording_end: WorkerRemovalRecordingEnd::from_catalog(&member.descriptors),
+                })
+            }
+        })
+        .collect()
+}
+
+/// Fixed recording view for Subject release and its subsequent capture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerRemovalSessionMember {
@@ -1412,33 +1446,29 @@ pub struct WorkerRemovalSessionMember {
     pub descriptors: Vec<session_store::public_material::PublicMaterialDescriptor>,
 }
 
-/// The saved end of a Session's recording view and evidence for its checkpoint.
+// Old handoffs carry additional digest and size fields. Only the original
+// entry identity and order participate in a removal checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+pub struct WorkerRemovalRecordingEntry {
+    pub identity: session_store::public_material::PublicMaterialIdentity,
+    pub canonical_order: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRemovalRecordingEnd {
-    pub last: Option<session_store::public_material::PublicMaterialDescriptor>,
-    pub catalog_sha256: String,
+    pub last: Option<WorkerRemovalRecordingEntry>,
 }
 
 impl WorkerRemovalRecordingEnd {
     pub fn from_catalog(
         descriptors: &[session_store::public_material::PublicMaterialDescriptor],
-    ) -> Result<Self, serde_json::Error> {
-        use sha2::{Digest, Sha256};
-
-        let mut hash = Sha256::new();
-        for descriptor in descriptors {
-            hash.update(serde_json::to_vec(descriptor)?);
-            hash.update(b"\n");
+    ) -> Self {
+        Self {
+            last: descriptors.last().map(|entry| WorkerRemovalRecordingEntry {
+                identity: entry.identity.clone(),
+                canonical_order: entry.canonical_order,
+            }),
         }
-        Ok(Self {
-            last: descriptors.last().cloned(),
-            catalog_sha256: hash
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        })
     }
 }
 
@@ -1485,25 +1515,7 @@ impl WorkerRemovalFreeze {
                 "Worker removal freeze has no Sessions",
             ))
         })?;
-        let recording_boundaries = query
-            .recording_boundaries
-            .then(|| {
-                self.members
-                    .iter()
-                    .map(|member| {
-                        Ok(WorkerRemovalRecordingBoundary {
-                            session_id: member.session_id,
-                            active_segment_id: member.active_segment_id,
-                            materialized: member.materialized,
-                            end: member.end,
-                            recording_end: WorkerRemovalRecordingEnd::from_catalog(
-                                &member.descriptors,
-                            )?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, serde_json::Error>>()
-            })
-            .transpose()?;
+        let recording_boundaries = query.recording_boundaries.then(|| self.members.clone());
         Ok(WorkerRemovalFreezeConfirmation {
             operation_id: self.operation_id.clone(),
             input_fingerprint: self.input_fingerprint.clone(),
@@ -1534,6 +1546,7 @@ pub struct WorkerSessionArchiveManifest {
     pub archived_at_unix_seconds: u64,
     pub effective_profile: Option<String>,
     pub retention_class: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_checksum_sha256: String,
     pub content_bytes: u64,
     pub content_file_count: u64,
@@ -1564,9 +1577,9 @@ pub struct WorkerRetentionReconciliationRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerRetentionReconciliationResponse {
-    NotCompleted,
-    Completed {
-        receipt: WorkerRetentionExecutionResult,
+    Present,
+    Absent {
+        result: WorkerRetentionExecutionResult,
     },
 }
 
@@ -1672,8 +1685,7 @@ pub struct SessionMaterialEraseRequest {
 }
 
 /// Acknowledges the permanent fence and physical erasure of Session originals,
-/// including archived diagnostics bound to the same removal operations. Historical
-/// retention receipts remain immutable; their old retained flags are not current availability.
+/// including archived diagnostics bound to the same removal operations.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMaterialEraseResponse {
     pub session_id: String,
@@ -2135,13 +2147,9 @@ pub struct SubjectDeleteWorkerResponse {
     pub worker_id: WorkerId,
     pub create_fingerprint: String,
     pub operation_id: String,
-    /// The canonical live Worker/Session/diagnostic aggregate is physically absent
-    /// under the permanent creation fence. False is not a deletion receipt; an
-    /// unfinished retention child remains false until its normal recovery succeeds.
+    /// True when Runtime has confirmed physical absence under the creation fence.
     pub originals_absent: bool,
-    /// Freshly verified successful canonical child, not proof that archived material
-    /// is preserved. Only a Backend-pinned Job reconciliation may erase its copies.
-    /// Absence of this observation never proves that an unfinished child succeeded.
+    /// Original removal scope, if bound to this Subject fence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_removal: Option<WorkerRetentionExecutionRequest>,
     /// Exact unfinished child observed after previously confirmed shutdown. This
@@ -2151,7 +2159,7 @@ pub struct SubjectDeleteWorkerResponse {
 }
 
 /// Additional erasure of a Subject Job's newly reconciled removal copies.
-/// Both identities are exact saved requests; this never changes the old receipt.
+/// Both the Subject deletion and the retained copies must match the selected Worker.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectJobRemovalPurgeRequest {
@@ -2581,7 +2589,7 @@ pub trait RuntimeApi {
         #[body] request: WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeApiError>;
 
-    /// Verify an exact completed receipt; never dispatch physical retention.
+    /// Observe the original Worker and any published archive without dispatching deletion.
     #[post(
         "/v1/workers/{worker_id}/retention/reconcile-completed",
         status = 200,
@@ -2756,18 +2764,14 @@ mod tests {
 
     #[test]
     fn removal_freeze_confirmation_exposes_only_requested_recording_ends() {
-        use session_store::public_material::{
-            PublicMaterialDescriptor, PublicMaterialIdentity, PublicMaterialOrigin,
-        };
-
         let segment = session_store::new_segment_id();
-        let mut freeze = WorkerRemovalFreeze {
+        let freeze = WorkerRemovalFreeze {
             operation_id: "removal".into(),
             input_fingerprint: "input".into(),
             workspace_id: "workspace".into(),
             source_runtime_id: "runtime".into(),
             worker_id: WorkerId::now_v7(),
-            members: vec![WorkerRemovalSessionMember {
+            members: vec![WorkerRemovalRecordingBoundary {
                 session_id: session_store::new_session_id(),
                 active_segment_id: Some(segment),
                 materialized: true,
@@ -2775,18 +2779,15 @@ mod tests {
                     canonical_order: 2,
                     byte_offset: 0,
                 },
-                descriptors: (0..2)
-                    .map(|canonical_order| PublicMaterialDescriptor {
-                        identity: PublicMaterialIdentity {
+                recording_end: WorkerRemovalRecordingEnd {
+                    last: Some(WorkerRemovalRecordingEntry {
+                        identity: session_store::public_material::PublicMaterialIdentity {
                             segment_id: segment,
-                            entry_ref: format!("entry-{canonical_order}"),
+                            entry_ref: "entry-1".into(),
                         },
-                        canonical_order,
-                        origin: PublicMaterialOrigin::HostRunBoundary,
-                        sha256: "a".repeat(64),
-                        total_bytes: 10,
-                    })
-                    .collect(),
+                        canonical_order: 1,
+                    }),
+                },
             }],
         };
         let ordinary = freeze.confirmation(Default::default()).unwrap();
@@ -2799,19 +2800,15 @@ mod tests {
         };
         let journal = freeze.confirmation(journal_query).unwrap();
         let member = &journal.recording_boundaries.as_ref().unwrap()[0];
-        assert_eq!(
-            member.recording_end.last,
-            freeze.members[0].descriptors.last().cloned()
-        );
+        assert_eq!(member, &freeze.members[0]);
         let wire = serde_json::to_value(&journal).unwrap();
         assert!(wire["recording_boundaries"][0].get("descriptors").is_none());
-
-        freeze.members[0].descriptors[0].total_bytes += 1;
-        assert_eq!(freeze.confirmation(Default::default()).unwrap(), ordinary);
-        let changed = freeze.confirmation(journal_query).unwrap();
-        let changed = &changed.recording_boundaries.unwrap()[0].recording_end;
-        assert_eq!(changed.last, member.recording_end.last);
-        assert_ne!(changed.catalog_sha256, member.recording_end.catalog_sha256);
+        assert!(!wire.to_string().contains("sha256"));
+        assert_eq!(
+            serde_json::from_value::<WorkerRemovalFreeze>(serde_json::to_value(&freeze).unwrap())
+                .unwrap(),
+            freeze
+        );
     }
 
     #[test]
@@ -3722,7 +3719,7 @@ mod tests {
             request: WorkerRetentionReconciliationRequest,
         ) -> Result<WorkerRetentionReconciliationResponse, RuntimeApiError> {
             assert_eq!(worker_id, request.expected.worker_id.to_string());
-            Ok(WorkerRetentionReconciliationResponse::NotCompleted)
+            Ok(WorkerRetentionReconciliationResponse::Present)
         }
     }
 
@@ -3803,10 +3800,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            completed,
-            WorkerRetentionReconciliationResponse::NotCompleted
-        );
+        assert_eq!(completed, WorkerRetentionReconciliationResponse::Present);
         let freeze_error = client
             .freeze_worker_removal(
                 purge.removal.worker_id.to_string(),

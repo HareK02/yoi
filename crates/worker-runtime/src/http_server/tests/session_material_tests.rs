@@ -700,8 +700,8 @@ fn archive_scope_and_legacy_active_pointer_are_checked_and_erase_retry_never_res
         .join("runs/run-original/worker.out.log");
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     std::fs::write(&log, "archived diagnostic original").unwrap();
-    let original_receipt = f.runtime.execute_worker_retention(&request).unwrap();
-    assert!(original_receipt.diagnostics_retained);
+    let original_result = f.runtime.execute_worker_retention(&request).unwrap();
+    assert!(original_result.diagnostics_retained);
     let diagnostics = f
         .temp
         .path()
@@ -828,10 +828,16 @@ fn archive_scope_and_legacy_active_pointer_are_checked_and_erase_retry_never_res
             .pin_session_public_source_scoped(&f.scope, &source, &f.session.to_string(), pin)
             .is_err()
     );
-    // An old receipt is historical evidence, not permission to republish erased bytes.
+    // The archive identity survives, while diagnostics reflect current availability.
     assert_eq!(
-        f.runtime.execute_worker_retention(&request).unwrap(),
-        original_receipt
+        f.runtime
+            .reconcile_completed_worker_retention_scoped(&f.scope, &request)
+            .unwrap()
+            .unwrap(),
+        crate::retention::WorkerRetentionExecutionResult {
+            diagnostics_retained: false,
+            ..original_result
+        }
     );
     assert!(!diagnostics.exists());
     assert!(!staged_diagnostics.exists());
@@ -889,8 +895,14 @@ fn erasure_rejects_mismatched_archived_diagnostics_then_resumes_under_the_same_f
         .unwrap();
     assert!(!manifest.parent().unwrap().exists());
     assert_eq!(
-        f.runtime.execute_worker_retention(&request).unwrap(),
-        receipt
+        f.runtime
+            .reconcile_completed_worker_retention_scoped(&f.scope, &request)
+            .unwrap()
+            .unwrap(),
+        crate::retention::WorkerRetentionExecutionResult {
+            diagnostics_retained: false,
+            ..receipt
+        }
     );
     assert!(
         receipt.diagnostics_retained,
@@ -1406,13 +1418,15 @@ async fn subject_delete_worker_signed_http_requires_delete_scope_without_inventi
         let claims = signed_claims(&trust, "POST", path, &body);
         assert_eq!(claims.operation, "workers:delete");
         let response = signed_request(app.clone(), &identity, &claims, body, "workspace-a").await;
-        // Valid authorization reaches domain validation, but the arbitrary ID
-        // has neither an original Stop nor a confirmed historical fence.
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            read_control_cause(response).await,
-            protocol::control_failure::RuntimeControlCause::InvalidRequest
-        );
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let observed: runtime_api::SubjectDeleteWorkerResponse =
+            serde_json::from_slice(&bytes).unwrap();
+        assert!(observed.originals_absent);
+        assert_eq!(observed.worker_id, request.worker_id);
+        assert!(observed.completed_removal.is_none());
         assert!(f.runtime.worker_detail(&f.worker).is_ok());
         assert!(
             f.runtime

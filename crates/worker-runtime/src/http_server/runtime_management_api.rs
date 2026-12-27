@@ -1568,10 +1568,10 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
             .map_err(api_error)?;
             use runtime_api::WorkerRetentionReconciliationResponse as Outcome;
             match result {
-                Some(receipt) => Ok(Outcome::Completed {
-                    receipt: response(receipt)?,
+                Some(observed) => Ok(Outcome::Absent {
+                    result: response(observed)?,
                 }),
-                None => Ok(Outcome::NotCompleted),
+                None => Ok(Outcome::Present),
             }
         }
         #[cfg(not(feature = "fs-store"))]

@@ -2865,6 +2865,96 @@ impl WorkerRemovalService {
         )
     }
 
+    fn removal_locks(
+        &self,
+        target: &RuntimeWorkerRef,
+    ) -> std::result::Result<
+        (Arc<tokio::sync::Mutex<()>>, Arc<tokio::sync::Mutex<()>>),
+        WorkerRemovalFailure,
+    > {
+        let remove_lock = {
+            let mut locks = self
+                .worker_remove_locks
+                .lock()
+                .map_err(|_| "WorkerRemove lock registry was poisoned".to_string())?;
+            locks
+                .entry(target.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let workdir_session_lock = {
+            let mut locks = self
+                .workdir_session_locks
+                .lock()
+                .map_err(|_| "Workdir session lock registry was poisoned".to_string())?;
+            locks
+                .entry(target.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        Ok((remove_lock, workdir_session_lock))
+    }
+
+    // A list refresh or subscription notification may settle an admitted removal.
+    // Neither can authorize a fresh freeze, Workdir release or physical deletion.
+    fn reconcile_absent_worker(
+        &self,
+        runtime: &RuntimeRegistry,
+        target: &RuntimeWorkerRef,
+    ) -> std::result::Result<(), WorkerRemovalFailure> {
+        use crate::retention::WorkerRemovalPlanState;
+        let (remove, sessions) = self.removal_locks(target)?;
+        let (Ok(_remove), Ok(_sessions)) = (remove.try_lock(), sessions.try_lock()) else {
+            return Ok(());
+        };
+        let Some(mut prepared) = self
+            .store
+            .recover_worker_removal_execution(&self.workspace_id, target)
+            .map_err(|error| WorkerRemovalFailure::Internal(error.to_string()))?
+        else {
+            return Ok(());
+        };
+        let plan = &prepared.plan;
+        if !matches!(
+            plan.state,
+            WorkerRemovalPlanState::Executing | WorkerRemovalPlanState::Failed
+        ) || plan.state == WorkerRemovalPlanState::Failed
+            && !matches!(
+                plan.failure_category.as_deref(),
+                Some("runtime_retention_failed" | "metadata_commit_failed")
+            )
+            || !plan.blockers.is_empty()
+            || plan.is_retired_subject_archive()
+            || plan.is_erased_journal_purge()
+        {
+            return Ok(());
+        }
+        let timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            Some(&plan.operation_id),
+            "runtime_retention_observation",
+        );
+        let Some(result) = runtime
+            .reconcile_completed_worker_retention(target, prepared.runtime_request.clone())
+            .map_err(|error| WorkerRemovalFailure::from(error.into_error()))?
+        else {
+            return Ok(());
+        };
+        if plan.state == WorkerRemovalPlanState::Failed {
+            prepared = self
+                .store
+                .prepare_worker_removal_execution(
+                    &self.workspace_id,
+                    &plan.plan_id,
+                    &plan.input_fingerprint,
+                )
+                .map_err(|error| WorkerRemovalFailure::Internal(error.to_string()))?;
+        }
+        self.finish_resumed_worker_retention(target, &prepared, result, None, &timing)?;
+        Ok(())
+    }
+
     async fn execute_prepared_worker_retention(
         &self,
         runtime: &RuntimeRegistry,
@@ -2900,15 +2990,16 @@ impl WorkerRemovalService {
                 }
             };
             if let Some(ack) = erasure_ack {
-                // Replay EXACT old input under the acknowledged permanent fence.
-                // Runtime can return an existing receipt, but cannot re-Archive.
-                match timing.measure("runtime_retention", || {
-                    runtime.execute_worker_retention(target, prepared.runtime_request.clone())
+                match timing.measure("runtime_retention_observation", || {
+                    runtime.reconcile_completed_worker_retention(
+                        target,
+                        prepared.runtime_request.clone(),
+                    )
                 }) {
-                    Ok(result) => {
+                    Ok(Some(result)) => {
                         if let Err(error) = self
                             .store
-                            .audit_erased_worker_removal_receipt(&prepared, &ack, &result)
+                            .audit_erased_worker_removal(&prepared, &ack, &result)
                         {
                             return WorkerRemovalFailure::commit_response(error, cleanup);
                         }
@@ -2927,8 +3018,9 @@ impl WorkerRemovalService {
                         };
                     }
                     Err(_) => {
-                        // Errors are unknown acceptance, not failure. A missing
-                        // aggregate without a receipt remains unresolved.
+                        return WorkerRemovalFailure::unreconciled_archive_response(cleanup, None);
+                    }
+                    Ok(None) => {
                         let inventory = match runtime.worker_retention_inventory(target) {
                             Ok(inventory) => inventory,
                             Err(_) => {
@@ -2998,46 +3090,38 @@ impl WorkerRemovalService {
         };
         if !subject_deletion && !prepared.plan.is_erased_journal_purge() {
             let workdir_timing = timing.phase("workdir_release");
-            match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
-                Ok(_) => {}
-                Err(error) if recovering && removal_freeze_source_absent(&error) => {
-                    // Absence alone is not success. Only the exact terminal receipt
-                    // can recover metadata; never close or detach by Worker ID here.
-                    let result = match timing.measure("runtime_retention_receipt", || {
-                        runtime.reconcile_completed_worker_retention(
-                            target,
-                            prepared.runtime_request.clone(),
-                        )
-                    }) {
-                        Ok(Some(result)) => result,
-                        Ok(None) | Err(_) => {
-                            return Ok(worker_remove_error_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "worker_removal_receipt_unconfirmed",
-                                "Runtime source is absent and its exact completed removal receipt is unconfirmed",
-                            ));
-                        }
-                    };
-                    drop(workdir_timing);
+            if let Err(error) =
+                runtime.freeze_worker_removal(target, prepared.runtime_request.clone())
+            {
+                drop(workdir_timing);
+                // A stopped Worker can still be in memory after its directory has disappeared.
+                // Only the storage owner can confirm that an earlier execution removed it.
+                if recovering
+                    && let Ok(Some(result)) =
+                        timing.measure("runtime_retention_observation", || {
+                            runtime.reconcile_completed_worker_retention(
+                                target,
+                                prepared.runtime_request.clone(),
+                            )
+                        })
+                {
                     return self.finish_resumed_worker_retention(
                         target, &prepared, result, cleanup, &timing,
                     );
                 }
-                Err(error) => {
-                    tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime removal freeze unconfirmed");
-                    if matches!(&error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
+                tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime removal freeze unconfirmed");
+                if matches!(&error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
                         if code == "execution_unconfirmed")
-                    {
-                        return Ok(worker_remove_control_response(
-                            protocol::control_failure::RuntimeControlCause::RemovalBlocked,
-                        ));
-                    }
-                    return Ok(worker_remove_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "worker_removal_freeze_unconfirmed",
-                        "Runtime did not confirm an exact removal freeze; no Workdir release was attempted",
+                {
+                    return Ok(worker_remove_control_response(
+                        protocol::control_failure::RuntimeControlCause::RemovalBlocked,
                     ));
                 }
+                return Ok(worker_remove_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "worker_removal_freeze_unconfirmed",
+                    "Runtime did not confirm an exact removal freeze; no Workdir release was attempted",
+                ));
             }
             if runtime
                 .close_owned_workdir_sessions(target, None)
@@ -3096,7 +3180,7 @@ impl WorkerRemovalService {
         self.finish_resumed_worker_retention(target, &prepared, result, cleanup, &timing)
     }
 
-    fn reconcile_retired_archive_receipt(
+    fn reconcile_retired_archive_removal(
         &self,
         runtime: &RuntimeRegistry,
         target: &RuntimeWorkerRef,
@@ -3109,8 +3193,8 @@ impl WorkerRemovalService {
         let unconfirmed = || {
             worker_remove_error_response(
                 StatusCode::CONFLICT,
-                "retired_archive_receipt_unconfirmed",
-                "The retired archive operation requires its original completed Runtime receipt",
+                "retired_archive_removal_unconfirmed",
+                "Runtime has not confirmed removal of the original Worker",
             )
         };
         if !matches!(
@@ -3128,7 +3212,7 @@ impl WorkerRemovalService {
             Some(&plan.operation_id),
             "server_resume_total",
         );
-        let result = match timing.measure("runtime_retention_receipt", || {
+        let result = match timing.measure("runtime_retention_observation", || {
             runtime.reconcile_completed_worker_retention(target, prepared.runtime_request.clone())
         }) {
             Ok(Some(result)) => result,
@@ -3165,7 +3249,7 @@ impl WorkerRemovalService {
         if let Some(ack) = erasure_ack {
             if let Err(error) = self
                 .store
-                .audit_erased_worker_removal_receipt(prepared, &ack, &result)
+                .audit_erased_worker_removal(prepared, &ack, &result)
             {
                 return WorkerRemovalFailure::commit_response(error, cleanup);
             }
@@ -3194,7 +3278,7 @@ impl WorkerRemovalService {
             match subjektiv_journal::finish_worker_removal(self, target, prepared, &result, || {
                 self.worker_projection.publish_ordered(|| {
                     let commit = if prepared.plan.is_retired_subject_archive() {
-                        self.store.commit_retired_archive_receipt(
+                        self.store.commit_retired_archive_removal(
                             &self.workspace_id,
                             prepared,
                             &result,
@@ -3441,27 +3525,8 @@ impl WorkerRemovalService {
             "server_total",
         );
         let lock_timing = timing.phase("server_lock_wait");
-        let remove_lock = {
-            let mut locks = self
-                .worker_remove_locks
-                .lock()
-                .map_err(|_| "WorkerRemove lock registry was poisoned".to_string())?;
-            locks
-                .entry(target.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let (remove_lock, workdir_session_lock) = self.removal_locks(target)?;
         let _remove_guard = remove_lock.lock().await;
-        let workdir_session_lock = {
-            let mut locks = self
-                .workdir_session_locks
-                .lock()
-                .map_err(|_| "Workdir session lock registry was poisoned".to_string())?;
-            locks
-                .entry(target.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
         let _workdir_session_guard = workdir_session_lock.lock().await;
         drop(lock_timing);
 
@@ -3575,7 +3640,7 @@ impl WorkerRemovalService {
                 ));
             }
             if prepared.plan.is_retired_subject_archive() {
-                return self.reconcile_retired_archive_receipt(
+                return self.reconcile_retired_archive_removal(
                     runtime,
                     target,
                     &prepared,
@@ -5968,7 +6033,18 @@ impl WorkspaceApi {
         ));
         // The owner snapshot does not retain itself. Runtime removal dispatchers hold only
         // Weak to it, so durable handoff can wake the existing runner without a Runtime cycle.
-        api.journal_dispatch_owner = Some(Arc::new(api.clone()));
+        let owner = Arc::new(api.clone());
+        let weak = Arc::downgrade(&owner);
+        api.journal_dispatch_owner = Some(owner);
+        let executor = tokio::runtime::Handle::current();
+        api.worker_projection.on_worker_removed(move |target| {
+            let Some(api) = weak.upgrade() else { return };
+            executor.spawn(async move {
+                if let Err(error) = api.reconcile_worker_removals(Some(target)).await {
+                    tracing::warn!(%error, "Worker removal notification unavailable");
+                }
+            });
+        });
         if let Some(dispatcher) = worker_remove_dispatcher {
             dispatcher
                 .install_executor(Arc::new(
@@ -6018,6 +6094,12 @@ impl WorkspaceApi {
             .run(move || recover_workdir_removals(&workdir_recovery_api))
             .await?;
         recover_runtime_removals(&api).await;
+        let recovery = api.clone();
+        tokio::spawn(async move {
+            if let Err(error) = recovery.reconcile_worker_removals(None).await {
+                tracing::warn!(%error, "Worker removal reconciliation unavailable");
+            }
+        });
         let deletion_api = api.clone();
         let deletion_runtime = tokio::runtime::Handle::current();
         api.host_executors
@@ -6034,6 +6116,32 @@ impl WorkspaceApi {
                 Ok(api)
             })
             .await
+    }
+
+    async fn reconcile_worker_removals(&self, removed: Option<RuntimeWorkerRef>) -> Result<()> {
+        let store = self.config_store.clone();
+        let workspace_id = self.config.workspace_id.clone();
+        let mut targets = self
+            .store
+            .db_executor()
+            .run(move || store.unconfirmed_worker_removals(&workspace_id))
+            .await?;
+        if let Some(target) = removed {
+            targets.retain(|worker| worker == &target);
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let service = WorkerRemovalService::new(self);
+        let runtime = self.runtime.clone();
+        self.host_executors.cleanup()?.run(move || {
+            for target in targets {
+                if service.reconcile_absent_worker(&runtime, &target).is_err() {
+                    tracing::warn!(runtime_id=%target.runtime_id, worker_id=%target.worker_id, "Worker removal remains unconfirmed");
+                }
+            }
+            Ok(())
+        }).await
     }
 
     pub fn workspace_id(&self) -> &str {
@@ -7135,6 +7243,9 @@ impl WorkspaceApi {
             {
                 tracing::warn!(%runtime_id, %error, "failed to attach Worker projection Runtime");
                 return;
+            }
+            if let Err(error) = journal_api.reconcile_worker_removals(None).await {
+                tracing::warn!(%error, "Worker removal reconnect reconciliation unavailable");
             }
             let recovery = journal_api.clone();
             if let Err(error)=journal_api.host_executors.host().and_then(|executor|executor.dispatch(move || {
@@ -27085,13 +27196,6 @@ fn worker_remove_error_response(
 // Preserve the Runtime cause through WorkerRemove, cleanup, and API logging.
 // Runtime errors can contain private paths or credentials; do not publish their
 // raw Display. Keep the operation and OS failure text for diagnosis.
-// Only an explicit authenticated domain code proves absence. An arbitrary
-// 404, unreachable peer or mismatched freeze must never authorize release.
-fn removal_freeze_source_absent(error: &RuntimeRegistryError) -> bool {
-    matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-        if matches!(code.as_str(), "worker_not_found" | "embedded_worker_not_found"))
-}
-
 fn runtime_retention_failure_response(
     target: &RuntimeWorkerRef,
     operation_id: &str,
@@ -33992,6 +34096,9 @@ async fn list_runtimes(
 async fn list_workers(
     State(api): State<WorkspaceApi>,
 ) -> ApiResult<Json<server_api::WorkerListResponse>> {
+    if let Err(error) = api.reconcile_worker_removals(None).await {
+        tracing::warn!(%error, "Worker removal refresh unavailable");
+    }
     api.store
         .db_executor()
         .run(move || workers_response(api).map(Json))

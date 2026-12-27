@@ -4,7 +4,6 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RecordingScopePurpose {
-    RemovalFence,
     Removal,
     SubjectRelease,
 }
@@ -53,7 +52,7 @@ impl FsWorkerRetentionProvider {
                 Some(segment) if binding.materialized => {
                     let root = binding.aggregate(owner).join("session");
                     let result = match purpose {
-                        RecordingScopePurpose::RemovalFence => Ok(Vec::new()),
+                        RecordingScopePurpose::Removal => Ok(Vec::new()),
                         RecordingScopePurpose::SubjectRelease => {
                             session_store::capture::recording_union_catalog_worker_guarded(
                                 &root,
@@ -61,16 +60,6 @@ impl FsWorkerRetentionProvider {
                                 segment,
                                 Default::default(),
                                 guard,
-                            )
-                        }
-                        RecordingScopePurpose::Removal => {
-                            session_store::capture::recording_catalog_worker_guarded(
-                                &root,
-                                session,
-                                segment,
-                                Default::default(),
-                                guard,
-                                |descriptors| descriptors.to_vec(),
                             )
                         }
                     };

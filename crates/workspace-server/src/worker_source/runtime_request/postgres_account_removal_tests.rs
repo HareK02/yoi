@@ -37,7 +37,7 @@ struct Peer {
     freeze: Option<WorkerRemovalFreezeConfirmation>,
     completed: Option<WorkerRetentionExecutionResult>,
     retry_barrier: Option<Arc<tokio::sync::Barrier>>,
-    hide_receipt: bool,
+    hide_absence: bool,
     executes: usize,
     completed_queries: usize,
 }
@@ -50,7 +50,7 @@ impl Peer {
             freeze: None,
             completed: None,
             retry_barrier: None,
-            hide_receipt: false,
+            hide_absence: false,
             executes: 0,
             completed_queries: 0,
         }
@@ -140,7 +140,7 @@ impl Peer {
                     assert!(peer.freeze.is_some());
                     peer.executes += 1;
                     assert_eq!(peer.executes, 1);
-                    let output = fixture_receipt(input);
+                    let output = fixture_observation(input);
                     peer.completed = Some(output);
                     // Lose the execute response too. Completion must use a
                     // new CompletedOnly read, not repeat freeze or execute.
@@ -151,11 +151,9 @@ impl Peer {
                         serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(peer.freezes.first(), Some(&input.expected));
                     peer.completed_queries += 1;
-                    let output = match peer.completed.clone().filter(|_| !peer.hide_receipt) {
-                        Some(receipt) => {
-                            WorkerRetentionReconciliationResponse::Completed { receipt }
-                        }
-                        None => WorkerRetentionReconciliationResponse::NotCompleted,
+                    let output = match peer.completed.clone().filter(|_| !peer.hide_absence) {
+                        Some(result) => WorkerRetentionReconciliationResponse::Absent { result },
+                        None => WorkerRetentionReconciliationResponse::Present,
                     };
                     Some(Json(output).into_response())
                 }
@@ -173,7 +171,7 @@ impl Peer {
     }
 }
 
-fn fixture_receipt(input: WorkerRetentionExecutionRequest) -> WorkerRetentionExecutionResult {
+fn fixture_observation(input: WorkerRetentionExecutionRequest) -> WorkerRetentionExecutionResult {
     WorkerRetentionExecutionResult {
         operation_id: input.operation_id.clone(),
         input_fingerprint: input.input_fingerprint.clone(),
@@ -512,7 +510,7 @@ async fn postgres_account_removal_freeze_resume() {
                     {
                         let mut peer = peer.lock().unwrap();
                         peer.retry_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
-                        peer.hide_receipt = true;
+                        peer.hide_absence = true;
                     }
                     let (a, b) = tokio::join!(
                         remove(&resume, &record, Some(&operation)),
@@ -528,7 +526,7 @@ async fn postgres_account_removal_freeze_resume() {
                         (3, 1, 1)
                     );
                     peer.retry_barrier = None;
-                    peer.hide_receipt = false;
+                    peer.hide_absence = false;
                 } else {
                     assert!(
                         remove(&resume, &record, Some(&operation)).await.is_err(),
@@ -536,8 +534,9 @@ async fn postgres_account_removal_freeze_resume() {
                     );
                 }
                 assert_eq!(phase(&worker_id).await.unwrap().1, "retention_claimed");
+                let cleanup = actor_cleanup(&resume);
                 let (a, b) = tokio::join!(
-                    remove(&resume, &record, Some(&operation)),
+                    cleanup.reconcile_absent_workers(),
                     remove(&resume, &record, Some(&operation))
                 );
                 assert!(

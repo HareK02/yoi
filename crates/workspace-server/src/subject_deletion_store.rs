@@ -468,7 +468,8 @@ impl SqliteWorkspaceStore {
                 || result.operation_id != request.operation_id || result.input_fingerprint != request.input_fingerprint
                 || result.worker_id != request.worker_id || result.session_disposition != request.session_disposition
                 || result.diagnostics_disposition != request.diagnostics_disposition || !result.source_removed
-                || result.diagnostics_retained != (request.diagnostics_disposition == DiagnosticsDisposition::Retain) {
+                || (result.diagnostics_retained && request.diagnostics_disposition == DiagnosticsDisposition::Purge)
+                || (!saved.is_job && !result.diagnostics_retained && request.diagnostics_disposition == DiagnosticsDisposition::Retain) {
                 return Err(Error::RepositoryConflict("Subject deletion removal requires exact saved request and canonical Runtime success".into()));
             }
             let archive_matches = match (&result.archive, request.session_disposition) {

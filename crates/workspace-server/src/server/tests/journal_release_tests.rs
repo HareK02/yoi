@@ -36,7 +36,15 @@ async fn explicit_release_admission_does_not_bypass_later_removal_recording_gate
     RemovalFixture::stop_body(f.api(), &f.source).await;
     assert_waiting(&f.remove().await);
     let prepared = f.prepared();
-    assert_eq!(f.members(), released.handoff.members);
+    let removed = f.members();
+    assert!(removed.iter().all(|member| member.descriptors.is_empty()));
+    assert_eq!(removed.len(), released.handoff.members.len());
+    for (member, released) in removed.iter().zip(&released.handoff.members) {
+        assert_eq!(
+            member.removal_boundary().unwrap(),
+            released.removal_boundary().unwrap()
+        );
+    }
     assert!(!f.handoff().metadata.discard_unrecorded);
     assert!(
         f.root().exists(),

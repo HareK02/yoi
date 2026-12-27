@@ -113,7 +113,7 @@ pub(super) fn runtime_fixture(root: &Path, schema: u32) -> (WorkerId, SessionId,
 }
 
 // Include every file, not just schema markers: failures must preserve original
-// history, metadata, archive receipts, checksums and retention evidence together.
+// history, metadata, archive manifests and retention evidence together.
 fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, at: &Path, result: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(at).unwrap() {
@@ -202,7 +202,7 @@ fn completed_v4_archive(
     let (worker, session, segment) = stopped_worker(root, schema);
     let provider = FsWorkerRetentionProvider::new(root);
     let request = request(worker, SessionDisposition::Archive);
-    // Frozen old-runtime receipt: ingestion and removal completed before the
+    // Legacy archive fixture: ingestion and removal completed before the
     // current strict decoder existed. Do not ask the v5 reader to mint it.
     let manifest =
         commit_session_archive(&provider, &request, &provider.worker_dir(worker)).unwrap();
@@ -216,16 +216,6 @@ fn completed_v4_archive(
         source_removed: true,
         diagnostics_retained: false,
     };
-    write_json(
-        &provider.operation_path(&request.operation_id).unwrap(),
-        &RetentionOperationReceipt {
-            schema_version: OPERATION_SCHEMA_VERSION,
-            request: request.clone(),
-            result: completed.clone(),
-            shutdown: None,
-            create_fingerprint: None,
-        },
-    );
     fs::remove_dir_all(provider.worker_dir(worker)).unwrap();
     (session, segment, request, completed)
 }
@@ -260,7 +250,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
             bytes.push(b'\n');
             fs::write(marker, bytes).unwrap();
             let ingestion = completed.archive.clone().unwrap();
-            let (checksum_sha256, bytes, file_count) = checksum_files(
+            let (bytes, file_count) = file_summary(
                 &collect_files(&archive.join("session"), "test").unwrap(),
                 "test",
             )
@@ -270,7 +260,6 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
                 &MigratedArchiveStorage {
                     schema_version: 1,
                     ingestion,
-                    checksum_sha256,
                     bytes,
                     file_count,
                     external_sessions: None,
@@ -279,8 +268,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
         }
         let storage_before = fs::read(archive.join(ARCHIVE_STORAGE_FILE)).ok();
         let manifest_before = fs::read(archive.join("manifest.json")).unwrap();
-        let receipt_path = provider.operation_path(&request.operation_id).unwrap();
-        let receipt_before = fs::read(&receipt_path).unwrap();
+        let receipt_path = root.join("retention/operations");
         let stopped = root.join("workers").join(worker.to_string());
         assert!(WorkerSessionStore::open_read_only(stopped.join("session")).is_err());
         // Current decode itself must not be made permissive to fix routing.
@@ -317,7 +305,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
             fs::read(archive.join("manifest.json")).unwrap(),
             manifest_before
         );
-        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        assert!(!receipt_path.exists());
         let (manifest, archive_session) = provider.session_archive("archive-a").unwrap();
         assert_eq!(completed.archive.as_ref(), Some(&manifest));
         assert_eq!(provider.execute(&request).unwrap(), completed);
@@ -330,12 +318,9 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
         let storage: MigratedArchiveStorage =
             read_json(&archive.join(ARCHIVE_STORAGE_FILE), "test").unwrap();
         assert_eq!(storage.ingestion, manifest);
-        let (checksum, bytes, count) =
-            checksum_files(&collect_files(&archive_session, "test").unwrap(), "test").unwrap();
-        assert_eq!(
-            (storage.checksum_sha256, storage.bytes, storage.file_count),
-            (checksum, bytes, count)
-        );
+        let (bytes, count) =
+            file_summary(&collect_files(&archive_session, "test").unwrap(), "test").unwrap();
+        assert_eq!((storage.bytes, storage.file_count), (bytes, count));
         if runtime_schema == SCHEMA_VERSION {
             for name in [
                 PathBuf::from("runtime.json"),
@@ -355,8 +340,7 @@ fn runtime_retained_and_current_route_v4_stopped_orphan_archive_through_staging(
         assert_eq!(tree_bytes(&root), once, "retry rewrote migrated evidence");
         assert!(!temp.path().join(".runtime.schema-v13-staging").exists());
         assert!(!temp.path().join(".runtime.pre-schema-v13-backup").exists());
-        // session-storage, not the immutable receipt's old checksum, attests
-        // current bytes. Tampering with those bytes must remain detectable.
+        // The migrated size summary detects truncation.
         let path = archive_session
             .join("segments")
             .join(format!("{archived_segment}.jsonl"));

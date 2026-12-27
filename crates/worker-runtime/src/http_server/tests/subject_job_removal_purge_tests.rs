@@ -141,7 +141,8 @@ impl Fixture {
 }
 
 #[test]
-fn subject_job_removal_purge_erases_copies_preserves_receipt_and_prior_success_after_reopen() {
+fn subject_job_removal_purge_erases_copies_without_receipt_and_preserves_prior_success_after_reopen()
+ {
     for disposition in [SessionDisposition::Archive, SessionDisposition::Purge] {
         let f = Fixture::new();
         f.prior_archive();
@@ -162,7 +163,7 @@ fn subject_job_removal_purge_erases_copies_preserves_receipt_and_prior_success_a
         let mut request = f.removal_purge_request(disposition);
         request.removal.diagnostics_disposition = runtime_api::DiagnosticsDisposition::Retain;
         let original_result = f.complete_removal(&request);
-        let receipt = std::fs::read(f.receipt_path()).unwrap();
+        assert!(!f.receipt_path().exists());
         let archive = f.temp.path().join("archives/workers/canonical-archive");
         let diagnostics = f.temp.path().join("archives/diagnostics/remove-source");
         assert!(diagnostics.is_dir());
@@ -209,7 +210,7 @@ fn subject_job_removal_purge_erases_copies_preserves_receipt_and_prior_success_a
             assert!(!diagnostics_staging.exists());
             assert!(!archive_staging.join("session").exists());
             assert!(!archive.join("session").exists());
-            assert_eq!(std::fs::read(f.receipt_path()).unwrap(), receipt);
+            assert!(!f.receipt_path().exists());
             if let Some(manifest) = &manifest {
                 assert_eq!(
                     std::fs::read(archive.join("manifest.json")).unwrap(),
@@ -250,14 +251,14 @@ fn subject_job_removal_purge_erases_copies_preserves_receipt_and_prior_success_a
             serde_json::from_value(serde_json::to_value(&request.removal).unwrap()).unwrap();
         assert_eq!(
             runtime.execute_worker_retention(&removal).unwrap(),
-            original_result
+            crate::retention::WorkerRetentionExecutionResult {
+                diagnostics_retained: false,
+                ..original_result
+            }
         );
         assert!(!archive.join("session").exists());
         assert!(!diagnostics.exists());
-        assert_eq!(
-            std::fs::read(temp.path().join("retention/operations/remove-source.json")).unwrap(),
-            receipt
-        );
+        assert!(!temp.path().join("retention/operations").exists());
         assert_eq!(
             tree(&temp.path().join("archives/workers/prior-archive")),
             prior
@@ -296,7 +297,7 @@ fn subject_job_removal_purge_requires_complete_old_request_and_confirmed_exact_f
     assert_eq!(f.copies(), copies);
     f.complete_removal(&request);
     let copies = f.copies();
-    let receipt = std::fs::read(f.receipt_path()).unwrap();
+    assert!(!f.receipt_path().exists());
     let original = serde_json::to_value(&request).unwrap();
     // Every saved request field is bound, not just operation/fingerprint. These
     // are external serialized requests, including the pre-policy-change values.
@@ -373,7 +374,7 @@ fn subject_job_removal_purge_requires_complete_old_request_and_confirmed_exact_f
             "{section}.{field}"
         );
         assert_eq!(f.copies(), copies, "{section}.{field}");
-        assert_eq!(std::fs::read(f.receipt_path()).unwrap(), receipt);
+        assert!(!f.receipt_path().exists());
     }
     for scope in [
         RuntimeWorkspaceScope::new("workspace-b", "https://backend.test"),
@@ -389,35 +390,34 @@ fn subject_job_removal_purge_requires_complete_old_request_and_confirmed_exact_f
 }
 
 #[test]
-fn subject_job_removal_purge_missing_pending_or_foreign_receipt_preserves_copies() {
-    for kind in [
-        "missing",
-        "pending",
-        "foreign-worker",
-        "foreign-disposition",
-    ] {
+fn subject_job_removal_purge_missing_invalid_or_foreign_manifest_preserves_copies() {
+    for kind in ["missing", "invalid", "foreign-worker", "foreign-operation"] {
         let f = Fixture::new();
         let mut request = f.removal_purge_request(SessionDisposition::Archive);
         request.removal.diagnostics_disposition = runtime_api::DiagnosticsDisposition::Retain;
         f.complete_removal(&request);
-        let path = f.receipt_path();
-        let mut receipt: serde_json::Value =
+        let path = f
+            .temp
+            .path()
+            .join("archives/workers")
+            .join(request.removal.archive_id.as_ref().unwrap())
+            .join("manifest.json");
+        let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         match kind {
             "missing" => std::fs::remove_file(&path).unwrap(),
+            "invalid" => std::fs::write(&path, b"invalid").unwrap(),
             _ => {
-                match kind {
-                    "pending" => receipt["result"]["source_removed"] = false.into(),
-                    "foreign-worker" => {
-                        receipt["result"]["worker_id"] = serde_json::json!(WorkerId::now_v7())
-                    }
-                    _ => receipt["result"]["session_disposition"] = "purge".into(),
+                if kind == "foreign-worker" {
+                    manifest["source_worker_id"] = serde_json::json!(WorkerId::now_v7());
+                } else {
+                    manifest["operation_id"] = "other".into();
                 }
-                std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
             }
         }
         let copies = f.copies();
-        let retained_receipt = std::fs::read(&path).ok();
+        let retained_manifest = std::fs::read(&path).ok();
         assert!(
             f.runtime
                 .purge_subject_job_removal_scoped(&f.scope, request)
@@ -425,7 +425,7 @@ fn subject_job_removal_purge_missing_pending_or_foreign_receipt_preserves_copies
             "{kind}"
         );
         assert_eq!(f.copies(), copies, "{kind}");
-        assert_eq!(std::fs::read(path).ok(), retained_receipt);
+        assert_eq!(std::fs::read(path).ok(), retained_manifest);
         runtime_session_retention(f.temp.path())
             .ensure_live(f.session)
             .unwrap();

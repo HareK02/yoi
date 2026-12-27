@@ -31,7 +31,8 @@ use crate::{
 
 // v16 owns MR/implementation history; v17 owns external Workdirs.
 // v18 installs the Job and remaining shared-store schemas after those owners.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 18;
+// v19 uses Worker version and operation identity for removal reconciliation.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 19;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -537,7 +538,7 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        16 | 17 | VERSION => (),
+        16 | 17 | 18 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
@@ -564,6 +565,10 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                     to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
                     AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
                     AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL
+                ))
+                AND ($1 < 19 OR NOT EXISTS (
+                    SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('yoi_catalog.worker_removal_operations')
+                    AND attname IN ('worker_observation_fingerprint','completion_fingerprint') AND NOT attisdropped
                 ))",
             &[&version],
         )
@@ -585,7 +590,10 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    install_v18(tx).await?;
+    if version < 18 {
+        install_v18(tx).await?;
+    }
+    install_v19(tx).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -593,6 +601,15 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+async fn install_v19(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(
+        "ALTER TABLE yoi_catalog.worker_removal_operations
+        DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint",
+    )
+    .await
+    .map_err(unavailable)
 }
 
 async fn install_v18(tx: &Transaction<'_>) -> Result<()> {
@@ -728,6 +745,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     install_v18(tx).await?;
+    install_v19(tx).await?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

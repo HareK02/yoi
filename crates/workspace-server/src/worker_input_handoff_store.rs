@@ -98,7 +98,6 @@ impl WorkerInputHandoffMember {
                     return Err(invalid("Invalid saved Worker removal catalog"));
                 }
                 runtime_api::WorkerRemovalRecordingEnd::from_catalog(&self.descriptors)
-                    .map_err(|_| invalid("Could not fingerprint saved Worker removal catalog"))?
             }
             Some(_) => return Err(invalid("Ambiguous Worker removal recording evidence")),
         };
@@ -122,6 +121,12 @@ impl WorkerInputHandoffMember {
             return Ok(false);
         }
         for (previous, incoming) in saved.iter().zip(current) {
+            if previous.recording_end.is_none()
+                && incoming.recording_end.is_none()
+                && previous != incoming
+            {
+                return Ok(false);
+            }
             if previous.removal_boundary()? != incoming.removal_boundary()? {
                 return Ok(false);
             }

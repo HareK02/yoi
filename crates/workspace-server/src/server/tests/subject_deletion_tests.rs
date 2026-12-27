@@ -684,7 +684,7 @@ async fn pending_consolidation_is_purged_and_captured_dispatch_and_late_result_a
 }
 
 #[tokio::test]
-async fn unmaterialized_reservation_without_runtime_proof_stays_fenced_and_pending() {
+async fn unmaterialized_reservation_completes_after_runtime_confirms_absence() {
     let dir = tempfile::tempdir().unwrap();
     let (api, _) = test_api_with_recording_backend(dir.path()).await;
     let store = open_subjektiv_store(&api).unwrap();
@@ -750,12 +750,10 @@ async fn unmaterialized_reservation_without_runtime_proof_stays_fenced_and_pendi
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // A Backend-only reservation is not Runtime original-absence evidence.
-        // Keep the permanent exclusion, but never invent a Stop/Purge receipt.
-        assert_eq!(body["completed"], false, "{body}");
+        assert_eq!(body["completed"], true, "{body}");
         assert!(subject_authorization::worker_permissions(&api, &worker).is_err());
         let proved = api.config_store.with_conn(|conn| Ok(conn.query_row("SELECT originals_absent FROM subject_deletion_workers WHERE workspace_id=?1 AND subject_id=?2 AND runtime_id=?3 AND worker_id=?4", rusqlite::params![TEST_WORKSPACE_ID,subject.id,worker.runtime_id,worker.worker_id], |row|row.get::<_,bool>(0))?)).unwrap();
-        assert!(!proved);
+        assert!(proved);
         assert!(
             api.config_store
                 .recover_worker_removal_execution(TEST_WORKSPACE_ID, &worker)
@@ -775,7 +773,7 @@ async fn unmaterialized_reservation_without_runtime_proof_stays_fenced_and_pendi
                 .is_err()
         );
         assert!(
-            !store
+            store
                 .subject_deletion(&subject.id)
                 .unwrap()
                 .unwrap()
@@ -819,7 +817,7 @@ async fn partially_erased_job_child_reconciles_runtime_and_backend_success_acros
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confirmed_subject_fence_recovers_pending_job_receipt_with_absent_originals() {
-    job_removal_subject_deletion(&["pending_receipt"]).await;
+    job_removal_subject_deletion(&["lost_acknowledgement"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1034,6 +1032,8 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 })
                 .unwrap();
         }
+        // Simulate losing both the Runtime response and the WorkerRemoved event.
+        api.worker_projection.shutdown_async().await;
         let mut old_result = if matches!(
             phase,
             "response_lost"
@@ -1098,8 +1098,13 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 );
                 assert!(
                     api.runtime
-                        .execute_worker_retention(&worker, saved.runtime_request.clone())
-                        .is_err()
+                        .reconcile_completed_worker_retention(
+                            &worker,
+                            saved.runtime_request.clone()
+                        )
+                        .unwrap()
+                        .unwrap()
+                        .source_removed
                 );
             }
             Some(result)
@@ -1206,12 +1211,14 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 .unwrap();
             assert!(
                 api.runtime
-                    .execute_worker_retention(&worker, saved.runtime_request.clone())
-                    .is_err()
+                    .reconcile_completed_worker_retention(&worker, saved.runtime_request.clone())
+                    .unwrap()
+                    .unwrap()
+                    .source_removed
             );
             old_result = Some(result);
         }
-        if phase == "pending_receipt" {
+        if phase == "lost_acknowledgement" {
             *execution.subject_delete_failure.lock().unwrap() = None;
             let deletion = api
                 .config_store
@@ -1231,37 +1238,17 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 .runtime
                 .execute_worker_retention(&worker, saved.runtime_request.clone())
                 .unwrap();
-            // Fault fixture: physical removal completed, but the receipt still
-            // carries its pre-completion checkpoint. Keep the exact original child.
-            let path = dir
-                .path()
-                .join(".test-embedded-runtime-store/retention/operations")
-                .join(format!("{}.json", old.operation_id));
-            let mut pending: Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            pending["result"]["source_removed"] = json!(false);
-            let pending_bytes = serde_json::to_vec(&pending).unwrap();
-            std::fs::write(&path, &pending_bytes).unwrap();
+            // Lose the execution response and observe the originals through the Subject fence.
             let observed = api
                 .runtime
-                .subject_delete_worker(&worker.runtime_id, deletion.clone())
+                .subject_delete_worker(&worker.runtime_id, deletion)
                 .unwrap();
-            assert!(!observed.originals_absent);
-            assert!(observed.completed_removal.is_none());
+            assert!(observed.originals_absent);
+            assert!(observed.pending_removal.is_none());
             assert_eq!(
-                serde_json::to_value(observed.pending_removal.as_ref().unwrap()).unwrap(),
+                serde_json::to_value(observed.completed_removal.unwrap()).unwrap(),
                 serde_json::to_value(&saved.runtime_request).unwrap()
             );
-            assert!(
-                api.runtime
-                    .purge_subject_job_removal(
-                        &worker.runtime_id,
-                        deletion,
-                        saved.runtime_request.clone()
-                    )
-                    .is_err()
-            );
-            assert_eq!(std::fs::read(&path).unwrap(), pending_bytes);
             old_result = Some(result);
         }
         *execution.subject_delete_failure.lock().unwrap() = None;
@@ -1372,7 +1359,10 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
             .runtime
             .execute_worker_retention(&worker, saved.runtime_request.clone())
             .unwrap();
-        if let Some(old_result) = old_result {
+        if let Some(mut old_result) = old_result {
+            if phase != "prior_success" {
+                old_result.diagnostics_retained = false;
+            }
             assert_eq!(result, old_result);
         }
         assert_eq!(result.session_disposition, SessionDisposition::Archive);
@@ -1556,6 +1546,7 @@ async fn body_archive_subject_deletion(completed_metadata_purge: bool, partial_r
         .config_store
         .prepare_worker_removal_execution(TEST_WORKSPACE_ID, &old.plan_id, &old.input_fingerprint)
         .unwrap();
+    api.worker_projection.shutdown_async().await;
     let result = api
         .runtime
         .execute_worker_retention(&worker, saved.runtime_request.clone())
@@ -1717,8 +1708,10 @@ async fn body_archive_subject_deletion(completed_metadata_purge: bool, partial_r
             .unwrap();
         assert!(
             api.runtime
-                .execute_worker_retention(&worker, saved.runtime_request.clone())
-                .is_err()
+                .reconcile_completed_worker_retention(&worker, saved.runtime_request.clone())
+                .unwrap()
+                .unwrap()
+                .source_removed
         );
         let (session, segment) = retained.unwrap();
         let root = dir
@@ -1763,8 +1756,10 @@ async fn body_archive_subject_deletion(completed_metadata_purge: bool, partial_r
             assert!(
                 reopened
                     .runtime
-                    .execute_worker_retention(&worker, saved.runtime_request.clone())
-                    .is_err()
+                    .reconcile_completed_worker_retention(&worker, saved.runtime_request.clone())
+                    .unwrap()
+                    .unwrap()
+                    .source_removed
             );
             assert_eq!(
                 serde_json::to_vec(&sibling.read_all(session, segment).unwrap()).unwrap(),

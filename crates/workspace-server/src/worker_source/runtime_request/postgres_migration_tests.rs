@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 16 | 17));
+    assert!(matches!(version, 16 | 17 | 18));
     seed_v13_catalog(db).await;
     for schema in [
         include_str!("postgres_catalog_v14.sql"),
@@ -79,10 +79,23 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 17 {
+    if version >= 17 {
         for schema in [
             include_str!("postgres_external_workdir_schema.sql"),
             include_str!("postgres_external_grant_audit.sql"),
+        ] {
+            db.batch_execute(schema).await.unwrap();
+        }
+    }
+    if version == 18 {
+        for schema in [
+            include_str!("postgres_flow_sources.sql"),
+            include_str!("postgres_runtime_enrollment.sql"),
+            include_str!("postgres_config_adoption.sql"),
+            include_str!("postgres_repository_access.sql"),
+            include_str!("postgres_backend_jobs.sql"),
+            include_str!("postgres_backend_job_settlement.sql"),
+            include_str!("postgres_recording_input.sql"),
         ] {
             db.batch_execute(schema).await.unwrap();
         }
@@ -156,7 +169,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(16), Some(17)] {
+    for source in [None, Some(16), Some(17), Some(18)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();

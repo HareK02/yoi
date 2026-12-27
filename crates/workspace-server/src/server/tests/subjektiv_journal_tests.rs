@@ -980,6 +980,44 @@ fn session_root(root: &std::path::Path, worker: &RuntimeWorkerRef) -> PathBuf {
         .join(&worker.worker_id)
         .join("session")
 }
+fn append_job_input(root: &std::path::Path, worker: &RuntimeWorkerRef, text: &str) {
+    use session_store::Store;
+    let session = session_root(root, worker);
+    let active = session_store::WorkerAggregateStore::open_read_only(
+        session.parent().unwrap(),
+        format!("worker-runtime-{}", worker.worker_id),
+    )
+    .unwrap()
+    .read_read_only()
+    .unwrap()
+    .unwrap()
+    .active
+    .unwrap();
+    session_store::WorkerSessionStore::new(session)
+        .unwrap()
+        .append(
+            active.session_id,
+            active.segment_id.unwrap(),
+            &session_store::LogEntry::AnnotatedUserInput {
+                ts: 3,
+                segments: vec![protocol::Segment::text(text)],
+                extensions: vec![],
+                history: vec![session_store::LoggedHistoryEntry {
+                    item: message(text),
+                    metadata: session_store::LoggedSessionHistoryMetadata {
+                        input_metadata: None,
+                        entry_id: session_store::LoggedSessionHistoryEntryId(
+                            "delivered-job-input".into(),
+                        ),
+                        origin: session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
+                        derivation: None,
+                    },
+                }],
+            },
+        )
+        .unwrap();
+}
+
 fn seed_session(
     root: &std::path::Path,
     session: session_store::SessionId,
@@ -1187,7 +1225,9 @@ impl RuntimeFixture {
         seed_test_registered_workspace(job_store.as_ref(), &config)
             .await
             .unwrap();
-        let execution = Arc::new(DeterministicExecutionBackend::default());
+        let execution = Arc::new(DeterministicExecutionBackend::with_job_session_root(
+            &config.embedded_runtime_store_root,
+        ));
         let preparation = WorkspaceDatabasePreparation::PreparedFixture(
             crate::store::FixtureCatalog::new(&config.database_path).unwrap(),
         );
@@ -1378,12 +1418,7 @@ impl RuntimeFixture {
         );
         // Deterministic execution stands in for Controller persistence here; actual Runtime
         // input storage is exercised separately by its signed capture/delivery integration.
-        seed_session(
-            &session_root(self.dir.path(), worker),
-            session_store::new_session_id(),
-            message(&encoded),
-            session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
-        );
+        append_job_input(self.dir.path(), worker, &encoded);
         dispatched
     }
     fn checkpoint(&self, worker: &RuntimeWorkerRef) {
@@ -3509,7 +3544,9 @@ impl SubjectRemovalFixture {
                 control.clone(),
             ),
         );
-        let execution = Arc::new(DeterministicExecutionBackend::default());
+        let execution = Arc::new(DeterministicExecutionBackend::with_job_session_root(
+            &config.embedded_runtime_store_root,
+        ));
         let api = WorkspaceApi::new_with_execution_backend_and_broker(
             config,
             control,
@@ -3987,12 +4024,7 @@ async fn subject_removal_failed_job_keeps_unrecorded_input_after_cleanup_without
         .dispatch_backend_job_reservation(reserved.clone())
         .unwrap();
     let worker = dispatched.attempt.worker.as_ref().unwrap();
-    seed_session(
-        &session_root(f.dir.path(), worker),
-        session_store::new_session_id(),
-        message("delivered immutable Journal input"),
-        session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
-    );
+    append_job_input(f.dir.path(), worker, "delivered immutable Journal input");
     f.api
         .store
         .update_worker_retention(
@@ -4531,7 +4563,7 @@ async fn retired_subject_archive_failed_plan_commits_only_original_receipt_after
     use crate::retention::WorkerRemovalPlanState;
     let (f, prepared) = retired_subject_archive_fixture().await;
     // Model the old Runtime physical boundary, then lose only the Backend
-    // metadata commit. The upgrade reads a real completed receipt.
+    // metadata commit. The upgrade observes the original directory and archive.
     let receipt = f
         .api
         .runtime
@@ -4561,7 +4593,7 @@ async fn retired_subject_archive_failed_plan_commits_only_original_receipt_after
         .path()
         .join(".test-embedded-runtime-store/retention/operations")
         .join(format!("{}.json", archive.operation_id));
-    let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+    assert!(!receipt_path.exists());
     let f = f.reopen().await;
     let response = f.remove();
     assert_eq!(
@@ -4580,7 +4612,7 @@ async fn retired_subject_archive_failed_plan_commits_only_original_receipt_after
     assert_eq!(completed.plan.state, WorkerRemovalPlanState::Succeeded);
     assert_eq!(completed.plan.policy_digest, failed.plan.policy_digest);
     assert_eq!(completed.runtime_request, failed.runtime_request);
-    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+    assert!(!receipt_path.exists());
     let saved = f
         .api
         .config_store
@@ -4611,7 +4643,7 @@ async fn retired_subject_archive_executing_without_receipt_leaves_source_and_pla
     );
     assert_eq!(
         serde_json::from_str::<Value>(&response.body).unwrap()["code"],
-        "retired_archive_receipt_unconfirmed"
+        "retired_archive_removal_unconfirmed"
     );
     let saved = f
         .api
@@ -4735,21 +4767,21 @@ async fn subject_removal_holds_unbound_pending_without_claiming_job_completion()
 }
 
 #[tokio::test]
-async fn subject_removal_prior_purge_receipt_recovers_without_inventing_erasure() {
-    assert_prior_purge_receipt(false, false).await;
+async fn subject_removal_prior_purge_recovers_on_reopen_without_inventing_erasure() {
+    assert_prior_purge_recovery(false, false).await;
 }
 
 #[tokio::test]
-async fn subject_removal_pending_purge_receipt_recovers_from_settled_lifecycle() {
-    assert_prior_purge_receipt(true, false).await;
+async fn subject_removal_pending_purge_recovers_from_settled_lifecycle() {
+    assert_prior_purge_recovery(true, false).await;
 }
 
 #[tokio::test]
-async fn subject_removal_pending_purge_receipt_needs_no_historical_shutdown_reproof() {
-    assert_prior_purge_receipt(true, true).await;
+async fn subject_removal_pending_purge_needs_no_historical_shutdown_reproof() {
+    assert_prior_purge_recovery(true, true).await;
 }
 
-async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool) {
+async fn assert_prior_purge_recovery(stale_catalog: bool, missing_shutdown: bool) {
     let f = SubjectRemovalFixture::new().await;
     f.seed_completed_release_for_archive_recovery().await;
     let configured = f
@@ -4781,7 +4813,7 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
         .unwrap();
     let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
     // Model the pre-upgrade planner's policy choice only; restore the exact Subject
-    // reservation before execution. All subsequent retention/receipt paths are real.
+    // reservation before execution. All subsequent retention and recovery paths are real.
     conn.execute("UPDATE worker_create_reservations SET singleton_key=NULL,singleton_generation=NULL WHERE workspace_id=?1 AND worker_id=?2",
         rusqlite::params![TEST_WORKSPACE_ID, f.target.worker_id]).unwrap();
     let inventory = f.api.runtime.worker_retention_inventory(&f.target).unwrap();
@@ -4811,34 +4843,7 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
         .prepare_worker_removal_execution(TEST_WORKSPACE_ID, &plan.plan_id, &plan.input_fingerprint)
         .unwrap();
     if stale_catalog {
-        // Model the committed disposition checkpoint before final receipt/catalog
-        // publication. Runtime already owns a settled lifecycle; the old optional
-        // shutdown payload is not a second completion gate for this operation.
-        let request = &prepared.runtime_request;
-        let pending = worker_runtime::retention::WorkerRetentionExecutionResult {
-            operation_id: request.operation_id.clone(),
-            input_fingerprint: request.input_fingerprint.clone(),
-            worker_id: request.worker_id,
-            session_disposition: request.session_disposition,
-            diagnostics_disposition: request.diagnostics_disposition,
-            archive: None,
-            source_removed: false,
-            diagnostics_retained: false,
-        };
-        let receipt = f
-            .dir
-            .path()
-            .join(".test-embedded-runtime-store/retention/operations")
-            .join(format!("{}.json", plan.operation_id));
-        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
-        std::fs::write(
-            receipt,
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version":1, "request":request, "result":pending,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        // Crash between removing originals and updating the in-memory Runtime catalog.
         std::fs::remove_dir_all(session_root(f.dir.path(), &f.target).parent().unwrap()).unwrap();
         let observed = f.api.runtime.worker(&f.target).unwrap();
         assert_eq!(
@@ -4846,6 +4851,7 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
             Some(protocol::WorkerLifecycleState::Stopped)
         );
     } else {
+        f.api.worker_projection.shutdown_async().await;
         let result = f
             .api
             .runtime
@@ -4877,19 +4883,28 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
         );
     }
     let f = if stale_catalog { f } else { f.reopen().await };
-    let response = f.remove();
     if stale_catalog {
-        let path = f
-            .dir
-            .path()
-            .join(".test-embedded-runtime-store/retention/operations")
-            .join(format!("{}.json", plan.operation_id));
-        let receipt: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert!(
-            receipt.get("shutdown").is_none_or(Value::is_null),
-            "historical receipt must not be upgraded into shutdown evidence"
+        let response = f.remove();
+        assert_eq!(
+            response.status,
+            StatusCode::OK.as_u16(),
+            "{}",
+            response.body
         );
-        assert_eq!(receipt["result"]["source_removed"], true);
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while f
+                .api
+                .store
+                .get_worker_registry(TEST_WORKSPACE_ID, &f.target)
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup should complete removal without another request");
     }
     if missing_shutdown {
         let worker = worker_runtime::identity::WorkerRef::new(f.target.worker_id.parse().unwrap());
@@ -4902,12 +4917,6 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
             "settled lifecycle recovery must not manufacture a new Stop receipt"
         );
     }
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
     assert!(!f.store.journal_session_erased(&f.host).unwrap());
     assert!(
         f.api
@@ -5757,10 +5766,10 @@ async fn assert_erased_completed_archive_receipt_is_audited_without_republishing
     assert_eq!(saved.plan.operation_id, old.plan.operation_id);
     assert_eq!(saved.plan.input_fingerprint, old.plan.input_fingerprint);
     assert_eq!(saved.plan.session_disposition, old.plan.session_disposition);
-    let detail: String = conn.query_row("SELECT detail FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_removal_receipt'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
+    let detail: String = conn.query_row("SELECT detail FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_worker_absent'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
     let detail: Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["source_removed"], true);
-    assert_eq!(detail["old_acceptance"], "receipt_confirmed");
+    assert_eq!(detail["old_acceptance"], "absence_confirmed");
     assert!(!archive_source.exists());
     f.assert_erased_removal();
 }
@@ -5772,7 +5781,7 @@ journal_recovery_cases! {
 }
 
 #[tokio::test]
-async fn erased_archive_without_receipt_or_inventory_remains_unknown_without_replanning() {
+async fn erased_archive_with_corrupt_worker_directory_remains_unknown_without_replanning() {
     let f = SubjectRemovalFixture::new().await;
     f.seed_completed_release_for_archive_recovery().await;
     f.disable();
@@ -5790,8 +5799,7 @@ async fn erased_archive_without_receipt_or_inventory_remains_unknown_without_rep
     f.api
         .erase_subjektiv_journal_session(&f.attr.session_id, "erase-with-unknown-outcome")
         .unwrap();
-    // Corrupt/missing aggregate after an unacknowledged operation is NOT evidence
-    // that source_removed completed. Runtime has no matching receipt here.
+    // A missing worker.json in an existing Worker directory is an unreadable Worker.
     std::fs::remove_file(
         session_root(f.dir.path(), &f.target)
             .parent()
@@ -5869,7 +5877,7 @@ async fn assert_erased_archive_retained_diagnostics_receipt_finalizes_only_after
     )
     .unwrap();
     let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
-    // Real Runtime receipt exists; Backend commit/response is interrupted.
+    // Runtime removed the originals before the Server metadata commit failed.
     conn.execute_batch("CREATE TRIGGER interrupt_removal BEFORE DELETE ON worker_registry BEGIN SELECT RAISE(ABORT,'injected metadata commit interruption'); END;").unwrap();
     assert_ne!(f.remove().status, StatusCode::OK.as_u16());
     conn.execute_batch("DROP TRIGGER interrupt_removal")
@@ -5884,7 +5892,7 @@ async fn assert_erased_archive_retained_diagnostics_receipt_finalizes_only_after
     let receipt_path = runtime_root
         .join("retention/operations")
         .join(format!("{}.json", old.plan.operation_id));
-    let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+    assert!(!receipt_path.exists());
     let receipt = f
         .api
         .runtime
@@ -5932,12 +5940,12 @@ async fn assert_erased_archive_retained_diagnostics_receipt_finalizes_only_after
                 .unwrap()
                 .is_some()
         );
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_removal_receipt'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_worker_absent'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
         assert_eq!(
             count, 0,
             "failed acknowledgement cannot authorize finalization/audit"
         );
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+        assert!(!receipt_path.exists());
         let waiting = f
             .api
             .config_store
@@ -5975,11 +5983,7 @@ async fn assert_erased_archive_retained_diagnostics_receipt_finalizes_only_after
     );
     assert!(!diagnostics_root.exists());
     assert!(!archive_source.exists());
-    assert_eq!(
-        std::fs::read(&receipt_path).unwrap(),
-        receipt_bytes,
-        "historical Runtime receipt must not be rewritten"
-    );
+    assert!(!receipt_path.exists());
     let saved = f
         .api
         .config_store
@@ -5992,10 +5996,10 @@ async fn assert_erased_archive_retained_diagnostics_receipt_finalizes_only_after
         saved.plan.diagnostics_disposition,
         old.plan.diagnostics_disposition
     );
-    let detail: String = conn.query_row("SELECT detail FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_removal_receipt'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
+    let detail: String = conn.query_row("SELECT detail FROM worker_retention_audit_events WHERE operation_id=?1 AND event_kind='erased_worker_absent'", [&old.plan.operation_id], |r| r.get(0)).unwrap();
     let detail: Value = serde_json::from_str(&detail).unwrap();
     assert_eq!(detail["source_removed"], true);
-    assert_eq!(detail["old_diagnostics_retained"], true);
+    assert_eq!(detail["diagnostics_retained"], false);
     assert_eq!(
         detail["runtime_erasure_ack"]["session_id"],
         f.attr.session_id

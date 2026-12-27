@@ -3054,8 +3054,6 @@ pub(super) fn require_removal_recording_complete(
                         .map_err(domain)?;
                     if recorded.source.pointer.segment_id != last.identity.segment_id
                         || recorded.source.pointer.entry_ref != last.identity.entry_ref
-                        || recorded.source.content_sha256 != last.sha256
-                        || recorded.source.total_bytes != last.total_bytes
                     {
                         return Err(Error::RepositoryConflict(
                             "Journal checkpoint belongs to different Session material".into(),
