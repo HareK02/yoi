@@ -659,7 +659,10 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     // Collide late without pretending a receipt table is already installed.
     db.client
-        .batch_execute("CREATE TABLE plugin_data_reference_installation (unrelated text)")
+        .batch_execute(
+            "CREATE FUNCTION plugin_data_purge_guard() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RETURN NEW; END; $$",
+        )
         .await
         .unwrap();
     assert!(open().await.is_err());
@@ -681,7 +684,7 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
             && rolled_back.get::<_, bool>(3)
     );
     db.client
-        .batch_execute("DROP TABLE plugin_data_reference_installation")
+        .batch_execute("DROP FUNCTION plugin_data_purge_guard()")
         .await
         .unwrap();
     drop(open().await.unwrap());

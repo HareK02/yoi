@@ -57,14 +57,51 @@ fn assert_status(
 }
 
 async fn seed_plugin_data(
-    db: &tokio_postgres::Client,
+    db: &mut tokio_postgres::Client,
     workspace: &str,
     installation: &str,
     artifact: &str,
 ) {
     // Seed only the retained data that would have been created by a Plugin
     // invocation. The installation, lifecycle commands and purge use HTTP.
-    db.execute(
+    let tx = db.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL search_path = yoi_catalog, pg_temp")
+        .await
+        .unwrap();
+    let fingerprint = format!("sha256:{}", "a".repeat(64));
+    tx.execute(
+        "INSERT INTO plugin_execution_plans
+         (workspace_id,plan_id,actor,operation_key,fingerprint,plan_json,pin_state)
+         VALUES ($1,'fixture-plan','fixture','retained-plan',$2,'{}','released')",
+        &[&workspace, &fingerprint],
+    )
+    .await
+    .unwrap();
+    // The mutation key survives retention, but its result body has expired.
+    tx.execute(
+        "INSERT INTO plugin_invocations
+         (workspace_id,invocation_id,plan_id,plan_fingerprint,installation_id,runtime_id,worker_id,
+          execution_json,consumer_key,consumer_json,created_at_ms,expires_at_ms,expired)
+         VALUES ($1,'fixture-invocation','fixture-plan',$2,$3,'fixture-runtime','fixture-worker',
+                 $4,$5,$6,1,2,TRUE)",
+        &[
+            &workspace,
+            &fingerprint,
+            &installation,
+            &json!({"runtime_id":"fixture-runtime","worker_id":"fixture-worker",
+                     "principal_id":"worker:fixture-runtime/fixture-worker"})
+            .to_string(),
+            &json!(["tool_call", "fixture-call"]).to_string(),
+            &serde_json::to_string(&server_api::PluginConsumer::ToolCall {
+                tool_call_id: "fixture-call".into(),
+                tool_name: "example_echo".into(),
+            })
+            .unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    tx.execute(
         "INSERT INTO yoi_catalog.plugin_data_cells
          (workspace_id,installation_id,ticket_id,collection,schema_id,schema_version,cell_key,last_write,value_json)
          VALUES ($1,$2,'retained-ticket','notes','note','1','live','fixture-put','{\"note\":\"private\"}'),
@@ -73,7 +110,7 @@ async fn seed_plugin_data(
     )
     .await
     .unwrap();
-    db.execute(
+    tx.execute(
         "INSERT INTO yoi_catalog.plugin_data_cursors
          (workspace_id,installation_id,cursor_token,namespace_digest,after_key,expires_at_ms)
          VALUES ($1,$2,'pdc-' || repeat('a',64),'sha256:' || repeat('b',64),'deleted',$3)",
@@ -85,7 +122,7 @@ async fn seed_plugin_data(
     )
     .await
     .unwrap();
-    db.execute(
+    tx.execute(
         "INSERT INTO yoi_catalog.plugin_data_receipts
          (workspace_id,invocation_id,operation_key,namespace_json,fingerprint,mutation_id,result_digest)
          VALUES ($1,'fixture-invocation','fixture-put',$2,'sha256:' || repeat('c',64),
@@ -94,13 +131,14 @@ async fn seed_plugin_data(
     )
     .await
     .unwrap();
-    db.execute(
+    tx.execute(
         "INSERT INTO yoi_catalog.plugin_references (workspace_id,kind,owner,installation_id,artifact_digest)
          VALUES ($1,'data','fixture-data',$2,$3)",
         &[&workspace, &installation, &artifact],
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
 }
 
 async fn assert_runtime_cannot_manage_plugin_data(
@@ -245,10 +283,10 @@ async fn product_plugin_catalog_replays_operations_after_pg_and_server_restart()
     let added = json_response(post(&format!("{installed}/artifacts"), &json!({
         "upload_id":next["upload_id"],"operation_key":"add","expected_last_operation":operation
     })), StatusCode::OK).await;
-    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let (mut db, connection) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let first_digest = candidate["artifact"]["artifact_digest"].as_str().unwrap();
-    seed_plugin_data(&db, workspace, id, first_digest).await;
+    seed_plugin_data(&mut db, workspace, id, first_digest).await;
 
     let state_path = format!("/api/w/{workspace}/plugins/{id}/data-state");
     let purge_path = format!("/api/w/{workspace}/plugins/{id}/data-purge");
