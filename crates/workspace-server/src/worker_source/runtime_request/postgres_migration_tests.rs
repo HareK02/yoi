@@ -702,3 +702,69 @@ async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
     assert!(current.get::<_, bool>(1) && current.get::<_, bool>(2) && current.get::<_, bool>(3));
     fixture.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn plugin_data_v22_upgrade_preserves_management_and_rolls_back_late_ddl_failure() {
+    let fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let endpoint = || endpoint(&config, CATALOG_ID);
+    let db = PgSession::connect(&config).await.unwrap();
+    seed_supported_catalog(&db.client, 22).await;
+    db.client.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('w','Workspace','active','1','1','owner');
+         INSERT INTO plugin_operations VALUES ('w','install','actor','install','install',repeat('a',64),'{ \"legacy\": true }');
+         CREATE INDEX plugin_data_cursor_expiry ON plugin_operations(operation_id);",
+    ).await.unwrap();
+    // The collision is deliberately on a secondary index, not an object presence
+    // preflight check, so earlier CREATE TABLE statements must roll back.
+    assert!(
+        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+            .await
+            .is_err()
+    );
+    let state = db
+        .client
+        .query_one(
+            "SELECT schema_version,to_regclass('plugin_data_cells') IS NULL FROM catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (state.get::<_, i32>(0), state.get::<_, bool>(1)),
+        (22, true)
+    );
+    db.client
+        .batch_execute("DROP INDEX plugin_data_cursor_expiry")
+        .await
+        .unwrap();
+    drop(
+        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    drop(
+        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    let state = db
+        .client
+        .query_one(
+            "SELECT schema_version,result_json,(SELECT count(*) FROM plugin_data_purges)
+         FROM catalog_identity CROSS JOIN plugin_operations WHERE operation_id='install'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            state.get::<_, i32>(0),
+            state.get::<_, String>(1),
+            state.get::<_, i64>(2)
+        ),
+        (VERSION, "{ \"legacy\": true }".into(), 0)
+    );
+}
