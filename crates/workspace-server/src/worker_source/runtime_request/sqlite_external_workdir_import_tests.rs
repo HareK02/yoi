@@ -24,6 +24,13 @@ fn cleanup_doc(grant: &str, workdir: &str, generation: i64, target: Option<Value
 }
 
 fn external_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
+    external_archive_with_link(fault, false)
+}
+
+fn external_archive_with_link(
+    fault: &str,
+    keep_uncertain_link: bool,
+) -> (tempfile::TempDir, PathBuf) {
     archive_with(|db| {
         seed_worker(db, |db| {
             let creator: String = db
@@ -49,8 +56,10 @@ fn external_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
             // Begin with native links so SQLite records both ownership locators.
             db.execute_batch("INSERT INTO worker_workdir_links(workspace_id,runtime_id,worker_id,workdir_id,alias,linked_at,connection_id,capabilities) VALUES
             ('workspace','external','created','uncertain-dir','former','t2','former-connection','read_only'),
-            ('workspace','external','created','awaiting-dir','still-held','t2','held-connection','read_only');
-            UPDATE worker_workdir_links SET unlinked_at='t3' WHERE workdir_id='uncertain-dir';").unwrap();
+            ('workspace','external','created','awaiting-dir','still-held','t2','held-connection','read_only');").unwrap();
+            if !keep_uncertain_link {
+                db.execute_batch("UPDATE worker_workdir_links SET unlinked_at='t3' WHERE workdir_id='uncertain-dir';").unwrap();
+            }
             let dispatched = cleanup_doc(
                 "uncertain",
                 "uncertain-dir",
@@ -139,6 +148,20 @@ fn external_workdir_archive_rejects_retired_overlap_and_conflicting_ownership() 
             .to_string();
         assert!(error.contains(expected), "{expected}: {error}");
     }
+}
+
+#[test]
+fn external_workdir_archive_rejects_release_confirmed_with_live_link() {
+    let (_dir, archive) = external_archive_with_link("", true);
+    let error = Snapshot::read(&archive)
+        .err()
+        .expect("conflicting release and live link");
+    assert!(
+        error
+            .to_string()
+            .contains("cleanup confirms release while a live link remains"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -279,12 +302,14 @@ async fn external_workdir_archive_retains_grant_and_cleanup_fences_after_postgre
             .await
             .is_err()
     );
-    assert!(
-        catalog
-            .external_workdir_cleanup_intent("workspace", "awaiting")
-            .await
-            .unwrap()
-            .is_some()
+    let awaiting = catalog
+        .external_workdir_cleanup_intent("workspace", "awaiting")
+        .await
+        .unwrap()
+        .expect("unreleased intent persists with its live link");
+    assert_eq!(
+        awaiting.resource_target().unwrap().connection_id,
+        "held-connection"
     );
     assert!(
         catalog

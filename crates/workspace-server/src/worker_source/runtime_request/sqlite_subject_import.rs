@@ -55,7 +55,11 @@ pub(super) fn verify_placement(
     Ok(host.binding())
 }
 
-pub(super) fn validate(conn: &Connection, native: &[subjektiv::SubjektivStore]) -> Result<()> {
+pub(super) fn validate(
+    conn: &Connection,
+    native: &[subjektiv::SubjektivStore],
+    active_start_subjects: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<()> {
     for (sql, reason) in [
         ("SELECT EXISTS(SELECT 1 FROM subject_create_recoveries WHERE completed=0)",
          "pending SQLite Subject create recovery cannot be resumed by the importer"),
@@ -92,7 +96,7 @@ pub(super) fn validate(conn: &Connection, native: &[subjektiv::SubjektivStore]) 
         }
     }
 
-    let mut workspaces = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut workspaces = active_start_subjects.clone();
     let mut subjects = conn.prepare(
         "SELECT workspace_id, subject_id FROM workspace_configuration_policies
          UNION SELECT workspace_id, subject_id FROM subject_permission_operations
@@ -134,6 +138,27 @@ pub(super) fn validate(conn: &Connection, native: &[subjektiv::SubjektivStore]) 
         let identity = store
             .database_identity()
             .map_err(|_| reject("SQLite native Subject store identity unavailable"))?;
+        // Start admission requires an active Subject, not only an existing
+        // record. Like the guarded checks below, this is a read of the original
+        // native store under the conversion requirement to exclude all writers.
+        if let Some(starts) = active_start_subjects.get(&workspace) {
+            for subject in starts {
+                identifier(subject)?;
+                let active = store
+                    .subject(subject)
+                    .map_err(|_| {
+                        reject("SQLite native Subject Body Start source could not be read")
+                    })?
+                    .is_some_and(|record| {
+                        record.id == *subject && record.state == subjektiv::SubjectState::Active
+                    });
+                if !active {
+                    return Err(reject(
+                        "SQLite native Subject Body Start source is missing or inactive",
+                    ));
+                }
+            }
+        }
         // Old Host and native writers must already be fenced. The guard checks
         // identity/existence/deletion as in product admission; it writes nothing.
         store

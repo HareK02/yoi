@@ -2,6 +2,8 @@
 //! imported alias is an execution grant, proof of Runtime liveness, or a command
 //! to dispatch an unresolved reservation.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::{Connection, params};
 use server_api::authorization::SUBJECT_CONVERSATION_PROFILE;
 use subjektiv_api::worker_initialization::{
@@ -28,7 +30,7 @@ pub(super) const TABLES: &[Table] = &[
     table!(worker_create_operation_bindings: workspace_id Text, operation_id Text, caller_fingerprint Text, allocation_key Text, profile Text, config_bundle_json Text),
 ];
 
-pub(super) fn validate(conn: &Connection) -> Result<()> {
+pub(super) fn validate(conn: &Connection) -> Result<BTreeMap<String, BTreeSet<String>>> {
     for (sql, reason) in [
         (
             "SELECT EXISTS(SELECT 1 FROM main.worker_create_operation_bindings b
@@ -85,6 +87,7 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
         }
     }
 
+    let mut active_subjects = BTreeMap::<String, BTreeSet<String>>::new();
     let mut roots = conn.prepare(
         "SELECT r.workspace_id,r.runtime_id,r.worker_id,r.state,r.request_fingerprint,
                 r.create_fingerprint,r.singleton_key,r.singleton_generation,r.initialization_binding,
@@ -221,8 +224,16 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                 "SQLite Subject Body Start state lacks compatible reservation, Runtime, registry or Plugin evidence",
             ));
         }
+        // A removed operation remains a replay fence even after the native
+        // Subject is deleted. Only nonterminal reservations require that body.
+        if state != "removed" {
+            active_subjects
+                .entry(workspace)
+                .or_default()
+                .insert(subject.to_owned());
+        }
     }
-    Ok(())
+    Ok(active_subjects)
 }
 
 fn has_digest(value: &str, prefix: &str) -> bool {

@@ -1175,14 +1175,14 @@ impl Snapshot {
             .collect::<Result<_>>()?;
         mr_import::validate(&conn)?;
         implementation_results::validate(&conn)?;
-        subject_import::validate(&conn, native_subjects)?;
+        let active_start_subjects = feature_create::validate(&conn)?;
+        subject_import::validate(&conn, native_subjects, &active_start_subjects)?;
         validate_user_notifications(&conn)?;
         ticket_history::validate(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
         remaining::validate(&conn, data_root)?;
-        feature_create::validate(&conn)?;
         validate_worker_snapshot(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next

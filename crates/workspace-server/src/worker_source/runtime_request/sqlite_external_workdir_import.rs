@@ -128,6 +128,7 @@ fn validate_grants(conn: &Connection) -> Result<()> {
              FROM main.worker_workdir_links WHERE workspace_id=?1 AND workdir_id=?2",
         )?;
         let mut links = links.query(params![workspace, workdir])?;
+        let mut has_live_link = false;
         while let Some(link) = links.next()? {
             // Even a detached link disproves 'never attached'. A historical
             // locator can outlive a missing Worker, but a live link must match.
@@ -135,6 +136,7 @@ fn validate_grants(conn: &Connection) -> Result<()> {
                 return Err(invalid_owner());
             }
             if link.get::<_, Option<String>>(4)?.is_none() {
+                has_live_link = true;
                 let Some(target) = target else {
                     return Err(invalid_owner());
                 };
@@ -167,6 +169,13 @@ fn validate_grants(conn: &Connection) -> Result<()> {
             let saved = LoadedCleanupOperation::decode(raw.ok_or_else(invalid_cleanup)?)
                 .map_err(|_| invalid_cleanup())?;
             let op = saved.operation();
+            // Release confirmation requires the active link to be gone. The
+            // terminal grant fence prohibits creating another one afterward.
+            if op.release_confirmed && has_live_link {
+                return Err(reject(
+                    "External Workdir cleanup confirms release while a live link remains",
+                ));
+            }
             if !binding_matches(
                 &op.request,
                 &workspace,

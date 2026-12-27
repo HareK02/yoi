@@ -113,7 +113,7 @@ fn spawn(subject: &str, bundle: &ConfigBundle) -> WorkerSpawnRequest {
     spawn
 }
 
-fn fixture() -> Archive {
+fn fixture(missing_native_state: Option<&str>) -> Archive {
     let dir = tempfile::tempdir().unwrap();
     let catalog = ServerConfig::server_database_path_for_data_dir(dir.path());
     std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
@@ -167,7 +167,11 @@ fn fixture() -> Archive {
             .unwrap();
         let store = SqliteWorkspaceStore::open(&catalog).unwrap();
         let make = |state: &str| {
-            let subject = native.create_subject(role.clone()).unwrap().id;
+            let subject = if missing_native_state == Some(state) {
+                format!("missing-subject-{}", uuid::Uuid::now_v7())
+            } else {
+                native.create_subject(role.clone()).unwrap().id
+            };
             let request_id = format!("feature-create-{state}");
             let operation = operation(&account, &subject, &request_id, None);
             let mut spawn = spawn(&subject, &bundle);
@@ -246,8 +250,9 @@ fn fixture() -> Archive {
 
 #[test]
 fn feature_create_archive_rejects_unprovable_aliases_and_conflicting_lifecycle_evidence() {
-    let fixture = fixture();
-    Snapshot::read(&fixture.path).expect("valid dedicated Subject Body Start archive");
+    let fixture = fixture(None);
+    Snapshot::read_with_subjects(&fixture.path, std::slice::from_ref(&fixture.native))
+        .expect("valid dedicated Subject Body Start archive");
     let db = Connection::open(&fixture.path).unwrap();
     db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
     for (fault, reason) in [
@@ -280,17 +285,74 @@ fn feature_create_archive_rejects_unprovable_aliases_and_conflicting_lifecycle_e
     assert!(error.to_string().contains("reservation without"), "{error}");
 }
 
+#[test]
+fn feature_create_archive_requires_active_native_subjects_but_keeps_removed_fences() {
+    for state in ["created", "reserved"] {
+        let fixture = fixture(Some(state));
+        let native = std::slice::from_ref(&fixture.native);
+        let root = fixture.dir.path().canonicalize().unwrap();
+        subject_import::verify_placement(&root, &fixture.path, native).unwrap();
+        let error = Snapshot::read_with_subjects_and_placement(&fixture.path, native, Some(&root))
+            .err()
+            .expect("a nonterminal reservation references a missing Subject");
+        assert!(
+            error
+                .to_string()
+                .contains("native Subject Body Start source is missing or inactive"),
+            "{state}: {error}"
+        );
+    }
+    let removed = fixture(Some("removed"));
+    let native = std::slice::from_ref(&removed.native);
+    assert!(
+        removed
+            .native
+            .subject(&removed.removed.subject)
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = Snapshot::read_with_subjects(&removed.path, native)
+        .expect("removed operation is historical evidence, not an active Subject");
+    let aliases = imported_tables()
+        .zip(&snapshot.tables)
+        .find(|(table, _)| table.name == "worker_create_operation_bindings")
+        .unwrap()
+        .1;
+    assert_eq!(aliases.len(), 4, "including the removed operation fence");
+}
+
 #[tokio::test]
 #[ignore = "requires pinned PostgreSQL 17; private socket and a new catalog"]
 async fn feature_create_archive_pg_replays_the_same_alias_without_readmission() {
     use SubjectBodyStartAdmission::{Completed, Removed, Unresolved};
 
-    let fixture = fixture();
+    let fixture = fixture(None);
     let native = std::slice::from_ref(&fixture.native);
     let mut pg = pg_fixture::PgFixture::start().await;
     let config = pg.config();
     let root = fixture.dir.path().canonicalize().unwrap();
     let bytes = std::fs::read(&fixture.path).unwrap();
+    let error =
+        PostgresCatalog::import_synthetic_sqlite_workspace(&fixture.path, endpoint(&config))
+            .await
+            .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("require exactly one original native Subject store per Workspace"),
+        "{error}"
+    );
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    assert!(
+        observer
+            .query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    drop(observer);
+    driver.await.unwrap().unwrap();
     PostgresCatalog::import_synthetic_sqlite_workspace_with_subjects(
         &fixture.path,
         endpoint(&config),
@@ -308,6 +370,7 @@ async fn feature_create_archive_pg_replays_the_same_alias_without_readmission() 
     .await
     .unwrap();
     std::fs::rename(&fixture.catalog, root.join("parked-server.db")).unwrap();
+    pg.restart().await;
     let catalog = Arc::new(
         PostgresCatalog::open_for_serve(endpoint(&config), OpenCatalog::Existing, Some(root))
             .await
