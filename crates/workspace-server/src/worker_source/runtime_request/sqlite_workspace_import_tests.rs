@@ -1684,3 +1684,6 @@ mod repository_access;
 
 #[path = "sqlite_plugin_ledger_import_tests.rs"]
 mod plugin_ledger;
+
+#[path = "sqlite_configuration_import_tests.rs"]
+mod configuration;
