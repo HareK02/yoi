@@ -173,7 +173,8 @@ impl PgFixture {
             .expect("workspace-server must be under <workdir>/crates")
             .canonicalize()
             .expect("resolve Workdir for PostgreSQL fixture")
-            .join("target/pg");
+            // Keep the socket within sockaddr_un limits in nested worktrees.
+            .join("target");
         fs::create_dir_all(&root).expect("create ignored PostgreSQL fixture root");
         let dir = tempfile::Builder::new()
             .prefix(".pg-")

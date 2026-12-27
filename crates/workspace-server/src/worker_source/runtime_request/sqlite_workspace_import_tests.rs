@@ -2,6 +2,8 @@
 
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
+#[path = "sqlite_runtime_jti_cutover_test.rs"]
+mod runtime_jti_cutover;
 
 use std::path::PathBuf;
 
