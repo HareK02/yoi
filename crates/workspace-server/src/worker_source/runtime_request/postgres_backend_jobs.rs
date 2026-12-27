@@ -108,6 +108,21 @@ fn job_and_attempt(
     Ok((job, attempt))
 }
 
+pub(super) async fn is_legacy_job(
+    tx: &impl GenericClient,
+    workspace: &str,
+    job_id: &str,
+) -> Result<bool> {
+    tx.query_one(
+        "SELECT yoi_catalog.is_legacy_backend_job($1,$2)",
+        &[&workspace, &job_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
 pub(super) async fn read_job_inner(
     tx: &impl GenericClient,
     workspace: &str,
@@ -117,7 +132,13 @@ pub(super) async fn read_job_inner(
     if job_id.contains('\0') {
         return Ok(None);
     }
-    let suffix = if lock { " FOR UPDATE" } else { "" };
+    // Mutation callers must not obtain a lock as authorization to continue an
+    // imported Job. The unlocked reader can still inspect its original state.
+    let suffix = if lock {
+        " AND NOT is_legacy_backend_job(j.workspace_id,j.job_id) FOR UPDATE"
+    } else {
+        ""
+    };
     tx.query_opt(
         &format!("SELECT {JOB_COLUMNS} FROM backend_jobs j WHERE j.workspace_id=$1 AND j.job_id=$2{suffix}"),
         &[&workspace, &job_id],
@@ -206,7 +227,7 @@ pub(super) async fn read_receipt_candidate(
           JOIN worker_registry r ON (r.workspace_id,r.runtime_id,r.worker_id)=(a.workspace_id,a.runtime_id,a.worker_id)
           WHERE j.workspace_id=$1 AND a.runtime_id=$2 AND a.worker_id=$3
             AND a.runtime_run_id IS NOT NULL AND a.input_digest=j.input_digest
-            AND j.input_disposition='available'"),
+            AND j.input_disposition='available' AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)"),
         &[&workspace, &worker.runtime_id, &worker.worker_id],
     )
     .await
@@ -273,6 +294,7 @@ pub(super) async fn list_reserved_backend_job_attempts(
         &format!(
             "SELECT a.job_id,a.attempt_id,{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
           WHERE a.workspace_id=$1 AND a.state='reserved' AND j.input_disposition='available'
+            AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
           ORDER BY a.created_at COLLATE \"C\",a.attempt_id COLLATE \"C\" LIMIT $2"
         ),
         &[&workspace, &limit],

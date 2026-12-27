@@ -29,9 +29,9 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v16 owns MR/implementation history; v17 owns external Workdirs.
-// v18 installs the Job and remaining shared-store schemas after those owners.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 18;
+// v18 owns native Jobs; v19 adds a retained-history boundary for imported Jobs.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 19;
+const LEGACY_JOB_HISTORY_SCHEMA: &str = include_str!("postgres_legacy_job_history.sql");
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -537,7 +537,7 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        16 | 17 | VERSION => (),
+        17 | 18 | VERSION => (),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
@@ -564,6 +564,10 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                     to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
                     AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
                     AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL
+                ))
+                AND ($1 < 19 OR (
+                    to_regclass('yoi_catalog.legacy_backend_job_history') IS NOT NULL
+                    AND to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL
                 ))",
             &[&version],
         )
@@ -577,15 +581,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if version == VERSION {
         return Ok(());
     }
-    if version < 17 {
-        tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
-            .await
-            .map_err(unavailable)?;
-        tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
-            .await
-            .map_err(unavailable)?;
+    if version < 18 {
+        install_v18(tx).await?;
     }
-    install_v18(tx).await?;
+    tx.batch_execute(LEGACY_JOB_HISTORY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -728,6 +729,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     install_v18(tx).await?;
+    tx.batch_execute(LEGACY_JOB_HISTORY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

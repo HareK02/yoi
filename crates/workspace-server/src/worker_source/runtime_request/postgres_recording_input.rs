@@ -255,6 +255,7 @@ pub(super) async fn blocked_parent_candidates(
         "SELECT i.job_id FROM backend_job_recording_inputs i
          JOIN backend_jobs j USING (workspace_id,job_id)
          WHERE i.workspace_id=$1 AND j.state='pending' AND i.current_child_job_id IS NULL
+           AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
            AND ($2::text IS NULL OR i.job_id COLLATE \"C\">$2)
            AND EXISTS (
              SELECT 1 FROM backend_job_recording_inputs p

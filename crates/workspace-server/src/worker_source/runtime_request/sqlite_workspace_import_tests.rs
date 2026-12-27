@@ -1132,3 +1132,105 @@ mod remaining_tests;
 
 #[path = "sqlite_mr_import_tests.rs"]
 mod mr_import_tests;
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
+    let (_dir, path) = archive(
+        "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+                 intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
+         VALUES ('workspace','kept','fixture','input','ref','{}','intent','completed',2,'{\"value\":1}','result','t0','t3','t3'),
+                ('workspace','uncertain','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
+                ('workspace','queued','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL),
+                ('workspace','host','fixture','input','ref','{}','intent','pending',1,NULL,NULL,'t0','t2',NULL);
+         INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+                 deadline_at,created_at,updated_at,result_json,result_digest,completed_at)
+         VALUES ('workspace','kept','exact-first-id',1,'input','reserved','t5','t0','t0',NULL,NULL,NULL),
+                ('workspace','kept','exact-second-id',2,'input','completed','t5','t2','t3','{\"value\":1}','result','t3'),
+                ('workspace','uncertain','exact-unknown-id',1,'input','dispatching','t5','t0','t2',NULL,NULL,NULL),
+                ('workspace','queued','exact-reserved-id',1,'input','reserved','t5','t0','t2',NULL,NULL,NULL);
+         UPDATE backend_job_attempts SET state='failed', failure_category='allocation_rejected',
+                 completed_at='t1', allocation_precluded_at='t1', updated_at='t1' WHERE attempt_id='exact-first-id';
+         INSERT INTO backend_job_result_handling VALUES ('workspace','kept','exact-second-id','completed',NULL,'t3');
+         INSERT INTO backend_job_recording_inputs VALUES ('workspace','host','{}',printf('%064d', 0),0,0,NULL);
+         INSERT INTO notification_sources VALUES (6,'workspace',NULL,'fixed-delivery','backend_job','','backend_job_result',NULL,NULL,
+         '{\"backend_job\":{\"job_id\":\"kept\",\"attempt_id\":\"exact-second-id\",\"delivery_id\":\"fixed-delivery\"},\"result_digest\":\"result\"}');
+         UPDATE sqlite_sequence SET seq=19 WHERE name='notification_sources';",
+    );
+    let snapshot = Snapshot::read(&path).expect("source archive");
+    assert_eq!(snapshot.notification_next, 20);
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+
+    // Inject storage drift after Job, attempt and notification insertion.
+    // Neither the schema nor an allocator or a row may escape the transaction.
+    let error = snapshot
+        .import(endpoint(&config), async |tx| {
+            tx.execute(
+                "DELETE FROM yoi_catalog.notification_sources WHERE sequence=6",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("notification_sources"),
+        "{error}"
+    );
+    assert!(
+        observer
+            .query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(
+        observer
+            .query_one(
+                "SELECT current_attempt FROM yoi_catalog.backend_jobs WHERE job_id='host'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    let error = observer
+        .execute("UPDATE yoi_catalog.backend_job_attempts SET state='dispatching' WHERE attempt_id='exact-reserved-id'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+    );
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    catalog
+        .recover_settleable_backend_jobs("workspace")
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .pending_journal_parents("workspace", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    driver.abort();
+}

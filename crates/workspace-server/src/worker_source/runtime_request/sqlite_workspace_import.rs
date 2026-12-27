@@ -34,6 +34,8 @@ mod ticket_notifications;
 #[path = "sqlite_ticket_receipt_validation.rs"]
 mod ticket_receipts;
 
+#[path = "sqlite_backend_job_import.rs"]
+mod job_import;
 #[path = "sqlite_remaining_import.rs"]
 mod remaining;
 
@@ -180,6 +182,7 @@ enum Source {
     Table(&'static str),
     TableWithRowid(&'static str),
     WorkspaceIdentityBindings,
+    LegacyJobKeys,
     Empty,
 }
 
@@ -309,6 +312,14 @@ const TABLES: &[Table] = &[
     table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
     table!(merge_request_source_observations: sequence Int, workspace_id Text, merge_request_id Text, subject_ref Text, previous_subject_ref Text, observed_at Text),
     table!(ticket_implementation_results: workspace_id Text, ticket_id Text, operation_key Text, result_id Text, runtime_id Text, worker_id Text, request_json Text, created_at Text),
+    table!(backend_jobs: workspace_id Text, job_id Text, purpose Text, input_digest Text, input_ref Text, resource_key Text, request_json Text, intent_fingerprint Text, input_disposition Text, state Text, current_attempt Int, result_json Text, result_digest Text, failure_category Text, failure_detail Text, failure_cause Text, created_at Text, updated_at Text, completed_at Text),
+    table!(backend_job_attempts: workspace_id Text, job_id Text, attempt_id Text, attempt Int, input_digest Text, state Text, runtime_id Text, worker_id Text, runtime_run_id Text, dispatched_at Text, deadline_at Text, result_json Text, result_digest Text, failure_category Text, failure_detail Text, failure_cause Text, worker_cleanup_state Text, worker_cleanup_failure_category Text, worker_cleanup_failure_detail Text, worker_cleanup_failure_cause Text, worker_cleanup_updated_at Text, worker_cleanup_completed_at Text, result_application_disposition Text, result_application_recorded_at Text, allocation_precluded_at Text, created_at Text, updated_at Text, completed_at Text),
+    table!(backend_job_execution_fences: workspace_id Text, job_id Text, attempt_id Text, owner_json Text, history_json Text, controller_json Text, host_json Text, recorded_at Text),
+    table!(backend_job_result_handling: workspace_id Text, job_id Text, attempt_id Text, state Text, detail Text, updated_at Text),
+    table!(backend_job_recording_inputs: workspace_id Text, job_id Text, scope_json Text, scope_digest Text, chunk_count Int32, total_bytes Int32, current_child_job_id Text),
+    table!(backend_job_recording_chunks: workspace_id Text, job_id Text, chunk_index Int32, capture_json Text, capture_digest Text),
+    table!(backend_job_recording_children: workspace_id Text, host_job_id Text, child_job_id Text),
+    table!(legacy_backend_job_history, Source::LegacyJobKeys; workspace_id Text, job_id Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
@@ -379,7 +390,12 @@ impl Table {
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
                 }
-                let projection = self.columns.iter().map(|(name, _)| source_column(name))
+                let projection = self.columns.iter().map(|(column, _)| match (name, *column) {
+                    // SQLite's Host recording placeholder has no real attempt.
+                    // PG identifies the same shape and deferred FK with zero.
+                    ("backend_jobs", "current_attempt") => "CASE WHEN EXISTS (SELECT 1 FROM main.backend_job_recording_inputs r WHERE (r.workspace_id,r.job_id)=(main.backend_jobs.workspace_id,main.backend_jobs.job_id)) THEN 0 ELSE current_attempt END",
+                    _ => source_column(column),
+                })
                     .collect::<Vec<_>>().join(",");
                 format!("SELECT {projection} FROM main.{name}")
             }
@@ -389,6 +405,7 @@ impl Table {
             Source::WorkspaceIdentityBindings =>
                 "SELECT workspace_id,runtime_id,0 AS reauthorized FROM main.workspace_runtime_bindings
                  WHERE authentication_mode='workspace_identity'".into(),
+            Source::LegacyJobKeys => "SELECT workspace_id,job_id FROM main.backend_jobs".into(),
             Source::Empty => return Ok(Vec::new()),
         };
         let mut statement = conn.prepare(&sql)?;
@@ -910,9 +927,9 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
         SELECT CASE
           WHEN EXISTS(SELECT 1 FROM main.notification_sources s
              LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
-             WHERE d.disposition IS NULL OR (d.disposition<>'suppress' AND
+             WHERE s.role<>'backend_job' AND (d.disposition IS NULL OR (d.disposition<>'suppress' AND
                 (d.disposition<>'deliver' OR s.role<>'conversation_user' OR NOT EXISTS(
-                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence))))
+                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence)))))
           THEN 'unsupported unsettled SQLite Ticket notification; missing compatible saved User notification'
           WHEN EXISTS(SELECT 1 FROM main.user_notifications n
              WHERE n.id<=0 OR (SELECT count(*) FROM matched m WHERE m.id=n.id)<>1)
@@ -966,7 +983,7 @@ impl Snapshot {
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) | Source::TableWithRowid(name) => Some(name),
-                Source::WorkspaceIdentityBindings | Source::Empty => None,
+                Source::WorkspaceIdentityBindings | Source::LegacyJobKeys | Source::Empty => None,
             })
             .collect::<Vec<_>>();
         require_supported_inventory(
@@ -1025,9 +1042,9 @@ impl Snapshot {
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
-                    WHERE s.sequence <= 0 OR s.ticket_id IS NULL
-                       OR s.role IN ('backend_job','worker_lifecycle'))",
-                "unsupported non-Ticket or nonpositive notification source",
+                    WHERE s.sequence <= 0 OR s.role='worker_lifecycle'
+                       OR (s.ticket_id IS NULL) <> (s.role='backend_job'))",
+                "unsupported notification source role/scope or nonpositive sequence",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_decisions d
@@ -1058,6 +1075,7 @@ impl Snapshot {
                 "unsupported SQLite Runtime binding identity or mode",
             ));
         }
+        job_import::validate(&conn)?;
         let tables = TABLES
             .iter()
             .map(|t| t.read(&conn))
@@ -1124,6 +1142,9 @@ impl Snapshot {
                     let trigger = match table.name {
                         USER_NOTIFICATIONS => Some("user_notification_created"),
                         "passkey_credentials" => Some("passkey_metadata_insert"),
+                        // Preserve existing pre-allocation rejection proof,
+                        // validated against the old transition's invariant.
+                        "backend_job_attempts" => Some("backend_job_attempt_evidence"),
                         implementation_results::RESULTS => {
                             Some("notification_implementation_result")
                         }
@@ -1172,6 +1193,11 @@ impl Snapshot {
                     .await
                     .map_err(unavailable)?;
                 }
+                // Fail with the entire import still private if any dependent
+                // history row or current id does not reconcile.
+                tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    .await
+                    .map_err(unavailable)?;
                 before_reconcile(tx).await?;
                 self.reconcile(tx, &id).await
             })
@@ -1227,6 +1253,7 @@ impl Snapshot {
 
     async fn reconcile(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
         check_catalog(tx, id).await?;
+        job_import::reconcile_native_columns(tx).await?;
         for (table, rows) in TABLES.iter().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }

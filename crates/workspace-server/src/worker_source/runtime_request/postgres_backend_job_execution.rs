@@ -221,6 +221,7 @@ impl PostgresCatalog {
               ON (a.workspace_id,a.job_id,a.attempt)=(j.workspace_id,j.job_id,j.current_attempt)
               WHERE j.workspace_id=$1 AND j.state='pending' AND a.state='reserved'
                 AND j.input_disposition='available' AND j.memory_origin_json IS NOT NULL
+                AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
                 AND ($2::text IS NULL OR j.job_id COLLATE \"C\" > $2)
               ORDER BY j.job_id COLLATE \"C\" LIMIT 100",
                     &[&workspace, &after],
