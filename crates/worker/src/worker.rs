@@ -390,6 +390,61 @@ impl PendingActivationState {
 
 pub const DEFAULT_NOTIFICATION_COALESCE_DELAY: Duration = Duration::from_secs(2);
 
+/// Result of checking the retained receipt window. This is not proof of the
+/// Session's identity or control of its storage. An absent, conflicted, or
+/// undecodable receipt cannot establish that a delivery was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedNotificationAcceptance {
+    Matched,
+    Indeterminate,
+}
+
+/// Inspect the latest checkpoint interpreted by restore, not an arbitrary old
+/// checkpoint that might have been superseded. The caller must first fence the
+/// original Runtime and validate the exact Worker, Session, and active Segment.
+/// This makes no submissions and does not change checkpoint retention.
+pub fn retained_backend_notification_acceptance(
+    state: &session_store::RestoredState,
+    delivery_id: &str,
+    content: &str,
+) -> RetainedNotificationAcceptance {
+    use RetainedNotificationAcceptance::{Indeterminate, Matched};
+    if delivery_id.trim().is_empty() || delivery_id.len() > MAX_ACTIVATION_REQUEST_ID_BYTES {
+        return Indeterminate;
+    }
+    let Some((_, payload)) = state
+        .extensions
+        .iter()
+        .rev()
+        .find(|(domain, _)| domain == SESSION_PENDING_ACTIVATIONS_EXTENSION_DOMAIN)
+    else {
+        return Indeterminate;
+    };
+    let Ok(checkpoint) = <PendingActivationState as serde::Deserialize>::deserialize(payload)
+    else {
+        return Indeterminate;
+    };
+    if checkpoint.notification_receipts.len() > MAX_NOTIFICATION_RECEIPTS {
+        return Indeterminate;
+    }
+    let namespace = protocol::AuthenticatedInputSource::Backend {
+        operation_id: delivery_id.into(),
+    }
+    .namespace();
+    let mut receipts = checkpoint.notification_receipts.iter().filter(|receipt| {
+        receipt.notification_request_id == delivery_id && receipt.source_namespace == namespace
+    });
+    if receipts
+        .next()
+        .is_some_and(|r| r.payload_digest == notification_payload_digest(content))
+        && receipts.next().is_none()
+    {
+        Matched
+    } else {
+        Indeterminate
+    }
+}
+
 fn notification_payload_digest(message: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -18808,8 +18863,23 @@ permission = "write"
                 .unwrap();
         };
         let id = "worker-lifecycle:eviction-contrast";
+        let evidence = |body| {
+            retained_backend_notification_acceptance(
+                &session_store::collect_state(&handle.persisted_entries_for_test()),
+                id,
+                body,
+            )
+        };
         assert!(accept(id));
         commit();
+        assert_eq!(
+            evidence("unchanged body"),
+            RetainedNotificationAcceptance::Matched
+        );
+        assert_eq!(
+            evidence("changed body"),
+            RetainedNotificationAcceptance::Indeterminate
+        );
         assert!(!accept(id));
         // Same Runtime, same Session, same payload. Advance only the generic
         // receipt window, not any credentials or destination identity.
@@ -18817,6 +18887,10 @@ permission = "write"
             assert!(accept(&format!("unrelated-{i}")));
             commit();
         }
+        assert_eq!(
+            evidence("unchanged body"),
+            RetainedNotificationAcceptance::Indeterminate
+        );
         assert!(
             accept(id),
             "current bounded receipt cache cannot prove arbitrary legacy replay"

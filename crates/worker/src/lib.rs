@@ -85,3 +85,5 @@ pub use worker::{
     WorkspaceWorkerDiscoveryRequest, apply_worker_manifest, marker_workspace_client,
     unavailable_workspace_client,
 };
+
+pub use worker::{RetainedNotificationAcceptance, retained_backend_notification_acceptance};
