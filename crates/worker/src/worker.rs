@@ -18773,6 +18773,72 @@ permission = "write"
     }
 
     #[test]
+    fn notification_same_session_and_id_replays_as_new_after_receipt_eviction() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = PendingSubmissionHandle::for_test(temp.path());
+        let accept = |id: &str| {
+            handle
+                .accept_notification_from_source(
+                    id.into(),
+                    "unchanged body".into(),
+                    protocol::AuthenticatedInputSource::Backend {
+                        operation_id: id.into(),
+                    }
+                    .namespace(),
+                    WorkerHistoryProvenance::BackendInstruction {
+                        operation_id: Some(id.into()),
+                    },
+                )
+                .unwrap()
+        };
+        let commit = || {
+            let mut batch = handle.prepare_notification_batch();
+            assert_eq!(batch.len(), 1);
+            let (notification, identity) = batch.pop().unwrap();
+            handle
+                .commit_notification(
+                    &identity,
+                    SystemItem::Notification {
+                        body: notification.message.clone(),
+                        message: notification.message,
+                        prompt_provenance: None,
+                    },
+                    Some(notification.provenance),
+                )
+                .unwrap();
+        };
+        let id = "worker-lifecycle:eviction-contrast";
+        assert!(accept(id));
+        commit();
+        assert!(!accept(id));
+        // Same Runtime, same Session, same payload. Advance only the generic
+        // receipt window, not any credentials or destination identity.
+        for i in 0..MAX_NOTIFICATION_RECEIPTS {
+            assert!(accept(&format!("unrelated-{i}")));
+            commit();
+        }
+        assert!(
+            accept(id),
+            "current bounded receipt cache cannot prove arbitrary legacy replay"
+        );
+        commit();
+        let accepted = handle
+            .persisted_entries_for_test()
+            .iter()
+            .filter(|entry| {
+                matches!(entry, LogEntry::AnnotatedSystemItem { entry, .. }
+                if matches!(entry.item, SystemItem::Notification { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            accepted,
+            MAX_NOTIFICATION_RECEIPTS + 2,
+            "the old failed-ack replay really adds a duplicate"
+        );
+    }
+
+    #[test]
     fn notification_batch_preserves_fifo_order_and_notification_dedupes() {
         let temp = tempfile::tempdir().unwrap();
         let handle = PendingSubmissionHandle::for_test(temp.path());

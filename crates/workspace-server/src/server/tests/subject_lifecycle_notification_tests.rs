@@ -701,3 +701,293 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
         "LIFECYCLE_UNKNOWN_FACTS new terminal accepted by P2 and read in explicit model turn; old delivery absent from P2 canonical receipts; stopped/policy-denied terminal pending without request or implicit start; old unknown never becomes ACK"
     );
 }
+
+/// Verify the positive case only: owner reauthorizes a binding which points to
+/// the same live Runtime and retained Controller. This is not an attestation
+/// that a newly registered endpoint owns the old filesystem or Session.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn restored_pg_sender_generation_replays_once_on_same_runtime_controller() {
+    use crate::worker_source::{CatalogEndpoint, OpenCatalog, PgFixture, PostgresCatalog};
+    use tokio_postgres::{NoTls, config::Host};
+
+    let mut f = ConnectedBody::with_model(ManagementModel).await;
+    let subject = f.subject("lifecycle-binding-generation").await;
+    f.mutate(&subject, "/start", absent_start("reauth-parent-start"))
+        .await;
+    let current = f.read(&subject).await;
+    let parent = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        current["current"]["worker_id"].as_str().unwrap(),
+    );
+    super::super::chat_tests::adopt_chat_defaults(&f.connected.api, &f.connected.owner).await;
+    let conversation = f
+        .ok(
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations"),
+            json!({"operation_id":"reauth-parent-chat","subject_id":subject}),
+        )
+        .await;
+    let messages = format!(
+        "/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",
+        conversation["id"].as_str().unwrap()
+    );
+    lifecycle_body_turn(&mut f, &messages, &parent, "REAUTH_PARENT_WARMUP").await;
+
+    let api = &f.connected.api;
+    let old = api
+        .config_store
+        .get_workspace_runtime_binding(TEST_WORKSPACE_ID, CONNECTED_RUNTIME)
+        .unwrap()
+        .unwrap();
+    let material: Arc<dyn WorkspaceSigningMaterialStore> =
+        Arc::new(FsWorkspaceSigningMaterialStore::new(
+            workspace_signing_material_root(&api.config.database_path),
+        ));
+    let signer = api
+        .store
+        .get_workspace_signing_identity(TEST_WORKSPACE_ID)
+        .unwrap()
+        .unwrap();
+    let actor = test_owner_actor();
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let [Host::Unix(socket)] = config.get_hosts() else {
+        panic!("fixture must use a private Unix socket")
+    };
+    let catalog_id = Uuid::now_v7();
+    let endpoint = || CatalogEndpoint {
+        socket_dir: socket,
+        port: config.get_ports()[0],
+        database: config.get_dbname().unwrap(),
+        user: config.get_user().unwrap(),
+        catalog_id,
+    };
+    let catalog = Arc::new(
+        PostgresCatalog::open(endpoint(), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap(),
+    );
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    db.batch_execute("SET search_path=yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO accounts VALUES ($1,'user','lifecycle-fixture','Owner','1','1')",
+        &[&actor.account_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO users VALUES ($1,$2,'lifecycle-fixture','Owner','1','1')",
+        &[&actor.user_id, &actor.account_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO workspaces VALUES ($1,'Fixture','active','1','1',$2)",
+        &[&old.workspace_id, &actor.account_id],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO workspace_signing_identities VALUES ($1,$2,$3,$4,$5,$6,'active',$7,$8,$9)",
+        &[
+            &signer.workspace_id,
+            &signer.key_id,
+            &signer.algorithm,
+            &signer.public_key,
+            &signer.public_key_fingerprint,
+            &signer.private_material_ref,
+            &signer.created_at,
+            &signer.provisioned_at,
+            &signer.updated_at,
+        ],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO workspace_runtime_bindings
+        (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,binding_id,authentication_mode,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'workspace_identity',$8,$9)",
+        &[&old.workspace_id,&old.runtime_id,&old.display_name,&old.base_url,&old.public_key,&old.public_key_fingerprint,
+            &old.binding_id,&old.created_at,&old.updated_at]).await.unwrap();
+    db.execute(
+        "INSERT INTO worker_registry
+        (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+        VALUES ($1,$2,$3,'Parent','normal','1','1')",
+        &[&old.workspace_id, &old.runtime_id, &parent.worker_id],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO worker_control_grants
+        (workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,
+         relation,origin,permissions_json,operation_id,created_at)
+        VALUES ($1,'fixture-grant',$2,$3,$2,'fixture-child','spawned','worker_spawn','[\"observe\"]','fixture-op','1')",
+        &[&old.workspace_id,&old.runtime_id,&parent.worker_id]).await.unwrap();
+    let notice = catalog
+        .capture_lifecycle_event(
+            &old.workspace_id,
+            "fixture-grant",
+            &crate::store::WorkerLifecycleEvent {
+                event_id: "run:fixture:terminal".into(),
+                occurred_at: "2026-12-28T12:00:00Z".into(),
+                outcome: crate::store::WorkerLifecycleOutcome::Completed,
+                session_entry_ref: Some("fixture".into()),
+                run_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let target = crate::store::TicketWorkerNotificationTarget {
+        worker: parent.clone(),
+        authentication_binding_id: old.binding_id.clone(),
+    };
+    let body = catalog
+        .prepare_lifecycle_delivery(&old, &notice, "REAUTH_ACCEPTANCE_TEST", &target)
+        .await
+        .unwrap()
+        .unwrap();
+    let observe =
+        || lifecycle_checkpoint(&f.connected.runtime_root, &f.connected.factory, &parent).unwrap();
+    let send = async |catalog: Arc<PostgresCatalog>,
+                      binding: WorkspaceRuntimeBinding,
+                      id: String,
+                      content: String| {
+        let mut remote = remote_runtime_config_from_binding(&binding).unwrap();
+        remote.strict_public_egress = false;
+        remote.workspace_authorization =
+            Some(crate::hosts::WorkspaceRuntimeAuthorization::postgres(
+                catalog,
+                material.clone(),
+                f.connected.backend_url.clone(),
+                binding,
+            ));
+        RemoteWorkerRuntime::new(
+            remote,
+            TEST_WORKSPACE_ID.into(),
+            f.connected.backend_url.clone(),
+        )
+        .unwrap()
+        .test_notify_postgres(parent.worker_id.clone(), id, content)
+        .await
+    };
+    let before = observe()["next_activation_sequence"].as_u64().unwrap();
+    // The old sender gets an acceptance, but dies before saving its PG ACK.
+    (send(
+        catalog.clone(),
+        old.clone(),
+        notice.delivery_id.clone(),
+        body.clone(),
+    )
+    .await)
+        .unwrap();
+    let accepted = observe();
+    assert_eq!(
+        accepted["next_activation_sequence"].as_u64(),
+        Some(before + 1)
+    );
+    assert_eq!(
+        accepted["notification_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["notification_request_id"] == notice.delivery_id
+                && r["source_namespace"] == format!("backend:{}", notice.delivery_id))
+            .count(),
+        1
+    );
+    // Admit the legacy trust through the real PG reauthorization CAS. The
+    // isolated Runtime fixture itself remains on the exact same Session root.
+    db.execute(
+        "INSERT INTO legacy_workspace_runtime_bindings (workspace_id,runtime_id) VALUES ($1,$2)",
+        &[&old.workspace_id, &old.runtime_id],
+    )
+    .await
+    .unwrap();
+    let mut proposed = old.clone();
+    proposed.public_key = RuntimeIdentityMaterial::generate(CONNECTED_RUNTIME)
+        .unwrap()
+        .public_key;
+    proposed.public_key_fingerprint.clear();
+    let replacement = catalog
+        .replace_imported_runtime_key(proposed, &old.binding_id, &actor, material.as_ref())
+        .await
+        .unwrap();
+    assert_ne!(old.binding_id, replacement.binding_id);
+    drop(catalog);
+    drop(db);
+    driver.abort();
+    pg.restart().await;
+    let catalog = Arc::new(
+        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        catalog
+            .pending_lifecycle_deliveries(&replacement, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        send(
+            catalog.clone(),
+            old.clone(),
+            notice.delivery_id.clone(),
+            body.clone()
+        )
+        .await
+        .is_err()
+    );
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let request = db.query_one(
+        "SELECT r.content,r.target_json,a.delivery_id IS NOT NULL
+         FROM yoi_catalog.worker_lifecycle_notification_requests r
+         LEFT JOIN yoi_catalog.worker_lifecycle_notification_acknowledgements a USING(workspace_id,delivery_id)
+         WHERE r.workspace_id=$1 AND r.delivery_id=$2", &[&replacement.workspace_id,&notice.delivery_id],
+    ).await.unwrap();
+    let saved_body: String = request.get(0);
+    let saved_target: crate::store::TicketWorkerNotificationTarget =
+        serde_json::from_str(request.get::<_, &str>(1)).unwrap();
+    assert_eq!(saved_body, body);
+    assert_eq!(saved_target, target);
+    assert!(!request.get::<_, bool>(2));
+    drop(db);
+    driver.abort();
+    // Test-only retransmit. Do NOT modify the pinned request or enable this
+    // branch for production until store continuity and receipt retention are proven.
+    (send(
+        catalog.clone(),
+        replacement.clone(),
+        notice.delivery_id.clone(),
+        saved_body,
+    )
+    .await)
+        .unwrap();
+    assert_eq!(
+        observe()["next_activation_sequence"].as_u64(),
+        Some(before + 1)
+    );
+    assert_eq!(
+        observe()["notification_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["notification_request_id"] == notice.delivery_id)
+            .count(),
+        1
+    );
+    // Same route can accept a distinct delivery rather than returning a canned ACK.
+    let control_id = format!("{}-control", notice.delivery_id);
+    send(catalog, replacement, control_id, body).await.unwrap();
+    assert_eq!(
+        observe()["next_activation_sequence"].as_u64(),
+        Some(before + 2)
+    );
+    pg.stop();
+}
