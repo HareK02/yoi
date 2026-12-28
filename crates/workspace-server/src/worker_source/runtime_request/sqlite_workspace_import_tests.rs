@@ -1736,3 +1736,6 @@ mod external_workdir;
 
 #[path = "sqlite_feature_create_import_tests.rs"]
 mod feature_create;
+
+#[path = "sqlite_passkey_import_tests.rs"]
+mod passkey_import_tests;

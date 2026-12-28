@@ -1,6 +1,6 @@
 //! Real product startup from the oldest supported catalog to the current one.
-//! Run these opt-in cases with the official v24 binary in
-//! `YOI_E2E_V24_SERVER_BIN` and the candidate in `YOI_E2E_SERVER_BIN`;
+//! Run these opt-in cases with the official v25 binary in
+//! `YOI_E2E_V25_SERVER_BIN` and the candidate in `YOI_E2E_SERVER_BIN`;
 //! neither binary is built here.
 
 use super::*;
@@ -29,12 +29,12 @@ struct UpgradeFixture {
 }
 
 impl UpgradeFixture {
-    async fn from_official_v24() -> Self {
-        let v24 = fs::canonicalize(
-            std::env::var_os("YOI_E2E_V24_SERVER_BIN")
-                .expect("set YOI_E2E_V24_SERVER_BIN to the official v24 yoi-server binary"),
+    async fn from_official_v25() -> Self {
+        let v25 = fs::canonicalize(
+            std::env::var_os("YOI_E2E_V25_SERVER_BIN")
+                .expect("set YOI_E2E_V25_SERVER_BIN to the official v25 yoi-server binary"),
         )
-        .expect("resolve the supplied v24 yoi-server binary");
+        .expect("resolve the supplied v25 yoi-server binary");
         let product = Product::with_selector(CatalogSelector::Product);
         let pg = PgFixture::start().await;
         let pg_config = pg.config();
@@ -47,11 +47,11 @@ impl UpgradeFixture {
         let driver = tokio::spawn(connection);
 
         // Use the same private root, catalog identity, drive root and DB for
-        // both binaries. The old process, not test SQL, creates the v24 schema.
+        // both binaries. The old process, not test SQL, creates the v25 schema.
         let old = product
             .fixture
             .spawn_private_product(
-                &v24,
+                &v25,
                 &[
                     "serve",
                     "--listen",
@@ -66,12 +66,12 @@ impl UpgradeFixture {
         ready(&old, &http).await;
         assert_eq!(
             catalog_version(&db).await,
-            24,
-            "expected a v24 source catalog"
+            25,
+            "expected a v25 source catalog"
         );
         old.shutdown().unwrap();
         assert!(!service_objects(&db).await.is_empty());
-        assert_eq!(audit_provenance_column(&db).await, None);
+        assert_eq!(audit_provenance_column(&db).await, Some(true));
         seed_retained_plugin_rows(&mut db).await;
         let retained = plugin_snapshot(&db).await;
 
@@ -263,17 +263,17 @@ async fn service_objects(db: &PgClient) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v24/current yoi-server binaries"]
-async fn official_v24_upgrades_to_current_with_retained_plugin_rows() {
-    let fixture = UpgradeFixture::from_official_v24().await;
+#[ignore = "requires pinned PostgreSQL and explicit v25/current yoi-server binaries"]
+async fn official_v25_upgrades_to_current_with_retained_plugin_rows() {
+    let fixture = UpgradeFixture::from_official_v25().await;
     fixture.assert_current_startup().await;
     fixture.finish();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v24/current yoi-server binaries"]
-async fn official_v24_survives_late_v26_ddl_conflict() {
-    let fixture = UpgradeFixture::from_official_v24().await;
+#[ignore = "requires pinned PostgreSQL and explicit v25/current yoi-server binaries"]
+async fn official_v25_survives_late_v26_ddl_conflict() {
+    let fixture = UpgradeFixture::from_official_v25().await;
     let before = service_objects(&fixture.db).await;
     fixture
         .db
@@ -286,8 +286,8 @@ async fn official_v24_survives_late_v26_ddl_conflict() {
         fixture.product.serve(&fixture.config, false),
         "DB executor unavailable",
     );
-    assert_eq!(catalog_version(&fixture.db).await, 24);
-    assert_eq!(audit_provenance_column(&fixture.db).await, None);
+    assert_eq!(catalog_version(&fixture.db).await, 25);
+    assert_eq!(audit_provenance_column(&fixture.db).await, Some(true));
     assert_eq!(plugin_snapshot(&fixture.db).await, fixture.retained);
     assert_eq!(service_objects(&fixture.db).await, before);
     fixture

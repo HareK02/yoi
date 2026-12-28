@@ -225,6 +225,8 @@ mod job_recovery_history;
 mod legacy_assets;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
+#[path = "sqlite_passkey_import.rs"]
+mod passkey;
 #[path = "sqlite_plugin_data_import.rs"]
 mod plugin_data;
 #[path = "sqlite_repository_access_import.rs"]
@@ -370,6 +372,7 @@ const TABLES: &[Table] = &[
 fn imported_tables() -> impl Iterator<Item = &'static Table> {
     TABLES
         .iter()
+        .chain(passkey::TABLES)
         .chain(flow_sources::TABLES)
         .chain(job_recovery_history::TABLES)
         .chain(notification_history::TABLES)
@@ -1101,6 +1104,7 @@ impl Snapshot {
         external_workdir::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;
+        passkey::validate(&conn)?;
         runtime_enrollment::validate(&conn)?;
         crate::repository_access::sqlite_archive::validate(&conn, data_root)?;
         for (sql, reason) in [

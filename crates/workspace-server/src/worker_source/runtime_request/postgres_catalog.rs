@@ -31,7 +31,8 @@ use crate::{
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 26;
+// v27 retains Passkey ceremony state and addition results without API cutover.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 27;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -97,6 +98,7 @@ const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementa
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
+const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -555,7 +557,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        24 | 25 | VERSION => (),
+        25 | 26 | VERSION => (),
+        24 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v24 must be upgraded with a v26 Server".into(),
+        )),
         23 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v23 must be upgraded with a v25 Server".into(),
         )),
@@ -689,16 +694,22 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if !service.iter().all(|present| *present) {
         return Err(unsupported_version());
     }
-    match (version, audit_provenance) {
-        (VERSION, true) if archives.iter().all(|present| *present) => return Ok(()),
-        (25, true) if archives.iter().all(|present| !present) => (),
-        (24, false) if archives.iter().all(|present| !present) => tx
-            .batch_execute(AUDIT_PROVENANCE_SCHEMA)
+    if !audit_provenance {
+        return Err(unsupported_version());
+    }
+    let passkey = passkey_ceremony_shape(tx).await?;
+    let archives_present = archives.iter().all(|present| *present);
+    let archives_absent = archives.iter().all(|present| !present);
+    match version {
+        VERSION if archives_present && passkey == [true; 5] => return Ok(()),
+        26 if archives_present && passkey == [false; 5] => (),
+        25 if archives_absent && passkey == [false; 5] => tx
+            .batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -708,6 +719,30 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+async fn passkey_ceremony_shape(tx: &Transaction<'_>) -> Result<[bool; 5]> {
+    let row = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.auth_challenges') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_addition_codes') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_addition_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_credential_owner_unique') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid=to_regclass('yoi_catalog.passkey_addition_receipts')
+                          AND conname='passkey_receipt_credential_owner'
+                          AND contype='f' AND convalidated)",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok([
+        row.try_get(0).map_err(unavailable)?,
+        row.try_get(1).map_err(unavailable)?,
+        row.try_get(2).map_err(unavailable)?,
+        row.try_get(3).map_err(unavailable)?,
+        row.try_get(4).map_err(unavailable)?,
+    ])
 }
 
 async fn install_service_v24(tx: &Transaction<'_>) -> Result<()> {
@@ -896,6 +931,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .map_err(unavailable)?;
     install_service_v24(tx).await?;
     tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

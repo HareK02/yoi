@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 24 | 25));
+    assert!(matches!(version, 25 | 26));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -90,8 +90,11 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 25 {
-        db.batch_execute(include_str!("postgres_audit_provenance.sql"))
+    db.batch_execute(include_str!("postgres_audit_provenance.sql"))
+        .await
+        .unwrap();
+    if version == 26 {
+        db.batch_execute(include_str!("postgres_legacy_asset_archives.sql"))
             .await
             .unwrap();
     }
@@ -185,7 +188,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(24), Some(25)] {
+    for source in [None, Some(25), Some(26)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -583,14 +586,14 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v24_job_stays_native_and_can_take_its_original_claim() {
+async fn adopted_v25_job_stays_native_and_can_take_its_original_claim() {
     use crate::backend_job::{BackendJobAttemptState, BackendJobRequest};
 
     const AT: &str = "2026-01-02T03:04:05+00:00";
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 24).await;
+    seed_supported_catalog(&db.client, 25).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
@@ -652,16 +655,16 @@ async fn adopted_v24_job_stays_native_and_can_take_its_original_claim() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v24_catalog_upgrade_rolls_back_when_v26_archive_ddl_fails() {
+async fn v25_catalog_upgrade_rolls_back_when_passkey_ddl_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 24).await;
+    seed_supported_catalog(db, 25).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // The name collision is encountered after the audit column and several
-    // archive tables have been created inside the migration transaction.
-    db.batch_execute("CREATE INDEX idx_artifacts_repository ON workspaces(workspace_id)")
+    // Force a late DDL collision after v26 and the other Passkey tables have
+    // been provisionally installed in the same transaction.
+    db.batch_execute("CREATE TYPE passkey_addition_receipts AS ENUM ('fixture-collision')")
         .await
         .unwrap();
     let shape = async || {
@@ -669,10 +672,8 @@ async fn v24_catalog_upgrade_rolls_back_when_v26_archive_ddl_fails() {
             .query_one(
                 "SELECT schema_version,
                     to_regclass('yoi_catalog.typed_ticket_resources') IS NOT NULL,
-                    to_regclass('yoi_catalog.artifacts') IS NOT NULL,
-                    EXISTS (SELECT 1 FROM pg_attribute
-                        WHERE attrelid = 'yoi_catalog.audit_events'::regclass
-                          AND attname = 'sqlite_imported' AND NOT attisdropped)
+                    to_regclass('yoi_catalog.auth_challenges') IS NOT NULL,
+                    to_regclass('yoi_catalog.passkey_addition_receipts') IS NOT NULL
              FROM catalog_identity",
                 &[],
             )
@@ -683,28 +684,32 @@ async fn v24_catalog_upgrade_rolls_back_when_v26_archive_ddl_fails() {
             std::array::from_fn::<_, 3, _>(|i| row.get::<_, bool>(i + 1)),
         )
     };
-    assert_eq!(shape().await, (24, [false; 3]));
+    assert_eq!(shape().await, (25, [false; 3]));
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(shape().await, (24, [false; 3]));
-    db.batch_execute("DROP INDEX idx_artifacts_repository")
+    assert_eq!(shape().await, (25, [false; 3]));
+    db.batch_execute("DROP TYPE passkey_addition_receipts")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
     assert_eq!(shape().await, (VERSION, [true; 3]));
-    db.batch_execute("DROP TRIGGER workdir_ssh_archive_blocks_candidates ON workdir_create_credential_candidates").await.unwrap();
+    db.batch_execute(
+        "ALTER TABLE passkey_addition_receipts DROP CONSTRAINT passkey_receipt_credential_owner",
+    )
+    .await
+    .unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
     fixture.stop();
 }
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v24_upgrade_defaults_existing_and_new_native_audit_rows_to_false() {
+async fn v25_upgrade_preserves_native_audit_provenance_and_retained_service() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 24).await;
+    seed_supported_catalog(db, 25).await;
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');",
@@ -735,9 +740,9 @@ async fn v24_upgrade_defaults_existing_and_new_native_audit_rows_to_false() {
         (row.get::<_, i32>(0), row.get::<_, u32>(1))
     };
     let (version, service_oid) = state().await;
-    assert_eq!(version, 24);
+    assert_eq!(version, 25);
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // A current marker is not enough when the v25 column is still missing.
+    // A current marker is not enough when the later v26 and v27 tables are missing.
     let set_version = async |version: i32| {
         db.execute(
             "UPDATE catalog_identity SET schema_version = $1",
