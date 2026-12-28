@@ -8,7 +8,7 @@ use std::sync::Arc;
 use worker_runtime::{
     Runtime, RuntimeWorkspaceScope,
     auth::RuntimeIdentityMaterial,
-    catalog::{CreateWorkerRequest, ProfileSourceArchiveSource},
+    catalog::{CreateWorkerRequest, ProfileSourceArchiveSource, WorkspaceApiRef},
     fs_store::{FencedLifecycleReceiptSource, FsRuntimeStoreOptions},
     identity::{WorkerId, WorkerRef},
     interaction::WorkerInput,
@@ -17,6 +17,7 @@ use worker_runtime::{
 
 const RUNTIME: &str = "external";
 const CONTENT: &str = "unchanged lifecycle delivery";
+const FIXTURE_BACKEND: &str = "http://127.0.0.1:0";
 
 #[derive(Clone)]
 struct NoModel;
@@ -164,7 +165,7 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
         .unwrap();
         std::fs::File::create(native_root.join("auth-command.lock")).unwrap();
         assert!(FencedLifecycleReceiptSource::open_original(&native_root).is_err());
-        let scope = RuntimeWorkspaceScope::new("workspace", "receipt-fixture");
+        let scope = RuntimeWorkspaceScope::new("workspace", FIXTURE_BACKEND);
         let selector = ProfileSelector::Builtin("builtin:companion".into());
         runtime
             .create_worker_scoped(
@@ -184,7 +185,13 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
                     workdir_attachments: vec![],
                     worker_observation_enabled: false,
                     worker_observation_grants: vec![],
-                    workspace_api: None,
+                    // The companion profile has Workspace tools (including
+                    // Ticket). Create its Workspace context normally; no tool
+                    // or Backend HTTP request is needed to accept Notify.
+                    workspace_api: Some(WorkspaceApiRef {
+                        workspace_id: "workspace".into(),
+                        base_url: FIXTURE_BACKEND.into(),
+                    }),
                     memory_settings: None,
                     feature_initialization: Default::default(),
                     plugin_execution: None,
