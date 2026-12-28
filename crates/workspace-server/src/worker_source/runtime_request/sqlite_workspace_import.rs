@@ -1028,7 +1028,7 @@ fn related_worker_source_matches_actor(
         })
 }
 
-fn validate_user_notifications(conn: &Connection) -> Result<()> {
+fn validate_user_notifications(conn: &Connection, lifecycle_checked: bool) -> Result<()> {
     // A personal delivery is already settled only when the original Inbox row
     // exists and matches the saved Ticket facts. Do not turn an unpaired
     // delivery into a new notification, even when the recipient still exists.
@@ -1059,7 +1059,8 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
         SELECT CASE
           WHEN EXISTS(SELECT 1 FROM main.notification_sources s
              LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
-             WHERE s.role<>'backend_job' AND (d.disposition IS NULL OR (d.disposition<>'suppress' AND
+             WHERE s.role<>'backend_job'
+               AND NOT (?1 AND s.role='worker_lifecycle') AND (d.disposition IS NULL OR (d.disposition<>'suppress' AND
                 (d.disposition<>'deliver' OR s.role<>'conversation_user' OR NOT EXISTS(
                     SELECT 1 FROM matched m WHERE m.sequence=s.sequence)))))
           THEN 'unsupported unsettled SQLite Ticket notification; missing compatible saved User notification'
@@ -1076,7 +1077,7 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
           WHEN EXISTS(SELECT 1 FROM creation_order WHERE first_sequence<=previous_first)
           THEN 'SQLite User notification creation order mismatch'
         END",
-        [], |row| row.get(0),
+        [lifecycle_checked], |row| row.get(0),
     )?;
     mismatch.map_or(Ok(()), |reason| Err(reject(reason)))
 }
@@ -1260,7 +1261,9 @@ impl Snapshot {
         implementation_results::validate(&conn)?;
         let active_start_subjects = feature_create::validate(&conn)?;
         subject_import::validate(&conn, native_subjects, &active_start_subjects)?;
-        validate_user_notifications(&conn)?;
+        // Only the explicit offline path already reconciled every lifecycle
+        // source, decision, prepared request and saved or recovered ack.
+        validate_user_notifications(&conn, original_runtimes.is_some())?;
         ticket_history::validate(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
