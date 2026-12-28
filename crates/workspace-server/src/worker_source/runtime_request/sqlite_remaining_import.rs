@@ -65,14 +65,38 @@ pub(super) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
 }
 
 fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
+    // An unbound pending SSH create is still outside this conversion. A
+    // bound pending/failed create is admitted only with the complete saved
+    // holds, never with inferred current keys. Source FK preflight confirms
+    // that each hold names the exact candidate and key version.
+    for (sql, reason) in [
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_operations o
+            WHERE o.state='pending' AND o.source_kind='ssh' AND NOT EXISTS
+                (SELECT 1 FROM main.workdir_create_credential_retentions r
+                 WHERE (r.workspace_id,r.operation_id)=(o.workspace_id,o.operation_id)))",
+         "pending SQLite Repository SSH Workdir create has no retained key version"),
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_credential_retentions r
+            JOIN main.workdir_create_operations o USING(workspace_id,operation_id)
+            WHERE o.state='succeeded' OR o.source_kind IS NOT 'ssh')",
+         "SQLite Workdir credential retention has no unfinished SSH create"),
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_credential_candidates c
+            JOIN main.workdir_create_operations o USING(workspace_id,operation_id)
+            WHERE o.state<>'succeeded' AND NOT EXISTS
+                (SELECT 1 FROM main.workdir_create_credential_retentions r
+                 WHERE (r.workspace_id,r.operation_id,r.ordinal)=(c.workspace_id,c.operation_id,c.ordinal)))",
+         "SQLite unfinished Workdir candidate is missing its exact key retention"),
+    ] {
+        if conn.query_row(sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(reject(reason));
+        }
+    }
     let mut candidates = conn.prepare(
         "SELECT DISTINCT workspace_id,operation_id FROM workdir_create_credential_candidates",
     )?;
     let mut rows = candidates.query([])?;
     while let Some(row) = rows.next()? {
-        let invalid = || {
-            reject("SQLite Workdir credential candidates lack consistent completed SSH evidence")
-        };
+        let invalid =
+            || reject("SQLite Workdir credential candidates lack consistent SSH evidence");
         let operation = read_workdir_create_operation(
             conn,
             &row.get::<_, String>(0)?,
@@ -81,12 +105,9 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
         .ok()
         .flatten()
         .ok_or_else(invalid)?;
-        // Only success released the SQLite key retentions. The general inventory
-        // gate still rejects any surviving retention. Legacy SSH archives
-        // are validated separately and cannot have live candidates.
-        if operation.state != "succeeded"
-            || operation.source_kind.as_deref() != Some("ssh")
-            || operation.failure.is_some()
+        // Legacy SSH archives are validated separately and cannot have live candidates.
+        if operation.source_kind.as_deref() != Some("ssh")
+            || (operation.state == "succeeded" && operation.failure.is_some())
             || !matches!(
                 operation.repository_access_mode.as_deref(),
                 Some("read_only" | "read_write")

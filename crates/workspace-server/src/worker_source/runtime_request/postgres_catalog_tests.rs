@@ -860,7 +860,7 @@ async fn adopted_v26_upgrade_preserves_ticket_receipts() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 26).await;
+    migrations::seed_supported_catalog(db, 27).await;
     db.batch_execute(
         "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)

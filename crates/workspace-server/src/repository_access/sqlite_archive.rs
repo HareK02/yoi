@@ -13,11 +13,6 @@ pub(crate) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
     // mismatched version/receipt cannot be repaired from the current view.
     for (sql, reason) in [
         (
-            "SELECT EXISTS(SELECT 1 FROM main.workdir_create_operations
-               WHERE state='pending' AND source_kind='ssh')",
-            "pending SQLite Repository SSH Workdir create cannot be resumed by the importer",
-        ),
-        (
             // Audit survives resource deletion. Missing receipts must not turn
             // an already accepted operation ID into a fresh admission.
             "SELECT EXISTS(SELECT 1 FROM main.repository_secret_audit_events a

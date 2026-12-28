@@ -101,7 +101,7 @@ fn remaining_preflight_preserves_fences_instead_of_repairing_history() {
         ),
         (
             "UPDATE workdir_create_operations SET state='failed'",
-            "consistent completed SSH evidence",
+            "missing its exact key retention",
         ),
     ] {
         let (_dir, path) = archive_with(|db| {

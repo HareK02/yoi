@@ -33,7 +33,8 @@ use crate::{
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
 // v27 retains legacy Subject deletion evidence and rejects unadopted fences.
 // v28 retains Passkey ceremony state and addition results without API cutover.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 28;
+// v29 guards imported SSH key holds and legacy Restore requests.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 29;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -100,6 +101,7 @@ const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_sc
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
+const LEGACY_OPERATION_FENCES_SCHEMA: &str = include_str!("postgres_legacy_operation_fences.sql");
 const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
@@ -583,7 +585,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        26 | 27 | VERSION => (),
+        27 | 28 | VERSION => (),
+        26 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v26 must be upgraded with a v28 Server".into(),
+        )),
         25 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v25 must be upgraded with a v27 Server".into(),
         )),
@@ -726,20 +731,25 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     {
         return Err(unsupported_version());
     }
-    let subject_deletion = subject_deletion_archive_shape(tx).await?;
-    let subject_deletion_present = subject_deletion.iter().all(|present| *present);
-    let subject_deletion_absent = subject_deletion.iter().all(|present| !present);
+    if !subject_deletion_archive_shape(tx)
+        .await?
+        .iter()
+        .all(|present| *present)
+    {
+        return Err(unsupported_version());
+    }
     let passkey = passkey_ceremony_shape(tx).await?;
+    let fences = legacy_operation_fence_shape(tx).await?;
     match version {
-        VERSION if subject_deletion_present && passkey == [true; 5] => return Ok(()),
-        27 if subject_deletion_present && passkey == [false; 5] => (),
-        26 if subject_deletion_absent && passkey == [false; 5] => tx
-            .batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
+        VERSION if passkey == [true; 5] && fences.iter().all(|present| *present) => return Ok(()),
+        28 if passkey == [true; 5] && fences.iter().all(|present| !present) => (),
+        27 if passkey == [false; 5] && fences.iter().all(|present| !present) => tx
+            .batch_execute(PASSKEY_CEREMONY_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+    tx.batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -749,6 +759,37 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+async fn legacy_operation_fence_shape(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.workdir_create_credential_retentions') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_worker_restore_intents') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_worker_restore_intent_pending_domain') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_create_transition()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_retention_change()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.workdir_create_operations')
+                      AND tgname='imported_ssh_create_transition_fence' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND tgname='imported_ssh_retention_change_fence' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_candidate' AND contype='f'
+                      AND confdeltype='r' AND convalidated),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_key_version' AND contype='f'
+                      AND confdeltype='r' AND convalidated)
+        ]",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
 }
 
 async fn passkey_ceremony_shape(tx: &Transaction<'_>) -> Result<[bool; 5]> {
@@ -991,6 +1032,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

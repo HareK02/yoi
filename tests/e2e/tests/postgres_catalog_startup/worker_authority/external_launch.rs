@@ -30,13 +30,16 @@ use workdir::{
 pub(super) struct ReleaseProbe {
     withhold_receipt: AtomicBool,
     applies: AtomicUsize,
+    restore_requests: AtomicUsize,
 }
 
 impl ReleaseProbe {
     pub(super) fn intercept(&self, request: &axum::extract::Request) -> Option<StatusCode> {
         let path = request.uri().path();
         if request.method() == axum::http::Method::POST && path.starts_with("/v1/workers/") {
-            if path.ends_with("/workdir-attachments/operations") {
+            if path.ends_with("/restore") || path.ends_with("/restore/coordinate") {
+                self.restore_requests.fetch_add(1, SeqCst);
+            } else if path.ends_with("/workdir-attachments/operations") {
                 self.applies.fetch_add(1, SeqCst);
             } else if path.ends_with("/workdir-attachments/operations/observe")
                 && self.withhold_receipt.load(SeqCst)
@@ -333,14 +336,52 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
             .expect("stopped Worker Restore token"),
         request_id: "product-external-worker-restore".into(),
     };
-    let response = http
-        .post(format!(
-            "{backend}{base}/runtimes/{RUNTIME_ID}/workers/{worker}/restore"
-        ))
-        .bearer_auth(token)
-        .json(&restore_request)
-        .send()
-        .await;
+    let restore_url = format!("{backend}{base}/runtimes/{RUNTIME_ID}/workers/{worker}/restore");
+    let send_restore = |request: server_api::WorkerRestoreRequest| {
+        http.post(&restore_url)
+            .bearer_auth(token)
+            .json(&request)
+            .send()
+    };
+    let import_intent = async |request: &server_api::WorkerRestoreRequest, settled: bool| {
+        db.execute(
+            "INSERT INTO yoi_catalog.legacy_worker_restore_intents VALUES
+             ($1,$2,$3,'legacy',$4,$5,$6)",
+            &[
+                &workspace,
+                &RUNTIME_ID,
+                &worker,
+                &request.request_id,
+                &request.expected_observation_token,
+                &settled,
+            ],
+        )
+        .await
+        .unwrap();
+    };
+    let historical = server_api::WorkerRestoreRequest {
+        request_id: "historical-restore".into(),
+        ..restore_request.clone()
+    };
+    import_intent(&historical, true).await;
+    let assert_fenced = async |request: server_api::WorkerRestoreRequest| {
+        let reply = send_restore(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: server_api::WorkerRestoreResponse = reply.json().await.unwrap();
+        assert_eq!(
+            reply.result.state,
+            server_api::WorkerRestoreState::ReconciliationRequired
+        );
+        assert!(reply.result.worker.is_none());
+    };
+    let before = probe.restore_requests.load(SeqCst);
+    assert_fenced(historical.clone()).await;
+    assert_eq!(probe.restore_requests.load(SeqCst), before);
+    assert_eq!(
+        read_restore_owner(runtime, worker, &historical.request_id),
+        Value::Null
+    );
+    let response = send_restore(restore_request.clone()).await;
     // Read the Runtime-owned aggregate even if the HTTP response is lost.
     // Never resubmit the public mutation or replace its request ID/token.
     let owner = read_restore_owner(runtime, worker, &restore_request.request_id);
@@ -386,6 +427,35 @@ pub(super) async fn scenario(fixture: Scenario<'_>) -> ProductCliProcess {
     );
     assert_eq!(attachments().await, startup_links);
     check_operation(&mut provider).await;
+
+    assert!(probe.restore_requests.load(SeqCst) > before);
+    // A lost caller response can leave an importer-visible pending intent
+    // even though its Controller owner already accepted the exact request.
+    import_intent(&restore_request, false).await;
+    let before = probe.restore_requests.load(SeqCst);
+    assert_fenced(restore_request.clone()).await;
+    let alternative = server_api::WorkerRestoreRequest {
+        request_id: "alternative-restore".into(),
+        ..restore_request.clone()
+    };
+    assert_fenced(alternative.clone()).await;
+    let changed = server_api::WorkerRestoreRequest {
+        expected_observation_token: "changed-pinned-token".into(),
+        ..restore_request.clone()
+    };
+    assert_eq!(
+        send_restore(changed).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(probe.restore_requests.load(SeqCst), before);
+    assert_eq!(
+        read_restore_owner(runtime, worker, &restore_request.request_id),
+        owner
+    );
+    assert_eq!(
+        read_restore_owner(runtime, worker, &alternative.request_id),
+        Value::Null
+    );
 
     // Allow the real Runtime apply, but hide its observation receipt from the
     // Server. PG may unlink the closed session before dispatch; it must keep

@@ -565,7 +565,7 @@ fn unsupported_workdir_credential_or_column_is_not_silently_discarded() {
     for (sql, reason) in [
         (
             "INSERT INTO workdir_create_credential_candidates VALUES ('workspace','create',0,'primary','ssh','fingerprint');",
-            "SQLite Workdir credential candidates lack consistent completed SSH evidence",
+            "SQLite Workdir credential candidates lack consistent SSH evidence",
         ),
         (
             "UPDATE workdir_create_operations SET source_uri='unrepresentable' || char(0);",
@@ -1741,3 +1741,6 @@ mod feature_create;
 
 #[path = "sqlite_passkey_import_tests.rs"]
 mod passkey_import_tests;
+
+#[path = "sqlite_legacy_operation_import_tests.rs"]
+mod legacy_operations;

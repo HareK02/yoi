@@ -236,12 +236,25 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
     );
     fs::remove_file(&archive).unwrap();
     db.execute(
-        "DELETE FROM workdir_create_operations WHERE operation_id='uncertain-ssh'",
-        [],
+        "UPDATE workdir_create_operations SET source_uri='ssh://git@repository.example.test/repo',
+            source_fingerprint='fixture', credential_id='key', credential_fingerprint=?1,
+            host_trust_id='trusted', host_trust_fingerprint=?1, repository_access_mode='read_only'
+         WHERE operation_id='uncertain-ssh'",
+        [&before.public_key_fingerprint],
     )
     .unwrap();
-    db.execute("DELETE FROM repositories WHERE repository_id='repo'", [])
-        .unwrap();
+    db.execute(
+        "INSERT INTO workdir_create_credential_candidates VALUES
+            ('workspace','uncertain-ssh',0,'primary','key',?1)",
+        [&before.public_key_fingerprint],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO workdir_create_credential_retentions VALUES
+            ('workspace','uncertain-ssh',0,'key',?1,'existing-credential')",
+        [&before.public_key_fingerprint],
+    )
+    .unwrap();
     drop(db);
     zip();
     let original_archive = fs::read(&archive).unwrap();
@@ -323,6 +336,46 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
 
     let (observer, conn) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(conn);
+    let key_held = observer
+        .query_one(
+            "SELECT credential_operation_id, credential_fingerprint
+         FROM yoi_catalog.workdir_create_credential_retentions WHERE operation_id='uncertain-ssh'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_held.get::<_, &str>(0), "existing-credential");
+    assert_eq!(key_held.get::<_, &str>(1), before.public_key_fingerprint);
+    observer
+        .batch_execute("SET search_path = yoi_catalog, pg_temp")
+        .await
+        .unwrap();
+    use tokio_postgres::error::SqlState;
+    for (sql, expected) in [
+        (
+            "DELETE FROM repository_ssh_credential_keys WHERE operation_id='existing-credential'",
+            SqlState::FOREIGN_KEY_VIOLATION,
+        ),
+        (
+            "DELETE FROM repository_ssh_credentials WHERE credential_id='key'",
+            SqlState::FOREIGN_KEY_VIOLATION,
+        ),
+        (
+            "DELETE FROM workdir_create_operations WHERE operation_id='uncertain-ssh'",
+            SqlState::FOREIGN_KEY_VIOLATION,
+        ),
+        (
+            "UPDATE workdir_create_operations SET state='succeeded' WHERE operation_id='uncertain-ssh'",
+            SqlState::CHECK_VIOLATION,
+        ),
+        (
+            "DELETE FROM workdir_create_credential_retentions WHERE operation_id='uncertain-ssh'",
+            SqlState::CHECK_VIOLATION,
+        ),
+    ] {
+        let error = observer.execute(sql, &[]).await.unwrap_err();
+        assert_eq!(error.code(), Some(&expected), "{sql}: {error}");
+    }
     // The SSH cluster uses caller operation IDs, not a sequence. Check that
     // the shared import still resumes above the archive's outbox high-water mark.
     let next: i64 = observer

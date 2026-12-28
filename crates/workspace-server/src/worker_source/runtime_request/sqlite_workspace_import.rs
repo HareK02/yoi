@@ -223,6 +223,8 @@ mod flow_sources;
 mod job_recovery_history;
 #[path = "sqlite_legacy_asset_import.rs"]
 mod legacy_assets;
+#[path = "sqlite_legacy_operation_import.rs"]
+mod legacy_operations;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
 #[path = "sqlite_passkey_import.rs"]
@@ -381,6 +383,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(runtime_enrollment::TABLES)
         .chain(plugin_data::TABLES)
         .chain(repository_access::TABLES)
+        .chain(legacy_operations::TABLES)
         .chain(configuration::TABLES)
         .chain(external_workdir::TABLES)
         .chain(feature_create::TABLES)
