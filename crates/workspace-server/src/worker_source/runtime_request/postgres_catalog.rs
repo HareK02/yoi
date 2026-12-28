@@ -769,6 +769,10 @@ async fn legacy_operation_fence_shape(tx: &Transaction<'_>) -> Result<Vec<bool>>
             to_regclass('yoi_catalog.legacy_worker_restore_intent_pending_domain') IS NOT NULL,
             to_regprocedure('yoi_catalog.reject_imported_ssh_create_transition()') IS NOT NULL,
             to_regprocedure('yoi_catalog.reject_imported_ssh_retention_change()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_secret_change()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.server_secret_objects')
+                      AND tgname='imported_ssh_secret_change_fence' AND tgenabled='O'),
             EXISTS (SELECT 1 FROM pg_trigger
                     WHERE tgrelid=to_regclass('yoi_catalog.workdir_create_operations')
                       AND tgname='imported_ssh_create_transition_fence' AND tgenabled='O'),
@@ -782,6 +786,10 @@ async fn legacy_operation_fence_shape(tx: &Transaction<'_>) -> Result<Vec<bool>>
             EXISTS (SELECT 1 FROM pg_constraint
                     WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
                       AND conname='retained_ssh_key_version' AND contype='f'
+                      AND confdeltype='r' AND convalidated),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_private_key' AND contype='f'
                       AND confdeltype='r' AND convalidated)
         ]",
         &[],

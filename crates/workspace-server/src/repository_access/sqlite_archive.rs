@@ -70,9 +70,20 @@ pub(crate) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
         }
     }
 
+    // The old operation can pin a non-current version after rotation. Check
+    // that exact sealed object (and its passphrase, if any) against that
+    // version's identity, not the current credential pointer.
     let mut credentials = conn.prepare(
-        "SELECT workspace_id,credential_id,name,public_key_algorithm,public_key_fingerprint,
-                current_operation_id,status,created_at,rotated_at FROM main.repository_ssh_credentials",
+        "WITH versions AS (
+             SELECT workspace_id, credential_id, current_operation_id AS operation_id
+             FROM main.repository_ssh_credentials
+             UNION
+             SELECT workspace_id, credential_id, credential_operation_id
+             FROM main.workdir_create_credential_retentions
+         ) SELECT c.workspace_id,c.credential_id,c.name,k.public_key_algorithm,k.public_key_fingerprint,
+                  k.operation_id,c.status,c.created_at,c.rotated_at
+           FROM versions v JOIN main.repository_ssh_credentials c USING (workspace_id, credential_id)
+           JOIN main.repository_ssh_credential_keys k USING (workspace_id, credential_id, operation_id)",
     )?;
     let mut credentials = credentials.query([])?;
     let Some(mut row) = credentials.next()? else {
@@ -101,7 +112,7 @@ pub(crate) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
         let operation: String = row.get(5)?;
         let workspace = credential.workspace_id.clone();
         let invalid = || {
-            Error::Config("SQLite Repository SSH current credential could not be verified with the original Host key".into())
+            Error::Config("SQLite Repository SSH current or retained key version could not be verified with the original Host key".into())
         };
         let read = |purpose| {
             read_sealed_secret(
