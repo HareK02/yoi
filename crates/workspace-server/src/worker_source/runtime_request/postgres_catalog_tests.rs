@@ -855,12 +855,12 @@ async fn seed_v13_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v24_upgrade_preserves_ticket_receipts() {
+async fn adopted_v25_upgrade_preserves_ticket_receipts() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 24).await;
+    migrations::seed_supported_catalog(db, 25).await;
     db.batch_execute(
         "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)

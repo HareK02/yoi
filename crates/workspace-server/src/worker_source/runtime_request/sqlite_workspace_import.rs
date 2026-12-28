@@ -37,6 +37,9 @@ mod ticket_receipts;
 #[path = "sqlite_backend_job_import.rs"]
 mod job_import;
 
+#[path = "sqlite_launch_config_grant_import.rs"]
+mod launch_config_grants;
+
 #[path = "sqlite_legacy_recording_integrity.rs"]
 mod legacy_recording_integrity;
 #[path = "sqlite_remaining_import.rs"]
@@ -284,6 +287,9 @@ const TABLES: &[Table] = &[
     table!(subject_create_recoveries: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, operation_id Text, create_fingerprint Text, completed Flag),
     table!(subject_worker_releases: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, binding_id Text, operation_id Text, proof Text, completed Flag, cancelled Flag, recording_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
+    table!(worker_launch_policies: workspace_id Text, policy_id Text, authorization_key Text, state Text, policy_json Text, last_operation_key Text),
+    table!(worker_launch_policy_history: workspace_id Text, policy_id Text, operation_key Text, authorization_key Text, policy_json Text),
+    table!(worker_launch_policy_operations: workspace_id Text, operation_key Text, actor_account_id Text, request_json Text, receipt_json Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
     table!(core_worker_grant_revocations: workspace_id Text, operation_key Text, actor_account_id Text, grant_id Text),
     table!(legacy_core_worker_launch_bindings, Source::Table("core_worker_launch_bindings"); workspace_id Text, operation_id Text, caller_fingerprint Text, runtime_id Text, worker_id Text, config_bundle_json Text),
@@ -302,6 +308,7 @@ const TABLES: &[Table] = &[
     table!(plugin_effect_receipts: workspace_id Text, invocation_id Text, effect_key Text, fingerprint Text, admitted_at_ms Int, state Text, response_status NullableInt32, response_headers Text, response_body NullableBytes, error_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
+    table!(workspace_config_grants: workspace_id Text, grant_id Text, runtime_id Text, worker_id Text, workdir_id Text, access Text, revoked Flag, created_by Text, created_at Text),
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
     table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
     table!(workdir_create_credential_candidates: workspace_id Text, operation_id Text, ordinal Int, role Text, credential_id Text, credential_fingerprint Text),
@@ -651,9 +658,16 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             "unsupported SQLite legacy launch relationship",
         ),
         (
+            // Importing policy definitions does not port authorization at
+            // dispatch, restore, or effect time. Never rebind even revoked
+            // policy grants to account roots or lose their receipt identity.
             "SELECT EXISTS(SELECT 1 FROM main.core_worker_execution_grants g
-                WHERE g.policy_id IS NOT NULL OR g.policy_authorization_key IS NOT NULL
-                OR NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
+                WHERE g.policy_id IS NOT NULL OR g.policy_authorization_key IS NOT NULL)",
+            "SQLite policy-backed Core Worker grants require PostgreSQL policy-lineage authority; import would not preserve execution semantics",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_execution_grants g
+                WHERE NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
                     WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
                           (g.workspace_id,g.creation_operation_id,g.runtime_id,g.worker_id)))",
             "unsupported SQLite Core Worker grant without a matching ordinary legacy launch",
@@ -1197,6 +1211,7 @@ impl Snapshot {
         ticket_receipts::validate(&conn)?;
         remaining::validate(&conn, data_root)?;
         validate_worker_snapshot(&conn)?;
+        launch_config_grants::validate(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
         // allocation even after higher rows were deleted. Preflight validates it.

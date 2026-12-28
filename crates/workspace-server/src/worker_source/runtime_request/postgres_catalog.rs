@@ -31,7 +31,8 @@ use crate::{
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 26;
+// v27 retains launch policy and logical Workspace-config grant state.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 27;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -98,6 +99,7 @@ const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_sc
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
+const LAUNCH_CONFIG_GRANTS_SCHEMA: &str = include_str!("postgres_launch_config_grants.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -555,7 +557,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        24 | 25 | VERSION => (),
+        25 | 26 | VERSION => (),
+        24 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v24 must be upgraded with a v26 Server".into(),
+        )),
         23 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v23 must be upgraded with a v25 Server".into(),
         )),
@@ -686,19 +691,41 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         .map_err(unavailable)?
         .try_get(0)
         .map_err(unavailable)?;
-    if !service.iter().all(|present| *present) {
+    let launch_config_grants: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+                to_regclass('yoi_catalog.worker_launch_policies') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_history') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_operations') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants_active_worker') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_registry')
+                      AND conname='workdir_registry_workspace_config_grant' AND convalidated)
+            ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if !audit_provenance || !service.iter().all(|present| *present) {
         return Err(unsupported_version());
     }
-    match (version, audit_provenance) {
-        (VERSION, true) if archives.iter().all(|present| *present) => return Ok(()),
-        (25, true) if archives.iter().all(|present| !present) => (),
-        (24, false) if archives.iter().all(|present| !present) => tx
-            .batch_execute(AUDIT_PROVENANCE_SCHEMA)
-            .await
-            .map_err(unavailable)?,
+    let archives_present = archives.iter().all(|present| *present);
+    let grants_present = launch_config_grants.iter().all(|present| *present);
+    let grants_absent = launch_config_grants.iter().all(|present| !present);
+    match version {
+        VERSION if archives_present && grants_present => return Ok(()),
+        26 if archives_present && grants_absent => (),
+        25 if archives.iter().all(|present| !present) && grants_absent => {
+            tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+                .await
+                .map_err(unavailable)?;
+        }
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -864,6 +891,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(IMPLEMENTATION_RESULT_SCHEMA_V16)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
