@@ -1885,3 +1885,6 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
     driver.abort();
     pg.stop();
 }
+
+#[path = "sqlite_lifecycle_receipt_import_test.rs"]
+mod lifecycle_receipt;
