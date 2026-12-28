@@ -1785,3 +1785,103 @@ fn lifecycle_import_refuses_prepared_delivery_without_exact_acknowledgement() {
         ).optional().unwrap().as_deref(), ack);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires pinned PostgreSQL 17 and a private fixture socket"]
+async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_restart() {
+    use crate::store::{
+        TicketWorkerNotificationTarget, WorkerLifecycleEvent, WorkerLifecycleNotification,
+        WorkerLifecycleOutcome, worker_lifecycle_notifications::grant,
+    };
+    let mut fixed = None;
+    let (_src, path) = archive_with(|db| {
+        seed_worker(db, |db| {
+            let saved_grant = grant(db, "workspace", "live").unwrap();
+            let source = WorkerLifecycleNotification::from_event(
+                &saved_grant,
+                &WorkerLifecycleEvent {
+                    event_id: "run:offline-test:terminal".into(),
+                    occurred_at: "2026-12-28T12:00:00Z".into(),
+                    outcome: WorkerLifecycleOutcome::Completed,
+                    session_entry_ref: Some("terminal".into()),
+                    run_id: None,
+                },
+            )
+            .unwrap();
+            let target = TicketWorkerNotificationTarget {
+                worker: source.parent.clone(),
+                authentication_binding_id: "original".into(),
+            };
+            let target = serde_json::to_string(&target).unwrap();
+            db.execute("INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,NULL,'stopped-before-checkpoint')", []).unwrap();
+            db.execute(
+                "INSERT INTO notification_sources
+                (workspace_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
+             VALUES ('workspace',?1,'worker_lifecycle','','worker_lifecycle',?2)",
+                (&source.delivery_id, serde_json::to_string(&source).unwrap()),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO notification_decisions
+                (source_sequence,workspace_id,delivery_id,disposition,reason,purpose)
+             SELECT sequence,workspace_id,input_event_id,'deliver','attention','attention'
+             FROM notification_sources WHERE input_event_id=?1",
+                [&source.delivery_id],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO notification_requests VALUES ('workspace',?1,'fixed bytes',?2)",
+                (&source.delivery_id, &target),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO notification_acknowledgements VALUES ('workspace',?1,?2)",
+                (&source.delivery_id, &target),
+            )
+            .unwrap();
+            fixed = Some((source.delivery_id, target));
+        })
+    });
+    let (delivery_id, target) = fixed.unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut pg = pg_fixture::PgFixture::start().await;
+    let pg_config = pg.config();
+    assert!(
+        PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&pg_config))
+            .await
+            .is_err()
+    );
+    PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(
+        &path,
+        endpoint(&pg_config),
+        &[],
+    )
+    .await
+    .unwrap();
+    pg.restart().await;
+    PostgresCatalog::verify_synthetic_sqlite_workspace_with_lifecycle(
+        &path,
+        endpoint(&pg_config),
+        &[],
+    )
+    .await
+    .unwrap();
+    let (db, driver) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let row = db.query_one(
+        "SELECT r.content,r.target_json,o.last_offered,o.run_cursor_json,o.stop_after
+         FROM yoi_catalog.worker_lifecycle_notification_requests r
+         JOIN yoi_catalog.worker_lifecycle_notification_acknowledgements a USING(workspace_id,delivery_id)
+         JOIN yoi_catalog.worker_lifecycle_scan_offers o USING(workspace_id)
+         WHERE r.delivery_id=$1 AND o.grant_id='live'", &[&delivery_id],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "fixed bytes");
+    assert_eq!(row.get::<_, &str>(1), target);
+    assert_eq!(row.get::<_, i64>(2), 7);
+    assert_eq!(row.get::<_, Option<&str>>(3), None);
+    assert_eq!(row.get::<_, &str>(4), "stopped-before-checkpoint");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    drop(db);
+    driver.abort();
+    pg.stop();
+}

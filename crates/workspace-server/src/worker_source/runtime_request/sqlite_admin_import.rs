@@ -210,6 +210,15 @@ pub(super) fn require_supported_inventory(
     mapped: &[&str],
     mapped_allocators: &[&str],
 ) -> Result<()> {
+    require_supported_inventory_with_lifecycle(conn, mapped, mapped_allocators, false)
+}
+
+pub(super) fn require_supported_inventory_with_lifecycle(
+    conn: &Connection,
+    mapped: &[&str],
+    mapped_allocators: &[&str],
+    allow_lifecycle: bool,
+) -> Result<()> {
     // The PostgreSQL catalog does not expose registration. Its absence represents only the
     // canonical closed setting, not arbitrary/missing SQLite configuration.
     let closed: bool = conn.query_row(
@@ -228,7 +237,8 @@ pub(super) fn require_supported_inventory(
     let mut names = names.query([])?;
     while let Some(row) = names.next()? {
         let name: String = row.get(0)?;
-        let offline_only = REJECT_IF_POPULATED_OFFLINE_TABLES.contains(&name.as_str());
+        let offline_only = REJECT_IF_POPULATED_OFFLINE_TABLES.contains(&name.as_str())
+            && !(allow_lifecycle && name == "worker_lifecycle_scan_offers");
         if !offline_only && mapped.contains(&name.as_str()) {
             continue;
         }

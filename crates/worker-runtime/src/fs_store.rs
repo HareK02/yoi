@@ -649,9 +649,11 @@ fn validate_fresh_runtime_store_layout(root: &Path) -> Result<(), RuntimeError> 
     Ok(())
 }
 
-fn acquire_runtime_store_owner_lock(
-    root: &Path,
-) -> Result<Arc<RuntimeStoreOwnerLock>, RuntimeError> {
+#[path = "fs_store_lifecycle_receipts.rs"]
+mod lifecycle_receipts;
+pub use lifecycle_receipts::{FencedLifecycleReceiptSource, LifecycleSessionReceipt};
+
+fn runtime_store_owner_lock_path(root: &Path) -> Result<PathBuf, RuntimeError> {
     let root_parent = runtime_store_parent(root)?;
     let parent = fs::canonicalize(root_parent).map_err(|source| RuntimeError::StoreIo {
         operation: "resolve runtime store owner lock parent",
@@ -666,7 +668,13 @@ fn acquire_runtime_store_owner_lock(
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     lock_name.push(".runtime-owner.lock");
-    let lock_path = parent.join(lock_name);
+    Ok(parent.join(lock_name))
+}
+
+fn acquire_runtime_store_owner_lock(
+    root: &Path,
+) -> Result<Arc<RuntimeStoreOwnerLock>, RuntimeError> {
+    let lock_path = runtime_store_owner_lock_path(root)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)

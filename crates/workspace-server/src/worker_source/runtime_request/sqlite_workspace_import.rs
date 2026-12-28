@@ -11,7 +11,9 @@ use worker_runtime::{
 
 use super::{
     CatalogEndpoint, PostgresCatalog, PostgresProofStore, check_catalog,
-    sqlite_admin_import::{initialize_import, open_archive, reject, require_supported_inventory},
+    sqlite_admin_import::{
+        initialize_import, open_archive, reject, require_supported_inventory_with_lifecycle,
+    },
     unavailable,
 };
 use crate::{
@@ -23,8 +25,6 @@ use crate::{
 
 #[path = "sqlite_implementation_result_validation.rs"]
 mod implementation_results;
-#[path = "sqlite_worker_lifecycle_import.rs"]
-mod lifecycle_notifications;
 #[path = "sqlite_mr_import.rs"]
 mod mr_import;
 #[path = "sqlite_subject_import.rs"]
@@ -74,6 +74,38 @@ impl PostgresCatalog {
     ) -> Result<()> {
         Snapshot::read(archive)?
             .import(endpoint, async |_| Ok(()))
+            .await
+    }
+
+    /// Offline synthetic rehearsal with externally fenced original Runtime
+    /// stores. The caller must keep the old Host offline. No network or live
+    /// notification dispatch is enabled, and an ambiguous case aborts before PG.
+    pub async fn import_synthetic_sqlite_workspace_with_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        original_runtimes: &[worker_runtime::fs_store::FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
+        expected.import(endpoint, async |_| Ok(())).await
+    }
+
+    /// Reconcile the same fenced originals on a fresh connection after reopen.
+    pub async fn verify_synthetic_sqlite_workspace_with_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        original_runtimes: &[worker_runtime::fs_store::FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
+        let id = endpoint.catalog_id.to_string();
+        let store = import_store(endpoint)?;
+        store
+            .0
+            .transact(async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .await
+                    .map_err(unavailable)?;
+                expected.reconcile(tx, &id).await
+            })
             .await
     }
 
@@ -225,6 +257,8 @@ mod flow_sources;
 mod job_recovery_history;
 #[path = "sqlite_legacy_asset_import.rs"]
 mod legacy_assets;
+#[path = "sqlite_worker_lifecycle_import.rs"]
+mod lifecycle_notifications;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
 #[path = "sqlite_passkey_import.rs"]
@@ -1049,6 +1083,7 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
 
 struct Snapshot {
     tables: Vec<Rows>,
+    lifecycle: lifecycle_notifications::Snapshot,
     device_login: device_login::Authorizations,
     ticket_operations: Vec<Rows>,
     service: service_import::ServiceState,
@@ -1080,10 +1115,23 @@ impl Snapshot {
         native_subjects: &[subjektiv::SubjektivStore],
         data_root: Option<&Path>,
     ) -> Result<Self> {
+        Self::read_with_lifecycle(path, native_subjects, data_root, None)
+    }
+
+    fn read_with_lifecycle(
+        path: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        data_root: Option<&Path>,
+        original_runtimes: Option<&[worker_runtime::fs_store::FencedLifecycleReceiptSource]>,
+    ) -> Result<Self> {
         let conn = open_archive(path)?;
-        // Prepared is not a dispatch receipt, and a missing source ack is
-        // not proof of non-acceptance. Fail before contacting PostgreSQL.
-        lifecycle_notifications::reject_unproven_acceptances(&conn)?;
+        let lifecycle = match original_runtimes {
+            Some(sources) => lifecycle_notifications::Snapshot::read(&conn, sources)?,
+            None => {
+                lifecycle_notifications::reject_unproven_acceptances(&conn)?;
+                lifecycle_notifications::Snapshot::default()
+            }
+        };
         let mut mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
@@ -1093,7 +1141,10 @@ impl Snapshot {
             .collect::<Vec<_>>();
         mapped.extend([device_login::SOURCE, plugin_data::SQLITE_HOLDERS]);
         mapped.extend(service_import::TABLES.iter().map(|table| table.name));
-        require_supported_inventory(
+        if original_runtimes.is_some() {
+            mapped.push("worker_lifecycle_scan_offers");
+        }
+        require_supported_inventory_with_lifecycle(
             &conn,
             &mapped,
             &[
@@ -1106,6 +1157,7 @@ impl Snapshot {
                 USER_NOTIFICATION_CHANGES,
                 mr_import::SOURCE_OBSERVATIONS,
             ],
+            original_runtimes.is_some(),
         )?;
         configuration::validate(&conn)?;
         legacy_assets::validate(&conn)?;
@@ -1160,8 +1212,8 @@ impl Snapshot {
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
-                    WHERE s.sequence <= 0 OR s.role='worker_lifecycle'
-                       OR (s.ticket_id IS NULL) <> (s.role='backend_job'))",
+                    WHERE s.sequence <= 0
+                       OR (s.ticket_id IS NULL) <> (s.role IN ('backend_job','worker_lifecycle')))",
                 "unsupported notification source role/scope or nonpositive sequence",
             ),
             (
@@ -1174,6 +1226,11 @@ impl Snapshot {
             if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
                 return Err(reject(reason));
             }
+        }
+        if original_runtimes.is_none()
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.notification_sources WHERE role='worker_lifecycle')", [], |r| r.get::<_, bool>(0))?
+        {
+            return Err(reject("unsupported notification source role/scope or nonpositive sequence"));
         }
         // A workspace_identity binding is preserved verbatim and separately
         // marked as legacy, including when revoked. The original embedded
@@ -1226,6 +1283,7 @@ impl Snapshot {
         let outbox_next = service.outbox_next(watermark(OUTBOX)?)?;
         Ok(Self {
             tables,
+            lifecycle,
             service,
             device_login: device_login::Authorizations::read(&conn)?,
             ticket_operations: TICKET_OPERATION_TABLES
@@ -1319,6 +1377,7 @@ impl Snapshot {
                         table.insert(tx, rows).await?;
                     }
                 }
+                self.lifecycle.insert(tx).await?;
                 self.service.insert(tx).await?;
                 self.device_login.insert(tx).await?;
                 // Unlike setval(), RESTART is transactional. No sequence or table
@@ -1419,6 +1478,7 @@ impl Snapshot {
                 table.reconcile(tx, rows).await?;
             }
         }
+        self.lifecycle.reconcile(tx).await?;
         self.service.reconcile(tx).await?;
         for (sequence, expected_next, name) in self.allocators() {
             let row = tx

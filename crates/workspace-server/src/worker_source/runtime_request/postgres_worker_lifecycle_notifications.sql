@@ -35,6 +35,11 @@ CREATE TABLE yoi_catalog.worker_lifecycle_notification_requests (
 CREATE TABLE yoi_catalog.worker_lifecycle_notification_acknowledgements (
     workspace_id TEXT NOT NULL,
     delivery_id TEXT NOT NULL,
+    -- NULL for an original saved acknowledgement or normal send response.
+    -- An offline recovered ack records the exact retained ledger checked.
+    accepted_session_id TEXT,
+    accepted_segment_id TEXT,
+    CHECK ((accepted_session_id IS NULL) = (accepted_segment_id IS NULL)),
     PRIMARY KEY (workspace_id, delivery_id),
     FOREIGN KEY (workspace_id, delivery_id)
         REFERENCES yoi_catalog.worker_lifecycle_notification_requests (workspace_id, delivery_id) ON DELETE CASCADE

@@ -113,7 +113,7 @@ fn encode<T: Serialize>(value: &T) -> Result<String> {
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|e| Error::Store(e.to_string()))
 }
-fn grant(conn: &Connection, workspace: &str, id: &str) -> Result<WorkerControlGrantRecord> {
+pub(crate) fn grant(conn: &Connection, workspace: &str, id: &str) -> Result<WorkerControlGrantRecord> {
     conn.query_row("SELECT workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2 AND relation='spawned' AND origin='worker_spawn'", params![workspace,id], read_worker_control_grant_record).map_err(Error::from)
 }
 

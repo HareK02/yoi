@@ -110,7 +110,7 @@ mod notification_routing;
 #[path = "notification_scan.rs"]
 mod notification_scan;
 #[path = "worker_lifecycle_notifications.rs"]
-mod worker_lifecycle_notifications;
+pub(crate) mod worker_lifecycle_notifications;
 #[cfg(unix)]
 pub(crate) use notification_routing::jobs::no_recipient_decision;
 pub use notification_routing::{

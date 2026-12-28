@@ -318,7 +318,7 @@ impl PostgresCatalog {
             if saved.try_get::<_, &str>(0).map_err(unavailable)? != target_json {
                 return Err(Error::InvalidInput("Lifecycle notification acknowledgement target mismatch".into()));
             }
-            tx.execute("INSERT INTO worker_lifecycle_notification_acknowledgements VALUES ($1,$2) ON CONFLICT DO NOTHING",
+            tx.execute("INSERT INTO worker_lifecycle_notification_acknowledgements (workspace_id,delivery_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
                 &[&workspace,&id]).await.map_err(unavailable)?;
             Ok(())
         }).await
