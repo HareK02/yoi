@@ -221,6 +221,8 @@ mod feature_create;
 mod flow_sources;
 #[path = "sqlite_legacy_job_recovery.rs"]
 mod job_recovery_history;
+#[path = "sqlite_legacy_asset_import.rs"]
+mod legacy_assets;
 #[path = "sqlite_legacy_notification_history.rs"]
 mod notification_history;
 #[path = "sqlite_plugin_data_import.rs"]
@@ -377,6 +379,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(configuration::TABLES)
         .chain(external_workdir::TABLES)
         .chain(feature_create::TABLES)
+        .chain(legacy_assets::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -1094,6 +1097,7 @@ impl Snapshot {
             ],
         )?;
         configuration::validate(&conn)?;
+        legacy_assets::validate(&conn)?;
         external_workdir::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;

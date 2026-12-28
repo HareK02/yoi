@@ -1,5 +1,7 @@
 //! Real PG failure controls, without starting product processes.
 
+#[path = "sqlite_legacy_asset_import_tests.rs"]
+mod legacy_assets;
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
 #[path = "sqlite_runtime_jti_cutover_test.rs"]
@@ -667,10 +669,6 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
 #[test]
 fn each_unconfirmed_offline_disposition_blocks_workspace_import() {
     for (name, sql) in [
-        (
-            "typed_ticket_resources",
-            "INSERT INTO typed_ticket_resources VALUES ('workspace','ticket','retired','body',NULL,'t0','t1')",
-        ),
         (
             "worker_lifecycle_scan_offers",
             "INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{\"marker\":1}',NULL)",

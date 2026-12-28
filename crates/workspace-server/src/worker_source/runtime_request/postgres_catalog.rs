@@ -30,7 +30,8 @@ use crate::{
 };
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 25;
+// v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 26;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -95,6 +96,7 @@ const MERGE_REQUEST_SCHEMA_V15: &str = concat!(
 const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementation_result.sql");
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
+const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -553,7 +555,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        23 | 24 | VERSION => (),
+        24 | 25 | VERSION => (),
+        23 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v23 must be upgraded with a v25 Server".into(),
+        )),
         22 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v22 must be upgraded with a v24 Server".into(),
         )),
@@ -655,13 +660,45 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     if plugin_management != [true; 2] || plugin_ledger != [true; 2] || plugin_data != [true; 5] {
         return Err(unsupported_version());
     }
+    let archives: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+            to_regclass('yoi_catalog.typed_ticket_resources') IS NOT NULL,
+            to_regclass('yoi_catalog.ticket_objective_link_origins') IS NOT NULL,
+            to_regclass('yoi_catalog.artifacts') IS NOT NULL,
+            to_regclass('yoi_catalog.workdir_create_legacy_ssh_archives') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_legacy_asset_history_rewrite()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.require_legacy_ssh_archive_receipt()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_archived_workdir_create_write()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_operations')
+                      AND tgname = 'workdir_ssh_archive_blocks_transition' AND tgenabled = 'O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_credential_candidates')
+                      AND tgname = 'workdir_ssh_archive_blocks_candidates' AND tgenabled = 'O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_legacy_ssh_archives')
+                      AND tgname = 'workdir_ssh_archive_requires_receipt' AND tgenabled = 'O')
+        ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if !service.iter().all(|present| *present) {
+        return Err(unsupported_version());
+    }
     match (version, audit_provenance) {
-        (VERSION, true) if service.iter().all(|present| *present) => return Ok(()),
-        (24, false) if service.iter().all(|present| *present) => (),
-        (23, false) if service.iter().all(|present| !present) => install_service_v24(tx).await?,
+        (VERSION, true) if archives.iter().all(|present| *present) => return Ok(()),
+        (25, true) if archives.iter().all(|present| !present) => (),
+        (24, false) if archives.iter().all(|present| !present) => tx
+            .batch_execute(AUDIT_PROVENANCE_SCHEMA)
+            .await
+            .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(AUDIT_PROVENANCE_SCHEMA)
+    tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -858,6 +895,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     install_service_v24(tx).await?;
+    tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

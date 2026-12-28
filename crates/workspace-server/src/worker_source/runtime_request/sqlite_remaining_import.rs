@@ -82,7 +82,8 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
         .flatten()
         .ok_or_else(invalid)?;
         // Only success released the SQLite key retentions. The general inventory
-        // gate still rejects any surviving retention or legacy SSH archive.
+        // gate still rejects any surviving retention. Legacy SSH archives
+        // are validated separately and cannot have live candidates.
         if operation.state != "succeeded"
             || operation.source_kind.as_deref() != Some("ssh")
             || operation.failure.is_some()

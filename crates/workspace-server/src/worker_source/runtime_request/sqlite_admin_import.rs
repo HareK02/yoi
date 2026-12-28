@@ -27,7 +27,7 @@ impl PostgresCatalog {
 }
 
 const SQLITE_VERSION: i64 = 157;
-const PG_VERSION: i32 = 25;
+const PG_VERSION: i32 = 26;
 
 const ACCOUNTS: Table<6> = Table {
     name: "accounts",
@@ -196,8 +196,7 @@ pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<
 // These are candidates for offline retention, not mapped domains. A verified
 // source backup alone does not account for their omission from PostgreSQL.
 const PROJECTION_DIAGNOSTIC_ALLOCATOR: &str = "worker_registry_projection_diagnostics";
-const REJECT_IF_POPULATED_OFFLINE_TABLES: [&str; 6] = [
-    "typed_ticket_resources",
+const REJECT_IF_POPULATED_OFFLINE_TABLES: [&str; 5] = [
     "worker_lifecycle_scan_offers",
     "worker_orphan_diagnostics",
     PROJECTION_DIAGNOSTIC_ALLOCATOR,

@@ -70,7 +70,7 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 25;
+const CURRENT_CATALOG_VERSION: i32 = 26;
 const V22_STAGED_UPGRADE_REQUIRED: &str = "v22 must be upgraded with a v24 Server";
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const STAGED_UPGRADE_REQUIRED: &str = "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version";
@@ -1012,13 +1012,13 @@ async fn postgres_selection_refuses_v22_without_v24_upgrade() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v23_preserving_catalog_authority() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV23).await;
+async fn postgres_selection_upgrades_v24_preserving_catalog_authority() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV24).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV23).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV24).await;
 }
 
 #[derive(Clone, Copy)]
@@ -1030,8 +1030,8 @@ enum PriorCatalog {
     RejectV20,
     RejectV21,
     RejectV22,
-    UpgradeV23,
-    ExecutingRemovalV23,
+    UpgradeV24,
+    ExecutingRemovalV24,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
@@ -1043,7 +1043,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         PriorCatalog::RejectV20 => (20, 20),
         PriorCatalog::RejectV21 => (21, 21),
         PriorCatalog::RejectV22 => (22, 22),
-        PriorCatalog::UpgradeV23 | PriorCatalog::ExecutingRemovalV23 => (23, 23),
+        PriorCatalog::UpgradeV24 | PriorCatalog::ExecutingRemovalV24 => (24, 24),
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1199,7 +1199,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .await
         .unwrap();
     let expected_watermark = match scenario {
-        PriorCatalog::UpgradeV23 => None,
+        PriorCatalog::UpgradeV24 => None,
         _ => Some(42_i64),
     };
     if let Some(watermark) = expected_watermark {
@@ -1327,7 +1327,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_data.sql"),
         )).await.unwrap();
     }
-    if matches!(scenario, PriorCatalog::ExecutingRemovalV23) {
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV24) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1361,7 +1361,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .unwrap();
         (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV23) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV24) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1379,6 +1379,12 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .await.unwrap().get::<_, String>(0)
     };
     let retained_policy = snapshot_retention().await;
+    if layout >= 24 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_service.sql"),
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_service_delivery.sql"),
+        )).await.unwrap();
+    }
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
         &[&CATALOG_ID, &version],
@@ -1492,7 +1498,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         PriorCatalog::RejectV20 => Some(V20_STAGED_UPGRADE_REQUIRED),
         PriorCatalog::RejectV21 => Some("v21 must be upgraded with a v22 Server"),
         PriorCatalog::RejectV22 => Some(V22_STAGED_UPGRADE_REQUIRED),
-        PriorCatalog::ExecutingRemovalV23 | PriorCatalog::UpgradeV23 => None,
+        PriorCatalog::ExecutingRemovalV24 | PriorCatalog::UpgradeV24 => None,
     };
     if let Some(reason) = refusal {
         let before_rollout = rollout_shape().await;
@@ -1546,7 +1552,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         return;
     }
     if let Some((expected, prior_phase)) = retained_removal {
-        // The v23 fixture retains an executing removal without dispatch evidence.
+        // The v24 fixture retains an executing removal without dispatch evidence.
         // The schema upgrade commits, but it must not turn that evidence into
         // authority to resume the removal.
         assert_eq!(prior_phase.as_deref(), Some("legacy_completed_only"));

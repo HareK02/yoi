@@ -69,7 +69,7 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 23 | 24));
+    assert!(matches!(version, 24 | 25));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -84,13 +84,16 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 24 {
-        for schema in [
-            include_str!("postgres_plugin_service.sql"),
-            include_str!("postgres_plugin_service_delivery.sql"),
-        ] {
-            db.batch_execute(schema).await.unwrap();
-        }
+    for schema in [
+        include_str!("postgres_plugin_service.sql"),
+        include_str!("postgres_plugin_service_delivery.sql"),
+    ] {
+        db.batch_execute(schema).await.unwrap();
+    }
+    if version == 25 {
+        db.batch_execute(include_str!("postgres_audit_provenance.sql"))
+            .await
+            .unwrap();
     }
     db.execute(
         "UPDATE catalog_identity SET schema_version = $1",
@@ -182,7 +185,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(23)] {
+    for source in [None, Some(24), Some(25)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -580,14 +583,14 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v23_job_stays_native_and_can_take_its_original_claim() {
+async fn adopted_v24_job_stays_native_and_can_take_its_original_claim() {
     use crate::backend_job::{BackendJobAttemptState, BackendJobRequest};
 
     const AT: &str = "2026-01-02T03:04:05+00:00";
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 23).await;
+    seed_supported_catalog(&db.client, 24).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
@@ -649,53 +652,48 @@ async fn adopted_v23_job_stays_native_and_can_take_its_original_claim() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v23_service_install_rolls_back_when_v25_audit_ddl_fails() {
+async fn v24_catalog_upgrade_rolls_back_when_v26_archive_ddl_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 23).await;
+    seed_supported_catalog(db, 24).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // Keep the legacy audit columns visible to the shape check, but make the
-    // v25 ADD COLUMN fail after the v24 Service DDL has run.
-    db.batch_execute(
-        "ALTER TABLE audit_events RENAME TO retained_audit_events;
-         CREATE VIEW audit_events AS SELECT * FROM retained_audit_events;",
-    )
-    .await
-    .unwrap();
+    // The name collision is encountered after the audit column and several
+    // archive tables have been created inside the migration transaction.
+    db.batch_execute("CREATE INDEX idx_artifacts_repository ON workspaces(workspace_id)")
+        .await
+        .unwrap();
     let shape = async || {
         let row = db
             .query_one(
                 "SELECT schema_version,
-                        to_regclass('yoi_catalog.plugin_service_consumers') IS NOT NULL,
-                        to_regclass('yoi_catalog.plugin_service_delivery_attempts') IS NOT NULL,
-                        to_regprocedure('yoi_catalog.plugin_service_delivery_attempt_guard()') IS NOT NULL,
-                        EXISTS (SELECT 1 FROM pg_attribute
-                            WHERE attrelid = 'yoi_catalog.audit_events'::regclass
-                              AND attname = 'sqlite_imported' AND NOT attisdropped)
-                 FROM catalog_identity",
+                    to_regclass('yoi_catalog.typed_ticket_resources') IS NOT NULL,
+                    to_regclass('yoi_catalog.artifacts') IS NOT NULL,
+                    EXISTS (SELECT 1 FROM pg_attribute
+                        WHERE attrelid = 'yoi_catalog.audit_events'::regclass
+                          AND attname = 'sqlite_imported' AND NOT attisdropped)
+             FROM catalog_identity",
                 &[],
             )
             .await
             .unwrap();
         (
             row.get::<_, i32>(0),
-            std::array::from_fn::<_, 4, _>(|i| row.get::<_, bool>(i + 1)),
+            std::array::from_fn::<_, 3, _>(|i| row.get::<_, bool>(i + 1)),
         )
     };
-    assert_eq!(shape().await, (23, [false; 4]));
+    assert_eq!(shape().await, (24, [false; 3]));
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(shape().await, (23, [false; 4]));
-    db.batch_execute(
-        "DROP VIEW audit_events;
-         ALTER TABLE retained_audit_events RENAME TO audit_events;",
-    )
-    .await
-    .unwrap();
+    assert_eq!(shape().await, (24, [false; 3]));
+    db.batch_execute("DROP INDEX idx_artifacts_repository")
+        .await
+        .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(shape().await, (VERSION, [true; 4]));
+    assert_eq!(shape().await, (VERSION, [true; 3]));
+    db.batch_execute("DROP TRIGGER workdir_ssh_archive_blocks_candidates ON workdir_create_credential_candidates").await.unwrap();
+    assert!(matches!(open().await, Err(Error::Config(_))));
     fixture.stop();
 }
 
