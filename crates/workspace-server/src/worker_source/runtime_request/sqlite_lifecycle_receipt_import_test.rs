@@ -247,7 +247,12 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
 
     let mut pg = pg_fixture::PgFixture::start().await;
     let config = pg.config();
-    for archive in [&prepared, &replacement, &wrong_body] {
+    for (case, archive) in [
+        ("no receipt", &prepared),
+        ("different binding", &replacement),
+        ("different body", &wrong_body),
+    ] {
+        let before_archive = std::fs::read(archive).unwrap();
         let error = PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(
             archive,
             endpoint(&config),
@@ -255,7 +260,11 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("indeterminate"), "{error}");
+        assert!(
+            error.to_string().contains("indeterminate"),
+            "{case}: {error}"
+        );
+        assert_eq!(std::fs::read(archive).unwrap(), before_archive, "{case}");
     }
     let (db, driver) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(driver);
@@ -267,6 +276,10 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     );
     drop(db);
     driver.abort();
+    assert_eq!(serde_json::to_vec(&read_session()).unwrap(), before_session);
+    eprintln!(
+        "lifecycle rejection: no receipt, different binding, and different body were indeterminate; no PG catalog/ack and no Runtime or SQLite write"
+    );
 
     PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(
         &accepted,
@@ -300,6 +313,9 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     assert_eq!(row.get::<_, &str>(4), proof.segment_id.to_string());
     assert_eq!(serde_json::to_vec(&read_session()).unwrap(), before_session);
     assert_eq!(std::fs::read(&accepted).unwrap(), original_source);
+    eprintln!(
+        "lifecycle recovery: one exact Session/Segment ack after PG restart; fixed request, Runtime receipt and SQLite source unchanged"
+    );
     drop(db);
     driver.abort();
     pg.stop();
