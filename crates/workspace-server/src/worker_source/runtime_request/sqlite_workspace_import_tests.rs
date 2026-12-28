@@ -79,6 +79,10 @@ fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 fn seed_worker(db: &Connection, seed: impl FnOnce(&Connection)) {
+    seed_worker_with_recipient(db, "created", seed);
+}
+
+fn seed_worker_with_recipient(db: &Connection, recipient: &str, seed: impl FnOnce(&Connection)) {
     use worker_runtime::config_bundle::{
         ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
     };
@@ -111,17 +115,24 @@ fn seed_worker(db: &Connection, seed: impl FnOnce(&Connection)) {
               ('workspace','revoked','Revoked','http://127.0.0.1:12346','public-other','fp-other','revoked-original','workspace_identity','t0','t4','t4');
             UPDATE workspace_resource_key_counters SET next_sequence=5 WHERE workspace_id='workspace' AND resource_kind='worker';
             INSERT INTO workspace_resource_keys VALUES
-              ('workspace','worker',hex('external')||':'||hex('created'),1,'W-1','t0'),
               ('workspace','worker',hex('external')||':'||hex('unknown'),4,'W-4','t1');
             INSERT INTO worker_registry
               (workspace_id,runtime_id,worker_id,display_name,profile,retention_state,created_at,updated_at)
-            VALUES ('workspace','external','created','Created',NULL,'pinned','t0','t2'),
-                   ('workspace','external','unknown','Unknown','builtin:coder','normal','t1','t3');").unwrap();
+            VALUES ('workspace','external','unknown','Unknown','builtin:coder','normal','t1','t3');").unwrap();
+        db.execute(
+            "INSERT INTO workspace_resource_keys VALUES
+            ('workspace','worker',hex('external')||':'||hex(?1),1,'W-1','t0')",
+            [recipient],
+        )
+        .unwrap();
+        db.execute("INSERT INTO worker_registry
+            (workspace_id,runtime_id,worker_id,display_name,profile,retention_state,created_at,updated_at)
+            VALUES ('workspace','external',?1,'Created',NULL,'pinned','t0','t2')", [recipient]).unwrap();
         let issuer: String = db
             .query_row("SELECT account_id FROM accounts", [], |r| r.get(0))
             .unwrap();
         for (operation, worker, state, revoked) in [
-            ("done", "created", "created", 1),
+            ("done", recipient, "created", 1),
             ("failed", "compensated", "removed", 1),
             ("lost", "unknown", "reserved", 0),
         ] {
@@ -151,18 +162,18 @@ fn seed_worker(db: &Connection, seed: impl FnOnce(&Connection)) {
         crate::store::refresh_worker_create_evidence(
             db,
             "workspace",
-            &RuntimeWorkerRef::new("external", "created"),
+            &RuntimeWorkerRef::new("external", recipient),
         )
         .unwrap();
         db.execute_batch("UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=1 WHERE allocation_key='failed';
             UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=2 WHERE allocation_key='lost';
             INSERT INTO worker_singleton_owners VALUES ('workspace','only','external','unknown',2,'t0','t4');
             INSERT INTO core_worker_grant_revocations SELECT 'workspace','revoke',account_id,'done' FROM accounts;
-            INSERT INTO worker_registry_projection_removals VALUES ('workspace','external','compensated');
-            INSERT INTO worker_control_grants
+            INSERT INTO worker_registry_projection_removals VALUES ('workspace','external','compensated');").unwrap();
+        db.execute("INSERT INTO worker_control_grants
                 (grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at)
-            VALUES ('live','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-live','t0',NULL),
-                   ('revoked','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-revoked','t0','t4');").unwrap();
+            VALUES ('live','workspace','external',?1,'external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-live','t0',NULL),
+                   ('revoked','workspace','external',?1,'external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-revoked','t0','t4')", [recipient]).unwrap();
         seed(db);
     }
 }

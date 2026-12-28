@@ -46,16 +46,10 @@ fn prepared_archive(
     let mut fixed = None;
     let worker_id = parent.worker_id.to_string();
     let (dir, path) = archive_with(|db| {
-        seed_worker(db, |db| {
+        // Use the actual recipient ID throughout the legacy launch,
+        // registry, resource key and lifecycle control-grant rows.
+        seed_worker_with_recipient(db, &worker_id, |db| {
             db.execute("UPDATE workspace_runtime_bindings SET public_key=?1 WHERE workspace_id='workspace' AND runtime_id='external'", [key]).unwrap();
-            db.execute("INSERT INTO worker_registry
-                (workspace_id,runtime_id,worker_id,display_name,profile,retention_state,created_at,updated_at)
-                VALUES ('workspace','external',?1,'Receipt recipient',NULL,'normal','t0','t0')", [&worker_id]).unwrap();
-            db.execute(
-                "UPDATE worker_control_grants SET controller_worker_id=?1 WHERE grant_id='live'",
-                [&worker_id],
-            )
-            .unwrap();
             let source = WorkerLifecycleNotification::from_event(
                 &grant(db, "workspace", "live").unwrap(),
                 &WorkerLifecycleEvent {
