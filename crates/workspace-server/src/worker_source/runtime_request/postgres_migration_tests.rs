@@ -69,29 +69,29 @@ async fn catalog_shape(db: &Client) -> (i32, [bool; 5]) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert_eq!(version, 22);
+    assert!(matches!(version, 23 | 24));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
         include_str!("postgres_legacy_job_recovery.sql"),
         include_str!("postgres_legacy_notification_history.sql"),
+        include_str!("postgres_device_login.sql"),
+        "ALTER TABLE worker_removal_operations
+         DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint",
+        include_str!("postgres_plugin_catalog.sql"),
+        crate::plugin_receipt::postgres::SCHEMA_SQL,
+        include_str!("postgres_plugin_data.sql"),
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    db.batch_execute(include_str!("postgres_device_login.sql"))
-        .await
-        .unwrap();
-    {
-        db.batch_execute(
-            "ALTER TABLE worker_removal_operations
-            DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint",
-        )
-        .await
-        .unwrap();
+    if version == 24 {
+        for schema in [
+            include_str!("postgres_plugin_service.sql"),
+            include_str!("postgres_plugin_service_delivery.sql"),
+        ] {
+            db.batch_execute(schema).await.unwrap();
+        }
     }
-    db.batch_execute(include_str!("postgres_plugin_catalog.sql"))
-        .await
-        .unwrap();
     db.execute(
         "UPDATE catalog_identity SET schema_version = $1",
         &[&version],
@@ -182,7 +182,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(22)] {
+    for source in [None, Some(23)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -580,14 +580,14 @@ async fn implementation_result_admission_replay_and_settlement_share_the_product
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v22_job_stays_native_and_can_take_its_original_claim() {
+async fn adopted_v23_job_stays_native_and_can_take_its_original_claim() {
     use crate::backend_job::{BackendJobAttemptState, BackendJobRequest};
 
     const AT: &str = "2026-01-02T03:04:05+00:00";
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 22).await;
+    seed_supported_catalog(&db.client, 23).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
@@ -649,122 +649,130 @@ async fn adopted_v22_job_stays_native_and_can_take_its_original_claim() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn ledger_v23_upgrade_rolls_back_on_ddl_conflict_and_reopens() {
+async fn v23_service_install_rolls_back_when_v25_audit_ddl_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
-    let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 22).await;
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_supported_catalog(db, 23).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    // Collide late without pretending a receipt table is already installed.
-    db.client
-        .batch_execute(
-            "CREATE FUNCTION plugin_data_purge_guard() RETURNS trigger LANGUAGE plpgsql
-             AS $$ BEGIN RETURN NEW; END; $$",
+    // Keep the legacy audit columns visible to the shape check, but make the
+    // v25 ADD COLUMN fail after the v24 Service DDL has run.
+    db.batch_execute(
+        "ALTER TABLE audit_events RENAME TO retained_audit_events;
+         CREATE VIEW audit_events AS SELECT * FROM retained_audit_events;",
+    )
+    .await
+    .unwrap();
+    let shape = async || {
+        let row = db
+            .query_one(
+                "SELECT schema_version,
+                        to_regclass('yoi_catalog.plugin_service_consumers') IS NOT NULL,
+                        to_regclass('yoi_catalog.plugin_service_delivery_attempts') IS NOT NULL,
+                        to_regprocedure('yoi_catalog.plugin_service_delivery_attempt_guard()') IS NOT NULL,
+                        EXISTS (SELECT 1 FROM pg_attribute
+                            WHERE attrelid = 'yoi_catalog.audit_events'::regclass
+                              AND attname = 'sqlite_imported' AND NOT attisdropped)
+                 FROM catalog_identity",
+                &[],
+            )
+            .await
+            .unwrap();
+        (
+            row.get::<_, i32>(0),
+            std::array::from_fn::<_, 4, _>(|i| row.get::<_, bool>(i + 1)),
         )
-        .await
-        .unwrap();
-    assert!(open().await.is_err());
-    let rolled_back = db
-        .client
-        .query_one(
-            "SELECT schema_version,
-        to_regclass('yoi_catalog.plugin_invocations') IS NULL,
-        to_regclass('yoi_catalog.plugin_effect_receipts') IS NULL,
-        to_regclass('yoi_catalog.plugin_data_receipts') IS NULL FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(rolled_back.get::<_, i32>(0), 22);
-    assert!(
-        rolled_back.get::<_, bool>(1)
-            && rolled_back.get::<_, bool>(2)
-            && rolled_back.get::<_, bool>(3)
-    );
-    db.client
-        .batch_execute("DROP FUNCTION plugin_data_purge_guard()")
-        .await
-        .unwrap();
+    };
+    assert_eq!(shape().await, (23, [false; 4]));
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    assert_eq!(shape().await, (23, [false; 4]));
+    db.batch_execute(
+        "DROP VIEW audit_events;
+         ALTER TABLE retained_audit_events RENAME TO audit_events;",
+    )
+    .await
+    .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    let current = db
-        .client
-        .query_one(
-            "SELECT schema_version,
-        to_regclass('yoi_catalog.plugin_invocations') IS NOT NULL,
-        to_regclass('yoi_catalog.plugin_effect_receipts') IS NOT NULL,
-        to_regclass('yoi_catalog.plugin_data_receipts') IS NOT NULL FROM catalog_identity",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(current.get::<_, i32>(0), VERSION);
-    assert!(current.get::<_, bool>(1) && current.get::<_, bool>(2) && current.get::<_, bool>(3));
+    assert_eq!(shape().await, (VERSION, [true; 4]));
     fixture.stop();
 }
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn plugin_data_v22_upgrade_preserves_management_and_rolls_back_late_ddl_failure() {
-    let fixture = PgFixture::start().await;
+async fn v24_upgrade_defaults_existing_and_new_native_audit_rows_to_false() {
+    let mut fixture = PgFixture::start().await;
     let config = fixture.config();
-    let endpoint = || endpoint(&config, CATALOG_ID);
-    let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 22).await;
-    db.client.batch_execute(
-        "INSERT INTO accounts VALUES ('owner','user','owner','Owner','1','1');
-         INSERT INTO workspaces VALUES ('w','Workspace','active','1','1','owner');
-         INSERT INTO plugin_operations VALUES ('w','install','actor','install','install',repeat('a',64),'{ \"legacy\": true }');
-         CREATE INDEX plugin_data_cursor_expiry ON plugin_operations(operation_id);",
-    ).await.unwrap();
-    // The collision is deliberately on a secondary index, not an object presence
-    // preflight check, so earlier CREATE TABLE statements must roll back.
-    assert!(
-        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_supported_catalog(db, 24).await;
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
+         INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');",
+    )
+    .await
+    .unwrap();
+    let record = async |id: &str| {
+        db.execute(
+            "INSERT INTO audit_events
+                (workspace_id, audit_event_id, created_at, actor_kind, actor_key, actor_display,
+                 action, target_kind, outcome)
+             VALUES ('existing', $1, '1', 'account', 'owner', 'Owner', 'fixture', 'workspace', 'ok')",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    };
+    record("before").await;
+    let state = async || {
+        let row = db
+            .query_one(
+                "SELECT schema_version, 'plugin_service_delivery_attempts'::regclass::oid
+                 FROM catalog_identity",
+                &[],
+            )
             .await
-            .is_err()
-    );
-    let state = db
-        .client
-        .query_one(
-            "SELECT schema_version,to_regclass('plugin_data_cells') IS NULL FROM catalog_identity",
+            .unwrap();
+        (row.get::<_, i32>(0), row.get::<_, u32>(1))
+    };
+    let (version, service_oid) = state().await;
+    assert_eq!(version, 24);
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    // A current marker is not enough when the v25 column is still missing.
+    let set_version = async |version: i32| {
+        db.execute(
+            "UPDATE catalog_identity SET schema_version = $1",
+            &[&version],
+        )
+        .await
+        .unwrap();
+    };
+    set_version(VERSION).await;
+    assert!(matches!(open().await, Err(Error::Config(_))));
+    assert_eq!(state().await, (VERSION, service_oid));
+    set_version(version).await;
+
+    drop(open().await.unwrap());
+    record("after").await;
+    drop(open().await.unwrap());
+    assert_eq!(state().await, (VERSION, service_oid));
+    let observed = db
+        .query(
+            "SELECT audit_event_id, sqlite_imported FROM audit_events ORDER BY audit_event_id",
             &[],
         )
         .await
         .unwrap();
-    assert_eq!(
-        (state.get::<_, i32>(0), state.get::<_, bool>(1)),
-        (22, true)
-    );
-    db.client
-        .batch_execute("DROP INDEX plugin_data_cursor_expiry")
+    let rows: Vec<(&str, bool)> = observed
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(rows, [("after", false), ("before", false)]);
+    let error = db
+        .execute("UPDATE audit_events SET sqlite_imported = NULL", &[])
         .await
-        .unwrap();
-    drop(
-        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
-            .await
-            .unwrap(),
-    );
-    drop(
-        PostgresCatalog::open(endpoint(), OpenCatalog::Existing)
-            .await
-            .unwrap(),
-    );
-    let state = db
-        .client
-        .query_one(
-            "SELECT schema_version,result_json,(SELECT count(*) FROM plugin_data_purges)
-         FROM catalog_identity CROSS JOIN plugin_operations WHERE operation_id='install'",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        (
-            state.get::<_, i32>(0),
-            state.get::<_, String>(1),
-            state.get::<_, i64>(2)
-        ),
-        (VERSION, "{ \"legacy\": true }".into(), 0)
-    );
+        .unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::NOT_NULL_VIOLATION));
+    fixture.stop();
 }

@@ -1,6 +1,7 @@
-//! Real product startup across the v23 -> v24 catalog boundary. Run these
-//! opt-in cases with the official v23 binary in `YOI_E2E_V23_SERVER_BIN` and
-//! the v24 candidate in `YOI_E2E_SERVER_BIN`; neither binary is built here.
+//! Real product startup from v23 through the v24 Service migration to the
+//! current catalog. Run these opt-in cases with the official v23 binary in
+//! `YOI_E2E_V23_SERVER_BIN` and the candidate in `YOI_E2E_SERVER_BIN`;
+//! neither binary is built here.
 
 use super::*;
 use tokio::task::JoinHandle;
@@ -70,6 +71,7 @@ impl UpgradeFixture {
         );
         old.shutdown().unwrap();
         assert!(service_objects(&db).await.is_empty());
+        assert_eq!(audit_provenance_column(&db).await, None);
         seed_retained_plugin_rows(&mut db).await;
         let retained = plugin_snapshot(&db).await;
 
@@ -84,10 +86,11 @@ impl UpgradeFixture {
         }
     }
 
-    async fn assert_v24_startup(&self) {
+    async fn assert_current_startup(&self) {
         let current = self.product.serve(&self.config, false);
         ready(&current, &self.http).await;
-        assert_eq!(catalog_version(&self.db).await, 24);
+        assert_eq!(catalog_version(&self.db).await, CURRENT_CATALOG_VERSION);
+        assert_eq!(audit_provenance_column(&self.db).await, Some(true));
         assert_eq!(plugin_snapshot(&self.db).await, self.retained);
         for table in SERVICE_TABLES {
             let count: i64 = self
@@ -260,15 +263,15 @@ async fn service_objects(db: &PgClient) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v23/v24 yoi-server binaries"]
-async fn official_v23_upgrades_to_v24_with_retained_plugin_rows() {
+#[ignore = "requires pinned PostgreSQL and explicit v23/current yoi-server binaries"]
+async fn official_v23_upgrades_to_current_with_retained_plugin_rows() {
     let fixture = UpgradeFixture::from_official_v23().await;
-    fixture.assert_v24_startup().await;
+    fixture.assert_current_startup().await;
     fixture.finish();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v23/v24 yoi-server binaries"]
+#[ignore = "requires pinned PostgreSQL and explicit v23/current yoi-server binaries"]
 async fn official_v23_survives_late_v24_ddl_conflict() {
     let fixture = UpgradeFixture::from_official_v23().await;
     // The precheck looks for relations, not this function. It conflicts only
@@ -288,6 +291,7 @@ async fn official_v23_survives_late_v24_ddl_conflict() {
         "DB executor unavailable",
     );
     assert_eq!(catalog_version(&fixture.db).await, 23);
+    assert_eq!(audit_provenance_column(&fixture.db).await, None);
     assert_eq!(plugin_snapshot(&fixture.db).await, fixture.retained);
     assert_eq!(service_objects(&fixture.db).await, before);
 
@@ -297,6 +301,6 @@ async fn official_v23_survives_late_v24_ddl_conflict() {
         .batch_execute(&format!("DROP FUNCTION {DELIVERY_GUARD}"))
         .await
         .unwrap();
-    fixture.assert_v24_startup().await;
+    fixture.assert_current_startup().await;
     fixture.finish();
 }

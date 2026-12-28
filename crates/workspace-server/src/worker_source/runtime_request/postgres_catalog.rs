@@ -29,8 +29,8 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
-// v24 adds the Plugin Service owners and native delivery-completion receipts.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 24;
+// v25 distinguishes imported audit history from PostgreSQL ownership evidence.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 25;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -95,6 +95,7 @@ const MERGE_REQUEST_SCHEMA_V15: &str = concat!(
 const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementation_result.sql");
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
+const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -552,7 +553,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        22 | 23 | VERSION => (),
+        23 | 24 | VERSION => (),
+        22 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v22 must be upgraded with a v24 Server".into(),
+        )),
         // Older releases own their legacy transitions; do not relabel them here.
         16 | 17 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
@@ -607,7 +611,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 to_regclass('yoi_catalog.plugin_data_cursors') IS NOT NULL,
                 to_regclass('yoi_catalog.plugin_data_receipts') IS NOT NULL,
                 to_regclass('yoi_catalog.plugin_data_purges') IS NOT NULL,
-                to_regclass('yoi_catalog.plugin_data_reference_installation') IS NOT NULL",
+                to_regclass('yoi_catalog.plugin_data_reference_installation') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_attribute
+                    WHERE attrelid=to_regclass('yoi_catalog.audit_events')
+                      AND attname='sqlite_imported' AND atttypid='boolean'::regtype
+                      AND attnotnull AND atthasdef AND NOT attisdropped)",
             &[],
         )
         .await
@@ -624,11 +632,11 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         shape.try_get(6).map_err(unavailable)?,
         shape.try_get(7).map_err(unavailable)?,
     ];
-    let plugin_management = [
+    let plugin_management: [bool; 2] = [
         shape.try_get(8).map_err(unavailable)?,
         shape.try_get(9).map_err(unavailable)?,
     ];
-    let plugin_ledger = [
+    let plugin_ledger: [bool; 2] = [
         shape.try_get(10).map_err(unavailable)?,
         shape.try_get(11).map_err(unavailable)?,
     ];
@@ -643,27 +651,19 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         shape.try_get(16).map_err(unavailable)?,
     ];
     let service = service_relations(tx).await?;
-    match (version, plugin_management, plugin_ledger, plugin_data) {
-        (VERSION, [true, true], [true, true], [true, true, true, true, true])
-            if service.iter().all(|present| *present) =>
-        {
-            return Ok(());
-        }
-        (23, [true, true], [true, true], [true, true, true, true, true])
-            if service.iter().all(|present| !present) =>
-        {
-            ()
-        }
-        (22, [true, true], [false, false], [false, false, false, false, false])
-            if service.iter().all(|present| !present) =>
-        {
-            upgrade_v22_to_v23(tx).await?;
-        }
+    let audit_provenance: bool = shape.try_get(17).map_err(unavailable)?;
+    if plugin_management != [true; 2] || plugin_ledger != [true; 2] || plugin_data != [true; 5] {
+        return Err(unsupported_version());
+    }
+    match (version, audit_provenance) {
+        (VERSION, true) if service.iter().all(|present| *present) => return Ok(()),
+        (24, false) if service.iter().all(|present| *present) => (),
+        (23, false) if service.iter().all(|present| !present) => install_service_v24(tx).await?,
         _ => return Err(unsupported_version()),
     }
-    // v23's Plugin tables, payloads and native-admission facts are untouched.
-    // Only the new Service owners are installed before advancing the marker.
-    install_service_v24(tx).await?;
+    tx.batch_execute(AUDIT_PROVENANCE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -671,15 +671,6 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
-}
-
-async fn upgrade_v22_to_v23(tx: &Transaction<'_>) -> Result<()> {
-    tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
-        .await
-        .map_err(unavailable)?;
-    tx.batch_execute(PLUGIN_DATA_SCHEMA)
-        .await
-        .map_err(unavailable)
 }
 
 async fn install_service_v24(tx: &Transaction<'_>) -> Result<()> {
@@ -842,6 +833,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(AUDIT_PROVENANCE_SCHEMA)
         .await
         .map_err(unavailable)?;
     install_v18(tx).await?;

@@ -245,6 +245,7 @@ const TABLES: &[Table] = &[
     table!(hosting_administrators: user_id Text, created_at Text),
     table!(api_tokens: token_id Text, token_hash Text, user_id Text, label Text, created_at Text, expires_at Text, revoked_at Text, last_used_at Text),
     table!(workspaces: workspace_id Text, display_name Text, state Text, created_at Text, updated_at Text, owner_account_id Text),
+    table!(audit_events: workspace_id Text, audit_event_id Text, created_at Text, actor_kind Text, actor_key Text, actor_display Text, actor_source_kind Text, actor_source_key Text, action Text, target_kind Text, target_id Text, outcome Text, request_id Text, summary Text, sqlite_imported Bool),
     // Copy immutable versions before their current pointers. Do not seed
     // defaults or regenerate IDs, digests or timestamps for imported Workspaces.
     table!(workspace_worker_retention_policy_snapshots: workspace_id Text, policy_id Text, policy_digest Text, session_disposition Text, metadata_disposition Text, archive_retention_kind Text, archive_retention_seconds Int, diagnostics_disposition Text, diagnostics_retention_seconds Int, created_at Text),
@@ -434,14 +435,16 @@ impl Table {
                     .query_map([name], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
                 let source_column = |column: &'static str| match (self.source, name, column) {
-                    (_, "merge_requests", "lifecycle") => "state",
-                    (Source::TableWithRowid(_, target), _, column) if target == column => "_rowid_",
-                    _ => column,
+                    (_, "merge_requests", "lifecycle") => Some("state"),
+                    // This provenance is assigned by the importer, not the source.
+                    (_, "audit_events", "sqlite_imported") => None,
+                    (Source::TableWithRowid(_, target), _, column) if target == column => Some("_rowid_"),
+                    _ => Some(column),
                 };
                 let declared = self
                     .columns
                     .iter()
-                    .map(|(name, _)| source_column(name))
+                    .filter_map(|(name, _)| source_column(name))
                     .filter(|column| *column != "_rowid_")
                     .chain(flow_sources::source_only_columns(name).iter().copied())
                     .collect::<BTreeSet<_>>();
@@ -452,7 +455,8 @@ impl Table {
                     // SQLite's Host recording placeholder has no real attempt.
                     // PG identifies the same shape and deferred FK with zero.
                     ("backend_jobs", "current_attempt") => "CASE WHEN EXISTS (SELECT 1 FROM main.backend_job_recording_inputs r WHERE (r.workspace_id,r.job_id)=(main.backend_jobs.workspace_id,main.backend_jobs.job_id)) THEN 0 ELSE current_attempt END",
-                    _ => source_column(column),
+                    ("audit_events", "sqlite_imported") => "1",
+                    _ => source_column(column).expect("SQLite projection for mapped column"),
                 })
                     .collect::<Vec<_>>().join(",");
                 format!("SELECT {projection} FROM main.{name}")

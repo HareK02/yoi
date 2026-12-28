@@ -70,7 +70,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 24;
+const CURRENT_CATALOG_VERSION: i32 = 25;
+const V22_STAGED_UPGRADE_REQUIRED: &str = "v22 must be upgraded with a v24 Server";
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const STAGED_UPGRADE_REQUIRED: &str = "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version";
 const V20_STAGED_UPGRADE_REQUIRED: &str = "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v20 must be upgraded with a v22 Server before starting this version";
@@ -347,6 +348,7 @@ async fn bootstrap_and_restart_authenticate_against_one_catalog(selector: Catalo
     ready(&first, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
+    assert_eq!(audit_provenance_column(&db).await, Some(true));
     let admin = product.hosting_admin(&config, "first-admin");
     let token = admin["access_token"].as_str().unwrap();
     let expiry = admin["expires_at"].as_str().unwrap();
@@ -359,6 +361,7 @@ async fn bootstrap_and_restart_authenticate_against_one_catalog(selector: Catalo
     let url = ready(&second, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
+    assert_eq!(audit_provenance_column(&db).await, Some(true));
     let response = http
         .get(format!("{url}{ACCESS}"))
         .bearer_auth(token)
@@ -946,6 +949,21 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
     .get(0)
 }
 
+// None means the column is absent; Some(false) means it has the wrong shape.
+async fn audit_provenance_column(db: &tokio_postgres::Client) -> Option<bool> {
+    db.query_opt(
+        "SELECT data_type = 'boolean' AND is_nullable = 'NO'
+                AND COALESCE(column_default = 'false', FALSE)
+         FROM information_schema.columns
+         WHERE table_schema = 'yoi_catalog' AND table_name = 'audit_events'
+           AND column_name = 'sqlite_imported'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .map(|row| row.get(0))
+}
+
 async fn plugin_ledger_shape(db: &tokio_postgres::Client) -> [bool; 2] {
     let row = db
         .query_one(
@@ -989,22 +1007,18 @@ async fn postgres_selection_refuses_v21_without_v22_upgrade() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v22_preserving_plugin_operations() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV22).await;
+async fn postgres_selection_refuses_v22_without_v24_upgrade() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::RejectV22).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_upgrades_v23_preserving_catalog_authority() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV23).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV22).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_rolls_back_v22_upgrade_on_late_plugin_ledger_failure() {
-    product_opens_prior_catalog(
-        CatalogSelector::Product,
-        PriorCatalog::LatePluginLedgerFailureV22,
-    )
-    .await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV23).await;
 }
 
 #[derive(Clone, Copy)]
@@ -1015,9 +1029,9 @@ enum PriorCatalog {
     RejectV19,
     RejectV20,
     RejectV21,
-    UpgradeV22,
-    ExecutingRemovalV22,
-    LatePluginLedgerFailureV22,
+    RejectV22,
+    UpgradeV23,
+    ExecutingRemovalV23,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
@@ -1028,9 +1042,8 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         PriorCatalog::RejectV19 => (19, 17),
         PriorCatalog::RejectV20 => (20, 20),
         PriorCatalog::RejectV21 => (21, 21),
-        PriorCatalog::ExecutingRemovalV22
-        | PriorCatalog::UpgradeV22
-        | PriorCatalog::LatePluginLedgerFailureV22 => (22, 22),
+        PriorCatalog::RejectV22 => (22, 22),
+        PriorCatalog::UpgradeV23 | PriorCatalog::ExecutingRemovalV23 => (23, 23),
     };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
@@ -1186,7 +1199,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .await
         .unwrap();
     let expected_watermark = match scenario {
-        PriorCatalog::UpgradeV22 => None,
+        PriorCatalog::UpgradeV23 => None,
         _ => Some(42_i64),
     };
     if let Some(watermark) = expected_watermark {
@@ -1308,7 +1321,13 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     } else {
         None
     };
-    if matches!(scenario, PriorCatalog::ExecutingRemovalV22) {
+    if layout >= 23 {
+        db.batch_execute(concat!(
+            include_str!("../../../crates/workspace-server/src/plugin_receipt/postgres.sql"), "\n",
+            include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_data.sql"),
+        )).await.unwrap();
+    }
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV23) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1342,7 +1361,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .unwrap();
         (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV22) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV23) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1423,12 +1442,13 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
                         AND attname='worker_observation_fingerprint' AND NOT attisdropped),
                     EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='worker_removal_operations'::regclass
                         AND attname='completion_fingerprint' AND NOT attisdropped),
-                    to_regclass('external_workdir_worker_launch_links') IS NOT NULL",
+                    to_regclass('external_workdir_worker_launch_links') IS NOT NULL,
+                    to_regclass('plugin_service_delivery_attempts') IS NOT NULL",
                 &[],
             )
             .await
             .unwrap();
-        let shape: [bool; 17] = std::array::from_fn(|index| row.get(index));
+        let shape: [bool; 18] = std::array::from_fn(|index| row.get(index));
         shape
     };
     let external = layout >= 17;
@@ -1454,12 +1474,15 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             layout < 21,
             layout < 21,
             external,
+            false,
         ],
     );
-    assert_eq!(plugin_ledger_shape(&db).await, [false, false]);
+    let ledger_present = layout >= 23;
+    assert_eq!(plugin_ledger_shape(&db).await, [ledger_present; 2]);
+    assert_eq!(audit_provenance_column(&db).await, None);
     let installed_rollout = [
         true, true, true, true, true, true, true, true, false, true, true, true, true, true, false,
-        false, true,
+        false, true, true,
     ];
 
     let refusal = match scenario {
@@ -1468,34 +1491,16 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         PriorCatalog::RejectV19 => Some("v19 must be upgraded with a v21 Server"),
         PriorCatalog::RejectV20 => Some(V20_STAGED_UPGRADE_REQUIRED),
         PriorCatalog::RejectV21 => Some("v21 must be upgraded with a v22 Server"),
-        PriorCatalog::LatePluginLedgerFailureV22 => Some("DB executor unavailable"),
-        PriorCatalog::ExecutingRemovalV22 | PriorCatalog::UpgradeV22 => None,
+        PriorCatalog::RejectV22 => Some(V22_STAGED_UPGRADE_REQUIRED),
+        PriorCatalog::ExecutingRemovalV23 | PriorCatalog::UpgradeV23 => None,
     };
     if let Some(reason) = refusal {
-        let snapshot_conflict = async || {
-            db.query_one(
-                "SELECT pg_get_functiondef('yoi_catalog.plugin_effect_receipt_guard()'::regprocedure)",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get::<_, String>(0)
-        };
-        let conflict_before = if matches!(scenario, PriorCatalog::LatePluginLedgerFailureV22) {
-            // Both ledger tables are created before this conflict.
-            db.batch_execute(
-                "CREATE FUNCTION plugin_effect_receipt_guard() RETURNS trigger
-                 LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$",
-            )
-            .await
-            .unwrap();
-            Some(snapshot_conflict().await)
-        } else {
-            None
-        };
         let before_rollout = rollout_shape().await;
         product.refused(product.serve(&config, false), reason);
-        if matches!(scenario, PriorCatalog::RejectV16 | PriorCatalog::RejectV20) {
+        if matches!(
+            scenario,
+            PriorCatalog::RejectV16 | PriorCatalog::RejectV20 | PriorCatalog::RejectV22
+        ) {
             product.refused(
                 product.command(&[
                     "hosting-admin",
@@ -1518,9 +1523,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert_eq!(catalog_version(&db).await, version);
         assert_eq!(rollout_shape().await, before_rollout);
         assert_eq!(plugin_ledger_shape(&db).await, [false, false]);
-        if let Some(expected) = conflict_before {
-            assert_eq!(snapshot_conflict().await, expected);
-        }
+        assert_eq!(audit_provenance_column(&db).await, None);
         if let Some(expected) = &retained_plugin_operation {
             assert_eq!(&snapshot_plugin_operation().await, expected);
         }
@@ -1543,7 +1546,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         return;
     }
     if let Some((expected, prior_phase)) = retained_removal {
-        // The v22 fixture retains an executing removal without dispatch evidence.
+        // The v23 fixture retains an executing removal without dispatch evidence.
         // The schema upgrade commits, but it must not turn that evidence into
         // authority to resume the removal.
         assert_eq!(prior_phase.as_deref(), Some("legacy_completed_only"));
@@ -1551,6 +1554,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
         assert_eq!(rollout_shape().await, installed_rollout);
         assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
+        assert_eq!(audit_provenance_column(&db).await, Some(true));
         assert_eq!(snapshot_history().await, retained_history);
         assert_eq!(
             snapshot_removal().await,
@@ -1586,6 +1590,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     assert!((0..5).all(|index| installed.get::<_, bool>(index)));
     assert_eq!(rollout_shape().await, installed_rollout);
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
+    assert_eq!(audit_provenance_column(&db).await, Some(true));
     if let Some(expected) = &retained_plugin_operation {
         assert_eq!(&snapshot_plugin_operation().await, expected);
     }

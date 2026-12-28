@@ -343,3 +343,143 @@ async fn external_workdir_archive_retains_grant_and_cleanup_fences_after_postgre
     driver.await.unwrap().unwrap();
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn sqlite_audit_history_survives_restart_without_provider_ownership() {
+    let (dir, archive) = external_archive(
+        "UPDATE external_workdir_grants SET status='online' WHERE grant_id='online-history';
+         INSERT INTO audit_events(workspace_id,audit_event_id,created_at,actor_kind,actor_key,
+             actor_display,actor_source_kind,actor_source_key,action,target_kind,target_id,outcome,request_id,summary)
+         SELECT workspace_id,'legacy-audit',updated_at,'account',created_by,'Former actor',
+             'retained','old-source','external_workdir_provider_connected','external_workdir_grant',
+             grant_id,'online',NULL,'workdir_id=live-dir generation=3 ownership=postgres_session_v1'
+         FROM external_workdir_grants WHERE grant_id='online-history';",
+    );
+    let original = fs::read(&archive).unwrap();
+    let mut pg = pg_fixture::PgFixture::start().await;
+    let config = pg.config();
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let visible = "SELECT to_regnamespace('yoi_catalog') IS NOT NULL";
+    let mismatch = Snapshot::read(&archive)
+        .unwrap()
+        .import(endpoint(&config), async |tx| {
+            assert!(!observer.query_one(visible, &[]).await.unwrap().get::<_, bool>(0));
+            assert_eq!(tx.execute("UPDATE yoi_catalog.audit_events SET sqlite_imported=FALSE WHERE audit_event_id='legacy-audit'", &[]).await.unwrap(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("comparison mismatch in audit_events"),
+        "{mismatch}"
+    );
+    assert!(
+        !observer
+            .query_one(visible, &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    drop(observer);
+    driver.await.unwrap().unwrap();
+
+    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    fs::rename(&archive, archive.with_extension("parked")).unwrap();
+    fs::rename(
+        dir.path().join("source.db"),
+        dir.path().join("source.parked"),
+    )
+    .unwrap();
+    pg.restart().await;
+    let catalog = PostgresCatalog::open_for_serve(endpoint(&config), OpenCatalog::Existing, None)
+        .await
+        .unwrap();
+    let grant = catalog
+        .get_external_workdir_grant("workspace", "online-history")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.status, "online");
+    let recovery = catalog
+        .reconcile_external_workdir_provider(&grant, NEXT)
+        .await
+        .unwrap();
+    assert!(!recovery.recovered() && !recovery.owner_present());
+    let unchanged = catalog
+        .get_external_workdir_grant("workspace", "online-history")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            unchanged.status.as_str(),
+            unchanged.generation,
+            unchanged.updated_at.as_str()
+        ),
+        ("online", 3, NOW)
+    );
+    assert!(unchanged.reconnect_deadline_at.is_none());
+    catalog
+        .record_external_workdir_audit(
+            "workspace",
+            "account",
+            &grant.created_by,
+            "external_workdir_read_observed",
+            &grant.grant_id,
+            Some("native-request"),
+            "observed",
+            "operator detail",
+            NEXT,
+        )
+        .await
+        .unwrap();
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let rows = observer
+        .query(
+            "SELECT sqlite_imported, actor_source_key, request_id, action
+        FROM yoi_catalog.audit_events ORDER BY sqlite_imported DESC",
+            &[],
+        )
+        .await
+        .unwrap();
+    let read = |r: &tokio_postgres::Row| {
+        (
+            r.get::<_, bool>(0),
+            r.get::<_, Option<String>>(1),
+            r.get::<_, Option<String>>(2),
+            r.get::<_, String>(3),
+        )
+    };
+    assert_eq!(
+        rows.iter().map(read).collect::<Vec<_>>(),
+        vec![
+            (
+                true,
+                Some("old-source".to_owned()),
+                None,
+                "external_workdir_provider_connected".to_owned()
+            ),
+            (
+                false,
+                None,
+                Some("native-request".to_owned()),
+                "external_workdir_read_observed".to_owned()
+            ),
+        ]
+    );
+    drop(observer);
+    driver.await.unwrap().unwrap();
+    drop(catalog);
+    pg.stop();
+}

@@ -855,12 +855,12 @@ async fn seed_v13_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v22_upgrade_preserves_ticket_receipts() {
+async fn adopted_v23_upgrade_preserves_ticket_receipts() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 22).await;
+    migrations::seed_supported_catalog(db, 23).await;
     db.batch_execute(
         "INSERT INTO workspace_tag_operations
              (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
@@ -1178,35 +1178,22 @@ async fn worker_observations_keep_last_sample_without_changing_authority() {
 }
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v22_upgrade_preserves_external_workdir_authority() {
+async fn external_workdir_constraints_enforce_retained_authority() {
     use super::{activation::wait_in_statement, pid};
     use tokio_postgres::error::SqlState;
 
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
+    drop(
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap(),
+    );
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    migrations::seed_supported_catalog(db, 22).await;
-    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
-    db.execute(
-        "UPDATE catalog_identity SET schema_version = $1 WHERE singleton",
-        &[&VERSION],
-    )
-    .await
-    .unwrap();
-    assert!(matches!(open().await, Err(Error::Config(_))));
-    db.batch_execute("UPDATE catalog_identity SET schema_version=22 WHERE singleton")
+    db.batch_execute("SET search_path = yoi_catalog,pg_temp")
         .await
         .unwrap();
-    drop(open().await.unwrap());
-    drop(open().await.unwrap());
-    assert_eq!(
-        db.query_one("SELECT schema_version FROM catalog_identity", &[])
-            .await
-            .unwrap()
-            .get::<_, i32>(0),
-        VERSION
-    );
 
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
@@ -1472,11 +1459,16 @@ async fn product_flow_sources_preserve_existing_routes_and_pinned_content() {
 
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
+    drop(
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap(),
+    );
     let db = PgSession::connect(&config).await.unwrap();
-    migrations::seed_supported_catalog(&db.client, 22).await;
     db.client
         .batch_execute(
-            "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),
+            "SET search_path = yoi_catalog,pg_temp;
+             INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1'),
                                      ('outsider','user','fixture-outsider','Outsider','1','1');
          INSERT INTO users VALUES ('owner-user','owner','fixture-owner','Owner','1','1'),
                                   ('outside-user','outsider','fixture-outsider','Outsider','1','1');

@@ -342,13 +342,13 @@ impl PostgresCatalog {
             }
             lock_workdir(tx, workspace, &grant.workdir_id).await?;
             // The activation audit and online transition commit together.
-            // Older online rows did not participate in the lock protocol.
+            // SQLite history, even with identical text, never attests this lock protocol.
             let installed = tx.query_opt(
                 "SELECT expires_at,reconnect_deadline_at FROM external_workdir_grants g
                  WHERE workspace_id=$1 AND grant_id=$2 AND workdir_id=$3 AND provider_instance_id=$4
                    AND generation=$5 AND status='online' AND updated_at=$6 AND created_by=$7
                    AND EXISTS (SELECT 1 FROM audit_events a WHERE a.workspace_id=g.workspace_id
-                     AND a.created_at=g.updated_at AND a.target_kind='external_workdir_grant'
+                     AND NOT a.sqlite_imported AND a.created_at=g.updated_at AND a.target_kind='external_workdir_grant'
                      AND a.target_id=g.grant_id AND a.actor_kind='account' AND a.actor_key=g.created_by
                      AND a.action='external_workdir_provider_connected' AND a.outcome='online'
                      AND a.summary=$8)
