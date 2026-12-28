@@ -326,6 +326,7 @@ impl CatalogLaunch {
             #[cfg(unix)]
             CatalogBackend::Postgres { store, .. } => {
                 store.require_adopted_subject_deletion_authority().await?;
+                store.require_adopted_removal_receipt_authority().await?;
                 CatalogStore::Postgres(store.clone())
             }
         };

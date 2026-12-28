@@ -111,8 +111,145 @@ async fn assert_subject_deletion_shape(db: &Client, installed: bool) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct UpgradeShape {
+    version: i32,
+    diagnostics: Vec<bool>,
+    raw_column: bool,
+    removals: Vec<bool>,
+}
+
+async fn upgrade_shape(db: &Client) -> UpgradeShape {
+    let row = db
+        .query_one(
+            "SELECT schema_version,
+                ARRAY[
+                    to_regclass('yoi_catalog.worker_orphan_diagnostics') IS NOT NULL,
+                    to_regclass('yoi_catalog.worker_registry_projection_diagnostics') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_projection_diagnostic_allocator') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_runtime_binding_verification_archive') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_runtime_verification_archive') IS NOT NULL
+                ],
+                EXISTS (SELECT FROM pg_attribute
+                    WHERE attrelid = 'yoi_catalog.typed_tickets'::regclass
+                      AND attname = 'meta_raw_json' AND NOT attisdropped),
+                ARRAY[
+                    to_regclass('yoi_catalog.legacy_repository_unregistration_receipts') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_runtime_removal_operations') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_runtime_removal_one_active_runtime') IS NOT NULL,
+                    to_regprocedure('yoi_catalog.reject_legacy_removal_receipt_update()') IS NOT NULL,
+                    EXISTS (SELECT FROM pg_trigger
+                        WHERE tgrelid = to_regclass('yoi_catalog.legacy_repository_unregistration_receipts')
+                          AND tgname = 'legacy_repository_unregistration_receipt_immutable' AND tgenabled = 'O'),
+                    EXISTS (SELECT FROM pg_trigger
+                        WHERE tgrelid = to_regclass('yoi_catalog.legacy_runtime_removal_operations')
+                          AND tgname = 'legacy_runtime_removal_operation_immutable' AND tgenabled = 'O')
+                ]
+             FROM yoi_catalog.catalog_identity",
+            &[],
+        )
+        .await
+        .unwrap();
+    UpgradeShape {
+        version: row.get(0),
+        diagnostics: row.get(1),
+        raw_column: row.get(2),
+        removals: row.get(3),
+    }
+}
+
+fn complete_shape(version: i32) -> UpgradeShape {
+    UpgradeShape {
+        version,
+        diagnostics: vec![version == VERSION; 5],
+        raw_column: version == VERSION,
+        removals: vec![version == VERSION; 6],
+    }
+}
+
+async fn combined_schema_definitions(db: &Client) -> Vec<String> {
+    db.query_one(
+        "SELECT ARRAY[
+            (SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef d
+                JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+                WHERE d.adrelid = 'typed_tickets'::regclass AND a.attname = 'meta_raw_json'),
+            (SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                WHERE conrelid = 'typed_tickets'::regclass AND conname = 'typed_ticket_meta_raw_object'),
+            pg_get_indexdef('legacy_runtime_removal_one_active_runtime'::regclass),
+            (SELECT pg_get_triggerdef(oid) FROM pg_trigger
+                WHERE tgrelid = 'legacy_repository_unregistration_receipts'::regclass
+                  AND tgname = 'legacy_repository_unregistration_receipt_immutable'),
+            (SELECT pg_get_triggerdef(oid) FROM pg_trigger
+                WHERE tgrelid = 'legacy_runtime_removal_operations'::regclass
+                  AND tgname = 'legacy_runtime_removal_operation_immutable')
+        ]",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+async fn ticket_row(db: &Client) -> serde_json::Value {
+    let row = db
+        .query_one(
+            "SELECT to_jsonb(t)::text FROM typed_tickets t
+             WHERE workspace_id = 'existing' AND ticket_id = 'ticket'",
+            &[],
+        )
+        .await
+        .unwrap();
+    serde_json::from_str(row.get(0)).unwrap()
+}
+
+async fn assert_ticket_raw_metadata(db: &Client) {
+    // This tests the default for both freshly inserted and retained PG Tickets.
+    let mut ticket = ticket_row(db).await;
+    assert_eq!(
+        ticket.as_object_mut().unwrap().remove("meta_raw_json"),
+        Some(serde_json::json!("{}"))
+    );
+    // JSONB can't represent the escaped NULs, and would normalize the text.
+    let raw = r#"{ "z\u0000key" : "before\u0000after", "a": "[2, 1]" }"#;
+    let observed: String = db
+        .query_one(
+            "UPDATE typed_tickets SET meta_raw_json = $1
+             WHERE workspace_id = 'existing' AND ticket_id = 'ticket'
+             RETURNING meta_raw_json",
+            &[&raw],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(observed, raw);
+    for (invalid, state) in [
+        ("'[]'", SqlState::CHECK_VIOLATION),
+        ("'null'", SqlState::CHECK_VIOLATION),
+        ("'not json'", SqlState::INVALID_TEXT_REPRESENTATION),
+        ("NULL", SqlState::NOT_NULL_VIOLATION),
+    ] {
+        let error = db
+            .execute(
+                &format!("UPDATE typed_tickets SET meta_raw_json = {invalid}"),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(&state), "{invalid}: {error:?}");
+    }
+    let mut after = ticket_row(db).await;
+    assert_eq!(
+        after.as_object_mut().unwrap().remove("meta_raw_json"),
+        Some(serde_json::json!(raw))
+    );
+    assert_eq!(
+        after, ticket,
+        "raw frontmatter must not change canonical fields"
+    );
+}
+
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 28 | 29));
+    assert!(matches!(version, 29 | 30));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -137,8 +274,11 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     db.batch_execute(include_str!("postgres_passkey_ceremonies.sql"))
         .await
         .unwrap();
-    if version == 29 {
-        db.batch_execute(include_str!("postgres_legacy_operation_fences.sql"))
+    db.batch_execute(include_str!("postgres_legacy_operation_fences.sql"))
+        .await
+        .unwrap();
+    if version >= 30 {
+        db.batch_execute(include_str!("postgres_launch_config_grants.sql"))
             .await
             .unwrap();
     }
@@ -232,7 +372,8 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(28), Some(29)] {
+    let mut fresh_definitions = None;
+    for source in [None, Some(29), Some(30)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -240,6 +381,7 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
         let open = |mode| PostgresCatalog::open(endpoint(&config, CATALOG_ID), mode);
         if let Some(version) = source {
             seed_supported_catalog(db, version).await;
+            assert_eq!(upgrade_shape(db).await, complete_shape(version));
             seed_linked_mr(db).await;
             let before = retained_mr(db).await;
             drop(open(OpenCatalog::Existing).await.unwrap());
@@ -258,6 +400,18 @@ async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_noti
             "source: {source:?}"
         );
         assert_subject_deletion_shape(db, true).await;
+        assert_eq!(
+            upgrade_shape(db).await,
+            complete_shape(VERSION),
+            "source: {source:?}"
+        );
+        let definitions = combined_schema_definitions(db).await;
+        if let Some(fresh) = &fresh_definitions {
+            assert_eq!(&definitions, fresh, "source: {source:?}");
+        } else {
+            fresh_definitions = Some(definitions);
+        }
+        assert_ticket_raw_metadata(db).await;
         let error = db
             .execute("UPDATE merge_requests SET lifecycle = '{\"kind\":\"integration\",\"started_by\":\"missing\"}'", &[])
             .await
@@ -638,7 +792,7 @@ async fn adopted_prior_catalog_job_stays_native_and_can_take_its_original_claim(
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 28).await;
+    seed_supported_catalog(&db.client, 30).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
@@ -700,12 +854,12 @@ async fn adopted_prior_catalog_job_stays_native_and_can_take_its_original_claim(
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v28_catalog_upgrade_rolls_back_when_restore_intent_ddl_fails() {
+async fn v30_catalog_upgrade_rolls_back_when_diagnostic_ddl_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 28).await;
+    seed_supported_catalog(db, 30).await;
     seed_linked_mr(db).await;
     let retained = retained_mr(db).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
@@ -723,21 +877,34 @@ async fn v28_catalog_upgrade_rolls_back_when_restore_intent_ddl_fails() {
         .get::<_, Vec<bool>>(0)
     };
     // A standalone type passes the relation precheck but collides with the
-    // row type of the Restore journal after the SSH DDL has run.
-    db.batch_execute("CREATE TYPE yoi_catalog.legacy_worker_restore_intents AS ENUM ('fixture')")
-        .await
-        .unwrap();
+    // row type of the last diagnostic table, before the raw metadata and removal DDL run.
+    db.batch_execute(
+        "CREATE TYPE yoi_catalog.workspace_runtime_verification_archive AS ENUM ('fixture')",
+    )
+    .await
+    .unwrap();
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(version_and_asset_archive(db).await, (28, [true; 4]));
+    assert_eq!(version_and_asset_archive(db).await, (30, [true; 4]));
     assert_subject_deletion_shape(db, true).await;
     assert_eq!(passkey_installed().await, [true; 3]);
     assert_eq!(retained_mr(db).await, retained);
-    db.batch_execute("DROP TYPE yoi_catalog.legacy_worker_restore_intents")
+    assert_eq!(upgrade_shape(db).await, complete_shape(30));
+    assert!(
+        db.query_one(
+            "SELECT to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    db.batch_execute("DROP TYPE yoi_catalog.workspace_runtime_verification_archive")
         .await
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
     assert_eq!(version_and_asset_archive(db).await, (VERSION, [true; 4]));
+    assert_eq!(upgrade_shape(db).await, complete_shape(VERSION));
     assert_subject_deletion_shape(db, true).await;
     assert_eq!(passkey_installed().await, [true; 3]);
     assert_eq!(retained_mr(db).await, retained);
@@ -765,13 +932,13 @@ async fn prior_and_current_catalogs_reject_partial_subject_deletion_archive_shap
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 28).await;
+    seed_supported_catalog(db, 30).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     let guard = "ALTER TABLE yoi_catalog.legacy_subject_deletion_jobs DISABLE TRIGGER legacy_subject_deletion_jobs_immutable";
     let restore_guard = "ALTER TABLE yoi_catalog.legacy_subject_deletion_jobs ENABLE TRIGGER legacy_subject_deletion_jobs_immutable";
     db.batch_execute(guard).await.unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
-    assert_eq!(version_and_asset_archive(db).await, (28, [true; 4]));
+    assert_eq!(version_and_asset_archive(db).await, (30, [true; 4]));
     db.batch_execute(restore_guard).await.unwrap();
     drop(open().await.unwrap());
     assert_subject_deletion_shape(db, true).await;
@@ -795,7 +962,7 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 28).await;
+    seed_supported_catalog(db, 30).await;
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');",
@@ -826,7 +993,7 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
         (row.get::<_, i32>(0), row.get::<_, u32>(1))
     };
     let (version, service_oid) = state().await;
-    assert_eq!(version, 28);
+    assert_eq!(version, 30);
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
 
     drop(open().await.unwrap());
@@ -855,53 +1022,114 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn launch_config_grant_schema_upgrade_rolls_back_on_dangling_workdir() {
-    for version in [28, 29] {
+async fn combined_upgrade_rolls_back_when_late_removal_ddl_fails() {
+    for version in [29, 30] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let observer = PgSession::connect(&config).await.unwrap();
         let db = &observer.client;
         seed_supported_catalog(db, version).await;
         seed_linked_mr(db).await;
+        let ticket = ticket_row(db).await;
+        assert!(ticket.get("meta_raw_json").is_none());
+        let mr = retained_mr(db).await;
         let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+        // A type alone isn't a relation. The collision is on the second
+        // removal table, after the diagnostics and raw metadata DDL.
         db.batch_execute(
-            "INSERT INTO workdir_registry (workspace_id,workdir_id,source_kind,
-                 workspace_config_grant_id,materialization_status,cleanliness,created_at,updated_at)
-             VALUES ('existing','old','workspace_config','missing','not_found','unknown','1','1')",
+            "CREATE TYPE yoi_catalog.legacy_runtime_removal_operations AS ENUM ('fixture')",
         )
         .await
         .unwrap();
-        assert!(open().await.is_err());
-        let shape = async || {
-            let row = db.query_one(
-                "SELECT schema_version, to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
-                        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='audit_events'::regclass
-                            AND attname='sqlite_imported' AND NOT attisdropped)
-                 FROM catalog_identity", &[],
-            ).await.unwrap();
-            (
-                row.get::<_, i32>(0),
-                row.get::<_, bool>(1),
-                row.get::<_, bool>(2),
-            )
-        };
-        assert_eq!(shape().await, (version, false, true));
-        assert_eq!(
-            db.query_one(
-                "SELECT count(*) FROM workdir_registry WHERE workdir_id='old'",
-                &[]
-            )
-            .await
-            .unwrap()
-            .get::<_, i64>(0),
-            1
-        );
-        db.batch_execute("DELETE FROM workdir_registry WHERE workdir_id='old'")
+        assert_eq!(upgrade_shape(db).await, complete_shape(version));
+        assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+        assert_eq!(upgrade_shape(db).await, complete_shape(version));
+        assert_eq!(ticket_row(db).await, ticket);
+        assert_eq!(retained_mr(db).await, mr);
+
+        db.batch_execute("DROP TYPE yoi_catalog.legacy_runtime_removal_operations")
             .await
             .unwrap();
         drop(open().await.unwrap());
         drop(open().await.unwrap());
-        assert_eq!(shape().await, (VERSION, true, true));
+        assert_eq!(upgrade_shape(db).await, complete_shape(VERSION));
+        let mut upgraded = ticket_row(db).await;
+        assert_eq!(
+            upgraded.as_object_mut().unwrap().remove("meta_raw_json"),
+            Some(serde_json::json!("{}"))
+        );
+        assert_eq!(upgraded, ticket);
+        assert_eq!(retained_mr(db).await, mr);
         fixture.stop();
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn prior_and_current_catalogs_reject_partial_combined_shapes() {
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    seed_supported_catalog(db, 30).await;
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    let reject = async |corrupt: &str, restore: &str| {
+        db.batch_execute(corrupt).await.unwrap();
+        let before = upgrade_shape(db).await;
+        assert!(matches!(open().await, Err(Error::Config(_))), "{corrupt}");
+        assert_eq!(upgrade_shape(db).await, before, "{corrupt}");
+        db.batch_execute(restore).await.unwrap();
+    };
+    reject(
+        "CREATE TABLE worker_orphan_diagnostics (fixture TEXT)",
+        "DROP TABLE worker_orphan_diagnostics",
+    )
+    .await;
+    reject(
+        "ALTER TABLE typed_tickets ADD COLUMN meta_raw_json TEXT",
+        "ALTER TABLE typed_tickets DROP COLUMN meta_raw_json",
+    )
+    .await;
+    reject(
+        "CREATE TABLE legacy_repository_unregistration_receipts (fixture TEXT)",
+        "DROP TABLE legacy_repository_unregistration_receipts",
+    )
+    .await;
+    assert_eq!(upgrade_shape(db).await, complete_shape(30));
+
+    drop(open().await.unwrap());
+    assert_eq!(upgrade_shape(db).await, complete_shape(VERSION));
+    reject(
+        "ALTER TABLE workspace_runtime_verification_archive RENAME TO fixture_verification_archive",
+        "ALTER TABLE fixture_verification_archive RENAME TO workspace_runtime_verification_archive",
+    )
+    .await;
+    reject(
+        "ALTER TABLE typed_tickets RENAME COLUMN meta_raw_json TO fixture_raw_json",
+        "ALTER TABLE typed_tickets RENAME COLUMN fixture_raw_json TO meta_raw_json",
+    )
+    .await;
+    reject(
+        "ALTER TABLE typed_tickets DROP CONSTRAINT typed_ticket_meta_raw_object",
+        "ALTER TABLE typed_tickets ADD CONSTRAINT typed_ticket_meta_raw_object CHECK (json_typeof(meta_raw_json::json) = 'object')",
+    )
+    .await;
+    reject(
+        "ALTER TABLE legacy_runtime_removal_operations RENAME TO fixture_runtime_removal_operations",
+        "ALTER TABLE fixture_runtime_removal_operations RENAME TO legacy_runtime_removal_operations",
+    )
+    .await;
+    reject(
+        "ALTER INDEX legacy_runtime_removal_one_active_runtime RENAME TO fixture_removal_index",
+        "ALTER INDEX fixture_removal_index RENAME TO legacy_runtime_removal_one_active_runtime",
+    )
+    .await;
+    reject(
+        "ALTER TABLE legacy_repository_unregistration_receipts DISABLE TRIGGER legacy_repository_unregistration_receipt_immutable",
+        "ALTER TABLE legacy_repository_unregistration_receipts ENABLE TRIGGER legacy_repository_unregistration_receipt_immutable",
+    )
+    .await;
+    drop(open().await.unwrap());
+    assert_eq!(upgrade_shape(db).await, complete_shape(VERSION));
+    fixture.stop();
 }

@@ -1,6 +1,10 @@
 //! Offline conversion of the supported, synthetic Workspace rehearsal slice.
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use server_api::authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource};
@@ -49,6 +53,7 @@ mod remaining;
 mod device_login;
 
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
+const TICKET_RAW_FRONTMATTER: &str = "typed_ticket_raw_frontmatter";
 const LEGACY_WORKFLOW: &str = "typed_ticket_legacy_workflow_snapshot";
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const NOTIFICATION_SOURCE: &str = "notification_sources";
@@ -196,6 +201,7 @@ enum Source {
     TableWithRowid(&'static str, &'static str),
     WorkspaceIdentityBindings,
     LegacyJobKeys,
+    ProjectionDiagnosticWatermark,
     Empty,
 }
 
@@ -234,6 +240,8 @@ mod notification_history;
 mod passkey;
 #[path = "sqlite_plugin_data_import.rs"]
 mod plugin_data;
+#[path = "sqlite_removal_receipt_import.rs"]
+mod removal_receipts;
 #[path = "sqlite_repository_access_import.rs"]
 mod repository_access;
 #[path = "sqlite_runtime_enrollment_import.rs"]
@@ -242,6 +250,8 @@ mod runtime_enrollment;
 mod service_import;
 #[path = "sqlite_subject_deletion_import.rs"]
 mod subject_deletion;
+#[path = "sqlite_worker_runtime_diagnostic_import.rs"]
+mod worker_runtime_diagnostics;
 
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
@@ -334,7 +344,7 @@ const TABLES: &[Table] = &[
     table!(worker_session_archives, Source::Empty; archive_id Text),
     table!(worker_diagnostics_archives, Source::Empty; operation_id Text),
     table!(worker_tombstones, Source::Empty; operation_id Text),
-    table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
+    table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text, meta_raw_json Text),
     table!(workspace_tags: workspace_id Text, tag_id Text, name Text, normalized_name Text, last_operation_key Text, deleted Bool),
     table!(typed_ticket_tags: workspace_id Text, ticket_id Text, tag_id Text),
     table!(typed_ticket_parent_links: workspace_id Text, ticket_id Text, parent_ticket_id Text, last_operation_key Text),
@@ -395,7 +405,9 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(external_workdir::TABLES)
         .chain(feature_create::TABLES)
         .chain(legacy_assets::TABLES)
+        .chain(worker_runtime_diagnostics::TABLES)
         .chain(subject_deletion::TABLES)
+        .chain(removal_receipts::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -456,7 +468,7 @@ impl Table {
                 let source_column = |column: &'static str| match (self.source, name, column) {
                     (_, "merge_requests", "lifecycle") => Some("state"),
                     // This provenance is assigned by the importer, not the source.
-                    (_, "audit_events", "sqlite_imported") => None,
+                    (_, "audit_events", "sqlite_imported") | (_, "typed_tickets", "meta_raw_json") => None,
                     (Source::TableWithRowid(_, target), _, column) if target == column => Some("_rowid_"),
                     _ => Some(column),
                 };
@@ -475,6 +487,7 @@ impl Table {
                     // PG identifies the same shape and deferred FK with zero.
                     ("backend_jobs", "current_attempt") => "CASE WHEN EXISTS (SELECT 1 FROM main.backend_job_recording_inputs r WHERE (r.workspace_id,r.job_id)=(main.backend_jobs.workspace_id,main.backend_jobs.job_id)) THEN 0 ELSE current_attempt END",
                     ("audit_events", "sqlite_imported") => "1",
+                    ("typed_tickets", "meta_raw_json") => "'{}'",
                     _ => source_column(column).expect("SQLite projection for mapped column"),
                 })
                     .collect::<Vec<_>>().join(",");
@@ -487,8 +500,15 @@ impl Table {
                 "SELECT workspace_id,runtime_id,0 AS reauthorized FROM main.workspace_runtime_bindings
                  WHERE authentication_mode='workspace_identity'".into(),
             Source::LegacyJobKeys => "SELECT workspace_id,job_id FROM main.backend_jobs".into(),
+            Source::ProjectionDiagnosticWatermark => format!(
+                "SELECT 1,seq FROM main.sqlite_sequence WHERE name='{}'",
+                worker_runtime_diagnostics::PROJECTION_DIAGNOSTICS
+            ),
             Source::Empty => return Ok(Vec::new()),
         };
+        let mut raw_metadata = (self.name == "typed_tickets")
+            .then(|| read_ticket_raw_metadata(conn))
+            .transpose()?;
         let mut statement = conn.prepare(&sql)?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
@@ -504,6 +524,13 @@ impl Table {
                             self.name
                         ))
                     };
+                    if let ("meta_raw_json", Some(raw_metadata)) = (*column, &mut raw_metadata) {
+                        let key = (row.get("workspace_id")?, row.get("ticket_id")?);
+                        let raw = raw_metadata.remove(&key).unwrap_or_default();
+                        return Ok(Cell::Text(Some(
+                            serde_json::to_string(&raw).map_err(|_| invalid())?,
+                        )));
+                    }
                     Ok(match (kind, row.get_ref(i)?) {
                         (Kind::Text, ValueRef::Text(bytes)) if !bytes.contains(&0) => {
                             Cell::Text(Some(
@@ -548,6 +575,9 @@ impl Table {
                 })
                 .collect::<Result<_>>()?;
             rows.push(cells);
+        }
+        if raw_metadata.is_some_and(|remaining| !remaining.is_empty()) {
+            return Err(reject("SQLite raw metadata references a missing Ticket"));
         }
         rows.sort_unstable();
         Ok(rows)
@@ -1062,6 +1092,45 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
     mismatch.map_or(Ok(()), |reason| Err(reject(reason)))
 }
 
+type RawTicketMetadata = BTreeMap<(String, String), BTreeMap<String, String>>;
+
+fn read_ticket_raw_metadata(conn: &Connection) -> Result<RawTicketMetadata> {
+    let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
+    let columns = shape
+        .query_map([TICKET_RAW_FRONTMATTER], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    if columns.iter().map(String::as_str).collect::<BTreeSet<_>>()
+        != BTreeSet::from(["workspace_id", "ticket_id", "key", "value"])
+    {
+        return Err(reject(
+            "unsupported SQLite columns in typed_ticket_raw_frontmatter",
+        ));
+    }
+    let mut statement = conn.prepare(
+        "SELECT workspace_id,ticket_id,key,value FROM main.typed_ticket_raw_frontmatter",
+    )?;
+    let mut query = statement.query([])?;
+    let mut metadata = RawTicketMetadata::new();
+    while let Some(row) = query.next()? {
+        let text = |column| {
+            row.get::<_, String>(column).map_err(|_| {
+                reject(format!(
+                    "unrepresentable SQLite value in {TICKET_RAW_FRONTMATTER}.{column}"
+                ))
+            })
+        };
+        let fields = metadata
+            .entry((text("workspace_id")?, text("ticket_id")?))
+            .or_default();
+        if fields.insert(text("key")?, text("value")?).is_some() {
+            return Err(reject(
+                "duplicate key in SQLite typed_ticket_raw_frontmatter",
+            ));
+        }
+    }
+    Ok(metadata)
+}
+
 struct Snapshot {
     tables: Vec<Rows>,
     device_login: device_login::Authorizations,
@@ -1100,10 +1169,17 @@ impl Snapshot {
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
                 Source::Table(name) | Source::TableWithRowid(name, _) => Some(name),
-                Source::WorkspaceIdentityBindings | Source::LegacyJobKeys | Source::Empty => None,
+                Source::WorkspaceIdentityBindings
+                | Source::LegacyJobKeys
+                | Source::ProjectionDiagnosticWatermark
+                | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        mapped.extend([device_login::SOURCE, plugin_data::SQLITE_HOLDERS]);
+        mapped.extend([
+            device_login::SOURCE,
+            plugin_data::SQLITE_HOLDERS,
+            TICKET_RAW_FRONTMATTER,
+        ]);
         mapped.extend(service_import::TABLES.iter().map(|table| table.name));
         require_supported_inventory(
             &conn,
@@ -1117,11 +1193,13 @@ impl Snapshot {
                 USER_NOTIFICATIONS,
                 USER_NOTIFICATION_CHANGES,
                 mr_import::SOURCE_OBSERVATIONS,
+                worker_runtime_diagnostics::PROJECTION_DIAGNOSTICS,
             ],
         )?;
         configuration::validate(&conn)?;
         legacy_assets::validate(&conn)?;
         subject_deletion::validate(&conn)?;
+        removal_receipts::validate(&conn)?;
         external_workdir::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;

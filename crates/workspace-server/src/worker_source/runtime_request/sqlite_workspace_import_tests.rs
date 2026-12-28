@@ -4,6 +4,8 @@
 mod legacy_assets;
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
+#[path = "sqlite_removal_receipt_import_tests.rs"]
+mod removal_receipts;
 #[path = "sqlite_runtime_jti_cutover_test.rs"]
 mod runtime_jti_cutover;
 #[path = "sqlite_subject_deletion_import_tests.rs"]
@@ -669,48 +671,68 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
 }
 
 #[test]
-fn each_unconfirmed_offline_disposition_blocks_workspace_import() {
-    for (name, sql) in [
-        (
-            "worker_lifecycle_scan_offers",
-            "INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{\"marker\":1}',NULL)",
-        ),
-        (
-            "worker_orphan_diagnostics",
-            "INSERT INTO worker_orphan_diagnostics VALUES ('orphan','workspace','gone-runtime','gone-worker','orphan','detail','t0')",
-        ),
-        (
-            "worker_registry_projection_diagnostics",
-            "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0')",
-        ),
-        (
-            "workspace_runtime_binding_verification_archive",
-            "INSERT INTO workspace_runtime_binding_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','verified',NULL,'fp','trust','t0')",
-        ),
-        (
-            "workspace_runtime_verification_archive",
-            "INSERT INTO workspace_runtime_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','key','fp','trust','runtime-fp','challenge','verified','saved',NULL,'t0')",
-        ),
-    ] {
-        let (_dir, source) = if name == "worker_lifecycle_scan_offers" {
-            worker_archive(sql)
-        } else {
-            archive(sql)
-        };
-        let original = std::fs::read(&source).unwrap();
-        let error = Snapshot::read(&source)
-            .err()
-            .expect("must reject populated archive-only table");
-        assert!(error.to_string().contains(&format!("unsupported nonempty SQLite table: {name}; offline archive disposition is not supported")), "{error}");
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-    }
-    let (_dir, source) = archive(
-        "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
+fn lifecycle_scan_state_still_blocks_workspace_import() {
+    let (_dir, source) = worker_archive(
+        r#"INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{"marker":1}',NULL)"#,
     );
+    let original = std::fs::read(&source).unwrap();
     let error = Snapshot::read(&source)
         .err()
-        .expect("must reject allocator with no surviving rows");
-    assert!(error.to_string().contains("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence (worker_registry_projection_diagnostics); offline archive disposition is not supported"), "{error}");
+        .expect("must reject the live scan cursor");
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported nonempty SQLite table: worker_lifecycle_scan_offers"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn diagnostic_archives_preserve_history_and_empty_watermark_after_restart() {
+    let (_dir, source) = archive(
+        "INSERT INTO worker_orphan_diagnostics VALUES ('orphan','workspace','gone-runtime','gone-worker','orphan','詳細','t0');
+         INSERT INTO worker_registry_projection_diagnostics VALUES (83,'gone-ws','gone-runtime','gone-worker','reason','t0');
+         DELETE FROM worker_registry_projection_diagnostics;
+         INSERT INTO workspace_runtime_binding_verification_archive VALUES ('workspace','gone-runtime','old-binding','verified',NULL,'fp','trust','t0');
+         INSERT INTO workspace_runtime_verification_archive VALUES ('workspace','gone-runtime','old-binding','key','fp','trust','runtime-fp','challenge','verified','saved',NULL,'t0');",
+    );
+    let original = std::fs::read(&source).unwrap();
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&source, endpoint(&config))
+        .await
+        .unwrap();
+    fixture.restart().await;
+    drop(
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&config))
+        .await
+        .unwrap();
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let result = db.query_one("SELECT
+        (SELECT sqlite_high_watermark FROM yoi_catalog.legacy_projection_diagnostic_allocator),
+        (SELECT count(*) FROM yoi_catalog.worker_registry_projection_diagnostics),
+        (SELECT count(*) FROM yoi_catalog.workspace_runtime_bindings WHERE runtime_id='gone-runtime'),
+        (SELECT count(*) FROM yoi_catalog.worker_registry WHERE worker_id='gone-worker')", &[]).await.unwrap();
+    assert_eq!(
+        (
+            result.get::<_, i64>(0),
+            result.get::<_, i64>(1),
+            result.get::<_, i64>(2),
+            result.get::<_, i64>(3)
+        ),
+        (83, 0, 0, 0)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    drop(db);
+    driver.abort();
+    fixture.stop();
 }
 
 #[test]
@@ -1979,4 +2001,148 @@ async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fenc
     drop(db);
     driver.await.unwrap().unwrap();
     fixture.stop();
+}
+
+#[test]
+fn ticket_raw_metadata_preflight_rejects_lossy_or_unscoped_rows() {
+    for (fault, reason) in [
+        (
+            "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','ticket','key',X'FF')",
+            "typed_ticket_raw_frontmatter.value",
+        ),
+        (
+            "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','ticket',CAST(X'FF' AS TEXT),'value')",
+            "typed_ticket_raw_frontmatter.key",
+        ),
+        (
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO typed_ticket_raw_frontmatter VALUES ('also-rehearsal','ticket','key','value')",
+            "foreign_key_check",
+        ),
+        (
+            "ALTER TABLE typed_ticket_raw_frontmatter ADD COLUMN unmapped TEXT",
+            "server schema or saved receipts do not match",
+        ),
+    ] {
+        let (_dir, path) = archive(fault);
+        let before = std::fs::read(&path).unwrap();
+        let error = Snapshot::read(&path).err().expect("must reject");
+        assert!(error.to_string().to_lowercase().contains(reason), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn ticket_raw_metadata_round_trips_through_import_restart_and_product_edit() {
+    use server_api::{ActorAuthMethod, RequestActor};
+    use ticket::{NewTicket, SqliteTicketBackend, TicketBackend, TicketIdOrSlug, TicketItemEdit};
+
+    let raw = BTreeMap::from([
+        ("", ""),
+        ("title", "not the typed title"),
+        ("workflow_state", "not the typed state"),
+        ("quotes\"\\\0key", " \r\n\t対照📝e\u{301}\0 "),
+        ("quotes\"\\\0key_suffix", "left\0right"),
+        ("structured-looking", r#" {"json": [1, null, false]} "#),
+    ]);
+    let (_dir, path) = archive_with(|db| {
+        db.execute_batch("INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+            VALUES ('workspace','raw-ticket','raw-test','Typed title','open','task','P2','open',1),
+                   ('also-rehearsal','raw-ticket','raw-test','Other Workspace','open','task','P2','open',1);
+            INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
+            VALUES ('workspace','raw-ticket',-1,'raw-ticket:-1','comment','t0','body'),
+                   ('also-rehearsal','raw-ticket',-1,'raw-ticket:-1','comment','t0','other body');
+            INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','raw-ticket',3,'T-3','t0'),
+                   ('also-rehearsal','ticket','raw-ticket',1,'T-1','t0');
+            INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','ticket',2);
+            INSERT INTO typed_ticket_raw_frontmatter VALUES ('also-rehearsal','raw-ticket','title','other raw');").unwrap();
+        for (&key, &value) in &raw {
+            db.execute(
+                "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','raw-ticket',?1,?2)",
+                [key, value],
+            )
+            .unwrap();
+        }
+    });
+    let read_sqlite = |workspace| {
+        SqliteTicketBackend::open_verified(path.clone(), workspace)
+            .unwrap()
+            .show(TicketIdOrSlug::Id("raw-ticket".into()))
+            .unwrap()
+    };
+    let original = std::fs::read(&path).unwrap();
+    let before = read_sqlite("workspace");
+    let other_before = read_sqlite("also-rehearsal");
+    assert_eq!(
+        before.meta.raw,
+        raw.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
+    );
+
+    let mut pg = pg_fixture::PgFixture::start().await;
+    let config = pg.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    pg.restart().await;
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let ids = db.query_one("SELECT w.owner_account_id,u.user_id FROM yoi_catalog.workspaces w
+        JOIN yoi_catalog.users u ON u.account_id=w.owner_account_id WHERE w.workspace_id='workspace'", &[]).await.unwrap();
+    let actor = RequestActor {
+        user_id: ids.get(1),
+        account_id: ids.get(0),
+        handle: "rehearsal-admin".into(),
+        display_name: "Rehearsal admin".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let get = async |workspace, reference| {
+        catalog
+            .read_ticket_core(workspace, &actor, reference)
+            .await
+            .unwrap()
+            .into_ticket()
+    };
+    let after = get("workspace", "T-3").await;
+    assert_eq!(after.meta.raw, before.meta.raw);
+    assert_eq!(after.meta.title, before.meta.title);
+    assert_eq!(after.meta.workflow_state, before.meta.workflow_state);
+    assert!(after.document.raw_frontmatter.is_empty());
+    assert_eq!(
+        get("also-rehearsal", "T-1").await.meta.raw,
+        other_before.meta.raw
+    );
+
+    let edited = catalog
+        .edit_ticket_item(
+            "workspace",
+            &actor,
+            "T-3",
+            TicketItemEdit {
+                title: Some("Edited typed title".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.meta.title, "Edited typed title");
+    assert_eq!(edited.meta.raw, before.meta.raw);
+    assert_eq!(get("workspace", "T-3").await.meta.raw, before.meta.raw);
+
+    let created = catalog
+        .create_ticket("workspace", &actor, NewTicket::new("PG-native"))
+        .await
+        .unwrap();
+    assert!(get("workspace", &created.id).await.meta.raw.is_empty());
+    drop(db);
+    driver.abort();
+    pg.stop();
 }
