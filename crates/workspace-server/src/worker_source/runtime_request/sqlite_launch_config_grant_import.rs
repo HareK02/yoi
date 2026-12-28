@@ -1,10 +1,12 @@
 //! Preflight for the offline policy and logical Workdir grant conversion. Saved
 //! requests and receipts are evidence, not mutations to execute in PostgreSQL.
 
+use std::collections::BTreeMap;
+
 use rusqlite::Connection;
 use server_api::launch_policy::{
-    WorkerLaunchPolicy, WorkerLaunchPolicyMutation, WorkerLaunchPolicyReceipt,
-    WorkerLaunchPolicyState,
+    WorkerLaunchPolicy, WorkerLaunchPolicyAction, WorkerLaunchPolicyMutation,
+    WorkerLaunchPolicyObservation, WorkerLaunchPolicyReceipt, WorkerLaunchPolicyState,
 };
 
 use super::{decode_worker_json, reject};
@@ -41,13 +43,14 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
 
     let mut statement = conn.prepare(
         "SELECT h.policy_id,h.operation_key,h.authorization_key,h.policy_json,
-                o.request_json,o.receipt_json,p.state
+                o.request_json,o.receipt_json,p.state,h.workspace_id
          FROM main.worker_launch_policy_history h
          LEFT JOIN main.worker_launch_policy_operations o USING (workspace_id,operation_key)
          LEFT JOIN main.worker_launch_policies p
            ON (p.workspace_id,p.policy_id,p.last_operation_key)=(h.workspace_id,h.policy_id,h.operation_key)",
     )?;
     let mut rows = statement.query([])?;
+    let mut histories = BTreeMap::<_, PolicyHistory>::new();
     while let Some(row) = rows.next()? {
         let policy: WorkerLaunchPolicy =
             decode_worker_json(&row.get::<_, String>(3)?, "launch policy snapshot")?;
@@ -68,12 +71,11 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
             decode_worker_json(&request, "launch policy request")?;
         let receipt: WorkerLaunchPolicyReceipt =
             decode_worker_json(&receipt, "launch policy receipt")?;
+        let head_state = row.get::<_, Option<String>>(6)?;
         if policy.policy_id != row.get::<_, String>(0)?
             || policy.last_operation_key != row.get::<_, String>(1)?
             || policy.authorization_key != row.get::<_, String>(2)?
-            || row
-                .get::<_, Option<String>>(6)?
-                .is_some_and(|head| head != state)
+            || head_state.as_deref().is_some_and(|head| head != state)
             || request.operation_key != policy.last_operation_key
             || request.policy_id != policy.policy_id
             || receipt.operation_key != policy.last_operation_key
@@ -83,6 +85,78 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                 "SQLite launch policy snapshot, request and receipt disagree",
             ));
         }
+
+        // Rename preserves its predecessor's identity; every other operation
+        // issues its own. Do not infer an issuer from a rename's snapshot.
+        let creates = matches!(request.action, WorkerLaunchPolicyAction::Create { .. });
+        let renames = matches!(request.action, WorkerLaunchPolicyAction::Rename { .. });
+        let issued;
+        let authorization = if renames {
+            request
+                .expected
+                .as_ref()
+                .map(|e| e.authorization_key.as_str())
+        } else {
+            issued = format!("operation:{}", request.operation_key);
+            Some(issued.as_str())
+        };
+        if creates != request.expected.is_none()
+            || authorization != Some(policy.authorization_key.as_str())
+        {
+            return Err(reject(
+                "SQLite launch policy operation has inconsistent authorization lineage",
+            ));
+        }
+
+        let history = histories
+            .entry((row.get::<_, String>(7)?, policy.policy_id))
+            .or_default();
+        if head_state.is_some() {
+            history.head = Some(policy.last_operation_key.clone());
+        }
+        history.operations.insert(
+            policy.last_operation_key,
+            (policy.authorization_key, request.expected),
+        );
+    }
+    for history in histories.into_values() {
+        history.validate()?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct PolicyHistory {
+    head: Option<String>,
+    operations: BTreeMap<String, (String, Option<WorkerLaunchPolicyObservation>)>,
+}
+
+impl PolicyHistory {
+    fn validate(mut self) -> Result<()> {
+        let missing =
+            || reject("SQLite launch policy has no matching predecessor history and receipt");
+        let head = self.head.ok_or_else(missing)?;
+        let (_, mut expected) = self.operations.remove(&head).ok_or_else(missing)?;
+        // Validate both saved CAS keys within this Workspace and policy. Each
+        // step consumes one checked history/receipt pair, so cycles fail instead
+        // of looping, and a fork or detached history cannot be silently copied.
+        while let Some(previous) = expected {
+            let (authorization_key, next) = self
+                .operations
+                .remove(&previous.last_operation_key)
+                .ok_or_else(missing)?;
+            if authorization_key != previous.authorization_key {
+                return Err(reject(
+                    "SQLite launch policy expected authorization does not match predecessor",
+                ));
+            }
+            expected = next;
+        }
+        if !self.operations.is_empty() {
+            return Err(reject(
+                "SQLite launch policy has history outside the head lineage",
+            ));
+        }
+        Ok(())
+    }
 }

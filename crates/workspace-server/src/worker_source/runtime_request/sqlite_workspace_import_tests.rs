@@ -1776,6 +1776,12 @@ fn seed_launch_policy(db: &Connection) {
             },
         ),
         (
+            "rename-again",
+            Action::Rename {
+                name: "Updated again".into(),
+            },
+        ),
+        (
             "replace",
             Action::ReplaceAuthorization {
                 allowed_profiles: profiles,
@@ -1832,6 +1838,23 @@ fn launch_config_grant_import_rejects_unmatched_records_and_unsupported_policy_l
         (
             "UPDATE workdir_registry SET workspace_config_grant_id='old' WHERE workdir_id='current-dir'",
             "Workdir has no matching grant identity",
+        ),
+        (
+            "DELETE FROM worker_launch_policy_history WHERE workspace_id='workspace' AND operation_key='issue';
+             DELETE FROM worker_launch_policy_operations WHERE workspace_id='workspace' AND operation_key='issue';",
+            "no matching predecessor history and receipt",
+        ),
+        (
+            "UPDATE worker_launch_policy_operations
+             SET request_json=json_set(request_json, '$.expected.authorization_key', 'operation:revoke')
+             WHERE operation_key='replace'",
+            "expected authorization does not match predecessor",
+        ),
+        (
+            "UPDATE worker_launch_policy_operations
+             SET request_json=json_set(request_json, '$.expected.last_operation_key', 'rename')
+             WHERE operation_key='rename'",
+            "no matching predecessor history and receipt",
         ),
         // Check both a live and an explicitly revoked binding. Neither can
         // be reinterpreted as an account grant or as a new launch operation.
@@ -1904,6 +1927,7 @@ async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fenc
         lineage.get::<_, Vec<String>>(0),
         [
             "operation:delete",
+            "operation:issue",
             "operation:issue",
             "operation:issue",
             "operation:replace",
