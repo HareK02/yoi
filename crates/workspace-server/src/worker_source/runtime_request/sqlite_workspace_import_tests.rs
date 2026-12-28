@@ -6,6 +6,8 @@ mod legacy_assets;
 mod pg_fixture;
 #[path = "sqlite_runtime_jti_cutover_test.rs"]
 mod runtime_jti_cutover;
+#[path = "sqlite_subject_deletion_import_tests.rs"]
+mod subject_deletion;
 
 use std::path::PathBuf;
 
