@@ -398,42 +398,48 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
         .await
         .unwrap();
     use tokio_postgres::error::SqlState;
-    for (sql, expected) in [
+    // When a parent cascades into sealed objects, either fence can reject
+    // first. The order of internal FK and secret-row triggers is not required.
+    let parent_fences = &[SqlState::FOREIGN_KEY_VIOLATION, SqlState::CHECK_VIOLATION][..];
+    for (sql, allowed) in [
         (
             "DELETE FROM repository_ssh_credential_keys WHERE operation_id='existing-credential'",
-            SqlState::FOREIGN_KEY_VIOLATION,
+            parent_fences,
         ),
         (
             "DELETE FROM repository_ssh_credentials WHERE credential_id='key'",
-            SqlState::FOREIGN_KEY_VIOLATION,
+            parent_fences,
         ),
         (
             "DELETE FROM workdir_create_operations WHERE operation_id='uncertain-ssh'",
-            SqlState::FOREIGN_KEY_VIOLATION,
+            &[SqlState::FOREIGN_KEY_VIOLATION],
         ),
         (
             "UPDATE workdir_create_operations SET state='succeeded' WHERE operation_id='uncertain-ssh'",
-            SqlState::CHECK_VIOLATION,
+            &[SqlState::CHECK_VIOLATION],
         ),
         (
             "DELETE FROM workdir_create_credential_retentions WHERE operation_id='uncertain-ssh'",
-            SqlState::CHECK_VIOLATION,
+            &[SqlState::CHECK_VIOLATION],
         ),
         (
             "DELETE FROM server_secret_objects WHERE operation_id='existing-credential' AND purpose='private_key'",
-            SqlState::CHECK_VIOLATION,
+            &[SqlState::CHECK_VIOLATION],
         ),
         (
             "UPDATE server_secret_objects SET ciphertext='different'::bytea WHERE operation_id='existing-credential'",
-            SqlState::CHECK_VIOLATION,
+            &[SqlState::CHECK_VIOLATION],
         ),
         (
             "INSERT INTO server_secret_objects SELECT workspace_id,secret_id,operation_id,'passphrase',encryption_algorithm,nonce,ciphertext,created_at FROM server_secret_objects WHERE operation_id='existing-credential'",
-            SqlState::CHECK_VIOLATION,
+            &[SqlState::CHECK_VIOLATION],
         ),
     ] {
         let error = observer.execute(sql, &[]).await.unwrap_err();
-        assert_eq!(error.code(), Some(&expected), "{sql}: {error}");
+        assert!(
+            error.code().is_some_and(|code| allowed.contains(code)),
+            "{sql}: {error:?}"
+        );
     }
     let tx = observer.transaction().await.unwrap();
     assert_eq!(
