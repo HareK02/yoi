@@ -23,6 +23,8 @@ use crate::{
 
 #[path = "sqlite_implementation_result_validation.rs"]
 mod implementation_results;
+#[path = "sqlite_worker_lifecycle_import.rs"]
+mod lifecycle_notifications;
 #[path = "sqlite_mr_import.rs"]
 mod mr_import;
 #[path = "sqlite_subject_import.rs"]
@@ -1079,6 +1081,9 @@ impl Snapshot {
         data_root: Option<&Path>,
     ) -> Result<Self> {
         let conn = open_archive(path)?;
+        // Prepared is not a dispatch receipt, and a missing source ack is
+        // not proof of non-acceptance. Fail before contacting PostgreSQL.
+        lifecycle_notifications::reject_unproven_acceptances(&conn)?;
         let mut mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {

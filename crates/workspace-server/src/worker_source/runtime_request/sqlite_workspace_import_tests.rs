@@ -1741,3 +1741,47 @@ mod feature_create;
 
 #[path = "sqlite_passkey_import_tests.rs"]
 mod passkey_import_tests;
+
+#[test]
+fn lifecycle_import_refuses_prepared_delivery_without_exact_acknowledgement() {
+    for ack in [None, Some(r#"{"binding":"replacement"}"#)] {
+        let (_dir, path) = archive_with(|db| {
+            db.execute_batch(
+                "INSERT INTO notification_sources
+                    (workspace_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
+                 VALUES ('workspace','fixed','worker_lifecycle','','worker_lifecycle','{}');
+                 INSERT INTO notification_decisions
+                    (source_sequence,workspace_id,delivery_id,disposition,reason,purpose)
+                 SELECT sequence,workspace_id,'fixed','deliver','attention','attention'
+                   FROM notification_sources WHERE role='worker_lifecycle';
+                 INSERT INTO notification_requests VALUES ('workspace','fixed','fixed bytes','{}');",
+            )
+            .unwrap();
+            if let Some(ack) = ack {
+                db.execute(
+                    "INSERT INTO notification_acknowledgements VALUES ('workspace','fixed',?1)",
+                    [ack],
+                )
+                .unwrap();
+            }
+        });
+        // A prepared-only request and a genuinely accepted request whose
+        // Runtime receipt expired are indistinguishable here. No "not
+        // accepted" result, synthetic ack, target access or replay is allowed.
+        let error = Snapshot::read(&path)
+            .err()
+            .expect("reject before PG admission");
+        assert!(
+            error
+                .to_string()
+                .contains("indeterminate Worker lifecycle delivery acceptance"),
+            "{error}"
+        );
+        let source = open_archive(&path).unwrap();
+        assert_eq!(source.query_row(
+            "SELECT target_json FROM notification_acknowledgements WHERE delivery_id='fixed'",
+            [],
+            |row| row.get::<_, String>(0),
+        ).optional().unwrap().as_deref(), ack);
+    }
+}
