@@ -70,7 +70,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 29;
+const CURRENT_CATALOG_VERSION: i32 = 30;
+const V27_STAGED_UPGRADE_REQUIRED: &str = "v27 must be upgraded with a v29 Server";
 const V26_STAGED_UPGRADE_REQUIRED: &str = "v26 must be upgraded with a v28 Server";
 const V25_STAGED_UPGRADE_REQUIRED: &str = "v25 must be upgraded with a v27 Server";
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
@@ -824,6 +825,7 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
     for (version, reason) in [
         (25, V25_STAGED_UPGRADE_REQUIRED),
         (26, V26_STAGED_UPGRADE_REQUIRED),
+        (27, V27_STAGED_UPGRADE_REQUIRED),
         (
             UNKNOWN_CATALOG_VERSION,
             "unsupported PostgreSQL catalog schema version",
@@ -997,23 +999,23 @@ async fn plugin_ledger_shape(db: &tokio_postgres::Client) -> [bool; 2] {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v27_preserving_catalog_authority() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV27).await;
+async fn postgres_selection_upgrades_v28_preserving_catalog_authority() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV28).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV27).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV28).await;
 }
 
 #[derive(Clone, Copy)]
 enum PriorCatalog {
-    UpgradeV27,
-    ExecutingRemovalV27,
+    UpgradeV28,
+    ExecutingRemovalV28,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
-    let version = 27_i32;
+    let version = 28_i32;
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -1168,7 +1170,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .await
         .unwrap();
     let expected_watermark = match scenario {
-        PriorCatalog::UpgradeV27 => None,
+        PriorCatalog::UpgradeV28 => None,
         _ => Some(42_i64),
     };
     if let Some(watermark) = expected_watermark {
@@ -1276,7 +1278,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         include_str!("../../../crates/workspace-server/src/plugin_receipt/postgres.sql"), "\n",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_data.sql"),
     )).await.unwrap();
-    if matches!(scenario, PriorCatalog::ExecutingRemovalV27) {
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV28) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1310,7 +1312,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .unwrap();
         (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV27) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV28) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1333,7 +1335,8 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_service_delivery.sql"), "\n",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_audit_provenance.sql"),
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_asset_archives.sql"),
-        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_subject_deletions.sql"),
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_subject_deletions.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_passkey_ceremonies.sql"),
     )).await.unwrap();
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
@@ -1417,7 +1420,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     assert_eq!(subject_deletion_tables(&db).await, [true; 5]);
 
     if let Some((expected, prior_phase)) = retained_removal {
-        // The v27 fixture retains an executing removal without dispatch evidence.
+        // The v28 fixture retains an executing removal without dispatch evidence.
         // The schema upgrade commits, but it must not turn that evidence into
         // authority to resume the removal.
         assert_eq!(prior_phase.as_deref(), Some("legacy_completed_only"));

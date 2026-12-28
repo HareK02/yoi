@@ -27,7 +27,7 @@ impl PostgresCatalog {
 }
 
 const SQLITE_VERSION: i64 = 157;
-const PG_VERSION: i32 = 29;
+const PG_VERSION: i32 = 30;
 
 const ACCOUNTS: Table<6> = Table {
     name: "accounts",
