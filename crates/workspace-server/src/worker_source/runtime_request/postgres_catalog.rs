@@ -31,8 +31,9 @@ use crate::{
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
-// v27 retains Passkey ceremony state and addition results without API cutover.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 27;
+// v27 retains legacy Subject deletion evidence and rejects unadopted fences.
+// v28 retains Passkey ceremony state and addition results without API cutover.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 28;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -98,6 +99,7 @@ const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementa
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
+const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
 const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
@@ -485,6 +487,30 @@ impl PostgresCatalog {
             .await
     }
 
+    /// An offline archive is not an admission fence. Even completed deletions
+    /// prohibit reuse, so no live router may start before adoption.
+    pub(crate) async fn require_adopted_subject_deletion_authority(&self) -> Result<()> {
+        let retained = self
+            .pool()
+            .transact(async |tx| {
+                tx.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM yoi_catalog.legacy_subject_deletions)",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?
+                .try_get::<_, bool>(0)
+                .map_err(unavailable)
+            })
+            .await?;
+        if retained {
+            return Err(Error::Config(
+                "PostgreSQL cannot serve imported SQLite Subject deletions without deletion and fence adoption".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Account admissions with a known dispatch boundary can wait for an
     /// authenticated exact cleanup request after startup. Startup itself sends
     /// no Worker removal. Keep the startup gate for older Worker evidence and
@@ -557,7 +583,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        25 | 26 | VERSION => (),
+        26 | 27 | VERSION => (),
+        25 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v25 must be upgraded with a v27 Server".into(),
+        )),
         24 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v24 must be upgraded with a v26 Server".into(),
         )),
@@ -691,20 +720,21 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         .map_err(unavailable)?
         .try_get(0)
         .map_err(unavailable)?;
-    if !service.iter().all(|present| *present) {
+    if !service.iter().all(|present| *present)
+        || !audit_provenance
+        || !archives.iter().all(|present| *present)
+    {
         return Err(unsupported_version());
     }
-    if !audit_provenance {
-        return Err(unsupported_version());
-    }
+    let subject_deletion = subject_deletion_archive_shape(tx).await?;
+    let subject_deletion_present = subject_deletion.iter().all(|present| *present);
+    let subject_deletion_absent = subject_deletion.iter().all(|present| !present);
     let passkey = passkey_ceremony_shape(tx).await?;
-    let archives_present = archives.iter().all(|present| *present);
-    let archives_absent = archives.iter().all(|present| !present);
     match version {
-        VERSION if archives_present && passkey == [true; 5] => return Ok(()),
-        26 if archives_present && passkey == [false; 5] => (),
-        25 if archives_absent && passkey == [false; 5] => tx
-            .batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+        VERSION if subject_deletion_present && passkey == [true; 5] => return Ok(()),
+        27 if subject_deletion_present && passkey == [false; 5] => (),
+        26 if subject_deletion_absent && passkey == [false; 5] => tx
+            .batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
@@ -752,6 +782,30 @@ async fn install_service_v24(tx: &Transaction<'_>) -> Result<()> {
     tx.batch_execute(PLUGIN_SERVICE_DELIVERY_SCHEMA)
         .await
         .map_err(unavailable)
+}
+
+async fn subject_deletion_archive_shape(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.legacy_subject_deletions') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_workers') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_removals') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_jobs') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_allocations') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_legacy_subject_deletion_update()') IS NOT NULL
+        ] || ARRAY(
+            SELECT EXISTS (SELECT 1 FROM pg_trigger
+                WHERE tgrelid=to_regclass('yoi_catalog.' || name)
+                  AND tgname=name || '_immutable' AND tgenabled='O')
+            FROM unnest(ARRAY['legacy_subject_deletions', 'legacy_subject_deletion_workers',
+                'legacy_subject_deletion_removals', 'legacy_subject_deletion_jobs',
+                'legacy_subject_deletion_allocations']) AS tables(name))",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
 }
 
 async fn service_relations(tx: &Transaction<'_>) -> Result<Vec<bool>> {
@@ -931,6 +985,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .map_err(unavailable)?;
     install_service_v24(tx).await?;
     tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)

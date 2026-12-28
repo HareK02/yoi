@@ -235,6 +235,8 @@ mod repository_access;
 mod runtime_enrollment;
 #[path = "sqlite_plugin_service_import.rs"]
 mod service_import;
+#[path = "sqlite_subject_deletion_import.rs"]
+mod subject_deletion;
 
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
@@ -383,6 +385,7 @@ fn imported_tables() -> impl Iterator<Item = &'static Table> {
         .chain(external_workdir::TABLES)
         .chain(feature_create::TABLES)
         .chain(legacy_assets::TABLES)
+        .chain(subject_deletion::TABLES)
 }
 
 // These receipts are independent of the live links and may describe removed
@@ -1101,6 +1104,7 @@ impl Snapshot {
         )?;
         configuration::validate(&conn)?;
         legacy_assets::validate(&conn)?;
+        subject_deletion::validate(&conn)?;
         external_workdir::validate(&conn)?;
         flow_sources::validate(&conn)?;
         plugin_data::validate(&conn)?;

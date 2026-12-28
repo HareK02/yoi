@@ -324,7 +324,10 @@ impl CatalogLaunch {
         let store = match &self.0 {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
-            CatalogBackend::Postgres { store, .. } => CatalogStore::Postgres(store.clone()),
+            CatalogBackend::Postgres { store, .. } => {
+                store.require_adopted_subject_deletion_authority().await?;
+                CatalogStore::Postgres(store.clone())
+            }
         };
         let workspaces = store.workspaces().await?;
         let mut sources = match &self.0 {
