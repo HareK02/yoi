@@ -129,6 +129,8 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_lifecycle_delivery.rs"]
+mod worker_lifecycle_delivery;
 #[path = "postgres_worker_restore.rs"]
 mod worker_restore;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};

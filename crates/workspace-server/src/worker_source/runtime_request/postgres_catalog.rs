@@ -33,7 +33,7 @@ use crate::{
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
 // v27 retains legacy Subject deletion evidence and rejects unadopted fences.
 // v28 retains Passkey ceremony state and addition results without API cutover.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 28;
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 29;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -101,6 +101,8 @@ const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
 const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
+const WORKER_LIFECYCLE_NOTIFICATION_SCHEMA: &str =
+    include_str!("postgres_worker_lifecycle_notifications.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -583,7 +585,7 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        26 | 27 | VERSION => (),
+        26 | 27 | 28 | VERSION => (),
         25 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v25 must be upgraded with a v27 Server".into(),
         )),
@@ -730,16 +732,25 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let subject_deletion_present = subject_deletion.iter().all(|present| *present);
     let subject_deletion_absent = subject_deletion.iter().all(|present| !present);
     let passkey = passkey_ceremony_shape(tx).await?;
+    let lifecycle = lifecycle_notification_shape(tx).await?;
     match version {
-        VERSION if subject_deletion_present && passkey == [true; 5] => return Ok(()),
-        27 if subject_deletion_present && passkey == [false; 5] => (),
-        26 if subject_deletion_absent && passkey == [false; 5] => tx
+        VERSION if subject_deletion_present && passkey == [true; 5] && lifecycle == [true; 4] => {
+            return Ok(());
+        }
+        28 if subject_deletion_present && passkey == [true; 5] && lifecycle == [false; 4] => (),
+        27 if subject_deletion_present && passkey == [false; 5] && lifecycle == [false; 4] => (),
+        26 if subject_deletion_absent && passkey == [false; 5] && lifecycle == [false; 4] => tx
             .batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+    if version < 28 {
+        tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+            .await
+            .map_err(unavailable)?;
+    }
+    tx.batch_execute(WORKER_LIFECYCLE_NOTIFICATION_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -749,6 +760,20 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     .await
     .map_err(unavailable)?;
     Ok(())
+}
+
+async fn lifecycle_notification_shape(tx: &Transaction<'_>) -> Result<[bool; 4]> {
+    let row = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.notification_worker_lifecycle_identity') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_scan_offers') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_notification_requests') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_notification_acknowledgements') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
 }
 
 async fn passkey_ceremony_shape(tx: &Transaction<'_>) -> Result<[bool; 5]> {
@@ -991,6 +1016,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(WORKER_LIFECYCLE_NOTIFICATION_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

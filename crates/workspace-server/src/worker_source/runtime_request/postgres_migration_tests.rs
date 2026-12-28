@@ -112,7 +112,7 @@ async fn assert_subject_deletion_shape(db: &Client, installed: bool) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 26 | 27));
+    assert!(matches!(version, 26 | 27 | 28));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -131,8 +131,13 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     ] {
         db.batch_execute(schema).await.unwrap();
     }
-    if version == 27 {
+    if version >= 27 {
         db.batch_execute(include_str!("postgres_legacy_subject_deletions.sql"))
+            .await
+            .unwrap();
+    }
+    if version == 28 {
+        db.batch_execute(include_str!("postgres_passkey_ceremonies.sql"))
             .await
             .unwrap();
     }
@@ -839,5 +844,231 @@ async fn v26_upgrade_preserves_native_audit_provenance_defaults() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Some(&SqlState::NOT_NULL_VIOLATION));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn worker_lifecycle_source_scope_from_v28_remains_narrow_after_restart() {
+    const INSERT: &str = "INSERT INTO yoi_catalog.notification_sources
+        (workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
+        VALUES ('existing',$1,'lifecycle-test-id',$2,'','worker_lifecycle','{}')";
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    seed_supported_catalog(&observer.client, 28).await;
+    seed_linked_mr(&observer.client).await;
+    let absent: Option<&str> = None;
+    let lifecycle = "worker_lifecycle";
+    let rejected = observer
+        .client
+        .execute(INSERT, &[&absent, &lifecycle])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected.as_db_error().unwrap().constraint(),
+        Some("notification_source_job_ticket")
+    );
+
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    drop(open().await.unwrap());
+    assert_eq!(
+        observer
+            .client
+            .execute(INSERT, &[&absent, &lifecycle])
+            .await
+            .unwrap(),
+        1
+    );
+    drop(observer);
+    fixture.restart().await;
+    drop(open().await.unwrap());
+    let observer = PgSession::connect(&config).await.unwrap();
+    let duplicate = observer
+        .client
+        .execute(INSERT, &[&absent, &lifecycle])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate.as_db_error().unwrap().constraint(),
+        Some("notification_worker_lifecycle_identity")
+    );
+    for (ticket, role) in [(Some("ticket"), lifecycle), (None, "mr_comment")] {
+        let rejected = observer
+            .client
+            .execute(INSERT, &[&ticket, &role])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejected.as_db_error().unwrap().constraint(),
+            Some("notification_source_job_ticket")
+        );
+    }
+    let missing_job = observer
+        .client
+        .execute(INSERT, &[&absent, &"backend_job"])
+        .await
+        .unwrap_err();
+    assert!(
+        missing_job
+            .as_db_error()
+            .unwrap()
+            .message()
+            .contains("captured execution outcome")
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn worker_lifecycle_storage_replays_uncheckpointed_facts_and_refuses_new_binding() {
+    use crate::store::{
+        TicketWorkerNotificationTarget, WorkerLifecycleEvent, WorkerLifecycleOutcome,
+    };
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let open = |mode| PostgresCatalog::open(endpoint(&config, CATALOG_ID), mode);
+    let catalog = open(OpenCatalog::InitializeEmpty).await.unwrap();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute("SET search_path=yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    seed_linked_mr(db).await;
+    db.batch_execute("INSERT INTO worker_registry
+             (workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at)
+             VALUES ('existing','r','child','Child','normal','1','1'),
+                    ('existing','r','parent','Parent','normal','1','1');
+         INSERT INTO legacy_worker_registry_observations VALUES ('existing','r','child','observed','{}','1');
+         INSERT INTO worker_control_grants
+            (workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,
+             subject_worker_id,relation,origin,permissions_json,operation_id,created_at)
+            VALUES ('existing','g','r','parent','r','child','spawned','worker_spawn','[\"observe\"]','op','1');
+         INSERT INTO workspace_runtime_bindings
+            (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+             binding_id,authentication_mode,created_at,updated_at)
+            VALUES ('existing','r','Synthetic Runtime','http://127.0.0.1:11111','fixture','fixture',
+                    'original','workspace_identity','1','1');").await.unwrap();
+    let binding = crate::store::WorkspaceRuntimeBinding {
+        workspace_id: "existing".into(),
+        runtime_id: "r".into(),
+        display_name: "Synthetic Runtime".into(),
+        base_url: "http://127.0.0.1:11111".into(),
+        public_key: "fixture".into(),
+        public_key_fingerprint: "fixture".into(),
+        binding_id: "original".into(),
+        authentication_mode: crate::store::WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity,
+        created_at: "1".into(),
+        updated_at: "1".into(),
+        revoked_at: None,
+    };
+    let first = catalog
+        .offer_worker_lifecycle_scans("existing", "r", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(first.run_cursor.is_none());
+    let event = WorkerLifecycleEvent {
+        event_id: "run:session:entry".into(),
+        occurred_at: "2026-12-28T12:00:00Z".into(),
+        outcome: WorkerLifecycleOutcome::Completed,
+        session_entry_ref: Some("entry".into()),
+        run_id: None,
+    };
+    let source = catalog
+        .capture_lifecycle_event("existing", "g", &event)
+        .await
+        .unwrap();
+    let target = TicketWorkerNotificationTarget {
+        worker: source.parent.clone(),
+        authentication_binding_id: binding.binding_id.clone(),
+    };
+    assert_eq!(
+        catalog
+            .prepare_lifecycle_delivery(&binding, &source, "fixed bytes", &target)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fixed bytes")
+    );
+
+    // No checkpoint and no ack committed before shutdown. This test observes
+    // only the PG half; it does not stand in for a Runtime acceptance test.
+    drop(observer);
+    drop(catalog);
+    fixture.restart().await;
+    let catalog = open(OpenCatalog::Existing).await.unwrap();
+    let scan = catalog
+        .offer_worker_lifecycle_scans("existing", "r", 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(scan.run_cursor.is_none());
+    let again = catalog
+        .capture_lifecycle_event("existing", "g", &event)
+        .await
+        .unwrap();
+    assert_eq!(source.delivery_id, again.delivery_id);
+    assert_eq!(
+        catalog
+            .pending_lifecycle_deliveries(&binding, 100)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    catalog
+        .checkpoint_lifecycle_scan(&scan, Some("{}"), None)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .checkpoint_lifecycle_scan(&first, None, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog
+            .prepare_lifecycle_delivery(&binding, &again, "different rendering", &target)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fixed bytes")
+    );
+
+    let observer = PgSession::connect(&config).await.unwrap();
+    observer.client.execute("UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id='new-generation' WHERE runtime_id='r'", &[]).await.unwrap();
+    let new_binding = crate::store::WorkspaceRuntimeBinding {
+        binding_id: "new-generation".into(),
+        ..binding.clone()
+    };
+    let changed_target = TicketWorkerNotificationTarget {
+        worker: target.worker.clone(),
+        authentication_binding_id: new_binding.binding_id.clone(),
+    };
+    assert!(
+        catalog
+            .prepare_lifecycle_delivery(&binding, &again, "fixed bytes", &target)
+            .await
+            .is_err()
+    );
+    assert!(
+        matches!(catalog.prepare_lifecycle_delivery(&new_binding, &again, "fixed bytes", &changed_target).await,
+        Err(Error::InvalidInput(message)) if message.contains("target changed after preparation"))
+    );
+    assert!(
+        catalog
+            .ack_lifecycle_delivery("existing", &source.delivery_id, &changed_target)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        catalog
+            .pending_lifecycle_deliveries(&new_binding, 100)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     fixture.stop();
 }
