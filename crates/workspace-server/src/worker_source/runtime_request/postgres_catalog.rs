@@ -34,7 +34,8 @@ use crate::{
 // v27 retains legacy Subject deletion evidence and rejects unadopted fences.
 // v28 retains Passkey ceremony state and addition results without API cutover.
 // v29 guards imported SSH key holds and legacy Restore requests.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 29;
+// v30 retains SQLite launch policy and logical Workspace-config grant state.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 30;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -102,6 +103,7 @@ const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
 const LEGACY_OPERATION_FENCES_SCHEMA: &str = include_str!("postgres_legacy_operation_fences.sql");
+const LAUNCH_CONFIG_GRANTS_SCHEMA: &str = include_str!("postgres_launch_config_grants.sql");
 const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
@@ -585,7 +587,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        27 | 28 | VERSION => (),
+        28 | 29 | VERSION => (),
+        27 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v27 must be upgraded with a v29 Server".into(),
+        )),
         26 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v26 must be upgraded with a v28 Server".into(),
         )),
@@ -738,18 +743,41 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     {
         return Err(unsupported_version());
     }
-    let passkey = passkey_ceremony_shape(tx).await?;
+    if passkey_ceremony_shape(tx).await? != [true; 5] {
+        return Err(unsupported_version());
+    }
     let fences = legacy_operation_fence_shape(tx).await?;
+    let launch_config_grants: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+                to_regclass('yoi_catalog.worker_launch_policies') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_history') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_operations') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants_active_worker') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_registry')
+                      AND conname='workdir_registry_workspace_config_grant' AND convalidated)
+            ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    let fences_present = fences.iter().all(|present| *present);
+    let grants_present = launch_config_grants.iter().all(|present| *present);
+    let grants_absent = launch_config_grants.iter().all(|present| !present);
     match version {
-        VERSION if passkey == [true; 5] && fences.iter().all(|present| *present) => return Ok(()),
-        28 if passkey == [true; 5] && fences.iter().all(|present| !present) => (),
-        27 if passkey == [false; 5] && fences.iter().all(|present| !present) => tx
-            .batch_execute(PASSKEY_CEREMONY_SCHEMA)
+        VERSION if fences_present && grants_present => return Ok(()),
+        29 if fences_present && grants_absent => (),
+        28 if fences.iter().all(|present| !present) && grants_absent => tx
+            .batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -1043,6 +1071,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

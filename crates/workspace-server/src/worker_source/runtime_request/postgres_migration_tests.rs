@@ -112,7 +112,7 @@ async fn assert_subject_deletion_shape(db: &Client, installed: bool) {
 }
 
 pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
-    assert!(matches!(version, 27 | 28));
+    assert!(matches!(version, 28 | 29));
     seed_catalog_before_removal_cutover(db).await;
     for schema in [
         include_str!("postgres_legacy_job_history.sql"),
@@ -134,8 +134,11 @@ pub(super) async fn seed_supported_catalog(db: &Client, version: i32) {
     db.batch_execute(include_str!("postgres_legacy_subject_deletions.sql"))
         .await
         .unwrap();
-    if version == 28 {
-        db.batch_execute(include_str!("postgres_passkey_ceremonies.sql"))
+    db.batch_execute(include_str!("postgres_passkey_ceremonies.sql"))
+        .await
+        .unwrap();
+    if version == 29 {
+        db.batch_execute(include_str!("postgres_legacy_operation_fences.sql"))
             .await
             .unwrap();
     }
@@ -229,7 +232,7 @@ async fn assert_lifecycle_uses_first_review_decision(db: &Client) {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn fresh_and_upgraded_catalogs_enforce_v15_mr_constraints_and_capture_notifications() {
-    for source in [None, Some(27), Some(28)] {
+    for source in [None, Some(28), Some(29)] {
         let mut fixture = PgFixture::start().await;
         let config = fixture.config();
         let mut observer = PgSession::connect(&config).await.unwrap();
@@ -635,7 +638,7 @@ async fn adopted_prior_catalog_job_stays_native_and_can_take_its_original_claim(
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let db = PgSession::connect(&config).await.unwrap();
-    seed_supported_catalog(&db.client, 27).await;
+    seed_supported_catalog(&db.client, 28).await;
     seed_linked_mr(&db.client).await;
     let request: BackendJobRequest = serde_json::from_value(serde_json::json!({
         "job_id": "keep-native", "purpose": "synthetic_job", "input_ref": "input",
@@ -697,12 +700,12 @@ async fn adopted_prior_catalog_job_stays_native_and_can_take_its_original_claim(
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn v27_catalog_upgrade_rolls_back_when_restore_intent_ddl_fails() {
+async fn v28_catalog_upgrade_rolls_back_when_restore_intent_ddl_fails() {
     let mut fixture = PgFixture::start().await;
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 27).await;
+    seed_supported_catalog(db, 28).await;
     seed_linked_mr(db).await;
     let retained = retained_mr(db).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
@@ -720,14 +723,14 @@ async fn v27_catalog_upgrade_rolls_back_when_restore_intent_ddl_fails() {
         .get::<_, Vec<bool>>(0)
     };
     // A standalone type passes the relation precheck but collides with the
-    // row type of the Restore journal after Passkey and SSH DDL have run.
+    // row type of the Restore journal after the SSH DDL has run.
     db.batch_execute("CREATE TYPE yoi_catalog.legacy_worker_restore_intents AS ENUM ('fixture')")
         .await
         .unwrap();
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
-    assert_eq!(version_and_asset_archive(db).await, (27, [true; 4]));
+    assert_eq!(version_and_asset_archive(db).await, (28, [true; 4]));
     assert_subject_deletion_shape(db, true).await;
-    assert_eq!(passkey_installed().await, [false; 3]);
+    assert_eq!(passkey_installed().await, [true; 3]);
     assert_eq!(retained_mr(db).await, retained);
     db.batch_execute("DROP TYPE yoi_catalog.legacy_worker_restore_intents")
         .await
@@ -762,13 +765,13 @@ async fn prior_and_current_catalogs_reject_partial_subject_deletion_archive_shap
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 27).await;
+    seed_supported_catalog(db, 28).await;
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
     let guard = "ALTER TABLE yoi_catalog.legacy_subject_deletion_jobs DISABLE TRIGGER legacy_subject_deletion_jobs_immutable";
     let restore_guard = "ALTER TABLE yoi_catalog.legacy_subject_deletion_jobs ENABLE TRIGGER legacy_subject_deletion_jobs_immutable";
     db.batch_execute(guard).await.unwrap();
     assert!(matches!(open().await, Err(Error::Config(_))));
-    assert_eq!(version_and_asset_archive(db).await, (27, [true; 4]));
+    assert_eq!(version_and_asset_archive(db).await, (28, [true; 4]));
     db.batch_execute(restore_guard).await.unwrap();
     drop(open().await.unwrap());
     assert_subject_deletion_shape(db, true).await;
@@ -792,7 +795,7 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
     let config = fixture.config();
     let observer = PgSession::connect(&config).await.unwrap();
     let db = &observer.client;
-    seed_supported_catalog(db, 27).await;
+    seed_supported_catalog(db, 28).await;
     db.batch_execute(
         "INSERT INTO accounts VALUES ('owner','user','fixture-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');",
@@ -823,7 +826,7 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
         (row.get::<_, i32>(0), row.get::<_, u32>(1))
     };
     let (version, service_oid) = state().await;
-    assert_eq!(version, 27);
+    assert_eq!(version, 28);
     let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
 
     drop(open().await.unwrap());
@@ -848,4 +851,57 @@ async fn prior_catalog_upgrade_preserves_native_audit_provenance_defaults() {
         .unwrap_err();
     assert_eq!(error.code(), Some(&SqlState::NOT_NULL_VIOLATION));
     fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn launch_config_grant_schema_upgrade_rolls_back_on_dangling_workdir() {
+    for version in [28, 29] {
+        let mut fixture = PgFixture::start().await;
+        let config = fixture.config();
+        let observer = PgSession::connect(&config).await.unwrap();
+        let db = &observer.client;
+        seed_supported_catalog(db, version).await;
+        seed_linked_mr(db).await;
+        let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+        db.batch_execute(
+            "INSERT INTO workdir_registry (workspace_id,workdir_id,source_kind,
+                 workspace_config_grant_id,materialization_status,cleanliness,created_at,updated_at)
+             VALUES ('existing','old','workspace_config','missing','not_found','unknown','1','1')",
+        )
+        .await
+        .unwrap();
+        assert!(open().await.is_err());
+        let shape = async || {
+            let row = db.query_one(
+                "SELECT schema_version, to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='audit_events'::regclass
+                            AND attname='sqlite_imported' AND NOT attisdropped)
+                 FROM catalog_identity", &[],
+            ).await.unwrap();
+            (
+                row.get::<_, i32>(0),
+                row.get::<_, bool>(1),
+                row.get::<_, bool>(2),
+            )
+        };
+        assert_eq!(shape().await, (version, false, true));
+        assert_eq!(
+            db.query_one(
+                "SELECT count(*) FROM workdir_registry WHERE workdir_id='old'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+            1
+        );
+        db.batch_execute("DELETE FROM workdir_registry WHERE workdir_id='old'")
+            .await
+            .unwrap();
+        drop(open().await.unwrap());
+        drop(open().await.unwrap());
+        assert_eq!(shape().await, (VERSION, true, true));
+        fixture.stop();
+    }
 }
