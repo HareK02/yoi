@@ -33,7 +33,8 @@ use crate::{
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
 // v27 retains legacy Subject deletion evidence and rejects unadopted fences.
 // v28 retains Passkey ceremony state and addition results without API cutover.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 28;
+// v29 retains SQLite launch policy and logical Workspace-config grant state.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 29;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -101,6 +102,7 @@ const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit
 const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
 const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
 const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
+const LAUNCH_CONFIG_GRANTS_SCHEMA: &str = include_str!("postgres_launch_config_grants.sql");
 const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
@@ -583,7 +585,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        26 | 27 | VERSION => (),
+        27 | 28 | VERSION => (),
+        26 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v26 must be upgraded with a v28 Server".into(),
+        )),
         25 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v25 must be upgraded with a v27 Server".into(),
         )),
@@ -726,20 +731,44 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     {
         return Err(unsupported_version());
     }
-    let subject_deletion = subject_deletion_archive_shape(tx).await?;
-    let subject_deletion_present = subject_deletion.iter().all(|present| *present);
-    let subject_deletion_absent = subject_deletion.iter().all(|present| !present);
+    if !subject_deletion_archive_shape(tx)
+        .await?
+        .iter()
+        .all(|present| *present)
+    {
+        return Err(unsupported_version());
+    }
     let passkey = passkey_ceremony_shape(tx).await?;
+    let launch_config_grants: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+                to_regclass('yoi_catalog.worker_launch_policies') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_history') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_operations') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants_active_worker') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_registry')
+                      AND conname='workdir_registry_workspace_config_grant' AND convalidated)
+            ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    let grants_present = launch_config_grants.iter().all(|present| *present);
+    let grants_absent = launch_config_grants.iter().all(|present| !present);
     match version {
-        VERSION if subject_deletion_present && passkey == [true; 5] => return Ok(()),
-        27 if subject_deletion_present && passkey == [false; 5] => (),
-        26 if subject_deletion_absent && passkey == [false; 5] => tx
-            .batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
+        VERSION if passkey == [true; 5] && grants_present => return Ok(()),
+        28 if passkey == [true; 5] && grants_absent => (),
+        27 if passkey == [false; 5] && grants_absent => tx
+            .batch_execute(PASSKEY_CEREMONY_SCHEMA)
             .await
             .map_err(unavailable)?,
         _ => return Err(unsupported_version()),
     }
-    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -991,6 +1020,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
