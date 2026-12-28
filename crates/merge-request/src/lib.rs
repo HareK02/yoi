@@ -455,7 +455,8 @@ impl MergeRequest {
 /// The source of the MR holding the review and its corresponding ReviewRequested must also match.
 /// Comments, recent timestamps, or one representative MR cannot substitute for approval of all requirements.
 ///
-/// The caller supplies all MRs and observed sources, using stored sources for integrated MRs.
+/// Canceled MRs retain their history but no longer contribute a source or an approval.
+/// Supply current sources for open MRs and stored sources for integrated MRs.
 /// Does not resolve selectors, require merged state, or authorize/change Ticket completion.
 /// A post-integration review may approve a new requirement set while integration results remain immutable.
 /// With an event ID, validates only that approval; otherwise searches for a valid approval.
@@ -466,11 +467,12 @@ pub fn requirement_approval<'a>(
     subjects: &[MergeRequestReviewSubject],
     event_id: Option<&str>,
 ) -> Result<&'a ReviewEvent, MergeRequestEvidenceError> {
-    if requests.len() != subjects.len()
+    let requests = requests.iter().filter(|mr| !mr.state.is_canceled());
+    if requests.clone().count() != subjects.len()
         || !same_source_snapshot(subjects, subjects)
-        || requests.iter().any(|request| {
+        || requests.clone().any(|request| {
             requests
-                .iter()
+                .clone()
                 .filter(|other| other.merge_request_id == request.merge_request_id)
                 .count()
                 != 1
@@ -593,7 +595,7 @@ impl OpenMergeRequest {
     #[doc(hidden)]
     pub fn open_conflict() -> MergeRequestError {
         MergeRequestError::Conflict(
-                "Ticket already has an open Merge Request for this repository; advance that Merge Request's existing selector_from with a normal non-force push instead of opening a replacement".into(),
+                "Ticket already has an open Merge Request for this repository. Push to the existing source branch without force, or cancel the existing Merge Request in the Web UI before opening a replacement.".into(),
         )
     }
 
@@ -1415,6 +1417,41 @@ impl MergeRequestStore {
         Ok(event)
     }
 
+    pub fn cancel(
+        &self,
+        workspace: &str,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), MergeRequestError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: String = tx
+            .query_row(
+                "SELECT state FROM merge_requests WHERE workspace_id=?1 AND merge_request_id=?2",
+                params![workspace, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(MergeRequestError::NotFound)?;
+        if let Some(state) = json::<MergeRequestState>(&current)?.cancellation()? {
+            let state = serde_json::to_string(&state)
+                .map_err(|e| MergeRequestError::Operation(e.to_string()))?;
+            let at = now.to_rfc3339();
+            tx.execute(
+                "UPDATE merge_request_review_grants SET status='revoked', revoked_at=?3
+                WHERE workspace_id=?1 AND merge_request_id=?2 AND status='issued'",
+                params![workspace, id, at],
+            )?;
+            tx.execute(
+                "UPDATE merge_requests SET state=?3, updated_at=?4
+                WHERE workspace_id=?1 AND merge_request_id=?2",
+                params![workspace, id, state, at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn repair_selector_from(
         &self,
         i: RepairSelectorFrom,
@@ -1781,7 +1818,9 @@ fn linked_merge_request_ids(
 ) -> Result<Vec<String>, MergeRequestError> {
     let mut statement = connection.prepare(
         "SELECT merge_request_id FROM merge_request_ticket_relations
+          JOIN merge_requests mr USING (workspace_id, merge_request_id)
           WHERE workspace_id=?1 AND ticket_id=?2 AND relation_kind='implements'
+            AND json_extract(mr.state,'$.kind') <> 'canceled'
           ORDER BY merge_request_id",
     )?;
     statement

@@ -213,6 +213,68 @@ fn completion_replay_rejects_changed_owner_even_for_the_same_worker() {
 }
 
 #[test]
+fn replacement_approval_excludes_the_canceled_mr_from_the_ticket_snapshot() {
+    let (_dir, store) = fixture();
+    open(&store);
+    let previous = binding(&store);
+    store.cancel("W", "MR", at(6)).unwrap();
+    open_for(&store, "MR-2", "R");
+    let replacement = approve_for(&store, "MR-2", "R", "replacement-source", "new-grant");
+    let linked = store.list_for_ticket("W", "T").unwrap();
+    assert_eq!(linked.len(), 2);
+    let subjects = &replacement.ticket_merge_request_subjects;
+    assert_eq!(subjects.len(), 1);
+    assert_eq!(subjects[0].merge_request_id, "MR-2");
+    assert_eq!(
+        requirement_approval(&linked, &content_digest("Title"), subjects, None).unwrap(),
+        &replacement
+    );
+    assert!(
+        requirement_approval(
+            &linked,
+            &content_digest("Title"),
+            subjects,
+            Some(&previous.approval_event_id)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn mr_cancellation_revokes_outstanding_reviews_and_cannot_replace_completion() {
+    let (_dir, store) = fixture();
+    open(&store);
+    request(&store, "source", "pending");
+    store.cancel("W", "MR", at(7)).unwrap();
+    assert_eq!(
+        store.get_by_id("W", "MR").unwrap().state,
+        MergeRequestState::Canceled {
+            from: MergeRequestCancellationOrigin::Implementation {}
+        }
+    );
+    assert_eq!(
+        store
+            .review_attempt_status("W", "MR", None, None)
+            .unwrap()
+            .unwrap()
+            .grant,
+        ReviewGrantState::Revoked
+    );
+    let (_dir, store) = fixture();
+    open(&store);
+    let b = binding(&store);
+    let digest = store.validate_publication(&b, |_| Ok(())).unwrap();
+    store
+        .record_confirmed_publication(&b, &digest, at(8))
+        .unwrap();
+    assert!(matches!(
+        store.cancel("W", "MR", at(9)),
+        Err(MergeRequestError::Conflict(_))
+    ));
+    assert!(store.get_by_id("W", "MR").unwrap().state.is_completed());
+}
+
+#[test]
 fn changed_requirements_or_cancellation_prevent_false_completion() {
     for cancel in [false, true] {
         let (dir, store) = fixture();
@@ -221,17 +283,7 @@ fn changed_requirements_or_cancellation_prevent_false_completion() {
         let digest = store.validate_publication(&b, |_| Ok(())).unwrap();
         let c = Connection::open(dir.path().join("db")).unwrap();
         if cancel {
-            let mr = store.get_by_id("W", "MR").unwrap();
-            let state = MergeRequestState::Canceled {
-                from: MergeRequestCancellationOrigin::Integration {
-                    started_by: mr.state.started_by().unwrap().into(),
-                },
-            };
-            c.execute(
-                "UPDATE merge_requests SET state=?1",
-                [serde_json::to_string(&state).unwrap()],
-            )
-            .unwrap();
+            store.cancel("W", "MR", at(8)).unwrap();
         } else {
             c.execute("UPDATE typed_tickets SET title='changed requirements'", [])
                 .unwrap();

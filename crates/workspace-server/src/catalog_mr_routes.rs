@@ -8,8 +8,8 @@ use super::{
 use crate::worker_source::{CatalogMrSnapshot, PostgresCatalog, VerifiedRuntimeRequestSource};
 use api_macros::Operation;
 use server_api::server_api_operations::{
-    MergeRequestComment, MergeRequestList, MergeRequestOpen, MergeRequestShow, MergeRequestThread,
-    MergeRequestWorkerSet,
+    MergeRequestCancel, MergeRequestComment, MergeRequestList, MergeRequestOpen, MergeRequestShow,
+    MergeRequestThread, MergeRequestWorkerSet,
 };
 
 #[path = "catalog_mr_manual_routes.rs"]
@@ -37,6 +37,10 @@ pub(super) fn router(
         .route(MergeRequestOpen::METADATA.path, axum::routing::post(open))
         .route(MergeRequestList::METADATA.path, axum::routing::get(list))
         .route(MergeRequestShow::METADATA.path, axum::routing::get(show))
+        .route(
+            MergeRequestCancel::METADATA.path,
+            axum::routing::post(cancel),
+        )
         .route(
             MergeRequestThread::METADATA.path,
             axum::routing::get(thread),
@@ -248,6 +252,33 @@ async fn open(
             .map(|(mr, key)| public_merge_request_from_record(mr, key))
             .map_err(Into::into),
     )
+}
+
+async fn cancel(
+    State(routes): State<MrRoutes>,
+    AxumPath((ws, id)): AxumPath<(String, String)>,
+    request: Request,
+) -> Response {
+    let actor = match catalog_hosting_routes::catalog_actor_for_browser_mutation(
+        &routes.catalog,
+        request.headers(),
+        request.method(),
+    )
+    .await
+    {
+        Ok(Some(actor)) if matches!(actor.auth_method, ActorAuthMethod::BrowserSession) => actor,
+        Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
+        Ok(_) => return StatusCode::FORBIDDEN.into_response(),
+        Err(error) => return *error,
+    };
+    let _publication = match mr_publication::PublicationUse::for_mr(&ws, &id) {
+        Ok(guard) => guard,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match routes.store.cancel_catalog_mr(&ws, &id, &actor).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => ApiError::from(error).into_response(),
+    }
 }
 
 async fn comment(

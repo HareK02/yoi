@@ -299,6 +299,8 @@ fn publish(
     operation_id: String,
     approval_event_id: &str,
 ) -> std::result::Result<ReviewPublicationState, &'static str> {
+    let _publication = PublicationUse::for_mr(api.workspace_id(), mr_id)
+        .map_err(|_| "Not dispatched: MR is busy")?;
     let mr = store
         .get_by_id(api.workspace_id(), mr_id)
         .map_err(|_| "Not dispatched: approval reread failed")?;
@@ -384,8 +386,9 @@ fn publish(
     };
     let runtime_request =
         request(api, &binding).map_err(|_| "Not dispatched: publication validation unavailable")?;
-    let _target = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)
-        .map_err(|_| "Not dispatched: target lock unavailable")?;
+    let _target =
+        PublicationUse::for_target(api.workspace_id(), &binding.repository_id, &binding.target)
+            .map_err(|_| "Not dispatched: target lock unavailable")?;
     let digest = with_validation_authority(api, |authority| {
         store
             .validate_publication(&binding, |_| {
@@ -762,34 +765,50 @@ pub(super) fn validate_completion_source(
 
 // A guard exists only while the attempt runs; response loss never retains it.
 // Normal non-force Git updates also protect against external publishers.
-pub(in crate::server) struct TargetUse((String, String, String));
-static TARGETS: std::sync::Mutex<Option<std::collections::HashSet<(String, String, String)>>> =
-    std::sync::Mutex::new(None);
-impl TargetUse {
-    pub(in crate::server) fn acquire(
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PublicationResource {
+    MergeRequest(String, String),
+    Target(String, String, String),
+}
+
+pub(in crate::server) struct PublicationUse(PublicationResource);
+static IN_USE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PublicationResource>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl PublicationUse {
+    pub(in crate::server) fn for_mr(workspace: &str, id: &str) -> Result<Self> {
+        Self::acquire(
+            PublicationResource::MergeRequest(workspace.into(), id.into()),
+            "Publication or cancellation is in progress for this Merge Request",
+        )
+    }
+
+    pub(in crate::server) fn for_target(
         workspace: &str,
         repository: &str,
         target: &str,
-    ) -> ApiResult<Self> {
-        let key = (workspace.into(), repository.into(), target.into());
-        let mut targets = TARGETS
+    ) -> Result<Self> {
+        Self::acquire(
+            PublicationResource::Target(workspace.into(), repository.into(), target.into()),
+            "another publication is currently using this Repository target; inspect the current MR and remote before retrying",
+        )
+    }
+
+    fn acquire(key: PublicationResource, conflict: &str) -> Result<Self> {
+        let mut resources = IN_USE
             .lock()
             .map_err(|_| Error::InvalidInput("publication safety lock unavailable".into()))?;
-        if !targets
-            .get_or_insert_with(Default::default)
-            .insert(key.clone())
-        {
-            return Err(Error::InvalidInput("another publication is currently using this Repository target; inspect the current MR and remote before retrying".into()).into());
+        if !resources.insert(key.clone()) {
+            return Err(MergeRequestError::Conflict(conflict.into()).into());
         }
         Ok(Self(key))
     }
 }
-impl Drop for TargetUse {
+impl Drop for PublicationUse {
     fn drop(&mut self) {
-        if let Ok(mut targets) = TARGETS.lock() {
-            if let Some(targets) = targets.as_mut() {
-                targets.remove(&self.0);
-            }
+        if let Ok(mut resources) = IN_USE.lock() {
+            resources.remove(&self.0);
         }
     }
 }

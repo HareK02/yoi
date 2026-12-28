@@ -4,6 +4,7 @@ import type {
   MergeRequestThreadEvent,
 } from "#lib/generated/ticket-api.ts";
 import { workspaceApiPath } from "./http";
+import { describeHttpFailure, receiveHttpFailure } from "./http-failure.ts";
 
 export type MergeRequestDetail = MergeRequestDetailResponse;
 export type MergeRequestListPage = MergeRequestListResponse;
@@ -55,6 +56,32 @@ export function mergeRequestDetailPath(
     workspaceId,
     `/merge-requests/${encodeURIComponent(mergeRequestId)}`,
   );
+}
+
+export async function cancelMergeRequest(
+  fetchFn: typeof fetch,
+  workspaceId: string,
+  mergeRequestId: string,
+): Promise<string | null> {
+  const unconfirmed = "Cancellation unconfirmed. Reload the Merge Request to check its phase.";
+  try {
+    const response = await fetchFn(
+      `${mergeRequestDetailPath(workspaceId, mergeRequestId)}/cancel`,
+      { method: "POST", redirect: "error" },
+    );
+    if (response.status === 204) return null;
+    if (response.ok || response.status >= 500) return unconfirmed;
+    const failure = await receiveHttpFailure(response);
+    if (failure.status === 409) {
+      return "Cancellation blocked. Reload to check whether publication is in progress or the Merge Request has completed.";
+    }
+    if (failure.status === 401 || failure.status === 403) {
+      return "Sign in as a workspace member to cancel this Merge Request.";
+    }
+    return describeHttpFailure(failure, "Cancel Merge Request");
+  } catch {
+    return unconfirmed;
+  }
 }
 
 export function mergeRequestPagePath(

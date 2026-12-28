@@ -191,6 +191,20 @@ impl PostgresCatalog {
         outcome.into_result().map(|mr| (mr, key))
     }
 
+    pub(crate) async fn cancel_catalog_mr(
+        &self,
+        ws: &str,
+        id: &str,
+        actor: &RequestActor,
+    ) -> Result<()> {
+        self.pool()
+            .transact(async |tx| {
+                ticket_store::require_workspace_access(tx, ws, actor).await?;
+                super::mr_completion::cancel(tx, ws, id).await
+            })
+            .await
+    }
+
     pub(crate) async fn comment_catalog_mr(
         self: &Arc<Self>,
         ws: &str,
@@ -616,7 +630,9 @@ where
 {
     let rows = tx.query(
         "SELECT merge_request_id FROM merge_request_ticket_relations
+         JOIN merge_requests m USING (workspace_id, merge_request_id)
          WHERE workspace_id=$1 AND ticket_id=$2 AND relation_kind='implements' AND merge_request_id<>$3
+           AND m.lifecycle::json ->> 'kind' <> 'canceled'
          ORDER BY merge_request_id",
         &[&ws, &ticket, &current_id],
     ).await.map_err(unavailable)?;

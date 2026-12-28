@@ -9213,6 +9213,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::merge_request_thread(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::merge_request_cancel(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::merge_request_selector_repair(
             service.clone(),
         ))
@@ -14730,6 +14733,37 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::MergeRequestThreadResponse(response))
+    }
+
+    async fn merge_request_cancel(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+    ) -> std::result::Result<(), server_api::RepositoryApiError> {
+        let api = self.workspace_api()?.clone();
+        let actor = context
+            .actor
+            .as_ref()
+            .filter(|actor| {
+                matches!(actor.auth_method, ActorAuthMethod::BrowserSession)
+                    && context.runtime_source.is_none()
+                    && context.worker_source.is_none()
+            })
+            .ok_or_else(|| Error::WorkspacePermissionDenied("Browser session required".into()))?;
+        require_workspace_member(&api, &workspace_id, actor)
+            .await
+            .map_err(ApiError::into_repository_api_error)?;
+        api.host_executors
+            .host()?
+            .run(move || {
+                let store = merge_request_store(&api, &workspace_id)?;
+                let _publication = mr_publication::PublicationUse::for_mr(&workspace_id, &id)?;
+                store.cancel(&workspace_id, &id, Utc::now())?;
+                Ok::<_, ApiError>(())
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn merge_request_selector_repair(

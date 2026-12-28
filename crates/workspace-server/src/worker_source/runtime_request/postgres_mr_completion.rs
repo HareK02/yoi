@@ -17,6 +17,31 @@ use uuid::Uuid;
 use super::{mr_read, mr_write, ticket_store, unavailable};
 use crate::{Error, Result};
 
+pub(super) async fn cancel(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<()> {
+    let current: String = tx.query_opt(
+        "SELECT lifecycle FROM merge_requests WHERE workspace_id=$1 AND merge_request_id=$2 FOR NO KEY UPDATE",
+        &[&ws, &id],
+    ).await.map_err(unavailable)?.ok_or(MergeRequestError::NotFound)?.try_get(0).map_err(unavailable)?;
+    let current: MergeRequestState =
+        serde_json::from_str(&current).map_err(|e| MergeRequestError::Corrupt(e.to_string()))?;
+    if let Some(state) = current.cancellation()? {
+        let at = Utc::now().to_rfc3339();
+        let lifecycle = encode(&state)?;
+        tx.execute(
+            "UPDATE merge_request_review_grants SET status='revoked', revoked_at=$3
+             WHERE workspace_id=$1 AND merge_request_id=$2 AND status='issued'",
+            &[&ws, &id, &at],
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.execute(
+            "UPDATE merge_requests SET lifecycle=$3, updated_at=$4 WHERE workspace_id=$1 AND merge_request_id=$2",
+            &[&ws, &id, &lifecycle, &at],
+        ).await.map_err(unavailable)?;
+    }
+    Ok(())
+}
+
 /// Fence the canonical first linked Ticket and then the MR. Use this before
 /// reading mutable admission preimages for completion or publication validation.
 /// If selecting more than one MR, follow the caller's canonical MR lock order.

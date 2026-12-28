@@ -1,9 +1,10 @@
 import {
+  cancelMergeRequest,
   mergeRequestQuery,
   mergeRequestQueryPagePath,
 } from "./merge-requests.ts";
 
-declare const Deno: { test(name: string, fn: () => void): void };
+declare const Deno: { test(name: string, fn: () => void | Promise<void>): void };
 function equal(actual: unknown, expected: unknown) {
   if (actual !== expected) {
     throw new Error(`Expected ${expected}, got ${actual}`);
@@ -66,4 +67,24 @@ Deno.test("MR empty conditions use bounded default while invalid values reach Ba
   equal(invalid.get("phase"), "invalid");
   equal(invalid.get("limit"), "-1");
   equal(invalid.get("assigned_to_self"), "true");
+});
+
+Deno.test("MR cancellation confirms only a 204 and never retries ambiguous failures", async () => {
+  for (const [status, prefix] of [
+    [204, null],
+    [409, "Cancellation blocked"],
+    [403, "Sign in"],
+    [200, "Cancellation unconfirmed"],
+    [503, "Cancellation unconfirmed"],
+    [0, "Cancellation unconfirmed"],
+  ] as const) {
+    const requests: string[] = [];
+    const error = await cancelMergeRequest(async (url, init) => {
+      requests.push(`${init?.method} ${url}`);
+      if (!status) throw new TypeError("Disconnected");
+      return new Response(null, { status });
+    }, "workspace", "MR/1");
+    equal(requests.join(), "POST /api/w/workspace/merge-requests/MR%2F1/cancel");
+    equal(prefix === null ? error === null : error?.startsWith(prefix), true);
+  }
 });

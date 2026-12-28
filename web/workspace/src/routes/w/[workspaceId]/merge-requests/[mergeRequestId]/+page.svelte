@@ -8,6 +8,8 @@
 
 <DeferredPage {data} title="Merge Request">
   {#snippet children(resolved)}
-    <PageContent data={resolved} />
+    {#key resolved}
+      <PageContent data={resolved} />
+    {/key}
   {/snippet}
 </DeferredPage>

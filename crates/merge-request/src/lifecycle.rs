@@ -35,6 +35,22 @@ pub enum MergeRequestCancellationOrigin {
 }
 
 impl MergeRequestState {
+    pub fn cancellation(&self) -> Result<Option<Self>, MergeRequestError> {
+        let from = match self {
+            Self::Implementation {} => MergeRequestCancellationOrigin::Implementation {},
+            Self::Integration { started_by } => MergeRequestCancellationOrigin::Integration {
+                started_by: started_by.clone(),
+            },
+            Self::Canceled { .. } => return Ok(None),
+            Self::Completed { .. } => {
+                return Err(MergeRequestError::Conflict(
+                    "A completed Merge Request cannot be canceled".into(),
+                ));
+            }
+        };
+        Ok(Some(Self::Canceled { from }))
+    }
+
     pub fn is_open(&self) -> bool {
         matches!(self, Self::Implementation {} | Self::Integration { .. })
     }

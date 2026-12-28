@@ -534,6 +534,7 @@ Deno.test("Ticket migration origin remains optional and rejects incomplete metad
 
 function mergeRequestDetailFixture() {
   return {
+    review_attempt: null,
     worker_resource_key: null,
     worker_assignment: null,
 
@@ -582,6 +583,41 @@ function mergeRequestDetailFixture() {
     linked_tickets: [{ ticket_id: "ticket-id", key: "T-1" }],
   };
 }
+
+Deno.test("MR summary and detail preserve the Server review attempt independently of thread history", () => {
+  const attempt = {
+    request_event_id: "event-1",
+    subject_ref: "abc123",
+    grant: "issued",
+    snapshot: "current",
+    verdict: { state: "not_saved" },
+    next_action: "correct_input_or_continue_review",
+  };
+  for (const view of ["summary", "detail"]) {
+    for (const review_attempt of [
+      null,
+      attempt,
+      { ...attempt, grant: "consumed", verdict: { state: "saved", event_id: "event-2", decision: "approve" }, next_action: "do_not_resubmit" },
+      { ...attempt, grant: "unknown", snapshot: "unknown", verdict: { state: "unknown" }, next_action: "stop_and_diagnose" },
+    ]) {
+      const input = { ...mergeRequestDetailFixture(), view, thread: [], review_attempt };
+      assertEquals(parseMergeRequestDetailResponse(input).review_attempt, review_attempt);
+    }
+  }
+  for (const invalid of [
+    { grant: "expired" },
+    { snapshot: "pending" },
+    { verdict: { state: "saved", decision: "approve" } },
+    { verdict: { state: "saved", event_id: "event-2", decision: "invalid" } },
+    { verdict: { state: "not_saved", event_id: "event-2" } },
+    { next_action: "resubmit" },
+    { unexpected: true },
+  ]) {
+    assertThrows(() => parseMergeRequestDetailResponse({
+      ...mergeRequestDetailFixture(), review_attempt: { ...attempt, ...invalid },
+    }), "Merge Request detail.review_attempt");
+  }
+});
 
 Deno.test("MR show includes assignment CAS without thread history", () => {
   const worker = { runtime_id: "runtime-a", worker_id: "worker-a" };

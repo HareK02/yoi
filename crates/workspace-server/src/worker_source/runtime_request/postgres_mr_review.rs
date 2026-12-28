@@ -345,7 +345,9 @@ fn require_linked_owner(mr: &MergeRequest, ticket: &str, auth: &MergeRequestAuth
 async fn linked_ids(tx: &Transaction<'_>, ws: &str, ticket: &str) -> Result<Vec<String>> {
     tx.query(
         "SELECT merge_request_id FROM merge_request_ticket_relations
+         JOIN merge_requests m USING (workspace_id, merge_request_id)
          WHERE workspace_id=$1 AND ticket_id=$2 AND relation_kind='implements'
+           AND m.lifecycle::json ->> 'kind' <> 'canceled'
          ORDER BY merge_request_id",
         &[&ws, &ticket],
     )

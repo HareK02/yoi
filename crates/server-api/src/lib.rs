@@ -4340,6 +4340,13 @@ pub trait ServerApi {
         #[path] id: String,
         #[query] query: MergeRequestThreadQuery,
     ) -> Result<MergeRequestThreadResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/merge-requests/{id}/cancel", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], browser_auth = true)]
+    async fn merge_request_cancel(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+    ) -> Result<(), RepositoryApiError>;
     #[post("/api/w/{workspace_id}/merge-requests/{id}/repair-source", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], browser_auth = true)]
     async fn merge_request_selector_repair(
         &self,
@@ -16330,6 +16337,7 @@ mod openapi_artifact_tests {
         const OTHER_OPENAPI_EXCLUDED: &[&str] = &["worker_session", "worker_session_history"];
         const DOCUMENTED_SIGNED_INTERNAL: &[&str] = &["workspace_runtime_config", "plugin_host"];
         const BROWSER_ONLY: &[&str] = &[
+            "merge_request_cancel",
             "merge_request_selector_repair",
             "auth_passkey_addition_code_status",
             "auth_passkey_addition_code_issue",
