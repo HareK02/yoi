@@ -11,7 +11,8 @@ CREATE TABLE yoi_catalog.worker_lifecycle_scan_offers (
     workspace_id TEXT NOT NULL,
     grant_id TEXT NOT NULL,
     last_offered BIGINT NOT NULL CHECK (last_offered >= 0),
-    run_cursor_json TEXT CHECK (run_cursor_json::json IS NOT NULL),
+    -- A new offer has no checkpoint yet; validate JSON only when present.
+    run_cursor_json TEXT CHECK (run_cursor_json IS NULL OR run_cursor_json::json IS NOT NULL),
     stop_after TEXT,
     PRIMARY KEY (workspace_id, grant_id),
     FOREIGN KEY (workspace_id, grant_id)
