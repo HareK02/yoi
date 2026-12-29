@@ -135,14 +135,6 @@ CREATE TABLE workdir_create_credential_candidates (
 CREATE INDEX idx_workdir_create_credential_candidates_fingerprint
     ON workdir_create_credential_candidates(workspace_id, credential_id, credential_fingerprint);
 
--- workdir_create_credential_retentions is not installed: its original
--- (workspace_id, credential_id, credential_operation_id, credential_fingerprint)
--- FK RESTRICTs deletion of repository_ssh_credential_keys(workspace_id,
--- credential_id, operation_id, public_key_fingerprint). That unique key and
--- its repository_ssh_credentials parent are not ported. The other FK cascades
--- from the matching (workspace_id, operation_id, ordinal, credential_id,
--- credential_fingerprint) candidate. Candidates alone are not key retentions.
-
 CREATE TABLE workdir_removal_operations (
     workspace_id TEXT NOT NULL,
     operation_id TEXT NOT NULL,

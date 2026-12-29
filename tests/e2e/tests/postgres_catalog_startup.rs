@@ -36,8 +36,8 @@ mod plugin_catalog;
 #[path = "postgres_catalog_startup/plugin_service.rs"]
 mod plugin_service;
 
-#[path = "postgres_catalog_startup/plugin_service_v26.rs"]
-mod plugin_service_v26;
+#[path = "postgres_catalog_startup/plugin_service_v30.rs"]
+mod plugin_service_v30;
 
 #[path = "postgres_catalog_startup/runtime_authorization.rs"]
 mod runtime_authorization;
@@ -70,7 +70,10 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 28;
+const CURRENT_CATALOG_VERSION: i32 = 32;
+const V28_STAGED_UPGRADE_REQUIRED: &str = "v28 must be upgraded with a v30 Server";
+const V27_STAGED_UPGRADE_REQUIRED: &str = "v27 must be upgraded with a v29 Server";
+const V26_STAGED_UPGRADE_REQUIRED: &str = "v26 must be upgraded with a v28 Server";
 const V25_STAGED_UPGRADE_REQUIRED: &str = "v25 must be upgraded with a v27 Server";
 const UNKNOWN_CATALOG_VERSION: i32 = CURRENT_CATALOG_VERSION + 1;
 const PENDING_REMOVAL: &str =
@@ -345,6 +348,7 @@ async fn bootstrap_and_restart_authenticate_against_one_catalog(selector: Catalo
     let first = product.serve(&config, true);
     ready(&first, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert_combined_catalog_shape(&db).await;
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
     assert_eq!(audit_provenance_column(&db).await, Some(true));
     let admin = product.hosting_admin(&config, "first-admin");
@@ -358,6 +362,7 @@ async fn bootstrap_and_restart_authenticate_against_one_catalog(selector: Catalo
     let second = product.serve(&config, false);
     let url = ready(&second, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert_combined_catalog_shape(&db).await;
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
     assert_eq!(audit_provenance_column(&db).await, Some(true));
     let response = http
@@ -822,6 +827,9 @@ async fn refuses_wrong_endpoint_version_and_unexecutable_recovery(selector: Cata
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
     for (version, reason) in [
         (25, V25_STAGED_UPGRADE_REQUIRED),
+        (26, V26_STAGED_UPGRADE_REQUIRED),
+        (27, V27_STAGED_UPGRADE_REQUIRED),
+        (28, V28_STAGED_UPGRADE_REQUIRED),
         (
             UNKNOWN_CATALOG_VERSION,
             "unsupported PostgreSQL catalog schema version",
@@ -952,7 +960,6 @@ async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
     .get(0)
 }
 
-// None means the column is absent; Some(false) means it has the wrong shape.
 async fn subject_deletion_tables(db: &tokio_postgres::Client) -> [bool; 5] {
     let row = db
         .query_one(
@@ -968,6 +975,7 @@ async fn subject_deletion_tables(db: &tokio_postgres::Client) -> [bool; 5] {
     std::array::from_fn(|i| row.get(i))
 }
 
+// None means the column is absent; Some(false) means it has the wrong shape.
 async fn audit_provenance_column(db: &tokio_postgres::Client) -> Option<bool> {
     db.query_opt(
         "SELECT data_type = 'boolean' AND is_nullable = 'NO'
@@ -994,24 +1002,116 @@ async fn plugin_ledger_shape(db: &tokio_postgres::Client) -> [bool; 2] {
     [row.get(0), row.get(1)]
 }
 
+async fn launch_config_grant_shape(db: &tokio_postgres::Client) -> [bool; 6] {
+    let row = db
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.worker_launch_policies') IS NOT NULL,
+                    to_regclass('yoi_catalog.worker_launch_policy_history') IS NOT NULL,
+                    to_regclass('yoi_catalog.worker_launch_policy_operations') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_config_grants_active_worker') IS NOT NULL,
+                    EXISTS (SELECT FROM pg_constraint
+                        WHERE conrelid = 'yoi_catalog.workdir_registry'::regclass
+                          AND conname = 'workdir_registry_workspace_config_grant'
+                          AND contype = 'f' AND convalidated)",
+            &[],
+        )
+        .await
+        .unwrap();
+    std::array::from_fn(|index| row.get(index))
+}
+
+async fn diagnostic_archive_shape(db: &tokio_postgres::Client) -> [bool; 5] {
+    let row = db
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.worker_orphan_diagnostics') IS NOT NULL,
+                    to_regclass('yoi_catalog.worker_registry_projection_diagnostics') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_projection_diagnostic_allocator') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_runtime_verification_archive') IS NOT NULL,
+                    to_regclass('yoi_catalog.workspace_runtime_binding_verification_archive') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    std::array::from_fn(|index| row.get(index))
+}
+
+async fn ticket_raw_metadata_column(db: &tokio_postgres::Client) -> Option<bool> {
+    db.query_opt(
+        "SELECT data_type = 'text' AND is_nullable = 'NO' AND column_default IS NOT NULL
+                AND EXISTS (SELECT FROM pg_constraint
+                    WHERE conrelid = 'yoi_catalog.typed_tickets'::regclass
+                      AND conname = 'typed_ticket_meta_raw_object' AND contype = 'c' AND convalidated)
+         FROM information_schema.columns
+         WHERE table_schema = 'yoi_catalog' AND table_name = 'typed_tickets'
+           AND column_name = 'meta_raw_json'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .map(|row| row.get(0))
+}
+
+async fn legacy_removal_tables(db: &tokio_postgres::Client) -> [bool; 2] {
+    let row = db
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.legacy_repository_unregistration_receipts') IS NOT NULL,
+                    to_regclass('yoi_catalog.legacy_runtime_removal_operations') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    [row.get(0), row.get(1)]
+}
+
+async fn assert_combined_catalog_shape(db: &tokio_postgres::Client) {
+    assert_eq!(launch_config_grant_shape(db).await, [true; 6]);
+    assert_eq!(diagnostic_archive_shape(db).await, [true; 5]);
+    assert_eq!(ticket_raw_metadata_column(db).await, Some(true));
+    assert_eq!(legacy_removal_tables(db).await, [true; 2]);
+    let lifecycle: Vec<bool> = db
+        .query_one(
+            "SELECT ARRAY[
+             to_regclass('yoi_catalog.notification_worker_lifecycle_identity') IS NOT NULL,
+             to_regclass('yoi_catalog.worker_lifecycle_scan_offers') IS NOT NULL,
+             to_regclass('yoi_catalog.worker_lifecycle_notification_requests') IS NOT NULL,
+             to_regclass('yoi_catalog.worker_lifecycle_notification_acknowledgements') IS NOT NULL
+         ]",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(lifecycle, [true; 4]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_selection_upgrades_v26_preserving_catalog_authority() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV26).await;
+async fn postgres_selection_upgrades_v30_preserving_catalog_authority() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV30).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_upgrades_v29_without_an_intermediate_server() {
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::UpgradeV29).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_selection_refuses_recovery_of_executing_worker_removal() {
-    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV26).await;
+    product_opens_prior_catalog(CatalogSelector::Product, PriorCatalog::ExecutingRemovalV30).await;
 }
 
 #[derive(Clone, Copy)]
 enum PriorCatalog {
-    UpgradeV26,
-    ExecutingRemovalV26,
+    UpgradeV30,
+    UpgradeV29,
+    ExecutingRemovalV30,
 }
 
 async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorCatalog) {
-    let version = 26_i32;
+    let version = match scenario {
+        PriorCatalog::UpgradeV29 => 29_i32,
+        PriorCatalog::UpgradeV30 | PriorCatalog::ExecutingRemovalV30 => 30_i32,
+    };
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -1166,8 +1266,8 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         .await
         .unwrap();
     let expected_watermark = match scenario {
-        PriorCatalog::UpgradeV26 => None,
-        _ => Some(42_i64),
+        PriorCatalog::UpgradeV30 | PriorCatalog::UpgradeV29 => None,
+        PriorCatalog::ExecutingRemovalV30 => Some(42_i64),
     };
     if let Some(watermark) = expected_watermark {
         db.execute(
@@ -1274,7 +1374,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         include_str!("../../../crates/workspace-server/src/plugin_receipt/postgres.sql"), "\n",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_data.sql"),
     )).await.unwrap();
-    if matches!(scenario, PriorCatalog::ExecutingRemovalV26) {
+    if matches!(scenario, PriorCatalog::ExecutingRemovalV30) {
         db.batch_execute("INSERT INTO worker_removal_operations
        (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,
         policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,
@@ -1308,7 +1408,7 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
             .unwrap();
         (row.get::<_, String>(0), row.get::<_, Option<String>>(1))
     };
-    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV26) {
+    let retained_removal = if matches!(scenario, PriorCatalog::ExecutingRemovalV30) {
         Some(snapshot_removal().await)
     } else {
         None
@@ -1331,7 +1431,14 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_plugin_service_delivery.sql"), "\n",
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_audit_provenance.sql"),
         include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_asset_archives.sql"),
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_subject_deletions.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_passkey_ceremonies.sql"), "\n",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_legacy_operation_fences.sql"), "\n",
     )).await.unwrap();
+    if version == 30 {
+        db.batch_execute(include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_launch_config_grants.sql"))
+            .await.unwrap();
+    }
     db.execute(
         "INSERT INTO catalog_identity VALUES (TRUE, $1, $2)",
         &[&CATALOG_ID, &version],
@@ -1411,15 +1518,21 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     assert_eq!(rollout_shape().await, installed_rollout);
     assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
     assert_eq!(audit_provenance_column(&db).await, Some(true));
-    assert_eq!(subject_deletion_tables(&db).await, [false; 5]);
+    assert_eq!(subject_deletion_tables(&db).await, [true; 5]);
+
+    assert_eq!(launch_config_grant_shape(&db).await, [version == 30; 6]);
+    assert_eq!(diagnostic_archive_shape(&db).await, [false; 5]);
+    assert_eq!(ticket_raw_metadata_column(&db).await, None);
+    assert_eq!(legacy_removal_tables(&db).await, [false; 2]);
 
     if let Some((expected, prior_phase)) = retained_removal {
-        // The v26 fixture retains an executing removal without dispatch evidence.
+        // The v30 fixture retains an executing removal without dispatch evidence.
         // The schema upgrade commits, but it must not turn that evidence into
         // authority to resume the removal.
         assert_eq!(prior_phase.as_deref(), Some("legacy_completed_only"));
         product.refused(product.serve(&config, false), PENDING_REMOVAL);
         assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+        assert_combined_catalog_shape(&db).await;
         assert_eq!(rollout_shape().await, installed_rollout);
         assert_eq!(subject_deletion_tables(&db).await, [true; 5]);
         assert_eq!(plugin_ledger_shape(&db).await, [true, true]);
@@ -1441,6 +1554,21 @@ async fn product_opens_prior_catalog(selector: CatalogSelector, scenario: PriorC
     let existing = product.serve(&config, false);
     let url = ready(&existing, &http).await;
     assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert_combined_catalog_shape(&db).await;
+    let diagnostic_watermark = db
+        .query_opt(
+            "SELECT sqlite_high_watermark FROM legacy_projection_diagnostic_allocator",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get::<_, i64>(0));
+    assert_eq!(diagnostic_watermark, None);
+    assert_eq!(
+        db.query_one("SELECT meta_raw_json FROM typed_tickets WHERE workspace_id='old-w' AND ticket_id='old-t'", &[])
+            .await.unwrap().get::<_, String>(0),
+        "{}"
+    );
     let installed = db
         .query_one(
             "SELECT to_regclass('ticket_implementation_results') IS NOT NULL,

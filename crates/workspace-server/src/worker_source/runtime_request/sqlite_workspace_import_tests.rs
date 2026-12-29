@@ -4,6 +4,8 @@
 mod legacy_assets;
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
+#[path = "sqlite_removal_receipt_import_tests.rs"]
+mod removal_receipts;
 #[path = "sqlite_runtime_jti_cutover_test.rs"]
 mod runtime_jti_cutover;
 #[path = "sqlite_subject_deletion_import_tests.rs"]
@@ -576,7 +578,7 @@ fn unsupported_workdir_credential_or_column_is_not_silently_discarded() {
     for (sql, reason) in [
         (
             "INSERT INTO workdir_create_credential_candidates VALUES ('workspace','create',0,'primary','ssh','fingerprint');",
-            "SQLite Workdir credential candidates lack consistent completed SSH evidence",
+            "SQLite Workdir credential candidates lack consistent SSH evidence",
         ),
         (
             "UPDATE workdir_create_operations SET source_uri='unrepresentable' || char(0);",
@@ -680,48 +682,68 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
 }
 
 #[test]
-fn each_unconfirmed_offline_disposition_blocks_workspace_import() {
-    for (name, sql) in [
-        (
-            "worker_lifecycle_scan_offers",
-            "INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{\"marker\":1}',NULL)",
-        ),
-        (
-            "worker_orphan_diagnostics",
-            "INSERT INTO worker_orphan_diagnostics VALUES ('orphan','workspace','gone-runtime','gone-worker','orphan','detail','t0')",
-        ),
-        (
-            "worker_registry_projection_diagnostics",
-            "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0')",
-        ),
-        (
-            "workspace_runtime_binding_verification_archive",
-            "INSERT INTO workspace_runtime_binding_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','verified',NULL,'fp','trust','t0')",
-        ),
-        (
-            "workspace_runtime_verification_archive",
-            "INSERT INTO workspace_runtime_verification_archive VALUES ('workspace','archive-only-runtime','old-binding','key','fp','trust','runtime-fp','challenge','verified','saved',NULL,'t0')",
-        ),
-    ] {
-        let (_dir, source) = if name == "worker_lifecycle_scan_offers" {
-            worker_archive(sql)
-        } else {
-            archive(sql)
-        };
-        let original = std::fs::read(&source).unwrap();
-        let error = Snapshot::read(&source)
-            .err()
-            .expect("must reject populated archive-only table");
-        assert!(error.to_string().contains(&format!("unsupported nonempty SQLite table: {name}; offline archive disposition is not supported")), "{error}");
-        assert_eq!(std::fs::read(&source).unwrap(), original);
-    }
-    let (_dir, source) = archive(
-        "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
+fn lifecycle_scan_state_still_blocks_workspace_import() {
+    let (_dir, source) = worker_archive(
+        r#"INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,'{"marker":1}',NULL)"#,
     );
+    let original = std::fs::read(&source).unwrap();
     let error = Snapshot::read(&source)
         .err()
-        .expect("must reject allocator with no surviving rows");
-    assert!(error.to_string().contains("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence (worker_registry_projection_diagnostics); offline archive disposition is not supported"), "{error}");
+        .expect("must reject the live scan cursor");
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported nonempty SQLite table: worker_lifecycle_scan_offers"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn diagnostic_archives_preserve_history_and_empty_watermark_after_restart() {
+    let (_dir, source) = archive(
+        "INSERT INTO worker_orphan_diagnostics VALUES ('orphan','workspace','gone-runtime','gone-worker','orphan','詳細','t0');
+         INSERT INTO worker_registry_projection_diagnostics VALUES (83,'gone-ws','gone-runtime','gone-worker','reason','t0');
+         DELETE FROM worker_registry_projection_diagnostics;
+         INSERT INTO workspace_runtime_binding_verification_archive VALUES ('workspace','gone-runtime','old-binding','verified',NULL,'fp','trust','t0');
+         INSERT INTO workspace_runtime_verification_archive VALUES ('workspace','gone-runtime','old-binding','key','fp','trust','runtime-fp','challenge','verified','saved',NULL,'t0');",
+    );
+    let original = std::fs::read(&source).unwrap();
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&source, endpoint(&config))
+        .await
+        .unwrap();
+    fixture.restart().await;
+    drop(
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&config))
+        .await
+        .unwrap();
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let result = db.query_one("SELECT
+        (SELECT sqlite_high_watermark FROM yoi_catalog.legacy_projection_diagnostic_allocator),
+        (SELECT count(*) FROM yoi_catalog.worker_registry_projection_diagnostics),
+        (SELECT count(*) FROM yoi_catalog.workspace_runtime_bindings WHERE runtime_id='gone-runtime'),
+        (SELECT count(*) FROM yoi_catalog.worker_registry WHERE worker_id='gone-worker')", &[]).await.unwrap();
+    assert_eq!(
+        (
+            result.get::<_, i64>(0),
+            result.get::<_, i64>(1),
+            result.get::<_, i64>(2),
+            result.get::<_, i64>(3)
+        ),
+        (83, 0, 0, 0)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    drop(db);
+    driver.abort();
+    fixture.stop();
 }
 
 #[test]
@@ -1752,6 +1774,389 @@ mod feature_create;
 
 #[path = "sqlite_passkey_import_tests.rs"]
 mod passkey_import_tests;
+
+#[path = "sqlite_legacy_operation_import_tests.rs"]
+mod legacy_operations;
+
+// Use the actual SQLite policy mutation owner to seed create, rename (same
+// identity), identical replacement (new identity), revoke and tombstone.
+fn seed_launch_policy(db: &Connection) {
+    use server_api::launch_policy::{
+        WorkerLaunchPolicyAction as Action, WorkerLaunchPolicyMutation,
+    };
+
+    let owner: String = db
+        .query_row(
+            "SELECT owner_account_id FROM workspaces WHERE workspace_id='workspace'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let profiles = vec!["builtin:coder".to_string()];
+    let requests = [
+        (
+            "issue",
+            Action::Create {
+                name: "Initial".into(),
+                allowed_profiles: profiles.clone(),
+                child_permissions: Default::default(),
+            },
+        ),
+        (
+            "rename",
+            Action::Rename {
+                name: "Updated".into(),
+            },
+        ),
+        (
+            "rename-again",
+            Action::Rename {
+                name: "Updated again".into(),
+            },
+        ),
+        (
+            "replace",
+            Action::ReplaceAuthorization {
+                allowed_profiles: profiles,
+                child_permissions: Default::default(),
+            },
+        ),
+        ("revoke", Action::Revoke),
+        ("delete", Action::Delete),
+    ];
+    let mut expected = None;
+    let mut issue = None;
+    for (op, action) in requests {
+        let request = WorkerLaunchPolicyMutation {
+            policy_id: "coder".into(),
+            operation_key: op.into(),
+            expected,
+            action,
+        };
+        let receipt = crate::launch_policy::mutate(db, "workspace", &owner, &request).unwrap();
+        expected = Some(receipt.policy.observation());
+        if op == "issue" {
+            issue = Some((request, receipt));
+        }
+    }
+    let (request, receipt) = issue.unwrap();
+    assert_eq!(
+        crate::launch_policy::mutate(db, "workspace", &owner, &request).unwrap(),
+        receipt
+    );
+    // Preserve JSON bytes; a receipt is not reencoded as today's policy.
+    db.execute("UPDATE worker_launch_policy_operations SET receipt_json=' '||receipt_json WHERE operation_key='issue'", []).unwrap();
+}
+
+const SEED_LOGICAL_GRANTS: &str = "INSERT INTO workspace_config_grants VALUES
+    ('workspace','old','external','created','old-dir','read_write',1,'retained-owner','t0'),
+    ('workspace','current','external','created','current-dir','read_only',0,'retained-owner','t1'),
+    ('also-rehearsal','current','external','created','current-dir','read_write',0,'retained-owner','t2');
+    INSERT INTO workdir_registry (workspace_id,workdir_id,source_kind,workspace_config_grant_id,
+         materialization_status,cleanliness,created_at,updated_at)
+    VALUES ('workspace','old-dir','workspace_config','old','not_found','clean','t0','t1'),
+           ('workspace','current-dir','workspace_config','current','present','clean','t1','t1');";
+
+#[test]
+fn launch_config_grant_import_rejects_unmatched_records_and_unsupported_policy_lineage() {
+    for (sql, reason) in [
+        (
+            "UPDATE worker_launch_policy_operations SET receipt_json='{}' WHERE operation_key='issue'",
+            "launch policy receipt",
+        ),
+        (
+            "DELETE FROM worker_launch_policy_history WHERE operation_key='delete'",
+            "head has no matching history",
+        ),
+        (
+            "UPDATE workdir_registry SET workspace_config_grant_id='old' WHERE workdir_id='current-dir'",
+            "Workdir has no matching grant identity",
+        ),
+        (
+            "DELETE FROM worker_launch_policy_history WHERE workspace_id='workspace' AND operation_key='issue';
+             DELETE FROM worker_launch_policy_operations WHERE workspace_id='workspace' AND operation_key='issue';",
+            "no matching predecessor history and receipt",
+        ),
+        (
+            "UPDATE worker_launch_policy_operations
+             SET request_json=json_set(request_json, '$.expected.authorization_key', 'operation:revoke')
+             WHERE operation_key='replace'",
+            "expected authorization does not match predecessor",
+        ),
+        (
+            "UPDATE worker_launch_policy_operations
+             SET request_json=json_set(request_json, '$.expected.last_operation_key', 'rename')
+             WHERE operation_key='rename'",
+            "no matching predecessor history and receipt",
+        ),
+        // Check both a live and an explicitly revoked binding. Neither can
+        // be reinterpreted as an account grant or as a new launch operation.
+        (
+            "UPDATE core_worker_execution_grants SET policy_id='coder',policy_authorization_key='operation:replace' WHERE grant_id='lost'",
+            "require PostgreSQL policy-lineage authority",
+        ),
+        (
+            "UPDATE core_worker_execution_grants SET policy_id='coder',policy_authorization_key='operation:issue' WHERE grant_id='done'",
+            "require PostgreSQL policy-lineage authority",
+        ),
+    ] {
+        let (_dir, path) = archive_with(|db| {
+            seed_worker(db, |db| {
+                seed_launch_policy(db);
+                db.execute_batch(SEED_LOGICAL_GRANTS).unwrap();
+                db.execute_batch(sql).unwrap();
+            })
+        });
+        let before = std::fs::read(&path).unwrap();
+        let error = Snapshot::read(&path).err().expect("must fail preflight");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fences() {
+    use tokio_postgres::error::SqlState;
+
+    let (_dir, path) = archive_with(|db| {
+        seed_worker(db, |db| {
+            seed_launch_policy(db);
+            db.execute_batch(SEED_LOGICAL_GRANTS).unwrap();
+        })
+    });
+    let before = std::fs::read(&path).unwrap();
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    drop(
+        PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+            .await
+            .unwrap(),
+    );
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    db.batch_execute("SET search_path = yoi_catalog,pg_temp")
+        .await
+        .unwrap();
+    let head = db.query_one("SELECT authorization_key,state,last_operation_key FROM worker_launch_policies WHERE policy_id='coder'", &[]).await.unwrap();
+    assert_eq!(
+        (
+            head.get::<_, &str>(0),
+            head.get::<_, &str>(1),
+            head.get::<_, &str>(2)
+        ),
+        ("operation:delete", "deleted", "delete")
+    );
+    let lineage = db.query_one("SELECT array_agg(authorization_key ORDER BY operation_key) FROM worker_launch_policy_history WHERE policy_id='coder'", &[]).await.unwrap();
+    assert_eq!(
+        lineage.get::<_, Vec<String>>(0),
+        [
+            "operation:delete",
+            "operation:issue",
+            "operation:issue",
+            "operation:issue",
+            "operation:replace",
+            "operation:revoke"
+        ]
+    );
+    let receipt = db
+        .query_one(
+            "SELECT receipt_json FROM worker_launch_policy_operations WHERE operation_key='issue'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(receipt.get::<_, &str>(0).starts_with(' '));
+    for (sql, code) in [
+        (
+            "INSERT INTO worker_launch_policy_operations SELECT workspace_id,operation_key,actor_account_id,request_json,'{}' FROM worker_launch_policy_operations WHERE operation_key='issue'",
+            SqlState::UNIQUE_VIOLATION,
+        ),
+        (
+            "UPDATE core_worker_execution_grants SET policy_id='coder',policy_authorization_key='operation:issue' WHERE grant_id='done'",
+            SqlState::CHECK_VIOLATION,
+        ),
+        (
+            "UPDATE workspace_config_grants SET revoked=0 WHERE workspace_id='workspace' AND grant_id='old'",
+            SqlState::UNIQUE_VIOLATION,
+        ),
+        (
+            "UPDATE workdir_registry SET workspace_config_grant_id='old' WHERE workdir_id='current-dir'",
+            SqlState::FOREIGN_KEY_VIOLATION,
+        ),
+    ] {
+        assert_eq!(
+            db.execute(sql, &[]).await.unwrap_err().code(),
+            Some(&code),
+            "{sql}"
+        );
+    }
+    db.execute("UPDATE worker_launch_policy_operations SET receipt_json=trim(receipt_json) WHERE operation_key='issue'", &[]).await.unwrap();
+    let changed = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap_err();
+    assert!(
+        changed
+            .to_string()
+            .contains("comparison mismatch in worker_launch_policy_operations"),
+        "{changed}"
+    );
+    drop(db);
+    driver.await.unwrap().unwrap();
+    fixture.stop();
+}
+
+#[test]
+fn ticket_raw_metadata_preflight_rejects_lossy_or_unscoped_rows() {
+    for (fault, reason) in [
+        (
+            "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','ticket','key',X'FF')",
+            "typed_ticket_raw_frontmatter.value",
+        ),
+        (
+            "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','ticket',CAST(X'FF' AS TEXT),'value')",
+            "typed_ticket_raw_frontmatter.key",
+        ),
+        (
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO typed_ticket_raw_frontmatter VALUES ('also-rehearsal','ticket','key','value')",
+            "foreign_key_check",
+        ),
+        (
+            "ALTER TABLE typed_ticket_raw_frontmatter ADD COLUMN unmapped TEXT",
+            "server schema or saved receipts do not match",
+        ),
+    ] {
+        let (_dir, path) = archive(fault);
+        let before = std::fs::read(&path).unwrap();
+        let error = Snapshot::read(&path).err().expect("must reject");
+        assert!(error.to_string().to_lowercase().contains(reason), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn ticket_raw_metadata_round_trips_through_import_restart_and_product_edit() {
+    use server_api::{ActorAuthMethod, RequestActor};
+    use ticket::{NewTicket, SqliteTicketBackend, TicketBackend, TicketIdOrSlug, TicketItemEdit};
+
+    let raw = BTreeMap::from([
+        ("", ""),
+        ("title", "not the typed title"),
+        ("workflow_state", "not the typed state"),
+        ("quotes\"\\\0key", " \r\n\t対照📝e\u{301}\0 "),
+        ("quotes\"\\\0key_suffix", "left\0right"),
+        ("structured-looking", r#" {"json": [1, null, false]} "#),
+    ]);
+    let (_dir, path) = archive_with(|db| {
+        db.execute_batch("INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
+            VALUES ('workspace','raw-ticket','raw-test','Typed title','open','task','P2','open',1),
+                   ('also-rehearsal','raw-ticket','raw-test','Other Workspace','open','task','P2','open',1);
+            INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
+            VALUES ('workspace','raw-ticket',-1,'raw-ticket:-1','comment','t0','body'),
+                   ('also-rehearsal','raw-ticket',-1,'raw-ticket:-1','comment','t0','other body');
+            INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','raw-ticket',3,'T-3','t0'),
+                   ('also-rehearsal','ticket','raw-ticket',1,'T-1','t0');
+            INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','ticket',2);
+            INSERT INTO typed_ticket_raw_frontmatter VALUES ('also-rehearsal','raw-ticket','title','other raw');").unwrap();
+        for (&key, &value) in &raw {
+            db.execute(
+                "INSERT INTO typed_ticket_raw_frontmatter VALUES ('workspace','raw-ticket',?1,?2)",
+                [key, value],
+            )
+            .unwrap();
+        }
+    });
+    let read_sqlite = |workspace| {
+        SqliteTicketBackend::open_verified(path.clone(), workspace)
+            .unwrap()
+            .show(TicketIdOrSlug::Id("raw-ticket".into()))
+            .unwrap()
+    };
+    let original = std::fs::read(&path).unwrap();
+    let before = read_sqlite("workspace");
+    let other_before = read_sqlite("also-rehearsal");
+    assert_eq!(
+        before.meta.raw,
+        raw.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
+    );
+
+    let mut pg = pg_fixture::PgFixture::start().await;
+    let config = pg.config();
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    pg.restart().await;
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let ids = db.query_one("SELECT w.owner_account_id,u.user_id FROM yoi_catalog.workspaces w
+        JOIN yoi_catalog.users u ON u.account_id=w.owner_account_id WHERE w.workspace_id='workspace'", &[]).await.unwrap();
+    let actor = RequestActor {
+        user_id: ids.get(1),
+        account_id: ids.get(0),
+        handle: "rehearsal-admin".into(),
+        display_name: "Rehearsal admin".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let get = async |workspace, reference| {
+        catalog
+            .read_ticket_core(workspace, &actor, reference)
+            .await
+            .unwrap()
+            .into_ticket()
+    };
+    let after = get("workspace", "T-3").await;
+    assert_eq!(after.meta.raw, before.meta.raw);
+    assert_eq!(after.meta.title, before.meta.title);
+    assert_eq!(after.meta.workflow_state, before.meta.workflow_state);
+    assert!(after.document.raw_frontmatter.is_empty());
+    assert_eq!(
+        get("also-rehearsal", "T-1").await.meta.raw,
+        other_before.meta.raw
+    );
+
+    let edited = catalog
+        .edit_ticket_item(
+            "workspace",
+            &actor,
+            "T-3",
+            TicketItemEdit {
+                title: Some("Edited typed title".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.meta.title, "Edited typed title");
+    assert_eq!(edited.meta.raw, before.meta.raw);
+    assert_eq!(get("workspace", "T-3").await.meta.raw, before.meta.raw);
+
+    let created = catalog
+        .create_ticket("workspace", &actor, NewTicket::new("PG-native"))
+        .await
+        .unwrap();
+    assert!(get("workspace", &created.id).await.meta.raw.is_empty());
+    drop(db);
+    driver.abort();
+    pg.stop();
+}
 
 #[test]
 fn lifecycle_import_refuses_prepared_delivery_without_exact_acknowledgement() {

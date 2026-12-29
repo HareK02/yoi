@@ -1,6 +1,6 @@
 //! Real product startup from the oldest supported catalog to the current one.
-//! Run these opt-in cases with the official v26 binary in
-//! `YOI_E2E_V26_SERVER_BIN` and the candidate in `YOI_E2E_SERVER_BIN`;
+//! Run these opt-in cases with the official v30 binary in
+//! `YOI_E2E_V30_SERVER_BIN` and the candidate in `YOI_E2E_SERVER_BIN`;
 //! neither binary is built here.
 
 use super::*;
@@ -29,12 +29,12 @@ struct UpgradeFixture {
 }
 
 impl UpgradeFixture {
-    async fn from_official_v26() -> Self {
-        let v26 = fs::canonicalize(
-            std::env::var_os("YOI_E2E_V26_SERVER_BIN")
-                .expect("set YOI_E2E_V26_SERVER_BIN to the official v26 yoi-server binary"),
+    async fn from_official_v30() -> Self {
+        let v30 = fs::canonicalize(
+            std::env::var_os("YOI_E2E_V30_SERVER_BIN")
+                .expect("set YOI_E2E_V30_SERVER_BIN to the official v30 yoi-server binary"),
         )
-        .expect("resolve the supplied v26 yoi-server binary");
+        .expect("resolve the supplied v30 yoi-server binary");
         let product = Product::with_selector(CatalogSelector::Product);
         let pg = PgFixture::start().await;
         let pg_config = pg.config();
@@ -47,11 +47,11 @@ impl UpgradeFixture {
         let driver = tokio::spawn(connection);
 
         // Use the same private root, catalog identity, drive root and DB for
-        // both binaries. The old process, not test SQL, creates the v26 schema.
+        // both binaries. The old process, not test SQL, creates the v30 schema.
         let old = product
             .fixture
             .spawn_private_product(
-                &v26,
+                &v30,
                 &[
                     "serve",
                     "--listen",
@@ -66,13 +66,17 @@ impl UpgradeFixture {
         ready(&old, &http).await;
         assert_eq!(
             catalog_version(&db).await,
-            26,
-            "expected a v26 source catalog"
+            30,
+            "expected a v30 source catalog"
         );
         old.shutdown().unwrap();
+        assert_eq!(launch_config_grant_shape(&db).await, [true; 6]);
+        assert_eq!(diagnostic_archive_shape(&db).await, [false; 5]);
+        assert_eq!(ticket_raw_metadata_column(&db).await, None);
+        assert_eq!(legacy_removal_tables(&db).await, [false; 2]);
         assert!(!service_objects(&db).await.is_empty());
         assert_eq!(audit_provenance_column(&db).await, Some(true));
-        assert_eq!(subject_deletion_tables(&db).await, [false; 5]);
+        assert_eq!(subject_deletion_tables(&db).await, [true; 5]);
         seed_retained_plugin_rows(&mut db).await;
         let retained = plugin_snapshot(&db).await;
 
@@ -91,6 +95,7 @@ impl UpgradeFixture {
         let current = self.product.serve(&self.config, false);
         ready(&current, &self.http).await;
         assert_eq!(catalog_version(&self.db).await, CURRENT_CATALOG_VERSION);
+        assert_combined_catalog_shape(&self.db).await;
         assert_eq!(audit_provenance_column(&self.db).await, Some(true));
         assert_eq!(plugin_snapshot(&self.db).await, self.retained);
         assert_eq!(subject_deletion_tables(&self.db).await, [true; 5]);
@@ -290,39 +295,46 @@ async fn passkey_tables(db: &PgClient) -> [bool; 3] {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v26/current yoi-server binaries"]
-async fn official_v26_upgrades_to_current_with_retained_plugin_rows() {
-    let fixture = UpgradeFixture::from_official_v26().await;
+#[ignore = "requires pinned PostgreSQL and explicit v30/current yoi-server binaries"]
+async fn official_v30_upgrades_to_current_with_retained_plugin_rows() {
+    let fixture = UpgradeFixture::from_official_v30().await;
     fixture.assert_current_startup().await;
     fixture.finish();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires pinned PostgreSQL and explicit v26/current yoi-server binaries"]
-async fn official_v26_survives_late_passkey_ddl_conflict() {
-    let fixture = UpgradeFixture::from_official_v26().await;
+#[ignore = "requires pinned PostgreSQL and explicit v30/current yoi-server binaries"]
+async fn official_v30_survives_late_removal_receipt_ddl_conflict() {
+    let fixture = UpgradeFixture::from_official_v30().await;
     let before = service_objects(&fixture.db).await;
     assert!(asset_archives_installed(&fixture.db).await);
-    // The type collides with the last Passkey table without failing the relation precheck.
+    // The type is invisible to the relation precheck but collides with the
+    // second removal table, after diagnostic and Ticket metadata DDL.
     fixture
         .db
-        .batch_execute("CREATE TYPE yoi_catalog.passkey_addition_receipts AS ENUM ('fixture')")
+        .batch_execute(
+            "CREATE TYPE yoi_catalog.legacy_runtime_removal_operations AS ENUM ('fixture')",
+        )
         .await
         .unwrap();
     fixture.product.refused(
         fixture.product.serve(&fixture.config, false),
         "DB executor unavailable",
     );
-    assert_eq!(catalog_version(&fixture.db).await, 26);
+    assert_eq!(catalog_version(&fixture.db).await, 30);
+    assert_eq!(launch_config_grant_shape(&fixture.db).await, [true; 6]);
+    assert_eq!(diagnostic_archive_shape(&fixture.db).await, [false; 5]);
+    assert_eq!(ticket_raw_metadata_column(&fixture.db).await, None);
+    assert_eq!(legacy_removal_tables(&fixture.db).await, [false; 2]);
     assert_eq!(audit_provenance_column(&fixture.db).await, Some(true));
     assert_eq!(plugin_snapshot(&fixture.db).await, fixture.retained);
     assert_eq!(service_objects(&fixture.db).await, before);
-    assert_eq!(subject_deletion_tables(&fixture.db).await, [false; 5]);
-    assert_eq!(passkey_tables(&fixture.db).await, [false; 3]);
+    assert_eq!(subject_deletion_tables(&fixture.db).await, [true; 5]);
+    assert_eq!(passkey_tables(&fixture.db).await, [true; 3]);
     assert!(asset_archives_installed(&fixture.db).await);
     fixture
         .db
-        .batch_execute("DROP TYPE yoi_catalog.passkey_addition_receipts")
+        .batch_execute("DROP TYPE yoi_catalog.legacy_runtime_removal_operations")
         .await
         .unwrap();
     fixture.assert_current_startup().await;

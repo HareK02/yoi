@@ -855,49 +855,58 @@ async fn seed_v13_catalog(db: &impl GenericClient) {
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn adopted_v26_upgrade_preserves_ticket_receipts() {
-    let mut fixture = PgFixture::start().await;
-    let config = fixture.config();
-    let observer = PgSession::connect(&config).await.unwrap();
-    let db = &observer.client;
-    migrations::seed_supported_catalog(db, 26).await;
-    db.batch_execute(
-        "INSERT INTO workspace_tag_operations
-             (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
-         VALUES ('existing','tag-op','create','tag-id','{ \"name\": \"Migration\" }','{}','null','{ \"tag_id\": \"tag-id\" }','1');
-         INSERT INTO typed_ticket_parent_operations
-             (workspace_id,operation_key,ticket_id,input_json,before_json,result_json,source_context_json,at)
-         VALUES ('existing','parent-op','child','{ \"parent\": null }','{}','{ \"parent\": null }','{}','2');",
-    )
-    .await
-    .unwrap();
-    let receipts = async || {
-        db.query_one(
-            "SELECT jsonb_build_array(to_jsonb(t),to_jsonb(p))::text
-             FROM workspace_tag_operations t CROSS JOIN typed_ticket_parent_operations p
-             WHERE t.operation_key='tag-op' AND p.operation_key='parent-op'",
-            &[],
+async fn retained_catalog_upgrades_preserve_ticket_receipts() {
+    for version in [29, 30] {
+        let mut fixture = PgFixture::start().await;
+        let config = fixture.config();
+        let observer = PgSession::connect(&config).await.unwrap();
+        let db = &observer.client;
+        migrations::seed_supported_catalog(db, version).await;
+        db.batch_execute(
+            "INSERT INTO workspace_tag_operations
+                 (workspace_id,operation_key,kind,target_id,input_json,source_context_json,before_json,result_json,at)
+             VALUES ('existing','tag-op','create','tag-id','{ \"name\": \"Migration\" }','{}','null','{ \"tag_id\": \"tag-id\" }','1');
+             INSERT INTO typed_ticket_parent_operations
+                 (workspace_id,operation_key,ticket_id,input_json,before_json,result_json,source_context_json,at)
+             VALUES ('existing','parent-op','child','{ \"parent\": null }','{}','{ \"parent\": null }','{}','2');",
         )
         .await
-        .unwrap()
-        .get::<_, String>(0)
-    };
-    let retained = receipts().await;
+        .unwrap();
+        let receipts = async || {
+            db.query_one(
+                "SELECT jsonb_build_array(to_jsonb(t),to_jsonb(p))::text
+                 FROM workspace_tag_operations t CROSS JOIN typed_ticket_parent_operations p
+                 WHERE t.operation_key='tag-op' AND p.operation_key='parent-op'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0)
+        };
+        let retained = receipts().await;
 
-    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
-        .await
-        .unwrap();
-    assert_eq!(receipts().await, retained);
-    catalog
-        .require_no_unsettled_runtime_recovery(true)
-        .await
-        .unwrap();
-    let row = db
-        .query_one("SELECT schema_version FROM catalog_identity", &[])
-        .await
-        .unwrap();
-    assert_eq!(row.get::<_, i32>(0), VERSION);
-    fixture.stop();
+        let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+            .await
+            .unwrap();
+        assert_eq!(receipts().await, retained, "source: v{version}");
+        catalog
+            .require_no_unsettled_runtime_recovery(true)
+            .await
+            .unwrap();
+        let row = db
+            .query_one("SELECT schema_version FROM catalog_identity", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), VERSION);
+        drop(catalog);
+        drop(
+            PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(receipts().await, retained, "reopen from v{version}");
+        fixture.stop();
+    }
 }
 
 #[tokio::test]

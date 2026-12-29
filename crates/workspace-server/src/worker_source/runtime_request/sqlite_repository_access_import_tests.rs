@@ -6,7 +6,11 @@ use axum::{
     http::{Request, StatusCode},
 };
 use serde_json::{Value, json};
-use server_api::{GenerateRepositorySshCredentialRequest, PutRepositorySshHostTrustRequest};
+use server_api::{
+    GenerateRepositorySshCredentialRequest, PutRepositorySshHostTrustRequest,
+    RotateRepositorySshCredentialRequest,
+};
+use ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
 use tower::ServiceExt;
 
 use super::*;
@@ -157,7 +161,6 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
         expected_fingerprint: None,
     };
     ssh.put_host_trust("workspace", trust, "owner").unwrap();
-    drop(ssh);
     let zip = || {
         Connection::open(&source)
             .unwrap()
@@ -236,14 +239,71 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
     );
     fs::remove_file(&archive).unwrap();
     db.execute(
-        "DELETE FROM workdir_create_operations WHERE operation_id='uncertain-ssh'",
-        [],
+        "UPDATE workdir_create_operations SET source_uri='ssh://git@repository.example.test/repo',
+            source_fingerprint='fixture', credential_id='key', credential_fingerprint=?1,
+            host_trust_id='trusted', host_trust_fingerprint=?1, repository_access_mode='read_only'
+         WHERE operation_id='uncertain-ssh'",
+        [&before.public_key_fingerprint],
     )
     .unwrap();
-    db.execute("DELETE FROM repositories WHERE repository_id='repo'", [])
-        .unwrap();
+    db.execute(
+        "INSERT INTO workdir_create_credential_candidates VALUES
+            ('workspace','uncertain-ssh',0,'primary','key',?1)",
+        [&before.public_key_fingerprint],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO workdir_create_credential_retentions VALUES
+            ('workspace','uncertain-ssh',0,'key',?1,'existing-credential')",
+        [&before.public_key_fingerprint],
+    )
+    .unwrap();
     drop(db);
+    // A is retained, but rotation makes B the current key. A must remain
+    // verifiable independently of the valid B and the current pointer.
+    let rotated_key = PrivateKey::from(Ed25519Keypair::from_seed(&[207; 32]));
+    ssh.rotate_credential(
+        "workspace",
+        "key",
+        RotateRepositorySshCredentialRequest {
+            operation_id: "rotated-credential".into(),
+            expected_public_key_fingerprint: before.public_key_fingerprint.clone(),
+            private_key: rotated_key.to_openssh(LineEnding::LF).unwrap().to_string(),
+            passphrase: None,
+        },
+        "owner",
+    )
+    .unwrap();
+    let current = ssh
+        .credential_public_key("workspace", "key")
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        current.public_key_fingerprint,
+        before.public_key_fingerprint
+    );
+    drop(ssh);
     zip();
+    for statement in [
+        "DELETE FROM server_secret_objects WHERE operation_id='existing-credential' AND purpose='private_key'",
+        "UPDATE server_secret_objects SET ciphertext=zeroblob(length(ciphertext)) WHERE operation_id='existing-credential' AND purpose='private_key'",
+    ] {
+        let invalid = tempfile::tempdir().unwrap();
+        let broken = invalid.path().join("broken.db");
+        fs::copy(&archive, &broken).unwrap();
+        let db = Connection::open(&broken).unwrap();
+        assert_eq!(db.execute(statement, []).unwrap(), 1);
+        drop(db);
+        let error = Snapshot::read_with_subjects_and_placement(&broken, &[], Some(&root))
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("current or retained key version could not be verified"),
+            "{error}"
+        );
+    }
     let original_archive = fs::read(&archive).unwrap();
 
     let mut pg = pg_fixture::PgFixture::start().await;
@@ -314,15 +374,84 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
     let key_path = "credentials/key/public-key";
     let (status, public_key) = request(&app, "GET", key_path, "old-token", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{public_key}");
-    assert_eq!(public_key, serde_json::to_value(before).unwrap());
+    assert_eq!(public_key, serde_json::to_value(&current).unwrap());
     let (status, trust) =
         request(&app, "GET", "host-trusts/trusted", "old-token", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{trust}");
     assert_eq!(trust["port"], 2222);
-    assert_eq!(trust["fingerprint"], public_key["public_key_fingerprint"]);
+    assert_eq!(trust["fingerprint"], before.public_key_fingerprint);
 
-    let (observer, conn) = config.connect(NoTls).await.unwrap();
+    let (mut observer, conn) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(conn);
+    let key_held = observer
+        .query_one(
+            "SELECT credential_operation_id, credential_fingerprint
+         FROM yoi_catalog.workdir_create_credential_retentions WHERE operation_id='uncertain-ssh'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_held.get::<_, &str>(0), "existing-credential");
+    assert_eq!(key_held.get::<_, &str>(1), before.public_key_fingerprint);
+    observer
+        .batch_execute("SET search_path = yoi_catalog, pg_temp")
+        .await
+        .unwrap();
+    use tokio_postgres::error::SqlState;
+    // When a parent cascades into sealed objects, either fence can reject
+    // first. The order of internal FK and secret-row triggers is not required.
+    let parent_fences = &[SqlState::FOREIGN_KEY_VIOLATION, SqlState::CHECK_VIOLATION][..];
+    for (sql, allowed) in [
+        (
+            "DELETE FROM repository_ssh_credential_keys WHERE operation_id='existing-credential'",
+            parent_fences,
+        ),
+        (
+            "DELETE FROM repository_ssh_credentials WHERE credential_id='key'",
+            parent_fences,
+        ),
+        (
+            "DELETE FROM workdir_create_operations WHERE operation_id='uncertain-ssh'",
+            &[SqlState::FOREIGN_KEY_VIOLATION],
+        ),
+        (
+            "UPDATE workdir_create_operations SET state='succeeded' WHERE operation_id='uncertain-ssh'",
+            &[SqlState::CHECK_VIOLATION],
+        ),
+        (
+            "DELETE FROM workdir_create_credential_retentions WHERE operation_id='uncertain-ssh'",
+            &[SqlState::CHECK_VIOLATION],
+        ),
+        (
+            "DELETE FROM server_secret_objects WHERE operation_id='existing-credential' AND purpose='private_key'",
+            &[SqlState::CHECK_VIOLATION],
+        ),
+        (
+            "UPDATE server_secret_objects SET ciphertext='different'::bytea WHERE operation_id='existing-credential'",
+            &[SqlState::CHECK_VIOLATION],
+        ),
+        (
+            "INSERT INTO server_secret_objects SELECT workspace_id,secret_id,operation_id,'passphrase',encryption_algorithm,nonce,ciphertext,created_at FROM server_secret_objects WHERE operation_id='existing-credential'",
+            &[SqlState::CHECK_VIOLATION],
+        ),
+    ] {
+        let error = observer.execute(sql, &[]).await.unwrap_err();
+        assert!(
+            error.code().is_some_and(|code| allowed.contains(code)),
+            "{sql}: {error:?}"
+        );
+    }
+    let tx = observer.transaction().await.unwrap();
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM server_secret_objects WHERE operation_id='rotated-credential'",
+            &[]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    tx.rollback().await.unwrap();
     // The SSH cluster uses caller operation IDs, not a sequence. Check that
     // the shared import still resumes above the archive's outbox high-water mark.
     let next: i64 = observer
@@ -391,7 +520,7 @@ async fn repository_ssh_archive_keeps_current_keys_and_exact_operation_fence_aft
             .unwrap();
         (row.get(0), row.get(1), row.get(2), row.get(3))
     };
-    assert_eq!(counts, (4, 2, 2, 4));
+    assert_eq!(counts, (5, 2, 3, 5));
     assert!(!source.exists());
     drop(app);
     drop(observer);

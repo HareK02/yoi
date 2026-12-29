@@ -72,6 +72,34 @@ impl PostgresWorkerRestore {
             .account_restore_projection(binding, &actor.account_id, &worker)
             .await?;
 
+        // Even coordination without a preparation may advance a Controller
+        // operation. Do not query that way to reconcile an imported tuple.
+        if self
+            .store
+            .account_restore_requires_legacy_reconciliation(
+                &binding.workspace_id,
+                &worker,
+                &request,
+            )
+            .await?
+        {
+            return Ok(WorkerRestoreResponse {
+                workspace_id: binding.workspace_id.clone(),
+                runtime_id: worker.runtime_id,
+                worker_id: worker.worker_id,
+                result: server_api::WorkerRestoreResult {
+                    startup: None,
+                    control: None,
+                    control_explanation: Some(
+                        "Imported Restore intent requires reconciliation with the Runtime Controller; no Restore was sent".into(),
+                    ),
+                    state: server_api::WorkerRestoreState::ReconciliationRequired,
+                    worker: None,
+                    diagnostics: Vec::new(),
+                },
+            });
+        }
+
         // No new dispatch until the original request has reached its owner.
         // A saved result, including reconciliation-required, is returned as-is.
         // A transport error is never interpreted as an absent owner or retried.
