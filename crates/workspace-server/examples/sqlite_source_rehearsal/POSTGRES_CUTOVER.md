@@ -14,6 +14,8 @@ This is a **hold-by-default checklist**, not an executable migration command or 
 
 For development `scripts/dev-workspace.sh start` and `restart` require either `YOI_DEV_POSTGRES_CATALOG=/absolute/catalog.toml` or an explicit legacy opt-in `YOI_DEV_LEGACY_SQLITE=1`. `stop` and `status` need no selector. `init-config` only creates a legacy configuration template; it does not open a catalog. Direct library callers are not routed by this CLI: list and fence them separately with the actual deployment owners.
 
+The disposable Docker/Compose stack still owns an isolated SQLite catalog: the image default, Compose override and `disposable setup` explicitly select `--legacy-sqlite` on the same server volume. It is not a PostgreSQL deployment or a production migration entry. Use matching images and disposable tooling from the same revision.
+
 For the selector and constraints, see [normal-build PG startup tests](../../../../tests/e2e/README.md). Inventory scheduled jobs, service definitions and direct/embedded callers as well as interactive CLI usage; pin each normal operator command to the same catalog, and keep any retained SQLite executable/configuration fenced from normal operations. Do not interpret locally owned Drive tree/blobs, Feature domains, Runtime Session/Worker stores, or signing material as a fallback catalog. Check their owners separately. No selection step moves or copies those assets automatically.
 
 ## Evidence and admission gates for an existing environment

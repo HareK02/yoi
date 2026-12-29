@@ -68,15 +68,10 @@ async fn allocator(pg: &Config) -> i64 {
 #[ignore = "requires YOI_E2E_LEGACY_DRIVE_SERVER_BIN at 6d5912b5e (SQLite 154)"]
 async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recovery() {
     let product = Product::new();
-    let historical = Product {
-        historical_legacy_cli: true,
-        binary: fs::canonicalize(
-            std::env::var_os("YOI_E2E_LEGACY_DRIVE_SERVER_BIN")
-                .expect("supply the historical product binary"),
-        )
-        .unwrap(),
-        ..Product::new()
-    };
+    let historical = Product::new().with_legacy_server_override(Some(
+        std::env::var_os("YOI_E2E_LEGACY_DRIVE_SERVER_BIN")
+            .expect("supply the historical product binary"),
+    ));
     assert_ne!(historical.binary, product.binary);
     let legacy = Legacy::new();
     let home = legacy.fixture.root().join("drive-source");

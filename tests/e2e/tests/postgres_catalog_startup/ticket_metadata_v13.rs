@@ -949,12 +949,10 @@ fn add_legacy_receipt_controls(raw: &Path) -> PathBuf {
 async fn synthetic_ticket_notifications_and_subjects_resume_together() {
     tokio::time::timeout(Duration::from_secs(140), async {
         let product = Product::new();
-        let mut old = Product::new();
-        old.binary = fs::canonicalize(
+        let old = Product::new().with_legacy_server_override(Some(
             std::env::var_os("YOI_E2E_TICKET_LEGACY_SERVER_BIN")
                 .expect("supply the old product binary"),
-        )
-        .unwrap();
+        ));
         let legacy = Legacy::new();
         let http = client();
         let (path, subject) =

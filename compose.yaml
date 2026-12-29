@@ -34,7 +34,7 @@ services:
     network_mode: service:webui
     depends_on:
       - webui
-    command: [serve, --listen, "127.0.0.1:8787", --config, /run/config/server.toml]
+    command: [serve, --legacy-sqlite, --listen, "127.0.0.1:8787", --config, /run/config/server.toml]
     environment:
       HOME: /server-data/home
       YOI_DATA_DIR: /server-data

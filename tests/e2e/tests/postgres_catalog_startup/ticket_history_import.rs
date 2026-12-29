@@ -602,10 +602,9 @@ async fn legacy_ticket_history_and_personal_notifications_migrate_together() {
     tokio::time::timeout(Duration::from_secs(145), async {
         let product = Product::new();
         let legacy = Legacy::new();
-        let mut sqlite_product = Product::new();
-        if let Some(bin) = std::env::var_os("YOI_E2E_TICKET_LEGACY_SERVER_BIN") {
-            sqlite_product.binary = fs::canonicalize(bin).unwrap();
-        }
+        let sqlite_product = Product::new().with_legacy_server_override(
+            std::env::var_os("YOI_E2E_TICKET_LEGACY_SERVER_BIN"),
+        );
         let http = Client::builder().timeout(WAIT).no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).build().unwrap();
         let source = legacy_history(&sqlite_product, &legacy, &http, false).await;

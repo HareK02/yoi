@@ -253,6 +253,30 @@ Deno.test("compose_pins_explicit_files_and_scrubs_ambient_target_overrides", asy
   });
 });
 
+Deno.test("setup explicitly selects the disposable server's legacy SQLite catalog", async () => {
+  await temporary(async (root) => {
+    const { run, calls } = recorder();
+    const { disposable } = client(root, run);
+    const path = await ownedState(disposable);
+    await disposable.main(["setup", path, "--handle", "fixture-owner"]);
+    const execs = calls.map(({ args }) => dockerArgs(args)).filter((args) =>
+      args[0] === "compose" && args.includes("exec")
+    );
+    assert.equal(execs.length, 1);
+    assert.deepEqual(execs[0].slice(execs[0].indexOf("exec")), [
+      "exec",
+      "-T",
+      "server",
+      "/bin/yoi-server",
+      "hosting-admin",
+      "--legacy-sqlite",
+      "--handle",
+      "fixture-owner",
+      "--create-user",
+    ]);
+  });
+});
+
 Deno.test("capture_resolves_context_once_without_copying_config_or_reconsulting_context", async () => {
   await temporary(async (root) => {
     for (const explicit of [false, true]) {

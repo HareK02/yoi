@@ -272,6 +272,7 @@ in
       Entrypoint = [ "/bin/yoi-server" ];
       Cmd = [
         "serve"
+        "--legacy-sqlite"
         "--listen"
         "0.0.0.0:8787"
         "--config"

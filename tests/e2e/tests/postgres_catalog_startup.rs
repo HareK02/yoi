@@ -131,6 +131,15 @@ impl Product {
         }
     }
 
+    #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+    fn with_legacy_server_override(mut self, binary: Option<std::ffi::OsString>) -> Self {
+        if let Some(binary) = binary {
+            self.binary = fs::canonicalize(binary).expect("resolve historical SQLite binary");
+            self.historical_legacy_cli = true;
+        }
+        self
+    }
+
     fn signing_material_dir(&self, id: &str) -> PathBuf {
         self.fixture
             .root()

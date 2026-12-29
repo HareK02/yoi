@@ -63,14 +63,8 @@ impl Legacy {
         home: &Path,
         args: &[&str],
     ) -> ProductCliProcess {
-        let mut args = args.to_vec();
-        // Only the SQLite fixture wrapper selects this mode. A separately
-        // specified historical binary predates the explicit selector.
-        if !product.historical_legacy_cli {
-            args.insert(1, "--legacy-sqlite");
-        }
         self.fixture
-            .spawn_private_product(&product.binary, &args, home)
+            .spawn_private_product(&product.binary, &legacy_argv(product, args), home)
             .unwrap()
     }
 
@@ -103,6 +97,38 @@ impl Legacy {
         )
         .await
     }
+}
+
+fn legacy_argv<'a>(product: &Product, args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    // A separately specified historical binary predates the explicit selector.
+    if !product.historical_legacy_cli {
+        args.insert(1, "--legacy-sqlite");
+    }
+    args
+}
+
+#[test]
+fn legacy_sqlite_argv_follows_the_selected_binary() {
+    let current = Product::new().with_legacy_server_override(None);
+    let historical = Product::new();
+    let path = historical.fixture.root().join("historical-yoi-server");
+    fs::write(&path, b"argv-only fixture; not executed").unwrap();
+    let historical = historical.with_legacy_server_override(Some(path.clone().into_os_string()));
+    assert_eq!(historical.binary, fs::canonicalize(path).unwrap());
+    assert_ne!(current.binary, historical.binary);
+    for args in [
+        ["serve", "--config", "server.toml"],
+        ["hosting-admin", "--handle", "fixture-owner"],
+    ] {
+        assert_eq!(legacy_argv(&historical, &args), args);
+        assert_eq!(
+            legacy_argv(&current, &args),
+            [args[0], "--legacy-sqlite", args[1], args[2]]
+        );
+    }
+    historical.finish();
+    current.finish();
 }
 
 pub(super) struct Listener {
