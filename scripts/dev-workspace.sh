@@ -66,7 +66,7 @@ Actions:
   stop      schedule a detached job that stops runtime, backend, and frontend
   restart   schedule a detached job that stops/starts runtime and backend only; frontend is left untouched
   status    print pidfile and port-listener status without mutating processes
-  backend-foreground  run only the backend with explicit catalog selection; do not stop or manage other processes
+  backend-foreground  run only the backend, with catalog selection from the environment and no additional arguments
 
 By default, start/stop/restart return immediately and run in a fully detached nohup+setsid job after $ACTION_DELAY_SECONDS seconds.
 This keeps API/tool-call sessions intact while the backend/runtime are restarted. Set
@@ -546,6 +546,11 @@ main() {
       run_mutating_action restart
       ;;
     backend-foreground)
+      if (( $# != 1 )); then
+        printf 'backend-foreground accepts no extra arguments; select the catalog via the environment.\n\n' >&2
+        usage >&2
+        return 2
+      fi
       select_backend_catalog || return $?
       cd "$ROOT_DIR"
       run_cargo run -p yoi-workspace-server --bin yoi-server -- \

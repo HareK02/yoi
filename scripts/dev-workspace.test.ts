@@ -12,7 +12,10 @@ Deno.test("dev:backend requires exactly one explicit shared catalog before runni
   const root = await Deno.makeTempDir({ dir: parent, prefix: "dev catalog " });
   try {
     const pg = join(root, "isolated catalog.toml");
-    await Deno.writeTextFile(pg, "# argv fixture only\n");
+    const otherPg = join(root, "other isolated catalog.toml");
+    for (const path of [pg, otherPg]) {
+      await Deno.writeTextFile(path, "# argv fixture only\n");
+    }
     await Deno.writeTextFile(
       join(root, "cargo"),
       "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
@@ -24,9 +27,9 @@ Deno.test("dev:backend requires exactly one explicit shared catalog before runni
       });
     }
 
-    const run = (selection: Record<string, string>) =>
+    const run = (selection: Record<string, string>, args: string[] = []) =>
       new Deno.Command(Deno.execPath(), {
-        args: ["task", "dev:backend"],
+        args: ["task", "dev:backend", ...args],
         cwd: join(repo, "web/workspace"),
         clearEnv: true,
         env: {
@@ -55,6 +58,24 @@ Deno.test("dev:backend requires exactly one explicit shared catalog before runni
         decoder.decode(result.stderr),
         /Select an existing YOI_DEV_POSTGRES_CATALOG/,
       );
+    }
+
+    const rejectedArgs: [Record<string, string>, string[]][] = [
+      [{ YOI_DEV_LEGACY_SQLITE: "1" }, ["--postgres-catalog", pg]],
+      [{ YOI_DEV_POSTGRES_CATALOG: pg }, ["--postgres-catalog", otherPg]],
+      [{ YOI_DEV_POSTGRES_CATALOG: pg }, ["--legacy-sqlite"]],
+      [{ YOI_DEV_LEGACY_SQLITE: "1" }, ["--help"]],
+    ];
+    for (const [selection, args] of rejectedArgs) {
+      const result = await run(selection, args);
+      assert.equal(
+        decoder.decode(result.stdout),
+        "",
+        `${args[0]} invoked Cargo`,
+      );
+      assert.equal(result.code, 2, decoder.decode(result.stderr));
+      assert.match(decoder.decode(result.stderr), /accepts no extra arguments/);
+      assert.match(decoder.decode(result.stderr), /Usage:/);
     }
 
     const prefix = [
