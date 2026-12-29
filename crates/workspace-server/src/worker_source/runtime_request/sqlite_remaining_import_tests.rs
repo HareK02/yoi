@@ -270,7 +270,7 @@ async fn remaining_import_reconciles_original_facts_and_keeps_admission_fences()
         .import(endpoint(&config), async |_| Ok(()))
         .await
         .unwrap();
-    verify_workspace_with_placement(&path, endpoint(&config), None, Some(host.path()), &[])
+    verify_workspace_with_placement(&path, endpoint(&config), None, Some(host.path()), &[], None)
         .await
         .unwrap();
     let pg = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)

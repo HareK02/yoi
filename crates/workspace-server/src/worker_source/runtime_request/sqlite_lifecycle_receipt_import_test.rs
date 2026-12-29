@@ -383,9 +383,9 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
 #[ignore = "requires pinned PostgreSQL 17 and a private fixture socket"]
 async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart() {
     use crate::{
-        config_source::{WorkspaceConfigSchemaBundle, WorkspaceConfigSchemaProvider},
-        policy_config::PermissionConfigSchemaProvider,
+        config_source::WorkspaceConfigSchemaProvider, policy_config::PermissionConfigSchemaProvider,
     };
+    use ::config_source::WorkspaceConfigSchemaBundle;
     use feature_permissions::WorkspaceId;
     use server_api::{ActorAuthMethod, RequestActor};
     use subjektiv::{SubjectRole, SubjektivStore};
