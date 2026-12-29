@@ -38,6 +38,7 @@ impl agen::llm_client::LlmClient for NoModel {
 
 fn prepared_archive(
     parent: &WorkerRef,
+    fixed_recipient: &WorkerRef,
     key: &str,
     event_id: &str,
     content: &str,
@@ -46,8 +47,8 @@ fn prepared_archive(
     let mut fixed = None;
     let worker_id = parent.worker_id.to_string();
     let (dir, path) = archive_with(|db| {
-        // Use the actual recipient ID throughout the legacy launch,
-        // registry, resource key and lifecycle control-grant rows.
+        // A successor can receive a new delivery without changing the
+        // controller in the retained spawn grant.
         seed_worker_with_recipient(db, &worker_id, |db| {
             db.execute("UPDATE workspace_runtime_bindings SET public_key=?1 WHERE workspace_id='workspace' AND runtime_id='external'", [key]).unwrap();
             let source = WorkerLifecycleNotification::from_event(
@@ -62,7 +63,10 @@ fn prepared_archive(
             )
             .unwrap();
             let target = serde_json::to_string(&TicketWorkerNotificationTarget {
-                worker: source.parent.clone(),
+                worker: workdir::workspace::RuntimeWorkerRef::new(
+                    RUNTIME,
+                    fixed_recipient.worker_id.to_string(),
+                ),
                 authentication_binding_id: binding.into(),
             })
             .unwrap();
@@ -102,8 +106,10 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     let options = FsRuntimeStoreOptions::new(&root).with_runtime_id(RUNTIME);
     let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
     let parent = WorkerRef::new(WorkerId::now_v7());
+    let successor = WorkerRef::new(WorkerId::now_v7());
     let (_accepted, accepted, id, target) = prepared_archive(
         &parent,
+        &successor,
         &identity.public_key,
         "run:accepted:terminal",
         CONTENT,
@@ -111,6 +117,7 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     );
     let (_prepared, prepared, missing_id, _) = prepared_archive(
         &parent,
+        &successor,
         &identity.public_key,
         "run:prepared:terminal",
         CONTENT,
@@ -118,6 +125,7 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     );
     let (_replacement, replacement, _, _) = prepared_archive(
         &parent,
+        &successor,
         &identity.public_key,
         "run:accepted:terminal",
         CONTENT,
@@ -125,15 +133,26 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     );
     let (_wrong_body, wrong_body, _, _) = prepared_archive(
         &parent,
+        &successor,
         &identity.public_key,
         "run:accepted:terminal",
         "changed body",
         "original",
     );
+    let (_fixed_parent, fixed_parent, same_id, parent_target) = prepared_archive(
+        &parent,
+        &parent,
+        &identity.public_key,
+        "run:accepted:terminal",
+        CONTENT,
+        "original",
+    );
+    assert_eq!(id, same_id);
+    assert_ne!(target, parent_target);
     assert_ne!(id, missing_id);
     let original_source = std::fs::read(&accepted).unwrap();
     let native_root = root.clone();
-    let native_parent = parent.clone();
+    let native_successor = successor.clone();
     let native_options = options.clone();
     let native_key = identity.public_key.clone();
     let stable_id = id.clone();
@@ -161,52 +180,56 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
         assert!(FencedLifecycleReceiptSource::open_original(&native_root).is_err());
         let scope = RuntimeWorkspaceScope::new("workspace", FIXTURE_BACKEND);
         let selector = ProfileSelector::Builtin("builtin:companion".into());
-        runtime
-            .create_worker_scoped(
-                &scope,
-                CreateWorkerRequest {
-                    worker_id: native_parent.worker_id,
-                    create_fingerprint: "receipt-fixture".into(),
-                    profile_source: ProfileSourceArchiveSource::Embedded {
-                        archive: crate::profile_settings::builtin_profile_source_archive(&selector)
+        for worker in [&parent, &native_successor] {
+            runtime
+                .create_worker_scoped(
+                    &scope,
+                    CreateWorkerRequest {
+                        worker_id: worker.worker_id,
+                        create_fingerprint: format!("receipt-fixture-{}", worker.worker_id),
+                        profile_source: ProfileSourceArchiveSource::Embedded {
+                            archive: crate::profile_settings::builtin_profile_source_archive(
+                                &selector,
+                            )
                             .unwrap(),
+                        },
+                        profile: selector.clone(),
+                        display_name: None,
+                        config_bundle: None,
+                        initial_input: None,
+                        workdir_attachment_requests: vec![],
+                        workdir_attachments: vec![],
+                        worker_observation_enabled: false,
+                        worker_observation_grants: vec![],
+                        // The companion profile has Workspace tools (including
+                        // Ticket). Create its Workspace context normally; no tool
+                        // or Backend HTTP request is needed to accept Notify.
+                        workspace_api: Some(WorkspaceApiRef {
+                            workspace_id: "workspace".into(),
+                            base_url: FIXTURE_BACKEND.into(),
+                        }),
+                        memory_settings: None,
+                        feature_initialization: Default::default(),
+                        plugin_execution: None,
+                        backend_job: None,
                     },
-                    profile: selector,
-                    display_name: None,
-                    config_bundle: None,
-                    initial_input: None,
-                    workdir_attachment_requests: vec![],
-                    workdir_attachments: vec![],
-                    worker_observation_enabled: false,
-                    worker_observation_grants: vec![],
-                    // The companion profile has Workspace tools (including
-                    // Ticket). Create its Workspace context normally; no tool
-                    // or Backend HTTP request is needed to accept Notify.
-                    workspace_api: Some(WorkspaceApiRef {
-                        workspace_id: "workspace".into(),
-                        base_url: FIXTURE_BACKEND.into(),
-                    }),
-                    memory_settings: None,
-                    feature_initialization: Default::default(),
-                    plugin_execution: None,
-                    backend_job: None,
-                },
-            )
-            .unwrap();
+                )
+                .unwrap();
+        }
         let mut notice = WorkerInput::notify(CONTENT);
         notice.submission_request_id = Some(stable_id.clone());
         notice.source = Some(protocol::AuthenticatedInputSource::Backend {
             operation_id: stable_id.clone(),
         });
         let ack = runtime
-            .send_input_scoped(&scope, &native_parent, notice)
+            .send_input_scoped(&scope, &native_successor, notice)
             .unwrap();
         assert_eq!(ack.notification.unwrap().notification_request_id, stable_id);
         // Simulate a lost response: only the Runtime stores acceptance; there
         // is deliberately no acknowledgement row in the SQLite archive.
-        runtime
-            .stop_worker_scoped(&scope, &native_parent, None)
-            .unwrap();
+        for worker in [&parent, &native_successor] {
+            runtime.stop_worker_scoped(&scope, worker, None).unwrap();
+        }
         runtime.stop_runtime().unwrap();
     })
     .await
@@ -221,14 +244,14 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
             "workspace",
             RUNTIME,
             &identity.public_key,
-            parent.worker_id,
+            successor.worker_id,
             &id,
             CONTENT,
         )
         .unwrap();
     let session = root
         .join("workers")
-        .join(parent.worker_id.to_string())
+        .join(successor.worker_id.to_string())
         .join("session");
     let read_session = || {
         session_store::WorkerSessionStore::open_read_only(&session)
@@ -245,6 +268,9 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
         ("no receipt", &prepared),
         ("different binding", &replacement),
         ("different body", &wrong_body),
+        // The same binding, request ID and body do not make P2's receipt
+        // evidence of acceptance by the stopped P1.
+        ("successor receipt for parent-fixed request", &fixed_parent),
     ] {
         let before_archive = std::fs::read(archive).unwrap();
         let error = PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(
@@ -272,7 +298,7 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
     driver.abort();
     assert_eq!(serde_json::to_vec(&read_session()).unwrap(), before_session);
     eprintln!(
-        "lifecycle rejection: no receipt, different binding, and different body were indeterminate; no PG catalog/ack and no Runtime or SQLite write"
+        "lifecycle rejection: no receipt, different binding, different body, and successor receipt for parent-fixed request were indeterminate; no PG catalog/ack and no Runtime or SQLite write"
     );
 
     PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(

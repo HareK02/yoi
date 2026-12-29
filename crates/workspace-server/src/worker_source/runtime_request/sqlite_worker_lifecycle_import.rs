@@ -108,6 +108,7 @@ impl Snapshot {
             let source: WorkerLifecycleNotification =
                 serde_json::from_str(&facts).map_err(|_| unknown())?;
             let saved_grant = grant(conn, &workspace, &source.grant_id).map_err(|_| unknown())?;
+            // Validate the spawn-time origin independently of any delivery target.
             let original = WorkerLifecycleNotification::from_event(&saved_grant, &source.event)
                 .map_err(|_| unknown())?;
             if kind != "worker_lifecycle"
@@ -128,9 +129,16 @@ impl Snapshot {
                     }
                     let target: TicketWorkerNotificationTarget =
                         serde_json::from_str(&target_json).map_err(|_| unknown())?;
-                    if target.worker != source.parent {
+                    if target.worker.runtime_id.is_empty()
+                        || target.worker.worker_id.is_empty()
+                        || target.authentication_binding_id.is_empty()
+                    {
                         return Err(unknown());
                     }
+                    // Preparation can fix a new delivery to an authorized Subject
+                    // successor. Preserve an exact saved ack as historical evidence;
+                    // otherwise verify only against the saved target and binding,
+                    // never the spawn parent or a newly resolved recipient.
                     let receipt = match ack.as_deref() {
                         Some(saved) if saved == target_json => None,
                         Some(_) => return Err(unknown()),

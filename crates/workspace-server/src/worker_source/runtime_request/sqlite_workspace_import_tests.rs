@@ -2209,6 +2209,7 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
         TicketWorkerNotificationTarget, WorkerLifecycleEvent, WorkerLifecycleNotification,
         WorkerLifecycleOutcome, worker_lifecycle_notifications::grant,
     };
+    let successor = workdir::workspace::RuntimeWorkerRef::new("external", "successor");
     let mut fixed = None;
     let (_src, path) = archive_with(|db| {
         seed_worker(db, |db| {
@@ -2224,8 +2225,12 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
                 },
             )
             .unwrap();
+            assert_eq!(source.parent.worker_id, "created");
+            assert_ne!(source.parent, successor);
+            // A new delivery after Subject succession was fixed to P2. The
+            // retained archive need not have a current registry row for P2.
             let target = TicketWorkerNotificationTarget {
-                worker: source.parent.clone(),
+                worker: successor.clone(),
                 authentication_binding_id: "original".into(),
             };
             let target = serde_json::to_string(&target).unwrap();
@@ -2285,10 +2290,13 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
     let (db, driver) = pg_config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(driver);
     let row = db.query_one(
-        "SELECT r.content,r.target_json,o.last_offered,o.run_cursor_json,o.stop_after
+        "SELECT r.content,r.target_json,o.last_offered,o.run_cursor_json,o.stop_after,
+                a.accepted_session_id,a.accepted_segment_id,s.facts_json
          FROM yoi_catalog.worker_lifecycle_notification_requests r
          JOIN yoi_catalog.worker_lifecycle_notification_acknowledgements a USING(workspace_id,delivery_id)
-         JOIN yoi_catalog.worker_lifecycle_scan_offers o USING(workspace_id)
+         JOIN yoi_catalog.notification_decisions d USING(workspace_id,delivery_id)
+         JOIN yoi_catalog.notification_sources s ON s.sequence=d.source_sequence
+         JOIN yoi_catalog.worker_lifecycle_scan_offers o ON o.workspace_id=r.workspace_id
          WHERE r.delivery_id=$1 AND o.grant_id='live'", &[&delivery_id],
     ).await.unwrap();
     assert_eq!(row.get::<_, &str>(0), "fixed bytes");
@@ -2296,6 +2304,12 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
     assert_eq!(row.get::<_, i64>(2), 7);
     assert_eq!(row.get::<_, Option<&str>>(3), None);
     assert_eq!(row.get::<_, &str>(4), "stopped-before-checkpoint");
+    assert_eq!(row.get::<_, Option<&str>>(5), None);
+    assert_eq!(row.get::<_, Option<&str>>(6), None);
+    let source: WorkerLifecycleNotification = serde_json::from_str(row.get(7)).unwrap();
+    assert_eq!(source.parent.worker_id, "created");
+    let fixed: TicketWorkerNotificationTarget = serde_json::from_str(row.get(1)).unwrap();
+    assert_eq!(fixed.worker, successor);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     drop(db);
     driver.abort();
