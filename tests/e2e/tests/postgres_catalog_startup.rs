@@ -2907,3 +2907,112 @@ mod legacy_retirement_import;
 #[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
 #[path = "postgres_catalog_startup/legacy_drive_import.rs"]
 mod legacy_drive_import;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_selection_skills_cli_reads_snapshot_without_opening_sqlite_or_migrating() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::with_selector(CatalogSelector::Product);
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let path = config.to_str().unwrap();
+    let list = |catalog, workspace| {
+        product.command(&[
+            "skills",
+            "list",
+            "--postgres-catalog",
+            catalog,
+            "--workspace",
+            workspace,
+        ])
+    };
+    product.refused(list(path, "missing"), "not initialized");
+    let first = product.serve(&config, true);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let url = ready(&first, &http).await;
+    let admin = product.hosting_admin(&config, "skills-admin");
+    let created = workspace_json(
+        http.post(format!("{url}{WORKSPACES}"))
+            .bearer_auth(admin["access_token"].as_str().unwrap())
+            .json(&json!({"operation_key":"skills-workspace", "display_name":"Skills Workspace"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let workspace = created["workspace"]["workspace_id"].as_str().unwrap();
+    let digest: String = db
+        .query_one(
+            "SELECT content_digest FROM yoi_catalog.workspace_config_trees WHERE workspace_id=$1",
+            &[&workspace],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    first.shutdown().unwrap();
+    let wrong = product.config(
+        "wrong-catalog.toml",
+        &pg_config,
+        "835e6fe3-7c67-4074-9b12-fba67d356f77",
+    );
+    product.refused(
+        list(wrong.to_str().unwrap(), workspace),
+        "identity mismatch",
+    );
+    product.refused(list(path, "missing"), "Workspace config is missing");
+
+    // No upgrade is attempted even for a version ordinary serve could upgrade.
+    let change_version = async |version: i32| {
+        assert_eq!(
+            db.execute(
+                "UPDATE yoi_catalog.catalog_identity SET schema_version=$1 WHERE singleton",
+                &[&version],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    };
+    change_version(CURRENT_CATALOG_VERSION - 1).await;
+    product.refused(
+        list(path, workspace),
+        "unsupported PostgreSQL catalog schema version",
+    );
+    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION - 1);
+    change_version(CURRENT_CATALOG_VERSION).await;
+    pg.restart().await;
+    for args in [vec!["list"], vec!["lint"], vec!["show", "agent-skills"]] {
+        let mut full_args = vec!["skills"];
+        full_args.extend(args.iter().copied());
+        full_args.extend(["--postgres-catalog", path, "--workspace", workspace]);
+        let output = product
+            .command(&full_args)
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["projection"]["tree_digest"], digest);
+        if args[0] == "show" {
+            assert_eq!(json["name"], "agent-skills");
+            assert!(!json["body"].as_str().unwrap().is_empty());
+        } else {
+            assert!(
+                json["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["name"] == "agent-skills")
+            );
+        }
+    }
+    drop(db);
+    driver.abort();
+    pg.stop();
+    let outcome = list(path, workspace).collect_private_output(WAIT).unwrap();
+    assert_eq!(outcome.status.code(), Some(1));
+    assert!(outcome.stdout.is_empty());
+    product.finish();
+}

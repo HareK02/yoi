@@ -73,8 +73,8 @@ impl PostgresCatalog {
     /// arrange the separate Workspace signing-material store before admission.
     /// Worker rows are retained evidence, not authorization, startup or an
     /// instruction to complete/replay a launch. The inventory gate still
-    /// refuses archives with unsupported lifecycle facts or unmapped Objective
-    /// evidence, such as a nonempty `ticket_objective_link_origins` table.
+    /// refuses archives with unsupported state, including nonempty lifecycle
+    /// scan offers or lifecycle notification sources on this standard path.
     /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
     pub async fn import_synthetic_sqlite_workspace(
         archive: &Path,

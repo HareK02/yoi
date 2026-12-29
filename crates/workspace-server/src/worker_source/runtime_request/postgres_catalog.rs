@@ -335,6 +335,25 @@ enum DriveStartup {
 }
 
 impl PostgresCatalog {
+    /// Trusted Host CLI read of the current materialized config. Unlike normal
+    /// opening, this never initializes, upgrades, binds placement or recovers
+    /// work. The catalog identity and the config tree share one read snapshot.
+    pub async fn read_host_workspace_config(
+        endpoint: CatalogEndpoint<'_>,
+        workspace: &str,
+    ) -> Result<crate::config_source::WorkspaceConfigState> {
+        let pool = PgPool::new(endpoint.connection_config()?, 1, Duration::from_secs(8))?;
+        let id = endpoint.catalog_id.to_string();
+        pool.transact(async |tx| {
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await
+                .map_err(unavailable)?;
+            check_catalog(tx, &id).await?;
+            super::workspace_bootstrap::read_config_snapshot(tx, workspace).await
+        })
+        .await
+    }
+
     pub async fn open(endpoint: CatalogEndpoint<'_>, mode: OpenCatalog) -> Result<Self> {
         Self::open_with_drive(endpoint, mode, DriveStartup::Offline).await
     }

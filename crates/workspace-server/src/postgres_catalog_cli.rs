@@ -71,6 +71,14 @@ impl CatalogConfig {
     }
 }
 
+pub(super) async fn read_workspace_config(
+    selection: &PostgresSelection,
+    workspace_id: &str,
+) -> Result<yoi_workspace_server::config_source::WorkspaceConfigState> {
+    let (config, id) = read_config(selection)?;
+    PostgresCatalog::read_host_workspace_config(config.endpoint(id), workspace_id).await
+}
+
 pub(super) async fn setup_admin(
     selection: &PostgresSelection,
     handle: &str,

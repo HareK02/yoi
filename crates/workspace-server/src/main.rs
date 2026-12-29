@@ -90,13 +90,17 @@ struct HostingAdminOptions {
 #[derive(Debug)]
 struct SkillWorkspaceOptions {
     workspace_id: String,
+    postgres: Option<PostgresSelection>,
 }
 
 #[derive(Debug)]
 enum SkillsCommand {
     List(SkillWorkspaceOptions),
     Lint(SkillWorkspaceOptions),
-    Show { workspace_id: String, name: String },
+    Show {
+        options: SkillWorkspaceOptions,
+        name: String,
+    },
 }
 
 #[derive(Debug)]
@@ -129,7 +133,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Migrate(options) => run_migrate(options),
         Command::BootstrapAuth(options) => run_bootstrap_auth(options),
         Command::HostingAdmin(options) => run_hosting_admin(options).await,
-        Command::Skills(command) => run_skills(command),
+        Command::Skills(command) => run_skills(command).await,
         Command::Help => Ok(()),
     }
 }
@@ -177,15 +181,19 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
-fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let options = match &command {
+        SkillsCommand::List(options)
+        | SkillsCommand::Lint(options)
+        | SkillsCommand::Show { options, .. } => options,
+    };
+    let state = load_skill_workspace_config(options).await?;
     match command {
-        SkillsCommand::List(options) => {
-            let state = load_skill_workspace_config(&options.workspace_id)?;
+        SkillsCommand::List(_) => {
             let catalog = yoi_workspace_server::skills::catalog(&state)?;
             println!("{}", serde_json::to_string_pretty(&catalog)?);
         }
-        SkillsCommand::Lint(options) => {
-            let state = load_skill_workspace_config(&options.workspace_id)?;
+        SkillsCommand::Lint(_) => {
             let catalog = yoi_workspace_server::skills::lint(&state)?;
             println!("{}", serde_json::to_string_pretty(&catalog)?);
             if catalog
@@ -204,8 +212,7 @@ fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> 
                 return Err(Box::new(CliError("Skill lint found errors".to_string())));
             }
         }
-        SkillsCommand::Show { workspace_id, name } => {
-            let state = load_skill_workspace_config(&workspace_id)?;
+        SkillsCommand::Show { name, .. } => {
             let detail = yoi_workspace_server::skills::detail(&state, &name)?;
             println!("{}", serde_json::to_string_pretty(&detail)?);
         }
@@ -213,9 +220,17 @@ fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn load_skill_workspace_config(
-    workspace_id: &str,
+async fn load_skill_workspace_config(
+    options: &SkillWorkspaceOptions,
 ) -> Result<yoi_workspace_server::config_source::WorkspaceConfigState, Box<dyn std::error::Error>> {
+    let workspace_id = &options.workspace_id;
+    if let Some(selection) = &options.postgres {
+        selection.require_supported()?;
+        #[cfg(unix)]
+        return Ok(postgres_catalog_cli::read_workspace_config(selection, workspace_id).await?);
+        #[cfg(not(unix))]
+        unreachable!("PostgreSQL catalog selection was rejected");
+    }
     let store = SqliteWorkspaceStore::open(ServerConfig::default_server_database_path())?;
     store.load_workspace_config(workspace_id)?.ok_or_else(|| {
         Box::new(CliError(format!(
@@ -635,7 +650,7 @@ fn parse_skills_command(args: &[String]) -> Result<Command, CliError> {
                 return Err(CliError("skills show requires a Skill name".to_string()));
             };
             Ok(Command::Skills(SkillsCommand::Show {
-                workspace_id: parse_skill_workspace_options(rest)?.workspace_id,
+                options: parse_skill_workspace_options(rest)?,
                 name: name.to_string(),
             }))
         }
@@ -651,28 +666,38 @@ fn parse_skills_command(args: &[String]) -> Result<Command, CliError> {
 
 fn parse_skill_workspace_options(args: &[String]) -> Result<SkillWorkspaceOptions, CliError> {
     let mut workspace_id = None;
+    let mut postgres = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--workspace" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| CliError("--workspace requires a Workspace id".to_string()))?;
-                workspace_id = Some(value.clone());
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+        if !matches!(option, "--workspace" | "--postgres-catalog") {
+            return Err(CliError(format!("unknown skills option `{arg}`")));
+        }
+        let value = inline
+            .or_else(|| {
+                iter.next()
+                    .map(String::as_str)
+                    .filter(|value| !value.starts_with('-'))
+            })
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| CliError(format!("{option} requires a value")))?;
+        match option {
+            "--workspace" if workspace_id.is_none() => workspace_id = Some(value.to_owned()),
+            "--postgres-catalog" if postgres.is_none() => {
+                postgres = Some(PostgresSelection::new(value, option))
             }
-            value if value.starts_with("--workspace=") => {
-                workspace_id = Some(value_after_equals(arg, "--workspace")?.to_string());
-            }
-            other => return Err(CliError(format!("unknown skills option `{other}`"))),
+            _ => return Err(CliError(format!("{option} must be provided only once"))),
         }
     }
     let workspace_id = workspace_id.ok_or_else(|| {
         CliError("skills commands require --workspace <workspace-id>".to_string())
     })?;
-    if workspace_id.trim().is_empty() {
-        return Err(CliError("--workspace must not be empty".to_string()));
-    }
-    Ok(SkillWorkspaceOptions { workspace_id })
+    Ok(SkillWorkspaceOptions {
+        workspace_id,
+        postgres,
+    })
 }
 
 fn parse_migrate_options(args: &[String]) -> Result<MigrateOptions, CliError> {
@@ -859,7 +884,7 @@ fn print_migrate_help() {
 
 fn print_skills_help() {
     println!(
-        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n  -h, --help                      Print help"
+        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n      --postgres-catalog <PATH>  Read a current PostgreSQL catalog (no SQLite fallback)\n  -h, --help                      Print help"
     );
 }
 
@@ -1037,11 +1062,42 @@ mod tests {
             "--workspace=workspace-a".to_string(),
         ])
         .unwrap();
-        let Command::Skills(SkillsCommand::Show { workspace_id, name }) = command else {
+        let Command::Skills(SkillsCommand::Show { options, name }) = command else {
             panic!("expected skills show command");
         };
-        assert_eq!(workspace_id, "workspace-a");
+        assert_eq!(options.workspace_id, "workspace-a");
+        assert!(options.postgres.is_none());
         assert_eq!(name, "debug-rust");
+    }
+
+    #[test]
+    fn parse_skills_accepts_one_explicit_product_catalog() {
+        let args = |raw: &[&str]| raw.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let command = parse_skills_command(&args(&[
+            "lint",
+            "--postgres-catalog=fixture.toml",
+            "--workspace",
+            "workspace-a",
+        ]))
+        .unwrap();
+        let Command::Skills(SkillsCommand::Lint(options)) = command else {
+            panic!("expected lint")
+        };
+        assert_eq!(
+            options.postgres.unwrap().path,
+            PathBuf::from("fixture.toml")
+        );
+        for extra in [
+            vec!["--postgres-catalog"],
+            vec!["--postgres-catalog="],
+            vec!["--postgres-catalog=a", "--postgres-catalog=b"],
+            vec!["--workspace=other"],
+            vec!["--catalog-validation=a"],
+        ] {
+            let mut input = vec!["list", "--workspace=workspace-a"];
+            input.extend(extra);
+            assert!(parse_skills_command(&args(&input)).is_err(), "{input:?}");
+        }
     }
 
     #[test]
