@@ -788,6 +788,7 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     let product = Product::new();
     let mut legacy_product = Product::new();
     if let Some(binary) = std::env::var_os("YOI_E2E_LEGACY_WORKDIR_SERVER_BIN") {
+        legacy_product.historical_legacy_cli = true;
         legacy_product.binary =
             fs::canonicalize(binary).expect("resolve legacy Workdir Server binary");
     }

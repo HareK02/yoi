@@ -103,6 +103,7 @@ struct Product {
     fixture: ProcessFixture,
     binary: PathBuf,
     sqlite_barrier: PathBuf,
+    historical_legacy_cli: bool,
 }
 
 impl Product {
@@ -126,6 +127,7 @@ impl Product {
             fixture,
             binary,
             sqlite_barrier,
+            historical_legacy_cli: false,
         }
     }
 

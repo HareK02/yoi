@@ -63,8 +63,14 @@ impl Legacy {
         home: &Path,
         args: &[&str],
     ) -> ProductCliProcess {
+        let mut args = args.to_vec();
+        // Only the SQLite fixture wrapper selects this mode. A separately
+        // specified historical binary predates the explicit selector.
+        if !product.historical_legacy_cli {
+            args.insert(1, "--legacy-sqlite");
+        }
         self.fixture
-            .spawn_private_product(&product.binary, args, home)
+            .spawn_private_product(&product.binary, &args, home)
             .unwrap()
     }
 

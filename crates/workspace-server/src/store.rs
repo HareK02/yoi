@@ -21,7 +21,7 @@
 //! self-registration. Users, Workspace owners and holders of the legacy bootstrap token
 //! are not promoted automatically. Hosting grants are separate from Workspace permissions.
 //!
-//! On the trusted Server host, run `yoi-server hosting-admin --database <PATH> --handle
+//! On the trusted Server host, run `yoi-server hosting-admin --legacy-sqlite --database <PATH> --handle
 //! <NEW_HANDLE> --create-user` for a fresh installation. This atomically creates a user
 //! and explicit hosting grant, and intentionally prints one bearer token, valid for
 //! fifteen minutes. Keep stdout private: the token is a full user bearer, not a scoped
@@ -34,7 +34,7 @@
 //! The initial bearer expires automatically; never put it in URLs, docs or shared logs.
 //!
 //! For an existing installation, back up the DB and run migrations, then explicitly
-//! select a known user with `yoi-server hosting-admin --database <PATH> --handle
+//! select a known user with `yoi-server hosting-admin --legacy-sqlite --database <PATH> --handle
 //! <EXISTING_HANDLE>` without `--create-user`. Verify the handle belongs to the intended
 //! person first. This grants authority without minting or replacing login credentials;
 //! that person uses their existing passkey. `bootstrap-auth` retains its old host-user

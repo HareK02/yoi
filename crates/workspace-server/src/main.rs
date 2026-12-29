@@ -144,6 +144,16 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
         return Ok(Command::Help);
     };
 
+    // The explicit legacy selector is a leading mode argument, not a value
+    // discovered in an option's payload or an environment-based fallback.
+    let (legacy, rest) = match (command.as_str(), rest.split_first()) {
+        (
+            "serve" | "hosting-admin" | "skills" | "bootstrap-auth" | "migrate",
+            Some((flag, options)),
+        ) if flag == "--legacy-sqlite" => (true, options),
+        _ => (false, rest),
+    };
+
     match command.as_str() {
         "init-config" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -154,22 +164,46 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
                 path: parse_init_config_options(rest)?,
             })
         }
-        "migrate" => parse_migrate_options(rest).map(Command::Migrate),
-        "bootstrap-auth" => parse_bootstrap_auth_options(rest).map(Command::BootstrapAuth),
+        "migrate" => {
+            let options = parse_migrate_options(rest)?;
+            if !options.help {
+                require_legacy_sqlite(command, legacy)?;
+            }
+            Ok(Command::Migrate(options))
+        }
+        "bootstrap-auth" => {
+            if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+                print_help();
+                return Ok(Command::Help);
+            }
+            let options = parse_bootstrap_auth_options(rest)?;
+            require_legacy_sqlite(command, legacy)?;
+            Ok(Command::BootstrapAuth(options))
+        }
         "hosting-admin" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
                 print_hosting_admin_help();
                 return Ok(Command::Help);
             }
-            parse_hosting_admin_options(rest).map(Command::HostingAdmin)
+            let options = parse_hosting_admin_options(rest)?;
+            require_catalog_selection(command, legacy, options.postgres.is_some())?;
+            Ok(Command::HostingAdmin(options))
         }
-        "skills" => parse_skills_command(rest),
+        "skills" => {
+            let command = parse_skills_command(rest)?;
+            if let Command::Skills(skills) = &command {
+                require_catalog_selection("skills", legacy, skills.options().postgres.is_some())?;
+            }
+            Ok(command)
+        }
         "serve" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
                 print_serve_help();
                 return Ok(Command::Help);
             }
-            Ok(Command::Serve(parse_serve_options(rest)?))
+            let options = parse_serve_options(rest)?;
+            require_catalog_selection(command, legacy, options.postgres.is_some())?;
+            Ok(Command::Serve(options))
         }
         "--help" | "-h" => {
             print_help();
@@ -181,13 +215,37 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
     }
 }
 
+fn require_catalog_selection(command: &str, legacy: bool, postgres: bool) -> Result<(), CliError> {
+    match (legacy, postgres) {
+        (true, false) | (false, true) => Ok(()),
+        (false, false) => Err(CliError(format!(
+            "{command} requires --postgres-catalog <PATH>; for offline legacy use, place --legacy-sqlite immediately after {command}"
+        ))),
+        (true, true) => Err(CliError(format!(
+            "{command} cannot combine --legacy-sqlite with a PostgreSQL selector"
+        ))),
+    }
+}
+
+fn require_legacy_sqlite(command: &str, legacy: bool) -> Result<(), CliError> {
+    if legacy {
+        return Ok(());
+    }
+    Err(CliError(format!(
+        "{command} is SQLite-only; place --legacy-sqlite immediately after {command}"
+    )))
+}
+
+impl SkillsCommand {
+    fn options(&self) -> &SkillWorkspaceOptions {
+        match self {
+            Self::List(options) | Self::Lint(options) | Self::Show { options, .. } => options,
+        }
+    }
+}
+
 async fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let options = match &command {
-        SkillsCommand::List(options)
-        | SkillsCommand::Lint(options)
-        | SkillsCommand::Show { options, .. } => options,
-    };
-    let state = load_skill_workspace_config(options).await?;
+    let state = load_skill_workspace_config(command.options()).await?;
     match command {
         SkillsCommand::List(_) => {
             let catalog = yoi_workspace_server::skills::catalog(&state)?;
@@ -493,6 +551,7 @@ fn parse_bootstrap_auth_options(args: &[String]) -> Result<BootstrapAuthOptions,
         index += 1;
         let value = args
             .get(index)
+            .filter(|v| !v.starts_with("--"))
             .ok_or_else(|| CliError(format!("{field} requires a value")))?;
         if target.replace(value.clone()).is_some() {
             return Err(CliError(format!("{field} must be provided only once")));
@@ -646,8 +705,13 @@ fn parse_skills_command(args: &[String]) -> Result<Command, CliError> {
             parse_skill_workspace_options(rest)?,
         ))),
         "show" => {
-            let Some((name, rest)) = rest.split_first() else {
-                return Err(CliError("skills show requires a Skill name".to_string()));
+            let Some((name, rest)) = rest
+                .split_first()
+                .filter(|(name, _)| !name.starts_with('-') && !name.trim().is_empty())
+            else {
+                return Err(CliError(
+                    "skills show requires a Skill name before options".into(),
+                ));
             };
             Ok(Command::Skills(SkillsCommand::Show {
                 options: parse_skill_workspace_options(rest)?,
@@ -712,6 +776,7 @@ fn parse_migrate_options(args: &[String]) -> Result<MigrateOptions, CliError> {
                 index += 1;
                 let value = args
                     .get(index)
+                    .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| CliError("--database requires a path".to_string()))?;
                 database = Some(PathBuf::from(value));
             }
@@ -803,6 +868,7 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
                 index += 1;
                 let value = args
                     .get(index)
+                    .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| CliError("--config requires a path".to_string()))?;
                 config = Some(PathBuf::from(value));
             }
@@ -866,31 +932,31 @@ fn parse_listen(value: &str) -> Result<SocketAddr, CliError> {
 
 fn print_help() {
     println!(
-        "yoi-server\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n  yoi-server bootstrap-auth --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate [--dry-run] [--database <PATH>]\n  yoi-server skills <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
+        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
     );
 }
 
 fn print_hosting_admin_help() {
     println!(
-        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout. For SQLite, open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. PostgreSQL serving is loopback-only and does not expose these browser setup/settings routes. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  SQLite Server DB path (default: canonical Yoi server DB)\n      --postgres-catalog <PATH>  Explicit PostgreSQL catalog configuration\n  -h, --help             Print help"
+        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout. For SQLite, open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. PostgreSQL serving is loopback-only and does not expose these browser setup/settings routes. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  SQLite Server DB path (default: canonical Yoi server DB)\n      --postgres-catalog <PATH>  Explicit PostgreSQL catalog configuration\n  -h, --help             Print help"
     );
 }
 
 fn print_migrate_help() {
     println!(
-        "yoi-server migrate\n\nUsage:\n  yoi-server migrate [OPTIONS]\n\nDescription:\n  Validates and applies every retained Server DB schema migration in order. --dry-run copies the database into memory and runs the same migration path without changing the source database. Stop yoi-server before applying migrations.\n\nOptions:\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n      --dry-run          Validate the complete migration without changing the source DB\n  -h, --help             Print help"
+        "yoi-server migrate\n\nUsage:\n  yoi-server migrate --legacy-sqlite [OPTIONS]\n\nDescription:\n  Validates and applies every retained Server DB schema migration in order. --dry-run copies the database into memory and runs the same migration path without changing the source database. Stop yoi-server before applying migrations.\n\nOptions:\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n      --dry-run          Validate the complete migration without changing the source DB\n  -h, --help             Print help"
     );
 }
 
 fn print_skills_help() {
     println!(
-        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n      --postgres-catalog <PATH>  Read a current PostgreSQL catalog (no SQLite fallback)\n  -h, --help                      Print help"
+        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Requires --postgres-catalog, or place --legacy-sqlite before the Skills subcommand. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n      --postgres-catalog <PATH>  Read a current PostgreSQL catalog (no SQLite fallback)\n  -h, --help                      Print help"
     );
 }
 
 fn print_serve_help() {
     println!(
-        "yoi-server serve\n\nUsage:\n  yoi-server serve [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. For SQLite, host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB. Explicit PostgreSQL selection is limited to a local catalog. To attach one Runtime, set runtime_endpoint to its exact registered loopback address; signed Runtime Config reads alone do not attach it. drive_data_root selects an explicitly bound physical FeatureStorage root. Configure [browser] public_urls in the PostgreSQL catalog file to enable cookie-authenticated notification writes and WebSocket upgrades.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path (SQLite)\n      --postgres-catalog <PATH>  Explicit Unix-socket PostgreSQL catalog; requires loopback --listen\n      --initialize-empty-catalog  Initialize a dedicated empty PostgreSQL database once\n  -h, --help              Print help"
+        "yoi-server serve\n\nUsage:\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. For an explicit legacy SQLite launch, place --legacy-sqlite immediately after serve. Host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB. Explicit PostgreSQL selection is limited to a local catalog. To attach one Runtime, set runtime_endpoint to its exact registered loopback address; signed Runtime Config reads alone do not attach it. drive_data_root selects an explicitly bound physical FeatureStorage root. Configure [browser] public_urls in the PostgreSQL catalog file to enable cookie-authenticated notification writes and WebSocket upgrades.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path (SQLite)\n      --postgres-catalog <PATH>  Explicit Unix-socket PostgreSQL catalog; requires loopback --listen\n      --initialize-empty-catalog  Initialize a dedicated empty PostgreSQL database once\n  -h, --help              Print help"
     );
 }
 
@@ -964,6 +1030,7 @@ mod tests {
     fn parse_bootstrap_auth_requires_handle_and_accepts_host_setup_fields() {
         let command = parse_command(&[
             "bootstrap-auth".to_string(),
+            "--legacy-sqlite".to_string(),
             "--handle=e2e-owner".to_string(),
             "--display-name".to_string(),
             "E2E Owner".to_string(),
@@ -990,15 +1057,20 @@ mod tests {
                 .map(|value| value.to_string())
                 .collect::<Vec<_>>()
         };
-        let Command::HostingAdmin(existing) =
-            parse_command(&args(&["hosting-admin", "--handle", "known-user"])).unwrap()
-        else {
+        let Command::HostingAdmin(existing) = parse_command(&args(&[
+            "hosting-admin",
+            "--legacy-sqlite",
+            "--handle",
+            "known-user",
+        ]))
+        .unwrap() else {
             panic!("expected hosting admin")
         };
         assert!(!existing.create_user);
         assert!(existing.database.is_none());
         let Command::HostingAdmin(new) = parse_command(&args(&[
             "hosting-admin",
+            "--legacy-sqlite",
             "--handle=new-admin",
             "--create-user",
             "--database=/tmp/isolated.db",
@@ -1031,6 +1103,7 @@ mod tests {
     fn parse_migrate_uses_the_shared_schema_path() {
         let command = parse_command(&[
             "migrate".to_string(),
+            "--legacy-sqlite".to_string(),
             "--dry-run".to_string(),
             "--database=/tmp/server.db".to_string(),
         ])

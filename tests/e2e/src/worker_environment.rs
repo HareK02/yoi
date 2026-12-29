@@ -442,7 +442,7 @@ impl WorkerE2eEnvironment {
     /// host CLIだけで管理者を明示設定する。初回bearerはartifactへ保存しない。
     pub fn setup_hosting_admin(&self, handle: &str, create_user: bool) -> Result<Value> {
         let binary = self.binaries.binary("yoi-server")?;
-        let mut args = vec!["hosting-admin", "--handle", handle];
+        let mut args = vec!["hosting-admin", "--legacy-sqlite", "--handle", handle];
         if create_user {
             args.push("--create-user");
         }
@@ -453,7 +453,11 @@ impl WorkerE2eEnvironment {
     /// 旧host bootstrap CLIは一般userを作る。認証情報はartifactへ保存しない。
     pub fn bootstrap_auth_user(&self, handle: &str) -> Result<Value> {
         let binary = self.binaries.binary("yoi-server")?;
-        let output = self.run_command(&binary, &["bootstrap-auth", "--handle", handle], true)?;
+        let output = self.run_command(
+            &binary,
+            &["bootstrap-auth", "--legacy-sqlite", "--handle", handle],
+            true,
+        )?;
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
@@ -588,6 +592,7 @@ impl WorkerE2eEnvironment {
         let mut command = self.server_command(&server_binary);
         command.args([
             "serve",
+            "--legacy-sqlite",
             "--listen",
             listen,
             "--config",
@@ -678,6 +683,7 @@ impl WorkerE2eEnvironment {
             &server_binary,
             &[
                 "bootstrap-auth",
+                "--legacy-sqlite",
                 "--handle",
                 &self.account_handle,
                 "--display-name",
