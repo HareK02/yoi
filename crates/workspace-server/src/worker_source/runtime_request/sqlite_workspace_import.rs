@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use server_api::authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource};
 use tokio_postgres::{Transaction, types::ToSql};
 use worker_runtime::{
-    catalog::ProfileSelector, config_bundle::ConfigBundle, identity::RuntimeWorkerRef,
+    catalog::ProfileSelector, config_bundle::ConfigBundle, fs_store::FencedLifecycleReceiptSource,
+    identity::RuntimeWorkerRef,
 };
 
 use super::{
@@ -91,7 +92,7 @@ impl PostgresCatalog {
     pub async fn import_synthetic_sqlite_workspace_with_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
-        original_runtimes: &[worker_runtime::fs_store::FencedLifecycleReceiptSource],
+        original_runtimes: &[FencedLifecycleReceiptSource],
     ) -> Result<()> {
         let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
         expected.import(endpoint, async |_| Ok(())).await
@@ -101,7 +102,7 @@ impl PostgresCatalog {
     pub async fn verify_synthetic_sqlite_workspace_with_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
-        original_runtimes: &[worker_runtime::fs_store::FencedLifecycleReceiptSource],
+        original_runtimes: &[FencedLifecycleReceiptSource],
     ) -> Result<()> {
         let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
         let id = endpoint.catalog_id.to_string();
@@ -124,7 +125,7 @@ impl PostgresCatalog {
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        verify_workspace_with_placement(archive, endpoint, None, None, &[]).await
+        verify_workspace_with_placement(archive, endpoint, None, None, &[], None).await
     }
 
     /// Import the Subject slice with the original, already-owned native stores.
@@ -160,6 +161,52 @@ impl PostgresCatalog {
             Some(placement),
             Some(data_root),
             native_subjects,
+            None,
+        )
+        .await
+    }
+
+    /// Import one sealed synthetic snapshot using both the verified original
+    /// Host placement (including original Workspace-scoped Subject stores) and
+    /// fenced original Runtime receipt sources. Keep the old Host and all
+    /// writers offline through verification. This does not bind placement,
+    /// move native storage, replay a notification, or authorize cutover.
+    pub async fn import_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        subject_import::verify_placement(data_root, archive, native_subjects)?;
+        Snapshot::read_with_lifecycle(
+            archive,
+            native_subjects,
+            Some(data_root),
+            Some(original_runtimes),
+        )?
+        .import(endpoint, async |_| Ok(()))
+        .await
+    }
+
+    /// Recheck the same synthetic archive and both kinds of native evidence
+    /// on a fresh verification run. Bind the verified Host placement only in
+    /// the transaction that successfully compares the entire mapped catalog.
+    pub async fn verify_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let placement = subject_import::verify_placement(data_root, archive, native_subjects)?;
+        verify_workspace_with_placement(
+            archive,
+            endpoint,
+            Some(placement),
+            Some(data_root),
+            native_subjects,
+            Some(original_runtimes),
         )
         .await
     }
@@ -176,8 +223,15 @@ impl PostgresCatalog {
     ) -> Result<()> {
         let placement =
             super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
-        verify_workspace_with_placement(archive, endpoint, Some(placement), Some(data_root), &[])
-            .await
+        verify_workspace_with_placement(
+            archive,
+            endpoint,
+            Some(placement),
+            Some(data_root),
+            &[],
+            None,
+        )
+        .await
     }
 }
 
@@ -187,8 +241,10 @@ async fn verify_workspace_with_placement(
     placement: Option<super::super::drive::Placement>,
     data_root: Option<&Path>,
     native_subjects: &[subjektiv::SubjektivStore],
+    original_runtimes: Option<&[FencedLifecycleReceiptSource]>,
 ) -> Result<()> {
-    let expected = Snapshot::read_with_subjects_and_placement(archive, native_subjects, data_root)?;
+    let expected =
+        Snapshot::read_with_lifecycle(archive, native_subjects, data_root, original_runtimes)?;
     let id = endpoint.catalog_id.to_string();
     let store = import_store(endpoint)?;
     store
@@ -1209,7 +1265,7 @@ impl Snapshot {
         path: &Path,
         native_subjects: &[subjektiv::SubjektivStore],
         data_root: Option<&Path>,
-        original_runtimes: Option<&[worker_runtime::fs_store::FencedLifecycleReceiptSource]>,
+        original_runtimes: Option<&[FencedLifecycleReceiptSource]>,
     ) -> Result<Self> {
         let conn = open_archive(path)?;
         let lifecycle = match original_runtimes {

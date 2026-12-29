@@ -1,5 +1,5 @@
-//! Direct production proof verification on both sides of the synthetic catalog
-//! import. Only the HTTP transport and Runtime process are out of scope.
+//! Direct authority checks for synthetic SQLite/PG catalog import and JTI cutoff
+//! decisions, without starting the HTTP Server or Runtime.
 
 use super::{endpoint, pg_fixture::PgFixture};
 use crate::{
@@ -10,13 +10,14 @@ use crate::{
     },
     worker_source::runtime_request::{
         OpenCatalog, PostgresCatalog, RuntimeProofStorage,
+        verify_runtime_request_source_proof_with_clock,
         verify_runtime_request_source_proof_with_store,
     },
     workspace_signing_identity::{
         InMemoryWorkspaceSigningMaterialStore, WorkspaceSigningIdentityService,
     },
 };
-use rusqlite::{Connection, OpenFlags, backup::Backup};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, backup::Backup};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio_postgres::{Client, NoTls};
 use worker_runtime::auth::{
@@ -39,17 +40,16 @@ const TARGET_JTI: &str =
 type Receipt = (i64, String);
 
 fn issue(identity: &RuntimeIdentityMaterial) -> (String, RuntimeRequestSourceClaims) {
+    issue_at(identity, now())
+}
+
+fn issue_at(
+    identity: &RuntimeIdentityMaterial,
+    issued_at: i64,
+) -> (String, RuntimeRequestSourceClaims) {
     let proof = RuntimeRequestSourceSigner::from_identity(identity)
         .issue(
-            AUDIENCE,
-            WORKSPACE,
-            None,
-            PERMISSION,
-            METHOD,
-            PATH,
-            b"",
-            now(),
-            120,
+            AUDIENCE, WORKSPACE, None, PERMISSION, METHOD, PATH, b"", issued_at, 120,
         )
         .unwrap();
     let claims = decode_runtime_request_source_claims(&proof).unwrap();
@@ -74,16 +74,14 @@ async fn pg_receipt(db: &Client, jti: &str) -> Receipt {
     (row.get(0), row.get(1))
 }
 
-#[tokio::test]
-#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
-    let mut fixture = PgFixture::start().await;
-    let pg = fixture.config();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    let scratch = tempfile::tempdir_in(root).unwrap();
-    let path = scratch.path().join("legacy.db");
-    let archive = scratch.path().join("archive.db");
-    let sqlite = Arc::new(SqliteWorkspaceStore::open(&path).unwrap());
+fn bootstrap_sqlite(
+    sqlite: &Arc<SqliteWorkspaceStore>,
+    at: &str,
+) -> (
+    server_api::RequestActor,
+    WorkspaceRecord,
+    Arc<InMemoryWorkspaceSigningMaterialStore>,
+) {
     let owner = sqlite
         .setup_hosting_admin("jti-cutover-owner", true)
         .unwrap()
@@ -95,14 +93,13 @@ async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
         display_name: owner.display_name,
         auth_method: server_api::ActorAuthMethod::ApiToken,
     };
-    let at = crate::auth::now_rfc3339();
     let workspace = WorkspaceRecord {
         workspace_id: WORKSPACE.into(),
         display_name: "JTI cutover fixture".into(),
         owner_account_id: owner.account_id,
         state: "active".into(),
-        created_at: at.clone(),
-        updated_at: at.clone(),
+        created_at: at.into(),
+        updated_at: at.into(),
     };
     let bootstrap = WorkspaceBootstrapRecord {
         operation_key: "jti-cutover-create".into(),
@@ -123,7 +120,175 @@ async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
     sqlite
         .create_workspace_bootstrap(&bootstrap, &activation, &op)
         .unwrap();
-    drop(signing);
+    (actor, workspace, materials)
+}
+
+fn runtime_binding(identity: &RuntimeIdentityMaterial, at: &str) -> WorkspaceRuntimeBinding {
+    WorkspaceRuntimeBinding {
+        workspace_id: WORKSPACE.into(),
+        runtime_id: RUNTIME.into(),
+        display_name: "Synthetic Runtime".into(),
+        base_url: "http://127.0.0.1:18889".into(),
+        public_key: identity.public_key.clone(),
+        public_key_fingerprint: String::new(),
+        binding_id: String::new(),
+        authentication_mode: WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity,
+        created_at: at.into(),
+        updated_at: at.into(),
+        revoked_at: None,
+    }
+}
+
+#[tokio::test]
+async fn signed_runtime_jti_cutoff_denials_do_not_require_a_receipt() {
+    const ISSUED_AT: i64 = 1_700_000_000;
+    let timestamp = |seconds| {
+        chrono::DateTime::from_timestamp(seconds, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("cutoff.db");
+    let sqlite = Arc::new(SqliteWorkspaceStore::open(&path).unwrap());
+    let (actor, workspace, _) = bootstrap_sqlite(&sqlite, &timestamp(ISSUED_AT));
+    let legacy = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
+    let (_, binding) = sqlite
+        .put_workspace_runtime_binding_key(
+            runtime_binding(&legacy, &timestamp(ISSUED_AT)),
+            None,
+            &actor.account_id,
+        )
+        .unwrap();
+    let config = ServerConfig {
+        backend_base_url: Some(AUDIENCE.into()),
+        database_path: path.clone(),
+        data_root: scratch.path().into(),
+        embedded_runtime_store_root: scratch.path().join("embedded"),
+        ..ServerConfig::local_dev(scratch.path(), workspace)
+    };
+    let digest = request_body_digest(b"");
+    let verify_at = async |proof: &str, at: i64| {
+        verify_runtime_request_source_proof_with_clock(
+            sqlite.clone(),
+            &config,
+            proof,
+            WORKSPACE,
+            PERMISSION,
+            METHOD,
+            PATH,
+            &digest,
+            &|| at,
+        )
+        .await
+    };
+    let receipt = |claims: &RuntimeRequestSourceClaims| -> Option<Receipt> {
+        read_archive(&path)
+            .query_row(
+                SOURCE_JTI,
+                [&WORKSPACE, &RUNTIME, claims.jti.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+
+    let (proof, claims) = issue_at(&legacy, ISSUED_AT);
+    let first = verify_at(&proof, ISSUED_AT).await.unwrap();
+    assert_eq!(first.authentication_binding_id, binding.binding_id);
+    let original_receipt = (claims.exp, timestamp(ISSUED_AT));
+    assert_eq!(receipt(&claims), Some(original_receipt.clone()));
+    let at_expiry = verify_at(&proof, claims.exp).await.unwrap_err();
+    assert_eq!(
+        (at_expiry.reason, at_expiry.verification),
+        ("replay", "request_verified")
+    );
+    assert_eq!(receipt(&claims), Some(original_receipt));
+
+    // A different, freshly signed request drives ordinary expiry cleanup. Trust
+    // is unchanged, but the old receipt no longer exists at the first safe second.
+    let cutoff = claims.exp + 1;
+    let (retired_proof, retired_claims) = issue_at(&legacy, cutoff);
+    assert_ne!(retired_claims.jti, claims.jti);
+    let control = verify_at(&retired_proof, cutoff).await.unwrap();
+    assert_eq!(control.authentication_binding_id, binding.binding_id);
+    assert_eq!(
+        receipt(&retired_claims),
+        Some((retired_claims.exp, timestamp(cutoff)))
+    );
+    assert_eq!(receipt(&claims), None);
+    let expired = verify_at(&proof, cutoff).await.unwrap_err();
+    assert_eq!(
+        (expired.reason, expired.verification),
+        ("expired", "signature_verified")
+    );
+    assert_eq!(
+        (expired.exp, expired.now, expired.time_delta_seconds),
+        (Some(claims.exp), Some(cutoff), Some(1))
+    );
+    assert_eq!(receipt(&claims), None);
+
+    // Exercise the supported retirement of a revoked binding in this throwaway
+    // store. Keep the second proof inside its validity window so expiry cannot
+    // explain either denial. Never restore the retired key.
+    let revoked_at = cutoff + 1;
+    let replaced_at = revoked_at + 1;
+    assert!(retired_claims.iat <= revoked_at && replaced_at < retired_claims.exp);
+    let (_, revoked) = sqlite
+        .revoke_workspace_runtime_binding_key(
+            WORKSPACE,
+            RUNTIME,
+            &binding.binding_id,
+            &actor.account_id,
+            &timestamp(revoked_at),
+        )
+        .unwrap();
+    assert!(revoked.revoked_at.is_some());
+    let denied = verify_at(&retired_proof, revoked_at).await.unwrap_err();
+    assert_eq!(denied.reason, "runtime_trust_missing_or_revoked");
+    assert_eq!(
+        receipt(&retired_claims),
+        Some((retired_claims.exp, timestamp(cutoff)))
+    );
+    assert!(
+        sqlite
+            .delete_workspace_runtime_binding(WORKSPACE, RUNTIME)
+            .unwrap()
+    );
+    assert_eq!(receipt(&retired_claims), None);
+    let denied = verify_at(&retired_proof, revoked_at).await.unwrap_err();
+    assert_eq!(denied.reason, "runtime_trust_missing_or_revoked");
+    assert_eq!(receipt(&retired_claims), None);
+
+    let replacement = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
+    let (_, replacement) = sqlite
+        .put_workspace_runtime_binding_key(
+            runtime_binding(&replacement, &timestamp(replaced_at)),
+            None,
+            &actor.account_id,
+        )
+        .unwrap();
+    assert_ne!(
+        replacement.public_key_fingerprint,
+        binding.public_key_fingerprint
+    );
+    assert_ne!(replacement.binding_id, binding.binding_id);
+    let denied = verify_at(&retired_proof, replaced_at).await.unwrap_err();
+    assert_eq!(denied.reason, "invalid_signature");
+    assert_eq!(receipt(&retired_claims), None);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
+    let mut fixture = PgFixture::start().await;
+    let pg = fixture.config();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    let scratch = tempfile::tempdir_in(root).unwrap();
+    let path = scratch.path().join("legacy.db");
+    let archive = scratch.path().join("archive.db");
+    let sqlite = Arc::new(SqliteWorkspaceStore::open(&path).unwrap());
+    let at = crate::auth::now_rfc3339();
+    let (actor, workspace, materials) = bootstrap_sqlite(&sqlite, &at);
     // The rehearsal importer requires at least one Ticket in the synthetic archive.
     sqlite.with_conn(|db| {
         db.execute("INSERT INTO typed_tickets
@@ -135,25 +300,10 @@ async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
         Ok(())
     }).unwrap();
     let legacy = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
-    let (_, binding) = sqlite
-        .put_workspace_runtime_binding_key(
-            WorkspaceRuntimeBinding {
-                workspace_id: WORKSPACE.into(),
-                runtime_id: RUNTIME.into(),
-                display_name: "Synthetic Runtime".into(),
-                base_url: "http://127.0.0.1:18889".into(),
-                public_key: legacy.public_key.clone(),
-                public_key_fingerprint: String::new(),
-                binding_id: String::new(),
-                authentication_mode: WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity,
-                created_at: at.clone(),
-                updated_at: at,
-                revoked_at: None,
-            },
-            None,
-            &actor.account_id,
-        )
-        .unwrap();
+    let binding = sqlite
+        .put_workspace_runtime_binding_key(runtime_binding(&legacy, &at), None, &actor.account_id)
+        .unwrap()
+        .1;
     let config = ServerConfig {
         backend_base_url: Some(AUDIENCE.into()),
         database_path: path.clone(),
