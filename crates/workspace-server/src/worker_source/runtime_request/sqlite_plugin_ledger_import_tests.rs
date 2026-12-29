@@ -125,10 +125,10 @@ async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_pending_re
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
     let end = endpoint(&config);
-    PostgresCatalog::import_synthetic_sqlite_workspace(&file, end)
+    PostgresCatalog::import_sqlite_archive(&file, end)
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&file, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&file, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), original);
@@ -183,7 +183,7 @@ async fn plugin_ledger_aggregate_round_trip_preserves_rows_and_blocks_pending_re
         Ok(ledger::EffectAdmission::Dispatch)
     ));
     tx.rollback().await.unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&file, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&file, endpoint(&config))
         .await
         .unwrap();
     drop(pg);

@@ -102,10 +102,10 @@ async fn sqlite_flow_source_mismatch_rolls_back_schema_rows_and_allocators() {
             .get::<_, bool>(0)
     );
     // The preceding failure is definite and the target is independently empty.
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(observer.query_one(

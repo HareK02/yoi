@@ -210,10 +210,10 @@ async fn external_workdir_archive_retains_grant_and_cleanup_fences_after_postgre
     );
     drop(observer);
     driver.await.unwrap().unwrap();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(fs::read(&archive).unwrap(), original);
@@ -387,10 +387,10 @@ async fn sqlite_audit_history_survives_restart_without_provider_ownership() {
     drop(observer);
     driver.await.unwrap().unwrap();
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(fs::read(&archive).unwrap(), original);

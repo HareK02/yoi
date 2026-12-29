@@ -412,7 +412,7 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
     .await;
     let digest = source.archive_digest();
     let endpoint = || workspace_import::endpoint(&pg_config);
-    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint())
+    PostgresCatalog::import_sqlite_archive(&source.path, endpoint())
         .await
         .unwrap();
     let id = &source.id;

@@ -56,14 +56,14 @@ async fn legacy_asset_archives_reconcile_after_postgres_restart_without_authorit
     let original = std::fs::read(&path).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     fixture.restart().await;
     let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);

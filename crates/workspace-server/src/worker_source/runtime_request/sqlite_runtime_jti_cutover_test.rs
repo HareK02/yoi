@@ -381,10 +381,10 @@ async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
         "SQLite v{source_version}: exact proof accepted and committed; duplicate reached replay; sealed backup matched"
     );
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&pg))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&pg))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&pg))
         .await
         .unwrap();
     let (observer, connection) = pg.connect(NoTls).await.unwrap();

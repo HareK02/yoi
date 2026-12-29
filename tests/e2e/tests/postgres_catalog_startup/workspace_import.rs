@@ -18,8 +18,8 @@ use yoi_workspace_server::{
 };
 
 use super::{
-    CATALOG_ID, Client, Config, Duration, Host, NoTls, Path, PathBuf, PgFixture, Product,
-    RequestBuilder, StatusCode, Value, WAIT, WORKSPACES, json,
+    CATALOG_ID, CatalogSelector, Client, Config, Duration, Host, NoTls, Path, PathBuf, PgFixture,
+    Product, RequestBuilder, StatusCode, Value, WAIT, WORKSPACES, json,
     recovery::{Legacy, Listener, checked_sqlite, legacy_db},
     token_hash, workspace_json,
 };
@@ -675,12 +675,12 @@ async fn rehearse() {
     let digest = source.archive_digest();
 
     let start = Instant::now();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint(&pg))
+    PostgresCatalog::import_sqlite_archive(&source.path, endpoint(&pg))
         .await
         .unwrap();
     stamp("raw SQLite archive SQL import", start);
     let start = Instant::now();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&source.path, endpoint(&pg))
+    PostgresCatalog::verify_sqlite_archive(&source.path, endpoint(&pg))
         .await
         .unwrap();
     stamp("raw SQLite archive independent SQL verification", start);
@@ -899,7 +899,7 @@ fn control_archive(
 }
 
 async fn supported_slice() {
-    let product = Product::new();
+    let product = Product::with_selector(CatalogSelector::Product);
     let legacy = Legacy::new();
     let http = Client::builder()
         .timeout(WAIT)
@@ -911,17 +911,58 @@ async fn supported_slice() {
     let pg = cluster.config();
     let (archive, owner, member, outsider) = control_archive(&product, &legacy);
     let token = owner["access_token"].as_str().unwrap();
-    let start = Instant::now();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg))
-        .await
-        .unwrap();
-    stamp("supported slice SQL import", start);
-    let start = Instant::now();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&pg))
-        .await
-        .unwrap();
-    stamp("supported slice independent SQL verification", start);
     let config = product.config("supported-slice.toml", &pg, CATALOG_ID);
+    let invoke = |verify_only| {
+        let mut args = vec![
+            "import-sqlite",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--postgres-catalog",
+            config.to_str().unwrap(),
+        ];
+        if verify_only {
+            args.push("--verify-only");
+        }
+        product.command(&args).collect_private_output(WAIT).unwrap()
+    };
+    // The CLI must refuse an archive with a sidecar, not clean it up or
+    // initialize PG. The subsequent import into the same DB must still work.
+    let input = fs::read(&archive).unwrap();
+    let sidecar = archive.with_file_name("control-archive.db-wal");
+    fs::write(&sidecar, b"synthetic sidecar").unwrap();
+    let refused = invoke(false);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("must not have journal sidecars"));
+    assert_eq!(fs::read(&sidecar).unwrap(), b"synthetic sidecar");
+    fs::remove_file(&sidecar).unwrap();
+
+    let start = Instant::now();
+    let imported = invoke(false);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    stamp("supported slice CLI import", start);
+    let repeated = invoke(false);
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("owned, empty dedicated database"));
+    let start = Instant::now();
+    let verified = invoke(true);
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(fs::read(&archive).unwrap(), input);
+    stamp("supported slice independent CLI verification", start);
+    cluster.restart().await;
+    let verified = invoke(true);
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
     let start = Instant::now();
     let first = Listener::ready(product.serve(&config, false), &http).await;
     check_scoped_reads(&http, &first.url, token, &member, &outsider).await;
@@ -957,7 +998,7 @@ async fn supported_slice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn supported_synthetic_slice_import_starts_restarts_and_continues_numbering() {
+async fn product_import_cli_reconciles_before_and_after_restart_and_continues_numbering() {
     tokio::time::timeout(Duration::from_secs(90), supported_slice())
         .await
         .expect("supported slice rehearsal deadline exceeded");

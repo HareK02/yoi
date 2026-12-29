@@ -337,10 +337,10 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
         );
     }
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     for runtime in ["external", "revoked"] {
@@ -349,7 +349,7 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
             observer.execute(update, &[&true, &runtime]).await.unwrap(),
             1
         );
-        let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        let error = PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
             .await
             .unwrap_err();
         assert!(
@@ -363,7 +363,7 @@ async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_laun
             1
         );
     }
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let row = observer.query_one(
@@ -504,10 +504,10 @@ async fn workdir_six_tables_preserve_saved_authority_boundaries() {
     let before = std::fs::read(&path).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let source = open_archive(&path).unwrap();
@@ -564,7 +564,7 @@ async fn workdir_six_tables_preserve_saved_authority_boundaries() {
         row.get::<_, &str>(4),
         r#"{ "state": "unknown", "reason": "outcome not saved" }"#
     );
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -712,7 +712,7 @@ async fn diagnostic_archives_preserve_history_and_empty_watermark_after_restart(
     let original = std::fs::read(&source).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&source, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&source, endpoint(&config))
         .await
         .unwrap();
     fixture.restart().await;
@@ -721,7 +721,7 @@ async fn diagnostic_archives_preserve_history_and_empty_watermark_after_restart(
             .await
             .unwrap(),
     );
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&source, endpoint(&config))
         .await
         .unwrap();
     let (db, connection) = config.connect(NoTls).await.unwrap();
@@ -1013,10 +1013,10 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
         );
     }
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let notification = observer.query_one("SELECT s.sequence,d.disposition,d.last_offered,a.last_value,a.is_called
@@ -1154,17 +1154,17 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     assert_eq!(retained.get::<_, &str>(2), "close-01");
     assert_eq!(retained.get::<_, &str>(3), "case-fingerprint");
     assert_eq!(retained.get::<_, &str>(4), r#"{ "key" : "対照" }"#);
-    let error = PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    let error = PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("empty dedicated database"));
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     observer.execute(
         "UPDATE yoi_catalog.workspace_worker_retention_policies SET updated_at='wrong-time' WHERE workspace_id='workspace'", &[],
     ).await.unwrap();
-    let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    let error = PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap_err();
     assert!(
@@ -1413,10 +1413,10 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
             .get::<_, bool>(0)
     );
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(
@@ -1452,7 +1452,7 @@ async fn legacy_jobs_reconcile_and_do_not_authorize_execution() {
             .unwrap()
             .is_empty()
     );
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let failed = observer
@@ -1527,7 +1527,7 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
     let config = fixture.config();
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
-    let error = PostgresCatalog::import_synthetic_sqlite_workspace(&blocked, endpoint(&config))
+    let error = PostgresCatalog::import_sqlite_archive(&blocked, endpoint(&config))
         .await
         .unwrap_err();
     assert!(
@@ -1543,10 +1543,10 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
             .unwrap()
             .get::<_, bool>(0)
     );
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     let changed_source = tempfile::tempdir().unwrap();
@@ -1578,7 +1578,7 @@ async fn device_login_import_fences_preexisting_consumed_and_undelivered_approva
             1
         );
         drop(db);
-        let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&changed, endpoint(&config))
+        let error = PostgresCatalog::verify_sqlite_archive(&changed, endpoint(&config))
             .await
             .unwrap_err();
         assert!(
@@ -1711,10 +1711,10 @@ async fn plugin_management_cutover_replays_expired_upload_without_reinstalling()
 
     let pg = pg_fixture::PgFixture::start().await;
     let config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&fixture_archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&fixture_archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&fixture_archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&fixture_archive, endpoint(&config))
         .await
         .unwrap();
     let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
@@ -1928,7 +1928,7 @@ async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fenc
     let before = std::fs::read(&path).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     drop(
@@ -1936,7 +1936,7 @@ async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fenc
             .await
             .unwrap(),
     );
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -2000,7 +2000,7 @@ async fn launch_config_grant_import_preserves_receipts_tombstones_and_grant_fenc
         );
     }
     db.execute("UPDATE worker_launch_policy_operations SET receipt_json=trim(receipt_json) WHERE operation_key='issue'", &[]).await.unwrap();
-    let changed = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    let changed = PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap_err();
     assert!(
@@ -2092,14 +2092,14 @@ async fn ticket_raw_metadata_round_trips_through_import_restart_and_product_edit
 
     let mut pg = pg_fixture::PgFixture::start().await;
     let config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     pg.restart().await;
     let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -2268,7 +2268,7 @@ async fn lifecycle_real_import_preserves_fixed_delivery_ack_and_scan_across_rest
     let mut pg = pg_fixture::PgFixture::start().await;
     let pg_config = pg.config();
     assert!(
-        PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&pg_config))
+        PostgresCatalog::import_sqlite_archive(&path, endpoint(&pg_config))
             .await
             .is_err()
     );

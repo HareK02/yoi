@@ -169,11 +169,7 @@ pub(crate) use subject_release_input_handoff_store::{
 
 #[path = "store/feature_initialization.rs"]
 pub(crate) mod feature_initialization;
-#[cfg(all(
-    unix,
-    feature = "test-support",
-    feature = "postgres-catalog-validation"
-))]
+#[cfg(unix)]
 pub(crate) use feature_initialization::validate_imported_worker_initialization;
 
 #[path = "passkey_addition_code.rs"]
@@ -2819,6 +2815,12 @@ pub struct SqliteWorkspaceStore {
     pub(crate) plugin_manifest_cache: Arc<crate::plugin_catalog::ArtifactManifestCache>,
     db_executor: crate::db_executor::DbExecutor,
 }
+
+#[cfg(any(unix, feature = "test-support"))]
+#[path = "sqlite_source_preflight.rs"]
+mod sqlite_source_preflight;
+#[cfg(unix)]
+pub(crate) use sqlite_source_preflight::verify_current_sqlite_source;
 
 #[cfg(feature = "test-support")]
 #[path = "test_support.rs"]

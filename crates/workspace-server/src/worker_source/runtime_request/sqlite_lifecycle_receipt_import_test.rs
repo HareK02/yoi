@@ -545,7 +545,7 @@ async fn run_combined_rehearsal(populated: bool) {
     let wrong_root = runtime.path().canonicalize().unwrap();
     for (result, reason) in [
         (
-            PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config)).await,
+            PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config)).await,
             "indeterminate Worker lifecycle delivery acceptance",
         ),
         (

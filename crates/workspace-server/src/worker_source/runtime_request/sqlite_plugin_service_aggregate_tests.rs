@@ -58,10 +58,10 @@ async fn service_aggregate_preserves_archive_facts_without_minting_attempts() {
     let original = std::fs::read(&archive).unwrap();
     let mut cluster = pg_fixture::PgFixture::start().await;
     let config = cluster.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(std::fs::read(&archive).unwrap(), original);

@@ -12,10 +12,10 @@ async fn legacy_restore_preserves_tuples_and_fences_without_a_runtime_owner() {
     );
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     fixture.restart().await;

@@ -216,10 +216,10 @@ async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recove
     let start = Instant::now();
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
     PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(

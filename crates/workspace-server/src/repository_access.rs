@@ -34,11 +34,7 @@ use crate::store::{ControlPlaneStore, SqliteWorkspaceStore};
 use crate::{Error, Result};
 
 pub(crate) mod postgres;
-#[cfg(all(
-    unix,
-    feature = "test-support",
-    feature = "postgres-catalog-validation"
-))]
+#[cfg(unix)]
 pub(crate) mod sqlite_archive;
 
 fn access_failure(operation: AccessOperation, reason: AccessReason, source: Error) -> Error {

@@ -630,10 +630,10 @@ async fn combined(path: &Path, product: &Product, http: &Client, subject: Option
             "Subject/Ticket/notification backup reconciled in place; old shared SQLite parked"
         );
     } else {
-        PostgresCatalog::import_synthetic_sqlite_workspace(path, endpoint(&pg))
+        PostgresCatalog::import_sqlite_archive(path, endpoint(&pg))
             .await
             .unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(path, endpoint(&pg))
+        PostgresCatalog::verify_sqlite_archive(path, endpoint(&pg))
             .await
             .unwrap();
     }

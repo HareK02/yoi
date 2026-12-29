@@ -25,7 +25,7 @@ use server_api::{
     PluginHttpResponse,
 };
 
-#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+#[cfg(unix)]
 pub(crate) mod archive;
 #[allow(
     dead_code,

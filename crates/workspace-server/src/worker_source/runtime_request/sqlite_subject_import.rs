@@ -1,10 +1,7 @@
 //! The catalog owns decisions and lifecycle receipts, not the Subject body,
 //! creation source or Journal pins. Never synthesize these from catalog rows.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use server_api::{
@@ -15,14 +12,16 @@ use server_api::{
     },
 };
 
-use super::{
-    super::{super::drive::Placement, HostFeaturePlacement},
-    decode_worker_json as decode, reject,
-};
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+use super::super::{super::drive::Placement, HostFeaturePlacement};
+use super::{decode_worker_json as decode, reject};
 use crate::{Result, policy_config::AdoptedSubjectPolicy, subject_policy as policy};
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+use std::path::Path;
 
 // Verify both the backup's Host catalog identity and every supplied Subject
 // store's identity against completed ownership in that same physical root.
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 pub(super) fn verify_placement(
     data_root: &Path,
     archive: &Path,

@@ -1,4 +1,5 @@
-//! Offline conversion of the supported, synthetic Workspace rehearsal slice.
+//! Offline conversion of a sealed Workspace catalog archive. This does not
+//! adopt native stores, attach a Runtime, or authorize Server cutover.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -69,15 +70,16 @@ const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_s
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
 impl PostgresCatalog {
-    /// Import a sealed synthetic archive into an owned, empty, private-socket PG
+    /// Import a sealed archive into an owned, empty, private-socket PG
     /// database. The caller must exclude **all** writers, retain the archive and
     /// arrange the separate Workspace signing-material store before admission.
     /// Worker rows are retained evidence, not authorization, startup or an
     /// instruction to complete/replay a launch. The inventory gate still
     /// refuses archives with unsupported state, including nonempty lifecycle
     /// scan offers or lifecycle notification sources on this standard path.
-    /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
-    pub async fn import_synthetic_sqlite_workspace(
+    /// Does not adopt native storage or authorize cutover. Reconcile rather than
+    /// retrying an unacknowledged COMMIT.
+    pub async fn import_sqlite_archive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
@@ -89,6 +91,7 @@ impl PostgresCatalog {
     /// Offline synthetic rehearsal with externally fenced original Runtime
     /// stores. The caller must keep the old Host offline. No network or live
     /// notification dispatch is enabled, and an ambiguous case aborts before PG.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn import_synthetic_sqlite_workspace_with_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -99,6 +102,7 @@ impl PostgresCatalog {
     }
 
     /// Reconcile the same fenced originals on a fresh connection after reopen.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -121,7 +125,7 @@ impl PostgresCatalog {
     /// Compare the archive with the committed catalog on a fresh read-only
     /// connection, before any product request is admitted. In addition to the
     /// rows this checks the next Ticket and notification IDs without consuming them.
-    pub async fn verify_synthetic_sqlite_workspace(
+    pub async fn verify_sqlite_archive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
@@ -133,6 +137,7 @@ impl PostgresCatalog {
     /// not replacements. Keep them and all writers offline through comparison;
     /// retain the same physical FeatureStorage for the later rehearsal. This
     /// neither moves that storage nor records a placement/authority grant.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn import_synthetic_sqlite_workspace_with_subjects(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -148,6 +153,7 @@ impl PostgresCatalog {
     /// Recheck native evidence and reconcile from a fresh connection before
     /// binding the same Host's existing FeatureStorage. Park the stopped old
     /// catalog before the PG Server is admitted; never open both Servers.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_subjects(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -171,6 +177,7 @@ impl PostgresCatalog {
     /// fenced original Runtime receipt sources. Keep the old Host and all
     /// writers offline through verification. This does not bind placement,
     /// move native storage, replay a notification, or authorize cutover.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn import_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -192,6 +199,7 @@ impl PostgresCatalog {
     /// Recheck the same synthetic archive and both kinds of native evidence
     /// on a fresh verification run. Bind the verified Host placement only in
     /// the transaction that successfully compares the entire mapped catalog.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -216,6 +224,7 @@ impl PostgresCatalog {
     /// verification commits; park it before admitting any PG product requests.
     /// This works even if the old Host never provisioned a Drive. This is
     /// synthetic rehearsal support, not a cutover API; exclude all other writers.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_drive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -1323,7 +1332,7 @@ impl Snapshot {
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
-                "expected existing synthetic Workspaces and Tickets",
+                "expected existing SQLite Workspaces and Tickets",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.workspaces WHERE state <> 'active')",
@@ -1733,6 +1742,10 @@ impl Snapshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "test-support",
+    feature = "postgres-catalog-validation"
+))]
 #[path = "sqlite_workspace_import_tests.rs"]
 mod tests;

@@ -104,10 +104,10 @@ async fn workspace_flow_source_and_retained_content_continue_after_sqlite_cutove
     let before = fs::read(&archive).unwrap();
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
     assert_eq!(fs::read(&archive).unwrap(), before);

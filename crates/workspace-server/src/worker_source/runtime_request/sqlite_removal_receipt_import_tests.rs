@@ -114,7 +114,7 @@ async fn assert_serve_refused(config: &Config) {
 }
 
 async fn assert_drift_detected(path: &Path, config: &Config, table: &str) {
-    let error = PostgresCatalog::verify_synthetic_sqlite_workspace(path, endpoint(config))
+    let error = PostgresCatalog::verify_sqlite_archive(path, endpoint(config))
         .await
         .expect_err("verification must detect missing removal receipts");
     let expected = format!("PostgreSQL comparison mismatch in {table}");
@@ -147,10 +147,10 @@ async fn combined_offline_import_preserves_seven_tables_and_refuses_removal_auth
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
 

@@ -142,18 +142,12 @@ async fn run() {
     let mut source = PgFixture::start().await;
     let pg = source.config();
     let start = Instant::now();
-    PostgresCatalog::import_synthetic_sqlite_workspace(
-        &archived.path,
-        workspace_import::endpoint(&pg),
-    )
-    .await
-    .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(
-        &archived.path,
-        workspace_import::endpoint(&pg),
-    )
-    .await
-    .unwrap();
+    PostgresCatalog::import_sqlite_archive(&archived.path, workspace_import::endpoint(&pg))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_sqlite_archive(&archived.path, workspace_import::endpoint(&pg))
+        .await
+        .unwrap();
     let imported = observe(&pg).await;
     assert_eq!(
         imported.rows("workspace_membership_operations")[0]["operation_key"],

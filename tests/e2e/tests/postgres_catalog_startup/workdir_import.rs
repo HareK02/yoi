@@ -1122,10 +1122,10 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     let digest = Sha256::digest(fs::read(&backup).unwrap());
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+    PostgresCatalog::import_sqlite_archive(&backup, endpoint(&pg))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+    PostgresCatalog::verify_sqlite_archive(&backup, endpoint(&pg))
         .await
         .unwrap();
     compare_catalog(&pg, &preserved_archive, workspace, "before admission").await;

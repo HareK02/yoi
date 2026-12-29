@@ -51,10 +51,10 @@ async fn passkey_state_reconciles_without_new_credentials_or_authentication() {
     let original = std::fs::read(&path).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
     let config = fixture.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let (db, connection) = config.connect(NoTls).await.unwrap();
@@ -96,7 +96,7 @@ async fn passkey_state_reconciles_without_new_credentials_or_authentication() {
     )
     .await
     .unwrap();
-    let difference = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    let difference = PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap_err();
     assert!(

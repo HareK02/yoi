@@ -619,8 +619,8 @@ async fn legacy_ticket_history_and_personal_notifications_migrate_together() {
 
         let mut fixture = PgFixture::start().await;
         let pg = fixture.config();
-        PostgresCatalog::import_synthetic_sqlite_workspace(&source.archive, endpoint(&pg)).await.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&source.archive, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::import_sqlite_archive(&source.archive, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(&source.archive, endpoint(&pg)).await.unwrap();
         let (observer, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
         assert_eq!(postgres_changes(&observer, &source).await, changes);

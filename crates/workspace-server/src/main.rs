@@ -21,6 +21,7 @@ enum Command {
     Serve(ServeOptions),
     InitConfig { path: Option<PathBuf> },
     Migrate(MigrateOptions),
+    ImportSqlite(ImportSqliteOptions),
     BootstrapAuth(BootstrapAuthOptions),
     HostingAdmin(HostingAdminOptions),
     Skills(SkillsCommand),
@@ -70,6 +71,15 @@ struct MigrateOptions {
     database: Option<PathBuf>,
     dry_run: bool,
     help: bool,
+}
+
+#[derive(Debug)]
+struct ImportSqliteOptions {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    archive: PathBuf,
+    postgres: PostgresSelection,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    verify_only: bool,
 }
 
 #[derive(Debug)]
@@ -131,6 +141,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve(options) => run_serve(options).await,
         Command::InitConfig { path } => run_init_config(path),
         Command::Migrate(options) => run_migrate(options),
+        Command::ImportSqlite(options) => {
+            options.postgres.require_supported()?;
+            #[cfg(unix)]
+            return Ok(postgres_catalog_cli::import_sqlite(options).await?);
+            #[cfg(not(unix))]
+            unreachable!("require_supported rejects non-Unix catalog commands");
+        }
         Command::BootstrapAuth(options) => run_bootstrap_auth(options),
         Command::HostingAdmin(options) => run_hosting_admin(options).await,
         Command::Skills(command) => run_skills(command).await,
@@ -171,6 +188,13 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
             }
             Ok(Command::Migrate(options))
         }
+        "import-sqlite" => {
+            if matches!(rest, [arg] if arg == "--help" || arg == "-h") {
+                print_import_sqlite_help();
+                return Ok(Command::Help);
+            }
+            Ok(Command::ImportSqlite(parse_import_sqlite_options(rest)?))
+        }
         "bootstrap-auth" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
                 print_help();
@@ -210,7 +234,7 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
             Ok(Command::Help)
         }
         other => Err(CliError(format!(
-            "unknown command `{other}`; expected `hosting-admin`, `bootstrap-auth`, `migrate`, `skills`, `init-config`, or `serve`"
+            "unknown command `{other}`; expected `hosting-admin`, `bootstrap-auth`, `migrate`, `import-sqlite`, `skills`, `init-config`, or `serve`"
         ))),
     }
 }
@@ -764,6 +788,44 @@ fn parse_skill_workspace_options(args: &[String]) -> Result<SkillWorkspaceOption
     })
 }
 
+fn parse_import_sqlite_options(args: &[String]) -> Result<ImportSqliteOptions, CliError> {
+    let mut archive = None;
+    let mut postgres = None;
+    let mut verify_only = false;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        let slot = match arg {
+            "--archive" => &mut archive,
+            "--postgres-catalog" => &mut postgres,
+            "--verify-only" if !verify_only => {
+                verify_only = true;
+                continue;
+            }
+            "--verify-only" => {
+                return Err(CliError("--verify-only must be provided only once".into()));
+            }
+            _ => return Err(CliError(format!("unknown import-sqlite option `{arg}`"))),
+        };
+        if slot.is_some() {
+            return Err(CliError(format!("{arg} must be provided only once")));
+        }
+        let value = iter
+            .next()
+            .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+            .ok_or_else(|| CliError(format!("{arg} requires a path")))?;
+        *slot = Some(value);
+    }
+    let archive =
+        archive.ok_or_else(|| CliError("import-sqlite requires --archive <PATH>".into()))?;
+    let postgres = postgres
+        .ok_or_else(|| CliError("import-sqlite requires --postgres-catalog <PATH>".into()))?;
+    Ok(ImportSqliteOptions {
+        archive: archive.into(),
+        postgres: PostgresSelection::new(postgres, "--postgres-catalog"),
+        verify_only,
+    })
+}
+
 fn parse_migrate_options(args: &[String]) -> Result<MigrateOptions, CliError> {
     let mut database = None;
     let mut dry_run = false;
@@ -932,7 +994,7 @@ fn parse_listen(value: &str) -> Result<SocketAddr, CliError> {
 
 fn print_help() {
     println!(
-        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
+        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server import-sqlite --archive <PATH> --postgres-catalog <PATH> [--verify-only]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
     );
 }
 
@@ -945,6 +1007,31 @@ fn print_hosting_admin_help() {
 fn print_migrate_help() {
     println!(
         "yoi-server migrate\n\nUsage:\n  yoi-server migrate --legacy-sqlite [OPTIONS]\n\nDescription:\n  Validates and applies every retained Server DB schema migration in order. --dry-run copies the database into memory and runs the same migration path without changing the source database. Stop yoi-server before applying migrations.\n\nOptions:\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n      --dry-run          Validate the complete migration without changing the source DB\n  -h, --help             Print help"
+    );
+}
+
+fn print_import_sqlite_help() {
+    println!(
+        "\
+yoi-server import-sqlite
+
+Usage:
+  yoi-server import-sqlite --archive <PATH> --postgres-catalog <PATH> [--verify-only]
+
+  Offline SQLite v157 to PostgreSQL catalog v32 (Unix sockets only).
+  Stop both Servers and exclude other writers.
+  --archive <PATH>          Sealed, standalone SQLite backup copy, opened read-only.
+                            Retain the original, untouched; never pass a live DB.
+  --postgres-catalog <PATH> Product catalog TOML (socket_dir, port, database, user,
+                            catalog_id). Use an owned, dedicated empty database.
+                            Native storage (drive_data_root) is not supported here.
+  --verify-only             Compare the same archive against a committed catalog
+                            before serving, without writing either database.
+
+  This does not authorize cutover or move signing material or native storage.
+  Unsupported archive state is rejected, including nonempty lifecycle scan offers
+  or lifecycle notification sources. After an unknown COMMIT outcome, verify;
+  do not retry the import blindly."
     );
 }
 
@@ -1096,6 +1183,68 @@ mod tests {
                 parse_hosting_admin_options(&args(&invalid)).is_err(),
                 "{invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn import_sqlite_requires_explicit_archive_and_product_catalog() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let Command::ImportSqlite(options) = parse_command(&args(&[
+            "import-sqlite",
+            "--verify-only",
+            "--archive",
+            "backup.db",
+            "--postgres-catalog",
+            "target.toml",
+        ]))
+        .unwrap() else {
+            panic!("expected archive import options");
+        };
+        assert_eq!(options.archive, PathBuf::from("backup.db"));
+        assert_eq!(options.postgres.path, PathBuf::from("target.toml"));
+        assert!(!options.postgres.validation);
+        assert!(options.verify_only);
+        for rejected in [
+            &["import-sqlite"][..],
+            &["import-sqlite", "--postgres-catalog", "catalog.toml"],
+            &["import-sqlite", "--archive", "backup.db"],
+            &[
+                "import-sqlite",
+                "--archive",
+                "--postgres-catalog",
+                "catalog.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--archive",
+                "a.db",
+                "--archive",
+                "b.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--archive",
+                "a.db",
+                "--catalog-validation",
+                "c.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--legacy-sqlite",
+                "--archive",
+                "a.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
+        ] {
+            assert!(parse_command(&args(rejected)).is_err(), "{rejected:?}");
         }
     }
 

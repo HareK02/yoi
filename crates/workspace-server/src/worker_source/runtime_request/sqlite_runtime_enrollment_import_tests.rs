@@ -196,10 +196,10 @@ async fn enrollment_clock_mismatch_rolls_back_whole_import_and_preserves_receipt
     );
 
     // This retry follows a known failed transaction and independently observed rollback.
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     let approved = observer.query_one(

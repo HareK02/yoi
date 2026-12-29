@@ -1,9 +1,9 @@
-//! Explicit endpoint selection shared by serve and hosting-admin.
+//! Explicit endpoint selection for the PostgreSQL catalog commands.
 //! No default or environment lookup may select an incomplete catalog backend.
 
 use std::{net::SocketAddr, path::PathBuf};
 
-use super::PostgresSelection;
+use super::{ImportSqliteOptions, PostgresSelection};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -89,6 +89,26 @@ pub(super) async fn setup_admin(
         .await?
         .setup_hosting_admin(handle, create_user)
         .await
+}
+
+pub(super) async fn import_sqlite(options: ImportSqliteOptions) -> Result<()> {
+    let (config, id) = read_config(&options.postgres)?;
+    if config.drive_data_root.is_some() {
+        return Err(Error::Config(
+            "import-sqlite does not adopt native storage; drive_data_root is unsupported".into(),
+        ));
+    }
+    let endpoint = config.endpoint(id);
+    if options.verify_only {
+        PostgresCatalog::verify_sqlite_archive(&options.archive, endpoint).await?;
+        println!("PostgreSQL catalog matches the SQLite archive; cutover not assessed");
+    } else {
+        PostgresCatalog::import_sqlite_archive(&options.archive, endpoint).await?;
+        println!(
+            "SQLite archive imported and reconciled in the transaction; verify before serving"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn select_for_serve(

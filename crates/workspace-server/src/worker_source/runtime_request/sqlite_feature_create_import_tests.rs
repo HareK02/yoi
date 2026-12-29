@@ -332,10 +332,9 @@ async fn feature_create_archive_pg_replays_the_same_alias_without_readmission() 
     let config = pg.config();
     let root = fixture.dir.path().canonicalize().unwrap();
     let bytes = std::fs::read(&fixture.path).unwrap();
-    let error =
-        PostgresCatalog::import_synthetic_sqlite_workspace(&fixture.path, endpoint(&config))
-            .await
-            .unwrap_err();
+    let error = PostgresCatalog::import_sqlite_archive(&fixture.path, endpoint(&config))
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()

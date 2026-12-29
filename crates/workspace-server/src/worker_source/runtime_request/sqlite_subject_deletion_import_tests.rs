@@ -89,10 +89,10 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
     let (observer, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
 
@@ -200,7 +200,7 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
             .unwrap(),
         1
     );
-    let error = PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    let error = PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .expect_err("verification must detect a missing retained Job fence");
     assert!(
@@ -215,7 +215,7 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
         )
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
 

@@ -15,10 +15,8 @@ use uuid::Uuid;
 
 use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
 
-#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 #[path = "sqlite_admin_import.rs"]
 mod sqlite_admin_import;
-#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 #[path = "sqlite_workspace_import.rs"]
 mod sqlite_workspace_import;
 use crate::{

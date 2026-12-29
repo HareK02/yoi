@@ -24,8 +24,8 @@ async fn raw_sqlite_ordinary_retirement_import() {
         let pg = cluster.config();
         let config = product.config("retirement-import.toml", &pg, CATALOG_ID);
         let start = Instant::now();
-        PostgresCatalog::import_synthetic_sqlite_workspace(&source, endpoint(&pg)).await.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::import_sqlite_archive(&source, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(&source, endpoint(&pg)).await.unwrap();
         eprintln!("retirement import + independent exact comparison: {} ms", start.elapsed().as_millis());
         let (db, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
@@ -68,7 +68,7 @@ async fn raw_sqlite_ordinary_retirement_import() {
         first.fence(false).await;
         let restarted = Listener::ready(product.serve(&config, false), &http).await;
         restarted.fence(false).await;
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(&source, endpoint(&pg)).await.unwrap();
         assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
         eprintln!("retirement startup + restart with shared SQLite blocked + exact reconciliation: {} ms", start.elapsed().as_millis());
         drop(db);
@@ -130,8 +130,8 @@ async fn raw_sqlite_retirement_continuation(expected: RemovalOutcome) {
         let pg = cluster.config();
         let config = product.config("retirement-continuation.toml", &pg, CATALOG_ID);
         let before = Sha256::digest(fs::read(&source).unwrap());
-        PostgresCatalog::import_synthetic_sqlite_workspace(&source, endpoint(&pg)).await.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&source, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::import_sqlite_archive(&source, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(&source, endpoint(&pg)).await.unwrap();
         let (db, connection) = pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
         let signing: String = db.query_one("SELECT private_material_ref FROM yoi_catalog.workspace_signing_identities WHERE state='active'", &[]).await.unwrap().get(0);

@@ -331,10 +331,10 @@ async fn configuration_archive_retains_history_and_admission_after_postgres_rest
     drop(observer);
     driver.await.unwrap().unwrap();
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&config))
         .await
         .unwrap();
     assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
