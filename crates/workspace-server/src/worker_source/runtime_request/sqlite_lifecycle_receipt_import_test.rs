@@ -5,6 +5,9 @@ use crate::store::{
     WorkerLifecycleOutcome, worker_lifecycle_notifications::grant,
 };
 use std::sync::Arc;
+
+#[path = "fully_populated_rehearsal/mod.rs"]
+mod fully_populated_rehearsal;
 use worker_runtime::{
     Runtime, RuntimeWorkspaceScope,
     auth::RuntimeIdentityMaterial,
@@ -382,6 +385,16 @@ async fn lifecycle_real_import_recovers_only_same_session_positive_receipt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires pinned PostgreSQL 17 and a private fixture socket"]
 async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart() {
+    run_combined_rehearsal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires pinned PostgreSQL 17 and a private fixture socket"]
+async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart_populated() {
+    run_combined_rehearsal(true).await;
+}
+
+async fn run_combined_rehearsal(populated: bool) {
     use crate::{
         config_source::WorkspaceConfigSchemaProvider, policy_config::PermissionConfigSchemaProvider,
     };
@@ -402,10 +415,17 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart(
         .create_subject(SubjectRole::new("synthetic").unwrap())
         .unwrap()
         .id;
+    let removed_subject = populated.then(|| {
+        subject_store
+            .create_subject(SubjectRole::new("synthetic").unwrap())
+            .unwrap()
+            .id
+    });
     let native = std::slice::from_ref(&subject_store);
     let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
-    let parent = WorkerRef::new(WorkerId::now_v7());
-    let successor = WorkerRef::new(WorkerId::now_v7());
+    let parent = WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000001").unwrap());
+    let successor =
+        WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000002").unwrap());
     let worker_id = parent.worker_id.to_string();
     let mut seeded = None;
     // One SQLite v157 archive: access/JTI and Ticket history from archive_at,
@@ -461,10 +481,29 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart(
                 CONTENT,
                 "original",
             );
+            if let Some(removed_subject) = &removed_subject {
+                fully_populated_rehearsal::seed(db);
+                seed_subject_history(
+                    db,
+                    &store,
+                    &subject_store,
+                    &actor.account_id,
+                    removed_subject,
+                );
+                // Open of the SQLite store drains these old Job migrations.
+                // Retain their pending evidence only after all fixture opens.
+                fully_populated_rehearsal::seed_job_reference_migration(db);
+                db.execute_batch("ANALYZE main;").unwrap();
+            }
             seeded = Some((actor, old_policy, id, target));
         });
     });
     let (actor, old_policy, id, target) = seeded.unwrap();
+    let coverage = populated.then(|| fully_populated_rehearsal::Coverage::read(&archive));
+    let unresolved = coverage
+        .as_ref()
+        .map(|coverage| coverage.unresolved())
+        .unwrap_or_default();
     let archive_bytes = std::fs::read(&archive).unwrap();
     let runtime = tempfile::tempdir().unwrap();
     let runtimes = [prepare_original_runtime(
@@ -485,6 +524,21 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart(
             CONTENT,
         )
         .unwrap();
+
+    if populated {
+        let probe = fully_populated_rehearsal::storage_origins_probe(&archive);
+        let error = Snapshot::read_with_lifecycle(&probe, native, Some(&root), Some(&runtimes))
+            .err()
+            .expect("SQLite owner provenance must not be admitted as PG authority");
+        let table = fully_populated_rehearsal::STORAGE_ORIGINS;
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unsupported nonempty SQLite table: {table}")),
+            "{error}"
+        );
+        eprintln!("Admission negative control: populated {table} rejected ({error})");
+    }
 
     let mut pg = pg_fixture::PgFixture::start().await;
     let config = pg.config();
@@ -508,6 +562,21 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart(
             PostgresCatalog::import_synthetic_sqlite_workspace_with_lifecycle(
                 &archive,
                 endpoint(&config),
+                &runtimes,
+            )
+            .await,
+            if populated {
+                "original Host secret master key"
+            } else {
+                "original native Subject store"
+            },
+        ),
+        (
+            PostgresCatalog::import_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
+                &archive,
+                endpoint(&config),
+                &root,
+                &[],
                 &runtimes,
             )
             .await,
@@ -662,4 +731,91 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart(
     drop(catalog);
     assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
     pg.stop();
+    eprintln!(
+        "PG v32 import, exact reconciliation (including forced mismatch), restart, and isolated catalog operations passed"
+    );
+    assert!(
+        unresolved.is_empty(),
+        "unseeded SQLite v157 source tables: {unresolved:?}"
+    );
+}
+
+fn seed_subject_history(
+    db: &Connection,
+    store: &SqliteWorkspaceStore,
+    native: &subjektiv::SubjektivStore,
+    account: &str,
+    removed_subject: &str,
+) {
+    use server_api::subject_policy::{
+        SubjectPermissionPolicyAction, SubjectPermissionPolicyMutation,
+    };
+
+    let permissions = worker::feature::permissions::builtin_permission_registry(
+        feature_permissions::WorkspaceId::parse("workspace").unwrap(),
+    )
+    .unwrap();
+    let enrolled = store
+        .enroll_created_subject_policy("workspace", account, native, removed_subject, || {
+            Ok(((), permissions.host().clone()))
+        })
+        .unwrap()
+        .unwrap();
+    store
+        .mutate_subject_permission_policy(
+            "workspace",
+            account,
+            removed_subject,
+            &SubjectPermissionPolicyMutation {
+                operation_id: "rehearsal-subject-policy-remove".into(),
+                expected_change_id: Some(enrolled.change_id),
+                action: SubjectPermissionPolicyAction::Remove,
+            },
+            permissions.host(),
+        )
+        .unwrap();
+
+    let singleton = subjektiv::subject_worker_singleton_key(removed_subject).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE worker_create_reservations SET singleton_key=?1, singleton_generation=1
+            WHERE workspace_id='workspace' AND allocation_key='failed' AND state='removed'",
+            [&singleton]
+        )
+        .unwrap(),
+        1
+    );
+    db.execute(
+        "INSERT INTO subject_create_recoveries VALUES
+            ('workspace','external','compensated',?1,1,'rehearsal-subject-recovery','create',1)",
+        [&singleton],
+    )
+    .unwrap();
+    db.execute("INSERT INTO subject_worker_releases
+            (workspace_id,runtime_id,worker_id,singleton_key,singleton_generation,binding_id,operation_id,proof,completed,cancelled)
+            VALUES ('workspace','external','compensated',?1,1,'original','rehearsal-subject-release','runtime_disconnected',1,0)", [&singleton]).unwrap();
+
+    // Preserve a pinned, unfinished removal as offline evidence, not as
+    // authorization to complete it or adopt the deletion fence.
+    db.execute_batch("INSERT INTO worker_removal_operations
+            (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
+             worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,
+             archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at)
+        VALUES ('rehearsal-subject-pinned-removal','fixture-plan','fixture-pinned-request','workspace',
+                'external','unknown','t3','fixture-policy','fixture-policy-digest','purge','purge',
+                'forever','purge','[]','executing','synthetic','t4','t4');
+        INSERT INTO subject_deletions VALUES
+            ('workspace','rehearsal-erased-subject','rehearsal-subject-delete',0,0);
+        INSERT INTO subject_deletion_workers VALUES
+            ('workspace','rehearsal-erased-subject','external','unknown',0,NULL,0);
+        INSERT INTO subject_deletion_jobs VALUES ('workspace','rehearsal-erased-subject','rehearsal-erased-job');
+        INSERT INTO subject_deletion_allocations VALUES ('workspace','rehearsal-erased-subject','failed');").unwrap();
+    assert_eq!(db.execute("INSERT INTO subject_deletion_removals
+          (workspace_id,subject_id,runtime_id,worker_id,operation_id,input_fingerprint,request_json,completed)
+        SELECT workspace_id,'rehearsal-erased-subject',runtime_id,worker_id,operation_id,input_fingerprint,
+          json_object('workspace_id',workspace_id,'source_runtime_id',runtime_id,'worker_id',worker_id,
+              'operation_id',operation_id,'input_fingerprint',input_fingerprint,'archive_id',archive_id,
+              'removed_at',created_at,'policy_id',policy_id,'session_disposition',session_disposition,
+              'diagnostics_disposition',diagnostics_disposition,'source_created_at','t1'),0
+        FROM worker_removal_operations WHERE operation_id='rehearsal-subject-pinned-removal' AND state='executing'", []).unwrap(), 1);
 }
