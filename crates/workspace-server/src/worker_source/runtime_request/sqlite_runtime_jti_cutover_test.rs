@@ -197,12 +197,16 @@ async fn signed_runtime_jti_cutoff_denials_do_not_require_a_receipt() {
     assert_eq!(first.authentication_binding_id, binding.binding_id);
     let original_receipt = (claims.exp, timestamp(ISSUED_AT));
     assert_eq!(receipt(&claims), Some(original_receipt.clone()));
-    let at_expiry = verify_at(&proof, claims.exp).await.unwrap_err();
-    assert_eq!(
-        (at_expiry.reason, at_expiry.verification),
-        ("replay", "request_verified")
-    );
-    assert_eq!(receipt(&claims), Some(original_receipt));
+    // Verifier samples at exp and then one second earlier (skew/backstep).
+    // In either order the still-effective replay row denies the request.
+    for observed_now in [claims.exp, claims.exp - 1] {
+        let denial = verify_at(&proof, observed_now).await.unwrap_err();
+        assert_eq!(
+            (denial.reason, denial.verification),
+            ("replay", "request_verified")
+        );
+        assert_eq!(receipt(&claims), Some(original_receipt.clone()));
+    }
 
     // A different, freshly signed request drives ordinary expiry cleanup. Trust
     // is unchanged, but the old receipt no longer exists at the first safe second.
@@ -474,6 +478,36 @@ async fn signed_runtime_jti_remains_consumed_across_sqlite_catalog_import() {
     assert_eq!(pg_receipt(&observer, &claims.jti).await, receipt);
     println!(
         "PG: supported owner CAS accepted fresh proof and committed its receipt; exact old proof denied by signature while unexpired"
+    );
+
+    // PostgreSQL admission is intentionally not a global prune. Exercise
+    // the separate bounded maintenance operation at equality, after a
+    // backstep, and then past expiry. Never present the proof after pruning.
+    for (seconds, retained) in [
+        (claims.exp, true),
+        (claims.exp - 1, true),
+        (claims.exp + 1, false),
+    ] {
+        let removed = catalog
+            .authority()
+            .prune_expired(seconds.try_into().unwrap(), 16)
+            .await
+            .unwrap();
+        assert_eq!(removed == 0, retained, "maintenance sample {seconds}");
+        let row = observer
+            .query_opt(TARGET_JTI, &[&WORKSPACE, &RUNTIME, &claims.jti])
+            .await
+            .unwrap();
+        let observed = row.map(|row| (row.get(0), row.get(1)));
+        assert_eq!(
+            observed,
+            retained.then(|| receipt.clone()),
+            "maintenance sample {seconds}"
+        );
+    }
+    assert_eq!(sqlite_receipt(&read_archive(&archive)), receipt);
+    println!(
+        "PG: migrated JTI retained at equality and after a backstep; faster cleanup pruned it without altering the sealed archive"
     );
 
     drop(catalog);
