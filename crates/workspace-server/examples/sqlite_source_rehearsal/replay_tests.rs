@@ -1,4 +1,6 @@
-use super::{copy, fixture, read_snapshot};
+use super::{compare, copy, fixture, read_snapshot};
+use rusqlite::OptionalExtension;
+use std::path::Path;
 use yoi_workspace_server::{
     ControlPlaneStore, SqliteWorkspaceStore,
     store::{
@@ -6,6 +8,162 @@ use yoi_workspace_server::{
         WorkspaceRuntimeBindingMutation,
     },
 };
+
+const COPIED_EXPIRY: u64 = 200;
+
+fn receipt(path: &Path, jti: &str) -> Option<(u64, String)> {
+    read_snapshot(path)
+        .unwrap()
+        .query_row(
+            "SELECT expires_at,consumed_at FROM worker_mutation_source_proof_jtis
+             WHERE workspace_id='ws' AND runtime_id='runtime' AND jti=?1",
+            [jti],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sqlite_jti_survives_copy_and_cleanup_at_equality_or_earlier() {
+    let (dir, db, writer) = fixture();
+    drop(writer);
+    let store = SqliteWorkspaceStore::open(&db).unwrap();
+    assert!(
+        store
+            .consume_worker_mutation_source_jti("ws", "runtime", "prior", COPIED_EXPIRY, 100, "t1")
+            .await
+            .unwrap()
+    );
+
+    let archive = dir.path().join("archive.db");
+    let restored = dir.path().join("restored.db");
+    copy(&db, &archive).unwrap();
+    copy(&archive, &restored).unwrap();
+    compare(&db, &restored).unwrap();
+    let saved = Some((COPIED_EXPIRY, "t1".into()));
+    assert_eq!(receipt(&restored, "prior"), saved);
+
+    // Keep the copies read-only; an archive comparison does not authorize
+    // adoption. Only distinct storage markers drive cleanup on the source.
+    // Never re-submit the prior JTI or present a signed request in this test.
+    for (marker, now, retains_prior) in [
+        ("at-expiry", COPIED_EXPIRY, true),
+        ("earlier-sample", COPIED_EXPIRY - 1, true),
+        ("later-sample", COPIED_EXPIRY + 1, false),
+    ] {
+        assert!(
+            store
+                .consume_worker_mutation_source_jti(
+                    "ws",
+                    "other-runtime",
+                    marker,
+                    300,
+                    now,
+                    "control"
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            receipt(&db, "prior"),
+            if retains_prior { saved.clone() } else { None },
+            "{marker}"
+        );
+    }
+    assert_eq!(receipt(&archive, "prior"), saved);
+    assert_eq!(receipt(&restored, "prior"), saved);
+}
+
+#[test]
+fn unknown_or_insufficient_clock_evidence_keeps_the_rehearsal_fenced() {
+    // Test-only time evidence for the README's Runtime request/mixed-family
+    // contract, not a production admission gate. Assume all non-clock
+    // conditions are established and expiry cleanup is the only receipt loss.
+    let floor = |sample: u64, skew: Option<u64>, rollback: Option<u64>| {
+        sample.checked_sub(skew?)?.checked_sub(rollback?)
+    };
+    let time_evidence_suffices = |missing_expiry_bound: Option<u64>,
+                                  verifier_floor: Option<u64>,
+                                  cleanup_ceiling: Option<u64>| {
+        verifier_floor.is_some_and(|floor| {
+            missing_expiry_bound.is_some_and(|bound| floor > bound)
+                && (floor > COPIED_EXPIRY
+                    || cleanup_ceiling.is_some_and(|ceiling| ceiling <= COPIED_EXPIRY))
+        })
+    };
+    let maintained_201 = floor(201, Some(0), Some(0));
+    let skewed_to_200 = floor(201, Some(1), Some(0));
+    let rolled_back_to_200 = floor(201, Some(0), Some(1));
+    assert_eq!(skewed_to_200, Some(200));
+    assert_eq!(rolled_back_to_200, Some(200));
+    for (case, bound, verifier_floor, cleanup_ceiling, expected) in [
+        (
+            "maintained past expiry",
+            Some(200),
+            maintained_201,
+            None,
+            true,
+        ),
+        (
+            "equality from skew",
+            Some(200),
+            skewed_to_200,
+            Some(200),
+            false,
+        ),
+        (
+            "equality from rollback",
+            Some(200),
+            rolled_back_to_200,
+            Some(200),
+            false,
+        ),
+        (
+            "unknown rollback bound",
+            Some(200),
+            floor(201, Some(0), None),
+            Some(200),
+            false,
+        ),
+        (
+            "unknown proof bound despite elapsed time",
+            None,
+            floor(10_000, Some(0), Some(0)),
+            None,
+            false,
+        ),
+        // All missing-at-backup proofs are expired, but the retained receipt
+        // expires at 200. Compare proven retention with faster/unknown cleanup.
+        (
+            "cleanup bounded at equality",
+            Some(199),
+            skewed_to_200,
+            Some(200),
+            true,
+        ),
+        (
+            "cleanup ahead of verifier",
+            Some(199),
+            skewed_to_200,
+            Some(201),
+            false,
+        ),
+        (
+            "cleanup bound unknown",
+            Some(199),
+            skewed_to_200,
+            None,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            time_evidence_suffices(bound, verifier_floor, cleanup_ceiling),
+            expected,
+            "{case}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn a_verified_archive_can_lack_a_consumed_jti_after_rebinding() {
@@ -32,7 +190,7 @@ async fn a_verified_archive_can_lack_a_consumed_jti_after_rebinding() {
         .unwrap();
     assert!(
         store
-            .consume_worker_mutation_source_jti("ws", "runtime", "prior", 200, 100, "t1")
+            .consume_worker_mutation_source_jti("ws", "runtime", "prior", COPIED_EXPIRY, 100, "t1")
             .await
             .unwrap()
     );
@@ -59,16 +217,10 @@ async fn a_verified_archive_can_lack_a_consumed_jti_after_rebinding() {
     );
     let before = dir.path().join("before-removal.db");
     copy(&db, &before).unwrap();
-    let saved: (i64, String) = read_snapshot(&before)
-        .unwrap()
-        .query_row(
-            "SELECT expires_at,consumed_at FROM worker_mutation_source_proof_jtis
-         WHERE workspace_id='ws' AND runtime_id='runtime' AND jti='prior'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(saved, (200, "t1".into()));
+    assert_eq!(
+        receipt(&before, "prior"),
+        Some((COPIED_EXPIRY, "t1".into()))
+    );
 
     store
         .reserve_runtime_removal(
