@@ -49,6 +49,8 @@ pub mod runtime_settings;
 pub mod runtime_subscription;
 pub mod server;
 pub mod skills;
+#[cfg(unix)]
+mod sqlite_import_files;
 pub mod store;
 pub mod subject_policy;
 mod subject_policy_source;

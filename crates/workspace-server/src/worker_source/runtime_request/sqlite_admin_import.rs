@@ -104,17 +104,8 @@ pub(super) fn open_archive(path: &Path) -> Result<Connection> {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(reject("expected a regular SQLite archive file"));
     }
-    // Refuse any adjacent journal, even an empty or dangling one. The caller
-    // must keep this sealed copy offline; do not checkpoint or clean it up.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        match fs::symlink_metadata(sidecar) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(reject("SQLite archive must not have journal sidecars")),
-        }
-    }
+    crate::sqlite_import_files::require_no_sidecars(path)?;
+    crate::sqlite_import_files::require_rollback_header(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::ZERO)?;
     conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;")?;

@@ -655,7 +655,7 @@ impl PostgresCatalog {
 )]
 mod postgres;
 #[cfg(unix)]
-pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
+pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog, SqliteImport};
 #[cfg(unix)]
 pub(crate) use postgres::plugin_data as postgres_plugin_data;
 #[cfg(unix)]

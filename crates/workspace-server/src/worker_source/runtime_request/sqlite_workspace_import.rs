@@ -69,6 +69,116 @@ const USER_NOTIFICATION_CHANGE_SEQUENCE: &str =
 const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_seq";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
+/// Inputs for the offline product command; serving uses the same catalog configuration.
+pub struct SqliteImport<'a> {
+    pub path: &'a Path,
+    pub sealed_archive: bool,
+    pub verify_only: bool,
+    pub drive_root: Option<&'a Path>,
+    pub signing_material_dir: &'a Path,
+}
+
+impl PostgresCatalog {
+    /// Capture a stopped input, use the established conversion, then reconcile
+    /// on an independent read-only PG connection before reporting success.
+    pub async fn migrate_sqlite_for_serve(
+        input: SqliteImport<'_>,
+        endpoint: CatalogEndpoint<'_>,
+    ) -> Result<()> {
+        use crate::sqlite_import_files::SealedCopy;
+        let host = match input.drive_root {
+            Some(_) if input.sealed_archive => {
+                return Err(reject(
+                    "drive_data_root requires --source with the retained original inode",
+                ));
+            }
+            Some(root) => {
+                let host = super::HostFeaturePlacement::new(root.into())?;
+                host.verify_directories()?;
+                let owner = SealedCopy::capture(
+                    &super::feature_storage_root(root).join(".owner.sqlite"),
+                    false,
+                )?;
+                Some((host, owner))
+            }
+            None => None,
+        };
+        let source = SealedCopy::capture(input.path, input.sealed_archive)?;
+        let confirm_placement = || -> Result<()> {
+            if let Some((host, owner)) = &host {
+                host.verify_parked_import_source(&source, owner)?;
+            }
+            Ok(())
+        };
+        confirm_placement()?;
+        let archived =
+            Snapshot::read_with_subjects_and_placement(source.path(), &[], input.drive_root)?;
+        if !input.sealed_archive {
+            validate_signing_material(source.path(), input.signing_material_dir)?;
+        }
+        let placement = host.as_ref().map(|(host, _)| host.binding());
+        let recheck = || -> Result<()> {
+            source.recheck()?;
+            if let Some((_, owner)) = &host {
+                owner.recheck()?;
+            }
+            confirm_placement()
+        };
+        recheck()?;
+        if !input.verify_only {
+            archived
+                .import_checked(
+                    endpoint,
+                    async |tx| {
+                        if let Some(binding) = &placement {
+                            super::super::drive::bind_verified_placement(tx, binding).await?;
+                        }
+                        Ok(())
+                    },
+                    recheck,
+                )
+                .await?;
+        }
+        let verified = archived
+            .verify_readonly(endpoint, placement.as_ref())
+            .await
+            .and_then(|()| recheck());
+        if input.verify_only {
+            verified
+        } else {
+            verified.map_err(|error| reject(format!("PostgreSQL import committed, but independent verification did not pass; do not rerun import or start serving: {error}")))
+        }
+    }
+}
+
+fn validate_signing_material(archive: &Path, directory: &Path) -> Result<()> {
+    use crate::{
+        store::WorkspaceSigningIdentityRecord,
+        workspace_signing_identity::{FsWorkspaceSigningMaterialStore, validated_signing_key},
+    };
+    let conn = open_archive(archive)?;
+    let mut statement = conn.prepare("SELECT workspace_id,key_id,algorithm,public_key,public_key_fingerprint,private_material_ref,state,created_at,provisioned_at,updated_at FROM workspace_signing_identities")?;
+    let rows = statement.query_map([], |r| {
+        Ok(WorkspaceSigningIdentityRecord {
+            workspace_id: r.get(0)?,
+            key_id: r.get(1)?,
+            algorithm: r.get(2)?,
+            public_key: r.get(3)?,
+            public_key_fingerprint: r.get(4)?,
+            private_material_ref: r.get(5)?,
+            state: r.get(6)?,
+            created_at: r.get(7)?,
+            provisioned_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    })?;
+    let materials = FsWorkspaceSigningMaterialStore::new(directory.into());
+    for identity in rows {
+        validated_signing_key(&materials, &identity?).map_err(|_| reject("source Workspace signing materials are missing or do not match signing_material_dir; no key is copied or regenerated"))?;
+    }
+    Ok(())
+}
+
 impl PostgresCatalog {
     /// Import a sealed archive into an owned, empty, private-socket PG
     /// database. The caller must exclude **all** writers, retain the archive and
@@ -1475,6 +1585,40 @@ impl Snapshot {
         endpoint: CatalogEndpoint<'_>,
         before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.import_checked(endpoint, before_reconcile, || Ok(()))
+            .await
+    }
+
+    async fn verify_readonly(
+        &self,
+        endpoint: CatalogEndpoint<'_>,
+        placement: Option<&super::super::drive::Placement>,
+    ) -> Result<()> {
+        let id = endpoint.catalog_id.to_string();
+        import_store(endpoint)?
+            .0
+            .transact(async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .await
+                    .map_err(unavailable)?;
+                self.validate_ticket_read_shapes(tx).await?;
+                self.reconcile(tx, &id).await?;
+                if super::super::drive::read_placement(tx).await?.as_ref() != placement {
+                    return Err(reject(
+                        "PostgreSQL target native placement does not match the configuration",
+                    ));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn import_checked(
+        &self,
+        endpoint: CatalogEndpoint<'_>,
+        before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let id = endpoint.catalog_id.to_string();
         let store = import_store(endpoint)?;
         store
@@ -1565,7 +1709,8 @@ impl Snapshot {
                     .await
                     .map_err(unavailable)?;
                 before_reconcile(tx).await?;
-                self.reconcile(tx, &id).await
+                self.reconcile(tx, &id).await?;
+                before_commit()
             })
             .await
     }

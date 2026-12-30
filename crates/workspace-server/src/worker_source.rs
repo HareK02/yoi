@@ -40,7 +40,7 @@ pub(crate) use runtime_request::{
 };
 #[cfg(unix)]
 #[doc(hidden)]
-pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
+pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog, SqliteImport};
 #[cfg(unix)]
 pub(crate) use runtime_request::{JobWorkerReservation, PluginToolAdmission};
 pub use runtime_request::{

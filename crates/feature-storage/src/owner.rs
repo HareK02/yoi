@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
         Ok(ScopeCatalog::Available(catalog))
     }
 
-    fn deleted(catalog: &Connection, scope: &str) -> Result<bool> {
+    pub(super) fn deleted(catalog: &Connection, scope: &str) -> Result<bool> {
         Ok(catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM storage_deletions WHERE scope=?1)",
             [scope],
@@ -247,7 +247,7 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
         Self::current_binding(&catalog, scope, feature)
     }
 
-    fn current_binding(
+    pub(super) fn current_binding(
         catalog: &Connection,
         scope: &str,
         feature: &str,

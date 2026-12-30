@@ -441,6 +441,39 @@ impl FeatureStorage {
         binding.check_database(&snapshot)
     }
 
+    /// Checks a stopped Host's private snapshots against the physical identity of
+    /// the captured catalog file. The caller supplies consistent, read-only
+    /// snapshots of this owner's ledger and catalog, fences all old writers and
+    /// rechecks their provenance before publishing. No SQLite opens on the
+    /// original paths and no lock/owner initialization are performed here.
+    pub fn verify_captured_host_catalog(
+        &self,
+        owner_snapshot: &Connection,
+        catalog_snapshot: &Connection,
+        original_device_inode: (u64, u64),
+    ) -> Result<()> {
+        let scope = "_host_catalog";
+        if !owner_snapshot.is_readonly(rusqlite::MAIN_DB)?
+            || !catalog_snapshot.is_readonly(rusqlite::MAIN_DB)?
+            || legacy_owner::fenced(&self.inner.root, scope)?
+            || owner::Lifecycle::deleted(owner_snapshot, scope)?
+        {
+            return Err(FeatureStorageError::Identity(
+                "Host catalog ownership snapshot is not eligible".into(),
+            ));
+        }
+        let binding = owner::Lifecycle::current_binding(owner_snapshot, scope, "catalog")?
+            .ok_or_else(|| {
+                FeatureStorageError::Identity("no current Host catalog ownership record".into())
+            })?;
+        if (binding.device, binding.inode) != original_device_inode {
+            return Err(FeatureStorageError::Identity(
+                "retained catalog is not the owned physical database".into(),
+            ));
+        }
+        binding.check_database(catalog_snapshot)
+    }
+
     /// Restricts storage to a Host-issued scope.
     /// A scope is a physical sharing boundary; it creates no Workspace record or model authorization credentials.
     /// The same API supports Backend Workspace IDs and persistent local Host scope IDs.

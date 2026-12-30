@@ -119,7 +119,9 @@ impl DrivePlacement {
     }
 }
 
-async fn read_placement(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<Placement>> {
+pub(super) async fn read_placement(
+    tx: &tokio_postgres::Transaction<'_>,
+) -> Result<Option<Placement>> {
     tx.query_opt(
         "SELECT data_directory, feature_directory FROM drive_storage_placement WHERE singleton",
         &[],

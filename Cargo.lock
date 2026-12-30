@@ -7872,6 +7872,7 @@ dependencies = [
  "flow",
  "futures",
  "job",
+ "libc",
  "manifest",
  "memory",
  "merge-request",

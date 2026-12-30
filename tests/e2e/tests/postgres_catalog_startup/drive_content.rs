@@ -381,24 +381,35 @@ async fn assert_drive_files_keep_local_commit_and_pg_revocation_order(selector: 
     product.finish();
 }
 
-#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
     assert_drive_cutover(true).await;
 }
 
-#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
     assert_drive_cutover(false).await;
 }
 
-#[cfg(all(feature = "postgres-catalog-validation", feature = "fixture-support"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
 async fn assert_drive_cutover(preexisting_drive: bool) {
     use super::{recovery::Legacy, workspace_import};
-    use yoi_workspace_server::worker_source::PostgresCatalog;
 
-    let product = Product::new();
+    let product = Product::with_selector(super::CatalogSelector::Product);
     let legacy = Legacy::new();
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let mut pg = PgFixture::start().await;
@@ -411,12 +422,23 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
     )
     .await;
     let digest = source.archive_digest();
-    let endpoint = || workspace_import::endpoint(&pg_config);
-    PostgresCatalog::import_sqlite_archive(&source.path, endpoint())
-        .await
-        .unwrap();
     let id = &source.id;
     let config = product.config("drive-cutover.toml", &pg_config, CATALOG_ID);
+    let copied_config = source.drive_root.join("server/drive-cutover.toml");
+    let mut doc: toml::Table = fs::read_to_string(config).unwrap().parse().unwrap();
+    doc.insert(
+        "signing_material_dir".into(),
+        toml::Value::String(
+            source
+                .drive_root
+                .join("server/workspace-signing-identities")
+                .to_str()
+                .unwrap()
+                .into(),
+        ),
+    );
+    fs::write(&copied_config, doc.to_string()).unwrap();
+    let config = copied_config;
     let wrong = product.config("drive-wrong-root.toml", &pg_config, CATALOG_ID);
     let unconfigured = product.config("drive-no-root.toml", &pg_config, CATALOG_ID);
     let wrong_root = product.fixture.root().canonicalize().unwrap().join("wrong");
@@ -430,25 +452,42 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
             .unwrap();
         assert!(!failed.status.success());
     };
+    let import = |path: &Path| {
+        product
+            .command(&[
+                "import-sqlite",
+                "--source",
+                path.to_str().unwrap(),
+                "--postgres-catalog",
+                config.to_str().unwrap(),
+            ])
+            .collect_private_output(WAIT)
+            .unwrap()
+    };
+    let canonical = source.drive_root.join("server/server.db");
+    let before = workspace_import::sqlite_files(&canonical);
+    let refused = import(&canonical);
+    assert!(!refused.status.success());
     assert!(
-        PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
-            &source.path,
-            endpoint(),
-            &wrong_root,
-        )
-        .await
-        .is_err()
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("park the stopped SQLite Server database")
     );
-    refuses(&wrong);
-    PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(
-        &source.path,
-        endpoint(),
-        &source.drive_root,
-    )
-    .await
-    .unwrap();
-    refuses(&config); // Old authority is still at its original path.
+    assert_eq!(workspace_import::sqlite_files(&canonical), before);
     workspace_import::park_shared_catalog(&legacy, &source.drive_root);
+    // The existing physical owner must match the retained inode; a manually
+    // prepared copy is not authority to adopt this native root.
+    let refused = import(&source.path);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not the owned physical database"));
+    let parked = legacy.fixture.root().join("parked-shared/server.db");
+    let before = workspace_import::sqlite_files(&parked);
+    let imported = import(&parked);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(workspace_import::sqlite_files(&parked), before);
     let mut file = source
         .drive
         .as_ref()

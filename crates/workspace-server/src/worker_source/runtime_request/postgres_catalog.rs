@@ -26,6 +26,7 @@ use crate::{
     store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},
     workspace_drive_host::reject_symlink_ancestors,
 };
+pub use sqlite_workspace_import::SqliteImport;
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
 // v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
@@ -115,6 +116,7 @@ const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sq
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
+#[derive(Clone, Copy)]
 pub struct CatalogEndpoint<'a> {
     pub socket_dir: &'a Path,
     pub port: u16,
@@ -236,6 +238,30 @@ impl HostFeaturePlacement {
                 "park the stopped SQLite Server database before opening native Feature storage on PostgreSQL".into(),
             )),
         }
+    }
+
+    pub(super) fn verify_parked_import_source(
+        &self,
+        source: &crate::sqlite_import_files::SealedCopy,
+        owner: &crate::sqlite_import_files::SealedCopy,
+    ) -> Result<()> {
+        self.verify_directories()?;
+        let original = ServerConfig::server_database_path_for_data_dir(&self.root);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            crate::sqlite_import_files::require_absent(
+                &crate::sqlite_import_files::sidecar(&original, suffix),
+                "legacy SQLite sidecars remain at the canonical catalog path",
+            )?;
+        }
+        if owner.original() != feature_storage_root(&self.root).join(".owner.sqlite") {
+            return Err(misplaced_feature_storage());
+        }
+        self.storage.verify_captured_host_catalog(
+            &owner.read_sealed()?,
+            &source.read_sealed()?,
+            source.device_inode(),
+        )?;
+        Ok(())
     }
 
     pub(super) fn binding(&self) -> (String, String) {

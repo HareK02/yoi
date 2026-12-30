@@ -76,10 +76,17 @@ struct MigrateOptions {
 #[derive(Debug)]
 struct ImportSqliteOptions {
     #[cfg_attr(not(unix), allow(dead_code))]
-    archive: PathBuf,
+    input: SqliteImportInput,
     postgres: PostgresSelection,
     #[cfg_attr(not(unix), allow(dead_code))]
     verify_only: bool,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum SqliteImportInput {
+    Source(PathBuf),
+    Archive(PathBuf),
 }
 
 #[derive(Debug)]
@@ -789,14 +796,13 @@ fn parse_skill_workspace_options(args: &[String]) -> Result<SkillWorkspaceOption
 }
 
 fn parse_import_sqlite_options(args: &[String]) -> Result<ImportSqliteOptions, CliError> {
-    let mut archive = None;
+    let mut input = None;
     let mut postgres = None;
     let mut verify_only = false;
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
-        let slot = match arg {
-            "--archive" => &mut archive,
-            "--postgres-catalog" => &mut postgres,
+        match arg {
+            "--source" | "--archive" | "--postgres-catalog" => {}
             "--verify-only" if !verify_only => {
                 verify_only = true;
                 continue;
@@ -806,21 +812,38 @@ fn parse_import_sqlite_options(args: &[String]) -> Result<ImportSqliteOptions, C
             }
             _ => return Err(CliError(format!("unknown import-sqlite option `{arg}`"))),
         };
-        if slot.is_some() {
-            return Err(CliError(format!("{arg} must be provided only once")));
-        }
         let value = iter
             .next()
             .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
             .ok_or_else(|| CliError(format!("{arg} requires a path")))?;
-        *slot = Some(value);
+        match arg {
+            "--source" | "--archive" if input.is_none() => {
+                input = Some(if arg == "--source" {
+                    SqliteImportInput::Source(value.into())
+                } else {
+                    SqliteImportInput::Archive(value.into())
+                });
+            }
+            "--postgres-catalog" if postgres.is_none() => postgres = Some(value),
+            "--postgres-catalog" => {
+                return Err(CliError(
+                    "--postgres-catalog must be provided only once".into(),
+                ));
+            }
+            _ => {
+                return Err(CliError(
+                    "provide exactly one --source <PATH> or --archive <PATH>".into(),
+                ));
+            }
+        }
     }
-    let archive =
-        archive.ok_or_else(|| CliError("import-sqlite requires --archive <PATH>".into()))?;
+    let input = input.ok_or_else(|| {
+        CliError("import-sqlite requires --source <PATH> or --archive <PATH>".into())
+    })?;
     let postgres = postgres
         .ok_or_else(|| CliError("import-sqlite requires --postgres-catalog <PATH>".into()))?;
     Ok(ImportSqliteOptions {
-        archive: archive.into(),
+        input,
         postgres: PostgresSelection::new(postgres, "--postgres-catalog"),
         verify_only,
     })
@@ -994,7 +1017,7 @@ fn parse_listen(value: &str) -> Result<SocketAddr, CliError> {
 
 fn print_help() {
     println!(
-        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server import-sqlite --archive <PATH> --postgres-catalog <PATH> [--verify-only]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
+        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server import-sqlite (--source <PATH> | --archive <PATH>) --postgres-catalog <PATH> [--verify-only]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
     );
 }
 
@@ -1016,21 +1039,32 @@ fn print_import_sqlite_help() {
 yoi-server import-sqlite
 
 Usage:
-  yoi-server import-sqlite --archive <PATH> --postgres-catalog <PATH> [--verify-only]
+  yoi-server import-sqlite (--source <PATH> | --archive <PATH>) --postgres-catalog <PATH> [--verify-only]
 
   Offline SQLite v157 to PostgreSQL catalog v32 (Unix sockets only).
-  Stop both Servers and exclude other writers.
-  --archive <PATH>          Sealed, standalone SQLite backup copy, opened read-only.
-                            Retain the original, untouched; never pass a live DB.
-  --postgres-catalog <PATH> Product catalog TOML (socket_dir, port, database, user,
-                            catalog_id). Use an owned, dedicated empty database.
-                            Native storage (drive_data_root) is not supported here.
-  --verify-only             Compare the same archive against a committed catalog
-                            before serving, without writing either database.
+  Stop both Servers and all other writers through verification. Keep the original
+  and all its sidecars intact; file checks cannot detect a WAL removed before capture.
+  --source <PATH>           Linux: original SQLite DB. Committed WAL is captured in
+                            private temporary storage without SQLite opening the original.
+                            Run as the source file owner (no-atime reads).
+  --archive <PATH>          Standalone, sealed DELETE-journal backup (no sidecars).
+  --postgres-catalog <PATH> Same product TOML as serve (socket_dir, port, database,
+                            user, catalog_id). Requires an owned dedicated empty DB.
+  --verify-only             Independently compare an existing target without importing;
+                            use to reconcile an unknown COMMIT, not as a normal step.
 
-  This does not authorize cutover or move signing material or native storage.
-  Unsupported archive state is rejected, including nonempty lifecycle scan offers
-  or lifecycle notification sources. After an unknown COMMIT outcome, verify;
+  Example (after stopping every writer):
+    yoi-server import-sqlite --source /data/yoi/server/server.db --postgres-catalog /config/catalog.toml
+    yoi-server serve --postgres-catalog /config/catalog.toml --listen 127.0.0.1:8787
+
+  The import includes independent verification. Do not use --initialize-empty-catalog
+  at startup. No signing keys, native storage or Runtime data are moved. For an
+  existing drive_data_root, use --source on the already-parked original inode;
+  the canonical legacy path and its sidecars must be absent. Keep all sidecars
+  with the parked DB. Configure the existing signing material where required.
+  Nonempty lifecycle state, ambiguous WAL and other unsupported source state
+  still cause refusal.
+  If the COMMIT outcome is unknown, keep both Servers stopped and verify;
   do not retry the import blindly."
     );
 }
@@ -1187,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn import_sqlite_requires_explicit_archive_and_product_catalog() {
+    fn import_sqlite_requires_exactly_one_input_and_product_catalog() {
         let args = |values: &[&str]| {
             values
                 .iter()
@@ -1205,14 +1239,39 @@ mod tests {
         .unwrap() else {
             panic!("expected archive import options");
         };
-        assert_eq!(options.archive, PathBuf::from("backup.db"));
+        assert!(
+            matches!(options.input, SqliteImportInput::Archive(path) if path == Path::new("backup.db"))
+        );
         assert_eq!(options.postgres.path, PathBuf::from("target.toml"));
         assert!(!options.postgres.validation);
         assert!(options.verify_only);
+        let Command::ImportSqlite(source) = parse_command(&args(&[
+            "import-sqlite",
+            "--source",
+            "server.db",
+            "--postgres-catalog",
+            "target.toml",
+        ]))
+        .unwrap() else {
+            panic!("expected stopped source import options");
+        };
+        assert!(
+            matches!(source.input, SqliteImportInput::Source(path) if path == Path::new("server.db"))
+        );
+        assert!(!source.verify_only);
         for rejected in [
             &["import-sqlite"][..],
             &["import-sqlite", "--postgres-catalog", "catalog.toml"],
             &["import-sqlite", "--archive", "backup.db"],
+            &[
+                "import-sqlite",
+                "--source",
+                "server.db",
+                "--archive",
+                "backup.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
             &[
                 "import-sqlite",
                 "--archive",

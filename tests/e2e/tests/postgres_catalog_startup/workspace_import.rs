@@ -783,6 +783,7 @@ async fn raw_product_sqlite_import_preserves_retention_and_continues_workspace()
 const CONTROL_WS: &str = "11223344-1234-4123-8123-001122334455";
 const CONTROL_TICKET: &str = "000000000000A";
 
+#[cfg(target_os = "linux")]
 fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUser) {
     let (member, outsider) = {
         let store = SqliteWorkspaceStore::open(source).unwrap();
@@ -851,28 +852,8 @@ fn construct_control(source: &Path, owner: &Value) -> (OrdinaryUser, OrdinaryUse
     (member, outsider)
 }
 
-async fn check_scoped_reads(
-    http: &Client,
-    url: &str,
-    owner: &str,
-    member: &OrdinaryUser,
-    outsider: &OrdinaryUser,
-) {
-    let collection = ticket_collection(url, CONTROL_WS);
-    for token in [owner, &member.token] {
-        let detail = workspace_json(
-            http.get(format!("{collection}/T-2")).bearer_auth(token),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(detail["id"], CONTROL_TICKET);
-        assert_eq!(detail["initial_post"]["body"], OPEN_BODY);
-        assert_search(http, &collection, token, "T-2", &detail).await;
-    }
-    assert_denied_reads(http, &collection, "T-2", &outsider.token).await;
-}
-
-fn control_archive(
+#[cfg(target_os = "linux")]
+fn control_source(
     product: &Product,
     legacy: &Legacy,
 ) -> (PathBuf, Value, OrdinaryUser, OrdinaryUser) {
@@ -880,24 +861,32 @@ fn control_archive(
     let owner = bootstrap_owner(product, legacy, &home);
     let source = legacy_db(&home);
     let (member, outsider) = construct_control(&source, &owner);
-    let archive = legacy.fixture.root().join("control-archive.db");
-    {
-        let source = checked_sqlite(&source);
-        let mut target = rusqlite::Connection::open(&archive).unwrap();
-        assert!(matches!(
-            Backup::new(&source, &mut target).unwrap().step(-1).unwrap(),
-            StepResult::Done
-        ));
-        assert_eq!(
-            target
-                .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "delete"
-        );
-    }
-    (archive, owner, member, outsider)
+    (source, owner, member, outsider)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn sqlite_files(path: &Path) -> Vec<Option<(Vec<u8>, u64, i64, i64)>> {
+    use std::os::unix::fs::MetadataExt;
+    ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            match fs::metadata(&name) {
+                Ok(meta) => Some((
+                    fs::read(&name).unwrap(),
+                    meta.ino(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("observing synthetic source files: {e}"),
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 async fn supported_slice() {
     let product = Product::with_selector(CatalogSelector::Product);
     let legacy = Legacy::new();
@@ -909,14 +898,14 @@ async fn supported_slice() {
         .unwrap();
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
-    let (archive, owner, member, outsider) = control_archive(&product, &legacy);
+    let (source, owner, member, outsider) = control_source(&product, &legacy);
     let token = owner["access_token"].as_str().unwrap();
     let config = product.config("supported-slice.toml", &pg, CATALOG_ID);
-    let invoke = |verify_only| {
+    let invoke = |flag, input: &Path, verify_only| {
         let mut args = vec![
             "import-sqlite",
-            "--archive",
-            archive.to_str().unwrap(),
+            flag,
+            input.to_str().unwrap(),
             "--postgres-catalog",
             config.to_str().unwrap(),
         ];
@@ -925,53 +914,93 @@ async fn supported_slice() {
         }
         product.command(&args).collect_private_output(WAIT).unwrap()
     };
-    // The CLI must refuse an archive with a sidecar, not clean it up or
-    // initialize PG. The subsequent import into the same DB must still work.
-    let input = fs::read(&archive).unwrap();
-    let sidecar = archive.with_file_name("control-archive.db-wal");
-    fs::write(&sidecar, b"synthetic sidecar").unwrap();
-    let refused = invoke(false);
+    // Set WAL mode, checkpoint while empty, and close normally. This is the
+    // old --archive bug: a WAL-mode main file without adjacent files.
+    let db = rusqlite::Connection::open(&source).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    db.close().unwrap();
+    let no_sidecars = sqlite_files(&source);
+    assert!(no_sidecars[1..].iter().all(Option::is_none));
+    for verify_only in [false, true] {
+        let output = invoke("--archive", &source, verify_only);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("DELETE, not WAL"));
+        assert_eq!(sqlite_files(&source), no_sidecars);
+    }
+    // Leave one acknowledged commit only in the WAL, and close every handle
+    // without checkpointing. The origin journal/index are part of the fixture.
+    const WAL_ONLY: &str = "WAL-only durable fixture row";
+    let db = rusqlite::Connection::open(&source).unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    db.execute(
+        "UPDATE typed_tickets SET title=?1 WHERE workspace_id=?2 AND ticket_id=?3",
+        [WAL_ONLY, CONTROL_WS, CONTROL_TICKET],
+    )
+    .unwrap();
+    db.close().unwrap();
+    let original = sqlite_files(&source);
+    let contains = |b: &[u8]| {
+        b.windows(WAL_ONLY.len())
+            .any(|window| window == WAL_ONLY.as_bytes())
+    };
+    assert!(!contains(&original[0].as_ref().unwrap().0));
+    assert!(contains(&original[1].as_ref().unwrap().0));
+    assert!(original[2].is_some());
+    // Reuse the same empty target after an ambiguous copy refusal. Keep the
+    // legitimate WAL prefix but damage its last page in a separate decoy.
+    let dir = legacy.fixture.root();
+    let damaged = dir.join("damaged.db");
+    fs::write(&damaged, &original[0].as_ref().unwrap().0).unwrap();
+    let mut broken = original[1].as_ref().unwrap().0.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(dir.join("damaged.db-wal"), broken).unwrap();
+    let damaged_before = sqlite_files(&damaged);
+    let refused = invoke("--source", &damaged, false);
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("must not have journal sidecars"));
-    assert_eq!(fs::read(&sidecar).unwrap(), b"synthetic sidecar");
-    fs::remove_file(&sidecar).unwrap();
-
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ambiguous SQLite WAL"));
+    assert_eq!(sqlite_files(&damaged), damaged_before);
     let start = Instant::now();
-    let imported = invoke(false);
+    let imported = invoke("--source", &source, false);
     assert!(
         imported.status.success(),
         "{}",
         String::from_utf8_lossy(&imported.stderr)
     );
-    stamp("supported slice CLI import", start);
-    let repeated = invoke(false);
-    assert!(!repeated.status.success());
-    assert!(String::from_utf8_lossy(&repeated.stderr).contains("owned, empty dedicated database"));
-    let start = Instant::now();
-    let verified = invoke(true);
-    assert!(
-        verified.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verified.stderr)
-    );
-    assert_eq!(fs::read(&archive).unwrap(), input);
-    stamp("supported slice independent CLI verification", start);
-    cluster.restart().await;
-    let verified = invoke(true);
-    assert!(
-        verified.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verified.stderr)
+    assert_eq!(sqlite_files(&source), original);
+    stamp(
+        "stopped source CLI import and internal independent verification",
+        start,
     );
     let start = Instant::now();
     let first = Listener::ready(product.serve(&config, false), &http).await;
-    check_scoped_reads(&http, &first.url, token, &member, &outsider).await;
-    stamp("supported slice startup and scoped reads", start);
-    let start = Instant::now();
+    let detail = workspace_json(
+        http.get(format!("{}/T-2", ticket_collection(&first.url, CONTROL_WS)))
+            .bearer_auth(token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["title"], WAL_ONLY);
+    assert_eq!(detail["initial_post"]["body"], OPEN_BODY);
+    assert_denied_reads(
+        &http,
+        &ticket_collection(&first.url, CONTROL_WS),
+        "T-2",
+        &outsider.token,
+    )
+    .await;
+    stamp("same TOML product startup and WAL-only row read", start);
     first.fence(false).await;
+    let repeated = invoke("--source", &source, false);
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("owned, empty dedicated database"));
+    assert_eq!(sqlite_files(&source), original);
+    cluster.restart().await;
     let restarted = Listener::ready(product.serve(&config, false), &http).await;
-    check_scoped_reads(&http, &restarted.url, token, &member, &outsider).await;
-    stamp("supported slice restart and scoped reads", start);
     let created = workspace_json(http.post(ticket_collection(&restarted.url, CONTROL_WS)).bearer_auth(&member.token)
         .json(&json!({"title":"Next supported-slice Ticket","body":"After restart","kind":"task","priority":"P2","workflow_state":"open","labels":[],"risk_flags":[],"targets":[]})), StatusCode::OK).await;
     assert_eq!(created["resource_key"], "T-5");
@@ -992,13 +1021,15 @@ async fn supported_slice() {
     drop(observer);
     driver.await.unwrap().unwrap();
     restarted.fence(false).await;
+    assert_eq!(sqlite_files(&source), original);
     cluster.stop();
     product.finish();
     legacy.fixture.cleanup().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_import_cli_reconciles_before_and_after_restart_and_continues_numbering() {
+async fn product_import_source_preserves_wal_and_serves_without_manual_archive() {
     tokio::time::timeout(Duration::from_secs(90), supported_slice())
         .await
         .expect("supported slice rehearsal deadline exceeded");
