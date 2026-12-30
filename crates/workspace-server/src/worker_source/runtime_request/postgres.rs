@@ -172,6 +172,51 @@ pub(super) const AUTHORITY_SCHEMA: &str = concat!(
 // Neither opening a connection nor checking a proof creates or repairs tables.
 pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
 
+/// A live-cluster identity, not a logical catalog row that pg_dump copies.
+/// The database OID also distinguishes a dropped/recreated database in the
+/// same cluster. Supported transfers require one physical primary authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PgDatabaseIdentity {
+    system_identifier: i64,
+    database_oid: u32,
+}
+
+impl PgDatabaseIdentity {
+    async fn observe(client: &impl tokio_postgres::GenericClient) -> Result<Self> {
+        let invalid = || {
+            Error::Config("cannot read PostgreSQL physical database identity; the dedicated role needs EXECUTE on pg_catalog.pg_control_system()".into())
+        };
+        let row = client
+            .query_one(
+                "SELECT c.system_identifier, d.oid FROM pg_catalog.pg_control_system() AS c
+             JOIN pg_catalog.pg_database AS d ON d.datname = pg_catalog.current_database()",
+                &[],
+            )
+            .await
+            .map_err(|_| invalid())?;
+        let system_identifier = row.try_get(0).map_err(|_| invalid())?;
+        let database_oid = row.try_get(1).map_err(|_| invalid())?;
+        if system_identifier == 0 || database_oid == 0 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            system_identifier,
+            database_oid,
+        })
+    }
+
+    async fn require(self, client: &impl tokio_postgres::GenericClient) -> Result<()> {
+        if Self::observe(client).await? != self {
+            return Err(Error::Config(
+                "PostgreSQL physical database identity does not match the Host catalog transfer"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// An exclusive lease per operation, with no queue for saturated callers. The
 /// idle-list lock is never held across I/O. A lease is returned only after a
 /// successful operation with known session state; errors, deadlines and dropped
@@ -182,6 +227,7 @@ struct PgPool {
     slots: Semaphore,
     idle: Mutex<Vec<PgSession>>,
     catalog_identity: Option<String>,
+    physical_database: Option<PgDatabaseIdentity>,
     local_runtime_bindings_only: bool,
     budget: Duration,
 }
@@ -255,6 +301,7 @@ impl PgPool {
             slots: Semaphore::new(capacity),
             idle: Mutex::new(Vec::new()),
             catalog_identity: None,
+            physical_database: None,
             local_runtime_bindings_only: false,
             budget,
         })
@@ -282,6 +329,19 @@ impl PgPool {
                 session.client.batch_execute(&format!(
                     "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'"
                 )).await.map_err(unavailable)?;
+                // A recycled Client stays on its original session; every new
+                // session must establish the physical authority before use.
+                if let Some(expected_database) = self.physical_database {
+                    expected_database.require(&session.client).await.map_err(|error| {
+                        if self.catalog_identity.is_some() {
+                            // Runtime callers see an unavailable authority, not
+                            // a configuration diagnostic from pool admission.
+                            Error::DbExecutorUnavailable
+                        } else {
+                            error
+                        }
+                    })?;
+                }
                 if let Some(expected_id) = &self.catalog_identity {
                     catalog::check_catalog(&session.client, expected_id).await?;
                 }

@@ -85,7 +85,7 @@ impl PostgresCatalog {
         input: SqliteImport<'_>,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        use super::Handoff;
+        use super::{super::PgDatabaseIdentity, Handoff};
         use crate::sqlite_import_files::SealedCopy;
         let host = match input.drive_root {
             Some(_) if input.sealed_archive => {
@@ -119,19 +119,20 @@ impl PostgresCatalog {
             None => None,
         };
         let source = SealedCopy::capture(input.path, input.sealed_archive)?;
-        let handoff = if let Some((host, owner, _, prior)) = &host {
+        if let Some((host, owner, _, prior)) = &host {
             host.verify_retained_import_source(&source, owner)?;
-            let current = Handoff::prepare(host, endpoint, source.device_inode())?;
             if input.verify_only {
-                prior
+                let saved = prior
                     .as_ref()
-                    .ok_or_else(|| reject("no saved Host transfer to verify"))?
-                    .allow_verification(&current)?;
+                    .ok_or_else(|| reject("no saved Host transfer to verify"))?;
+                saved.allow_verification(&Handoff::prepare(
+                    host,
+                    endpoint,
+                    source.device_inode(),
+                    saved.physical_database(),
+                )?)?;
             }
-            Some(current)
-        } else {
-            None
-        };
+        }
         let archived =
             Snapshot::read_with_subjects_and_placement(source.path(), &[], input.drive_root)?;
         if !input.sealed_archive {
@@ -147,7 +148,9 @@ impl PostgresCatalog {
             Ok(())
         };
         recheck()?;
-        if !input.verify_only {
+        let imported_handoff = if input.verify_only {
+            None
+        } else {
             archived
                 .import_checked(
                     endpoint,
@@ -157,12 +160,21 @@ impl PostgresCatalog {
                         }
                         Ok(())
                     },
-                    || {
+                    async |tx| {
+                        let handoff = if let Some((host, ..)) = &host {
+                            // Obtain the identity from the same live transaction
+                            // that is about to commit, never from settings or
+                            // a separately opened connection.
+                            let database = PgDatabaseIdentity::observe(tx).await?;
+                            Some(Handoff::prepare(host, endpoint, source.device_inode(), database)?)
+                        } else {
+                            None
+                        };
                         recheck()?;
                         if let (Some((host, ..)), Some(handoff)) = (&host, &handoff) {
                             handoff.reserve(host)?;
                         }
-                        Ok(())
+                        Ok(handoff)
                     },
                 )
                 .await.map_err(|error| {
@@ -170,16 +182,27 @@ impl PostgresCatalog {
                         return reject(format!("PostgreSQL import outcome requires reconciliation; keep both Servers stopped and do not rerun import: {error}"));
                     }
                     error
-                })?;
-        }
+                })?
+        };
+        let handoff = host
+            .as_ref()
+            .and_then(|(_, _, _, prior)| prior.as_ref())
+            .or(imported_handoff.as_ref());
         let verified = archived
-            .verify_readonly(endpoint, placement.as_ref())
+            .verify_readonly(
+                endpoint,
+                placement.as_ref(),
+                handoff.map(Handoff::physical_database),
+            )
             .await
             .and_then(|()| recheck())
             .and_then(|()| {
-                if let (Some((host, _owner, _lease, prior)), Some(current)) = (host, handoff) {
+                if let Some((host, _owner, _lease, prior)) = host {
                     // Keep the lease until after publication (including recovery).
-                    prior.unwrap_or(current).finish(&host)?;
+                    prior
+                        .or(imported_handoff)
+                        .ok_or_else(|| reject("no validated Host transfer to finalize"))?
+                        .finish(&host)?;
                 }
                 Ok(())
             });
@@ -1625,7 +1648,7 @@ impl Snapshot {
         endpoint: CatalogEndpoint<'_>,
         before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.import_checked(endpoint, before_reconcile, || Ok(()))
+        self.import_checked(endpoint, before_reconcile, async |_| Ok(()))
             .await
     }
 
@@ -1633,9 +1656,12 @@ impl Snapshot {
         &self,
         endpoint: CatalogEndpoint<'_>,
         placement: Option<&super::super::drive::Placement>,
+        physical_database: Option<super::super::PgDatabaseIdentity>,
     ) -> Result<()> {
         let id = endpoint.catalog_id.to_string();
-        import_store(endpoint)?
+        let mut store = import_store(endpoint)?;
+        store.0.physical_database = physical_database;
+        store
             .0
             .transact(async |tx| {
                 tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -1653,12 +1679,12 @@ impl Snapshot {
             .await
     }
 
-    async fn import_checked(
+    async fn import_checked<T>(
         &self,
         endpoint: CatalogEndpoint<'_>,
         before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
-        before_commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        before_commit: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let id = endpoint.catalog_id.to_string();
         let store = import_store(endpoint)?;
         store
@@ -1750,7 +1776,7 @@ impl Snapshot {
                     .map_err(unavailable)?;
                 before_reconcile(tx).await?;
                 self.reconcile(tx, &id).await?;
-                before_commit()
+                before_commit(tx).await
             })
             .await
     }

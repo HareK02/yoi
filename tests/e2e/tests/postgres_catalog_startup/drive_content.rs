@@ -407,13 +407,18 @@ async fn product_drive_cutover_allows_first_use_on_the_original_unused_root() {
     feature = "fixture-support"
 ))]
 async fn assert_drive_cutover(preexisting_drive: bool) {
+    use std::os::unix::fs::MetadataExt;
+
     use super::{recovery::Legacy, workspace_import};
 
     let product = Product::with_selector(super::CatalogSelector::Product);
     let legacy = Legacy::new();
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let mut pg = PgFixture::start().await;
-    let pg_config = pg.config();
+    let admin = pg.config();
+    cutover_admin_sql(&admin, PROVISION_CUTOVER_ROLE).await;
+    let mut pg_config = admin.clone();
+    pg_config.user("fixture_cutover");
     let source = workspace_import::stop_and_archive_source(
         &product,
         &legacy,
@@ -445,6 +450,20 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
     fs::create_dir_all(wrong_root.join("server/feature-storage")).unwrap();
     Product::set_drive_root(&wrong, &wrong_root);
     Product::set_drive_root(&config, &source.drive_root);
+    let [Host::Unix(socket)] = pg_config.get_hosts() else {
+        panic!("expected one private PostgreSQL socket directory");
+    };
+    let socket_identity = || {
+        let metadata = fs::metadata(socket).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    let original_socket = socket_identity();
+    let config_bytes = fs::read(&config).unwrap();
+    let assert_same_endpoint = |pg: &PgFixture| {
+        assert_eq!(socket_identity(), original_socket);
+        assert_eq!(pg.config(), admin);
+        assert_eq!(fs::read(&config).unwrap(), config_bytes);
+    };
     let refuses = |path: &Path| {
         let failed = product
             .serve(path, false)
@@ -504,6 +523,22 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         "canonical legacy catalog path",
     );
     assert_eq!(workspace_import::sqlite_files(&canonical), before);
+    let marker = source
+        .drive_root
+        .join("server/feature-storage/.scope-locks/_host_catalog.lock");
+    if !preexisting_drive {
+        let before_marker = fs::read(&marker).unwrap_or_else(|error| {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            Vec::new()
+        });
+        product.refused(
+            import(&canonical, &config, false),
+            "cannot read PostgreSQL physical database identity",
+        );
+        assert_eq!(fs::read(&marker).unwrap_or_default(), before_marker);
+        assert_eq!(workspace_import::sqlite_files(&canonical), before);
+    }
+    cutover_admin_sql(&admin, GRANT_CUTOVER_IDENTITY).await;
     let imported = import(&canonical, &config, false)
         .collect_private_output(WAIT)
         .unwrap();
@@ -536,6 +571,8 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         assert!(output.stdout.is_empty());
     };
     refuse_old();
+    let completed = fs::read_to_string(&marker).unwrap();
+    let original_system = cutover_system_id(&pg_config, id, WAL_TITLE).await;
     if preexisting_drive {
         let mut other = PgFixture::start().await;
         // Even the same configured UUID on another dedicated PG cluster must
@@ -559,19 +596,48 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         // Model a committed PG result whose local verified receipt was not yet
         // published. The fixture is still stopped; verify-only must reconcile
         // the exact destination before releasing only its admissions.
-        let marker = source
-            .drive_root
-            .join("server/feature-storage/.scope-locks/_host_catalog.lock");
-        let completed = fs::read_to_string(&marker).unwrap();
         let pending = completed.replace("\"verified\":true", "\"verified\":false");
         assert_ne!(pending, completed);
-        fs::write(&marker, pending).unwrap();
+        fs::write(&marker, &pending).unwrap();
         refuse_old();
         product.refused(
             product.serve(&config, false),
             "no verified transfer for this PostgreSQL destination",
         );
         product.refused(import(&canonical, &config, false), "already has a transfer");
+        // Before any HTTP reads can change the imported catalog, put its exact
+        // logical image on B. A matching logical dump alone cannot finish the
+        // pending reservation.
+        let backup = pg.backup();
+        pg.start_logical_replacement(&backup, async || {
+            cutover_admin_sql(&admin, PROVISION_CUTOVER_ROLE).await;
+            cutover_admin_sql(&admin, GRANT_CUTOVER_IDENTITY).await;
+        })
+        .await;
+        assert_same_endpoint(&pg);
+        assert_ne!(
+            cutover_system_id(&pg_config, id, WAL_TITLE).await,
+            original_system
+        );
+        refuses_physical_database(import(&canonical, &config, true));
+        assert_eq!(fs::read_to_string(&marker).unwrap(), pending);
+        pg.restart_original().await;
+        assert_same_endpoint(&pg);
+        assert_eq!(
+            cutover_system_id(&pg_config, id, WAL_TITLE).await,
+            original_system
+        );
+        cutover_admin_sql(
+            &admin,
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM fixture_cutover",
+        )
+        .await;
+        product.refused(
+            import(&canonical, &config, true),
+            "cannot read PostgreSQL physical database identity",
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), pending);
+        cutover_admin_sql(&admin, GRANT_CUTOVER_IDENTITY).await;
         let verified = import(&canonical, &config, true)
             .collect_private_output(WAIT)
             .unwrap();
@@ -580,7 +646,7 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
             "{}",
             String::from_utf8_lossy(&verified.stderr)
         );
-        assert_eq!(fs::read_to_string(marker).unwrap(), completed);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), completed);
     }
     assert_eq!(workspace_import::sqlite_files(&canonical), before);
     let mut file = source
@@ -589,7 +655,7 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         .map(|(saved, _)| saved["entry"]["entry"].clone());
     let mut pg_receipt = None;
     for restart in [false, true] {
-        if restart {
+        if restart && !preexisting_drive {
             pg.restart().await;
         }
         refuses(&wrong);
@@ -643,14 +709,13 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         }
         let file = file.as_ref().unwrap();
         let node = file["node_id"].as_str().unwrap();
-        let read = workspace_json(
+        let read_file = || {
             http.get(format!(
                 "{route}/read-text?entry_workspace_id={id}&id={node}"
             ))
-            .bearer_auth(member),
-            StatusCode::OK,
-        )
-        .await;
+            .bearer_auth(member)
+        };
+        let read = workspace_json(read_file(), StatusCode::OK).await;
         assert_eq!(&read["entry"]["entry"], file);
         if !restart {
             assert_eq!(read["text"], "prior bytes");
@@ -659,6 +724,33 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
                 "expected_mutation_id":read["entry"]["last_mutation_id"],"text":"PG-authorized bytes","content_type":"text/plain"}
             })), StatusCode::OK).await;
             pg_receipt = Some(saved);
+            if preexisting_drive {
+                // Keep this Server alive through A's clean stop and B's
+                // logical restore. Both startup and a new pooled connection
+                // must reject B even though the endpoint and data match.
+                let backup = pg.backup();
+                pg.start_logical_replacement(&backup, async || {
+                    cutover_admin_sql(&admin, PROVISION_CUTOVER_ROLE).await;
+                    cutover_admin_sql(&admin, GRANT_CUTOVER_IDENTITY).await;
+                })
+                .await;
+                assert_same_endpoint(&pg);
+                assert_ne!(
+                    cutover_system_id(&pg_config, id, WAL_TITLE).await,
+                    original_system
+                );
+                refuses_physical_database(product.serve(&config, false));
+                workspace_json(read_file(), StatusCode::SERVICE_UNAVAILABLE).await;
+                assert_eq!(fs::read_to_string(&marker).unwrap(), completed);
+                pg.restart_original().await;
+                assert_same_endpoint(&pg);
+                assert_eq!(
+                    cutover_system_id(&pg_config, id, WAL_TITLE).await,
+                    original_system
+                );
+                let recovered = workspace_json(read_file(), StatusCode::OK).await;
+                assert_eq!(recovered["text"], "PG-authorized bytes");
+            }
         } else {
             assert_eq!(read["text"], "PG-authorized bytes");
             assert_eq!(read["entry"]["last_mutation_id"], "update-after-cutover");
@@ -681,4 +773,86 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
     pg.stop();
     legacy.fixture.cleanup().unwrap();
     product.finish();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+async fn cutover_system_id(config: &Config, workspace_id: &str, title: &str) -> String {
+    tokio::time::timeout(WAIT, async {
+        let (db, connection) = config.connect(NoTls).await.unwrap();
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&workspace_id, &title];
+        tokio::select! {
+            result = db.query_one(
+                "SELECT system_identifier::text, EXISTS(
+                     SELECT 1 FROM yoi_catalog.typed_tickets WHERE workspace_id=$1 AND title=$2
+                 ) FROM pg_catalog.pg_control_system()",
+                &params,
+            ) => {
+                let row = result.unwrap();
+                assert!(row.get::<_, bool>(1), "the endpoint must contain the imported Ticket");
+                row.get(0)
+            }
+            result = connection => panic!("fixture database connection closed: {result:?}"),
+        }
+    })
+    .await
+    .expect("fixture database identity observation timed out")
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+const PROVISION_CUTOVER_ROLE: &str = "CREATE ROLE fixture_cutover LOGIN NOSUPERUSER;
+    ALTER DATABASE fixture_db OWNER TO fixture_cutover;
+    REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM PUBLIC";
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+const GRANT_CUTOVER_IDENTITY: &str =
+    "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_cutover";
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+async fn cutover_admin_sql(config: &Config, sql: &str) {
+    tokio::time::timeout(WAIT, async {
+        let (db, connection) = config.connect(NoTls).await.unwrap();
+        tokio::select! {
+            result = db.batch_execute(sql) => result.unwrap(),
+            result = connection => panic!("fixture admin connection closed: {result:?}"),
+        }
+    })
+    .await
+    .expect("fixture role provisioning timed out");
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+fn refuses_physical_database(process: ProductCliProcess) {
+    let output = process.collect_private_output(WAIT).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "a rejected command must not publish a result"
+    );
+    assert!(!stderr.contains("catalog listening"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "PostgreSQL physical database identity does not match the Host catalog transfer"
+        ),
+        "{stderr}"
+    );
 }

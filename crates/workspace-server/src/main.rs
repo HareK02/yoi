@@ -1063,6 +1063,8 @@ Usage:
   fences legacy use and binds that physical root to this PostgreSQL destination;
   it leaves the original and all sidecars in place. Keep them and the Host
   transfer record intact. Stop or disable external writers without this fence.
+  The dedicated PostgreSQL role must be able to execute
+  pg_catalog.pg_control_system() for this Drive transfer and serving it.
   Configure the existing signing material where required.
   Nonempty lifecycle state, ambiguous WAL and other unsupported source state
   still cause refusal.

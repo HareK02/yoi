@@ -465,6 +465,10 @@ impl PostgresCatalog {
             #[cfg(test)]
             job_preflight_pause: Default::default(),
         };
+        if let DriveStartup::Serve(Some(host)) = &drive {
+            catalog.authority.0.physical_database =
+                host.handoff.as_ref().map(Handoff::physical_database);
+        }
         catalog
             .pool()
             .transact(async |tx| {

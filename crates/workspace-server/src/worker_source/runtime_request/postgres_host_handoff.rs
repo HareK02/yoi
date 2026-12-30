@@ -11,6 +11,7 @@ use std::{
 use feature_storage::HOST_CATALOG_TRANSFER_HEADER;
 use serde::{Deserialize, Serialize};
 
+use super::super::PgDatabaseIdentity;
 use super::{CatalogEndpoint, HostFeaturePlacement, directory_identity};
 use crate::{
     Error, Result, sqlite_import_files::sidecar, workspace_drive_host::reject_symlink_ancestors,
@@ -54,6 +55,7 @@ impl From<Metadata> for FileIdentity {
 pub(super) struct Handoff {
     placement: (String, String),
     destination: Destination,
+    physical_database: PgDatabaseIdentity,
     original: [Option<FileIdentity>; 4],
     verified: bool,
 }
@@ -100,6 +102,7 @@ impl Handoff {
         host: &HostFeaturePlacement,
         endpoint: CatalogEndpoint<'_>,
         original: (u64, u64),
+        physical_database: PgDatabaseIdentity,
     ) -> Result<Self> {
         let observed = observe_source(&host.legacy_catalog_path())?;
         if !observed[0]
@@ -111,6 +114,7 @@ impl Handoff {
         Ok(Self {
             placement: host.binding(),
             destination: Destination::observe(endpoint)?,
+            physical_database,
             original: observed,
             verified: false,
         })
@@ -119,6 +123,10 @@ impl Handoff {
     pub(super) fn read(host: &HostFeaturePlacement) -> Result<Option<Self>> {
         let path = host.storage.host_catalog_transfer_path();
         read_record(&path)
+    }
+
+    pub(super) fn physical_database(&self) -> PgDatabaseIdentity {
+        self.physical_database
     }
 
     pub(super) fn allow_verification(&self, current: &Self) -> Result<()> {
