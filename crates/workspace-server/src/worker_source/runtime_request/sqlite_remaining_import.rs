@@ -20,6 +20,9 @@ use crate::{
     workspace_drive_host::reject_symlink_ancestors,
 };
 
+#[path = "sqlite_plugin_management_import.rs"]
+mod plugin_management;
+
 pub(super) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
     for (sql, reason) in [
         ("SELECT EXISTS(SELECT 1 FROM passkey_credentials p LEFT JOIN passkey_metadata m USING(credential_id)
@@ -62,14 +65,38 @@ pub(super) fn validate(conn: &Connection, data_root: Option<&Path>) -> Result<()
 }
 
 fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
+    // An unbound pending SSH create is still outside this conversion. A
+    // bound pending/failed create is admitted only with the complete saved
+    // holds, never with inferred current keys. Source FK preflight confirms
+    // that each hold names the exact candidate and key version.
+    for (sql, reason) in [
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_operations o
+            WHERE o.state='pending' AND o.source_kind='ssh' AND NOT EXISTS
+                (SELECT 1 FROM main.workdir_create_credential_retentions r
+                 WHERE (r.workspace_id,r.operation_id)=(o.workspace_id,o.operation_id)))",
+         "pending SQLite Repository SSH Workdir create has no retained key version"),
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_credential_retentions r
+            JOIN main.workdir_create_operations o USING(workspace_id,operation_id)
+            WHERE o.state='succeeded' OR o.source_kind IS NOT 'ssh')",
+         "SQLite Workdir credential retention has no unfinished SSH create"),
+        ("SELECT EXISTS(SELECT 1 FROM main.workdir_create_credential_candidates c
+            JOIN main.workdir_create_operations o USING(workspace_id,operation_id)
+            WHERE o.state<>'succeeded' AND NOT EXISTS
+                (SELECT 1 FROM main.workdir_create_credential_retentions r
+                 WHERE (r.workspace_id,r.operation_id,r.ordinal)=(c.workspace_id,c.operation_id,c.ordinal)))",
+         "SQLite unfinished Workdir candidate is missing its exact key retention"),
+    ] {
+        if conn.query_row(sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(reject(reason));
+        }
+    }
     let mut candidates = conn.prepare(
         "SELECT DISTINCT workspace_id,operation_id FROM workdir_create_credential_candidates",
     )?;
     let mut rows = candidates.query([])?;
     while let Some(row) = rows.next()? {
-        let invalid = || {
-            reject("SQLite Workdir credential candidates lack consistent completed SSH evidence")
-        };
+        let invalid =
+            || reject("SQLite Workdir credential candidates lack consistent SSH evidence");
         let operation = read_workdir_create_operation(
             conn,
             &row.get::<_, String>(0)?,
@@ -78,11 +105,9 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
         .ok()
         .flatten()
         .ok_or_else(invalid)?;
-        // Only success released the SQLite key retentions. The general inventory
-        // gate still rejects any surviving retention or legacy SSH archive.
-        if operation.state != "succeeded"
-            || operation.source_kind.as_deref() != Some("ssh")
-            || operation.failure.is_some()
+        // Legacy SSH archives are validated separately and cannot have live candidates.
+        if operation.source_kind.as_deref() != Some("ssh")
+            || (operation.state == "succeeded" && operation.failure.is_some())
             || !matches!(
                 operation.repository_access_mode.as_deref(),
                 Some("read_only" | "read_write")
@@ -103,6 +128,10 @@ fn validate_workdir_candidates(conn: &Connection) -> Result<()> {
 }
 
 fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
+    plugin_management::validate(conn, data_root)?;
+    crate::plugin_receipt::archive::validate(conn).map_err(|_| {
+        reject("inconsistent SQLite Plugin invocation ledger or HTTPS effect receipt")
+    })?;
     let invalid = || reject("inconsistent SQLite Plugin plan or retained references");
     let mut actual = BTreeSet::new();
     let mut references = conn.prepare(
@@ -160,15 +189,14 @@ fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
     let mut artifacts = conn.prepare("SELECT DISTINCT a.artifact_digest,a.artifact_size
         FROM plugin_artifacts a JOIN plugin_installations i USING(workspace_id,installation_id)
         WHERE NOT i.uninstalled OR EXISTS(SELECT 1 FROM plugin_references r
-           WHERE (r.workspace_id,r.installation_id,r.artifact_digest)=(a.workspace_id,a.installation_id,a.artifact_digest))")?;
+           WHERE (r.workspace_id,r.installation_id,r.artifact_digest)=(a.workspace_id,a.installation_id,a.artifact_digest))
+")?;
     let mut rows = artifacts.query([])?;
     let Some(mut row) = rows.next()? else {
         return Ok(());
     };
     let missing = || reject("SQLite Plugin artifacts require verified original Host bytes");
-    let root = ServerConfig::server_data_root_for_data_dir(data_root.ok_or_else(missing)?)
-        .join("plugin-artifacts");
-    reject_symlink_ancestors(&root.join("blobs")).map_err(|_| missing())?;
+    let root = plugin_blob_root(data_root)?;
     loop {
         let size = u64::try_from(row.get::<_, i64>(1)?).map_err(|_| missing())?;
         plugin_catalog::read_blob(&root, &row.get::<_, String>(0)?, size).map_err(|_| missing())?;
@@ -196,4 +224,12 @@ fn validate_plugins(conn: &Connection, data_root: Option<&Path>) -> Result<()> {
             .map_err(|_| missing())?;
     }
     Ok(())
+}
+
+pub(super) fn plugin_blob_root(data_root: Option<&Path>) -> Result<std::path::PathBuf> {
+    let missing = || reject("SQLite Plugin artifacts require verified original Host bytes");
+    let root = ServerConfig::server_data_root_for_data_dir(data_root.ok_or_else(missing)?)
+        .join("plugin-artifacts");
+    reject_symlink_ancestors(&root.join("blobs")).map_err(|_| missing())?;
+    Ok(root)
 }

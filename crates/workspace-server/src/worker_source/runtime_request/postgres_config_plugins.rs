@@ -20,33 +20,54 @@ async fn artifact_for_enablement(
     workspace: &str,
     enabled: &PluginEnablement,
 ) -> Result<PluginArtifact> {
+    admit_current_artifact(
+        tx,
+        workspace,
+        &enabled.installation_id,
+        &enabled.package_digest,
+        &enabled.artifact_digest,
+        Some(&enabled.expected_last_operation),
+    )
+    .await
+}
+
+pub(super) async fn admit_current_artifact(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    installation_id: &str,
+    package_digest: &str,
+    artifact_digest: &str,
+    expected_operation: Option<&str>,
+) -> Result<PluginArtifact> {
     // Lock installation before its artifact so uninstall/operation changes and
     // revocation cannot pass validation and race publication of a config pin.
     let installation = tx
         .query_opt(
             "SELECT uninstalled,last_operation,package_id FROM plugin_installations
          WHERE workspace_id=$1 AND installation_id=$2 FOR SHARE",
-            &[&workspace, &enabled.installation_id],
+            &[&workspace, &installation_id],
         )
         .await
         .map_err(unavailable)?
         .ok_or(PluginCatalogError::NotFound)?;
+    let last_operation: String = installation.try_get(1).map_err(unavailable)?;
+    let uninstalled = installation.try_get(0).map_err(unavailable)?;
     plugin_catalog::check_installation_epoch(
-        installation.try_get(0).map_err(unavailable)?,
-        installation.try_get(1).map_err(unavailable)?,
-        &enabled.expected_last_operation,
+        uninstalled,
+        &last_operation,
+        expected_operation.unwrap_or(&last_operation),
     )?;
     let row = tx.query_opt(
         "SELECT metadata_json,revoked,revocation_reason,package_digest,artifact_size,version
          FROM plugin_artifacts WHERE workspace_id=$1 AND installation_id=$2 AND artifact_digest=$3 FOR SHARE",
-        &[&workspace,&enabled.installation_id,&enabled.artifact_digest],
+        &[&workspace,&installation_id,&artifact_digest],
     ).await.map_err(unavailable)?.ok_or(PluginCatalogError::NotFound)?;
     let artifact = plugin_catalog::decode_catalog_artifact(
         row.try_get(0).map_err(unavailable)?,
         row.try_get(1).map_err(unavailable)?,
         row.try_get(2).map_err(unavailable)?,
     )?;
-    if artifact.artifact_digest != enabled.artifact_digest
+    if artifact.artifact_digest != artifact_digest
         || artifact.package_id != installation.try_get::<_, &str>(2).map_err(unavailable)?
         || artifact.package_digest != row.try_get::<_, &str>(3).map_err(unavailable)?
         || i64::from(artifact.artifact_size) != row.try_get::<_, i64>(4).map_err(unavailable)?
@@ -54,7 +75,7 @@ async fn artifact_for_enablement(
     {
         return Err(PluginCatalogError::Unavailable.into());
     }
-    plugin_catalog::check_artifact_admission(artifact, &enabled.package_digest)
+    plugin_catalog::check_artifact_admission(artifact, package_digest)
 }
 
 pub(super) async fn evaluate_candidate(

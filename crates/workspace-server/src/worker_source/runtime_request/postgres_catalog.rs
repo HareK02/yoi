@@ -15,10 +15,8 @@ use uuid::Uuid;
 
 use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
 
-#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 #[path = "sqlite_admin_import.rs"]
 mod sqlite_admin_import;
-#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 #[path = "sqlite_workspace_import.rs"]
 mod sqlite_workspace_import;
 use crate::{
@@ -28,11 +26,36 @@ use crate::{
     store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},
     workspace_drive_host::reject_symlink_ancestors,
 };
+#[path = "postgres_host_handoff.rs"]
+mod host_handoff;
+use host_handoff::Handoff;
+pub use sqlite_workspace_import::SqliteImport;
 
-// v16 owns MR/implementation history; v17 owns external Workdirs.
-// v18 installs the Job and remaining shared-store schemas after those owners.
-// v19 uses Worker version and operation identity for removal reconciliation.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 19;
+// v25 distinguishes imported audit history from PostgreSQL ownership evidence.
+// v26 retains the legacy Ticket assets and nonauthorizing SSH create archives.
+// v27 retains legacy Subject deletion evidence and rejects unadopted fences.
+// v28 retains Passkey ceremony state and addition results without API cutover.
+// v29 guards imported SSH key holds and legacy Restore requests.
+// v30 retains SQLite launch policy and logical Workspace-config grant state.
+// v31 retains Worker and Runtime diagnostics, removal receipts and opaque Ticket metadata.
+// v32 adds offline Worker lifecycle scan offers and the fixed delivery ledger.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 32;
+const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
+const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
+const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
+const PLUGIN_LEDGER_SCHEMA: &str = crate::plugin_receipt::postgres::SCHEMA_SQL;
+const PLUGIN_CATALOG_SCHEMA: &str = include_str!("postgres_plugin_catalog.sql");
+const REMOVE_WORKER_DELETION_FINGERPRINTS: &str =
+    "ALTER TABLE yoi_catalog.worker_removal_operations
+    DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint";
+const DEVICE_LOGIN_SCHEMA: &str = include_str!("postgres_device_login.sql");
+const SQLITE_HISTORY_SCHEMA: &str = concat!(
+    include_str!("postgres_legacy_job_history.sql"),
+    "\n",
+    include_str!("postgres_legacy_job_recovery.sql"),
+    "\n",
+    include_str!("postgres_legacy_notification_history.sql")
+);
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -81,9 +104,22 @@ const MERGE_REQUEST_SCHEMA_V15: &str = concat!(
 const IMPLEMENTATION_RESULT_SCHEMA_V16: &str = include_str!("postgres_implementation_result.sql");
 const EXTERNAL_WORKDIR_SCHEMA: &str = include_str!("postgres_external_workdir_schema.sql");
 const EXTERNAL_WORKDIR_AUDIT: &str = include_str!("postgres_external_grant_audit.sql");
+const LEGACY_ASSET_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_asset_archives.sql");
+const SUBJECT_DELETION_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_subject_deletions.sql");
+const LEGACY_OPERATION_FENCES_SCHEMA: &str = include_str!("postgres_legacy_operation_fences.sql");
+const LAUNCH_CONFIG_GRANTS_SCHEMA: &str = include_str!("postgres_launch_config_grants.sql");
+const TICKET_RAW_METADATA_SCHEMA: &str = include_str!("postgres_ticket_raw_metadata.sql");
+const REMOVAL_RECEIPT_ARCHIVE_SCHEMA: &str = include_str!("postgres_legacy_removal_receipts.sql");
+const DIAGNOSTIC_ARCHIVE_SCHEMA: &str =
+    include_str!("postgres_worker_runtime_diagnostic_archives.sql");
+const PASSKEY_CEREMONY_SCHEMA: &str = include_str!("postgres_passkey_ceremonies.sql");
+const WORKER_LIFECYCLE_NOTIFICATION_SCHEMA: &str =
+    include_str!("postgres_worker_lifecycle_notifications.sql");
+const AUDIT_PROVENANCE_SCHEMA: &str = include_str!("postgres_audit_provenance.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
+#[derive(Clone, Copy)]
 pub struct CatalogEndpoint<'a> {
     pub socket_dir: &'a Path,
     pub port: u16,
@@ -107,6 +143,10 @@ pub struct PostgresCatalog {
     #[cfg(test)]
     job_preflight_pause: std::sync::Mutex<Option<JobPreflightPause>>,
 }
+
+#[cfg(test)]
+#[path = "postgres_catalog_provider_tests.rs"]
+mod provider_tests;
 
 #[cfg(test)]
 struct JobPreflightPause {
@@ -150,6 +190,7 @@ pub(super) struct HostFeaturePlacement {
     data_directory: String,
     feature_directory: String,
     storage: crate::FeatureStorage,
+    handoff: Option<Handoff>,
     executor: OnceLock<Option<DbExecutor>>,
 }
 
@@ -182,6 +223,7 @@ impl HostFeaturePlacement {
             feature_directory: directory_identity(&feature_storage_root(&root))?,
             root,
             storage,
+            handoff: None,
             executor: OnceLock::new(),
         })
     }
@@ -190,21 +232,61 @@ impl HostFeaturePlacement {
         &self.root
     }
 
-    pub(super) fn verify_directories(&self) -> Result<()> {
+    fn legacy_catalog_path(&self) -> PathBuf {
+        ServerConfig::server_database_path_for_data_dir(&self.root)
+    }
+
+    fn verify_physical_directories(&self) -> Result<()> {
         if directory_identity(&self.root)? != self.data_directory
             || directory_identity(&feature_storage_root(&self.root))? != self.feature_directory
         {
             return Err(misplaced_feature_storage());
         }
-        // This is an offline authority cutover, not simultaneous SQLite and
-        // PostgreSQL authority for the same data. Never open the old catalog.
-        match std::fs::symlink_metadata(ServerConfig::server_database_path_for_data_dir(&self.root))
+        Ok(())
+    }
+
+    pub(super) fn verify_directories(&self) -> Result<()> {
+        self.verify_physical_directories()?;
+        if Handoff::read(self)?.as_ref() != self.handoff.as_ref() {
+            return Err(Error::Config(
+                "native Feature storage Host catalog transfer changed".into(),
+            ));
+        }
+        if let Some(handoff) = &self.handoff {
+            return handoff.check_source(self);
+        }
+        // Non-transferred placements never share a root with a visible legacy
+        // authority. No SQLite open is needed in either serving mode.
+        match std::fs::symlink_metadata(self.legacy_catalog_path())
         {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             _ => Err(Error::Config(
                 "park the stopped SQLite Server database before opening native Feature storage on PostgreSQL".into(),
             )),
         }
+    }
+
+    fn verify_retained_import_source(
+        &self,
+        source: &crate::sqlite_import_files::SealedCopy,
+        owner: &crate::sqlite_import_files::SealedCopy,
+    ) -> Result<()> {
+        self.verify_physical_directories()?;
+        if source.original() != self.legacy_catalog_path() {
+            return Err(Error::Config(
+                "native Feature storage requires --source at the canonical legacy catalog path"
+                    .into(),
+            ));
+        }
+        if owner.original() != feature_storage_root(&self.root).join(".owner.sqlite") {
+            return Err(misplaced_feature_storage());
+        }
+        self.storage.verify_captured_host_catalog(
+            &owner.read_sealed()?,
+            &source.read_sealed()?,
+            source.device_inode(),
+        )?;
+        Ok(())
     }
 
     pub(super) fn binding(&self) -> (String, String) {
@@ -302,6 +384,25 @@ enum DriveStartup {
 }
 
 impl PostgresCatalog {
+    /// Trusted Host CLI read of the current materialized config. Unlike normal
+    /// opening, this never initializes, upgrades, binds placement or recovers
+    /// work. The catalog identity and the config tree share one read snapshot.
+    pub async fn read_host_workspace_config(
+        endpoint: CatalogEndpoint<'_>,
+        workspace: &str,
+    ) -> Result<crate::config_source::WorkspaceConfigState> {
+        let pool = PgPool::new(endpoint.connection_config()?, 1, Duration::from_secs(8))?;
+        let id = endpoint.catalog_id.to_string();
+        pool.transact(async |tx| {
+            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await
+                .map_err(unavailable)?;
+            check_catalog(tx, &id).await?;
+            super::workspace_bootstrap::read_config_snapshot(tx, workspace).await
+        })
+        .await
+    }
+
     pub async fn open(endpoint: CatalogEndpoint<'_>, mode: OpenCatalog) -> Result<Self> {
         Self::open_with_drive(endpoint, mode, DriveStartup::Offline).await
     }
@@ -312,18 +413,43 @@ impl PostgresCatalog {
         drive_root: Option<PathBuf>,
     ) -> Result<Self> {
         let host = match drive_root {
-            Some(root) => Some(
-                DbExecutor::shared()
-                    .run(move || {
-                        let host = HostFeaturePlacement::new(root)?;
-                        host.verify_directories()?;
-                        if matches!(mode, OpenCatalog::InitializeEmpty) {
-                            host.require_empty_drive_storage()?;
-                        }
-                        Ok::<_, Error>(Arc::new(host))
-                    })
-                    .await?,
-            ),
+            Some(root) => {
+                let socket_dir = endpoint.socket_dir.to_owned();
+                let database = endpoint.database.to_owned();
+                let user = endpoint.user.to_owned();
+                let port = endpoint.port;
+                let catalog_id = endpoint.catalog_id;
+                Some(
+                    DbExecutor::shared()
+                        .run(move || {
+                            let mut host = HostFeaturePlacement::new(root)?;
+                            if let Some(handoff) = Handoff::read(&host)? {
+                                if matches!(mode, OpenCatalog::InitializeEmpty) {
+                                    return Err(Error::Config(
+                                        "cannot initialize a transferred Host storage root".into(),
+                                    ));
+                                }
+                                handoff.require_ready(
+                                    &host,
+                                    CatalogEndpoint {
+                                        socket_dir: &socket_dir,
+                                        port,
+                                        database: &database,
+                                        user: &user,
+                                        catalog_id,
+                                    },
+                                )?;
+                                host.handoff = Some(handoff);
+                            }
+                            host.verify_directories()?;
+                            if matches!(mode, OpenCatalog::InitializeEmpty) {
+                                host.require_empty_drive_storage()?;
+                            }
+                            Ok::<_, Error>(Arc::new(host))
+                        })
+                        .await?,
+                )
+            }
             None => None,
         };
         Self::open_with_drive(endpoint, mode, DriveStartup::Serve(host)).await
@@ -343,6 +469,10 @@ impl PostgresCatalog {
             #[cfg(test)]
             job_preflight_pause: Default::default(),
         };
+        if let DriveStartup::Serve(Some(host)) = &drive {
+            catalog.authority.0.physical_database =
+                host.handoff.as_ref().map(Handoff::physical_database);
+        }
         catalog
             .pool()
             .transact(async |tx| {
@@ -466,6 +596,55 @@ impl PostgresCatalog {
             .await
     }
 
+    /// An offline archive is not an admission fence. Even completed deletions
+    /// prohibit reuse, so no live router may start before adoption.
+    pub(crate) async fn require_adopted_subject_deletion_authority(&self) -> Result<()> {
+        let retained = self
+            .pool()
+            .transact(async |tx| {
+                tx.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM yoi_catalog.legacy_subject_deletions)",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?
+                .try_get::<_, bool>(0)
+                .map_err(unavailable)
+            })
+            .await?;
+        if retained {
+            return Err(Error::Config(
+                "PostgreSQL cannot serve imported SQLite Subject deletions without deletion and fence adoption".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An archived receipt cannot fence Repository registration reuse, Runtime
+    /// binding changes, or replay by itself. Check before serving any routes.
+    pub(crate) async fn require_adopted_removal_receipt_authority(&self) -> Result<()> {
+        let retained = self
+            .pool()
+            .transact(async |tx| {
+                tx.query_one(
+                "SELECT EXISTS (SELECT 1 FROM yoi_catalog.legacy_repository_unregistration_receipts)
+                     OR EXISTS (SELECT 1 FROM yoi_catalog.legacy_runtime_removal_operations)",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get::<_, bool>(0)
+            .map_err(unavailable)
+            })
+            .await?;
+        if retained {
+            return Err(Error::Config(
+                "PostgreSQL cannot serve imported SQLite Repository or Runtime removals without receipt and fence adoption".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Account admissions with a known dispatch boundary can wait for an
     /// authenticated exact cleanup request after startup. Startup itself sends
     /// no Worker removal. Keep the startup gate for older Worker evidence and
@@ -538,11 +717,45 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        16 | 17 | 18 | VERSION => (),
+        29 | 30 | 31 | VERSION => (),
+        28 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v28 must be upgraded with a v30 Server".into(),
+        )),
+        27 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v27 must be upgraded with a v29 Server".into(),
+        )),
+        26 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v26 must be upgraded with a v28 Server".into(),
+        )),
+        25 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v25 must be upgraded with a v27 Server".into(),
+        )),
+        24 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v24 must be upgraded with a v26 Server".into(),
+        )),
+        23 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v23 must be upgraded with a v25 Server".into(),
+        )),
+        22 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v22 must be upgraded with a v24 Server".into(),
+        )),
+        // Older releases own their legacy transitions; do not relabel them here.
+        16 | 17 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v16 or v17 must be upgraded with a v18 Server before starting this version".into(),
+        )),
+        18 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v18 must be upgraded with a v20 Server before starting this version".into(),
+        )),
+        19 => return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v19 must be upgraded with a v21 Server before starting this version".into(),
+        )),
+        20 | 21 => return Err(Error::Config(format!(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v{version} must be upgraded with a v22 Server before starting this version"
+        ))),
         _ => return Err(unsupported_version()),
     }
     // A version marker alone is not evidence of the adopted schema.
-    let baseline_present: bool = tx
+    let shape = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.legacy_drive_grant_allocator') IS NOT NULL
                 AND to_regclass('yoi_catalog.workspace_tag_operations') IS NOT NULL
@@ -554,46 +767,207 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
                 )
                 AND to_regclass('yoi_catalog.merge_request_source_observations') IS NOT NULL
                 AND to_regclass('yoi_catalog.ticket_implementation_results') IS NOT NULL
-                AND ($1 < 17 OR (
-                    to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
-                    AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
-                    AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
-                ))
-                AND ($1 < 18 OR (
-                    to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
-                    AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
-                    AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL
-                ))
-                AND ($1 < 19 OR NOT EXISTS (
-                    SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('yoi_catalog.worker_removal_operations')
-                    AND attname IN ('worker_observation_fingerprint','completion_fingerprint') AND NOT attisdropped
-                ))",
-            &[&version],
+                AND to_regclass('yoi_catalog.external_workdir_grants') IS NOT NULL
+                AND to_regclass('yoi_catalog.audit_events') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_worker_launch_links') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_cleanup_receipts') IS NOT NULL
+                AND to_regclass('yoi_catalog.external_workdir_connection_observations') IS NOT NULL
+                AND to_regclass('yoi_catalog.backend_jobs') IS NOT NULL
+                AND to_regclass('yoi_catalog.backend_job_recording_inputs') IS NOT NULL
+                AND to_regclass('yoi_catalog.backend_job_execution_fences') IS NOT NULL,
+                (SELECT count(*) FROM pg_attribute
+                 WHERE attrelid=to_regclass('yoi_catalog.worker_removal_operations')
+                   AND attname IN ('worker_observation_fingerprint','completion_fingerprint')
+                   AND NOT attisdropped),
+                to_regclass('yoi_catalog.legacy_backend_job_history') IS NOT NULL,
+                to_regprocedure('yoi_catalog.is_legacy_backend_job(text,text)') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_backend_job_reference_migration_targets') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_notification_source_preparation_failures') IS NOT NULL,
+                to_regclass('yoi_catalog.device_authorizations') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_device_authorization_history') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_uploads') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_operations') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_invocations') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_effect_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_cells') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_cursors') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_purges') IS NOT NULL,
+                to_regclass('yoi_catalog.plugin_data_reference_installation') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_attribute
+                    WHERE attrelid=to_regclass('yoi_catalog.audit_events')
+                      AND attname='sqlite_imported' AND atttypid='boolean'::regtype
+                      AND attnotnull AND atthasdef AND NOT attisdropped)",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    let baseline: bool = shape.try_get(0).map_err(unavailable)?;
+    let deletion_columns: i64 = shape.try_get(1).map_err(unavailable)?;
+    let history: [bool; 4] = [
+        shape.try_get(2).map_err(unavailable)?,
+        shape.try_get(3).map_err(unavailable)?,
+        shape.try_get(4).map_err(unavailable)?,
+        shape.try_get(5).map_err(unavailable)?,
+    ];
+    let device_login: [bool; 2] = [
+        shape.try_get(6).map_err(unavailable)?,
+        shape.try_get(7).map_err(unavailable)?,
+    ];
+    let plugin_management: [bool; 2] = [
+        shape.try_get(8).map_err(unavailable)?,
+        shape.try_get(9).map_err(unavailable)?,
+    ];
+    let plugin_ledger: [bool; 2] = [
+        shape.try_get(10).map_err(unavailable)?,
+        shape.try_get(11).map_err(unavailable)?,
+    ];
+    if !baseline || history != [true; 4] || device_login != [true; 2] || deletion_columns != 0 {
+        return Err(unsupported_version());
+    }
+    let plugin_data: [bool; 5] = [
+        shape.try_get(12).map_err(unavailable)?,
+        shape.try_get(13).map_err(unavailable)?,
+        shape.try_get(14).map_err(unavailable)?,
+        shape.try_get(15).map_err(unavailable)?,
+        shape.try_get(16).map_err(unavailable)?,
+    ];
+    let service = service_relations(tx).await?;
+    let audit_provenance: bool = shape.try_get(17).map_err(unavailable)?;
+    if plugin_management != [true; 2] || plugin_ledger != [true; 2] || plugin_data != [true; 5] {
+        return Err(unsupported_version());
+    }
+    let archives: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+            to_regclass('yoi_catalog.typed_ticket_resources') IS NOT NULL,
+            to_regclass('yoi_catalog.ticket_objective_link_origins') IS NOT NULL,
+            to_regclass('yoi_catalog.artifacts') IS NOT NULL,
+            to_regclass('yoi_catalog.workdir_create_legacy_ssh_archives') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_legacy_asset_history_rewrite()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.require_legacy_ssh_archive_receipt()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_archived_workdir_create_write()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_operations')
+                      AND tgname = 'workdir_ssh_archive_blocks_transition' AND tgenabled = 'O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_credential_candidates')
+                      AND tgname = 'workdir_ssh_archive_blocks_candidates' AND tgenabled = 'O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = to_regclass('yoi_catalog.workdir_create_legacy_ssh_archives')
+                      AND tgname = 'workdir_ssh_archive_requires_receipt' AND tgenabled = 'O')
+        ]",
+            &[],
         )
         .await
         .map_err(unavailable)?
         .try_get(0)
         .map_err(unavailable)?;
-    if !baseline_present {
+    if !service.iter().all(|present| *present)
+        || !audit_provenance
+        || !archives.iter().all(|present| *present)
+    {
         return Err(unsupported_version());
     }
-    if version == VERSION {
-        return Ok(());
+    if !subject_deletion_archive_shape(tx)
+        .await?
+        .iter()
+        .all(|present| *present)
+    {
+        return Err(unsupported_version());
     }
-    if version < 17 {
-        tx.batch_execute(EXTERNAL_WORKDIR_SCHEMA)
-            .await
-            .map_err(unavailable)?;
-        tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
-            .await
-            .map_err(unavailable)?;
+    if passkey_ceremony_shape(tx).await? != [true; 5] {
+        return Err(unsupported_version());
     }
-    if version < 18 {
-        install_v18(tx).await?;
+    let fences = legacy_operation_fence_shape(tx).await?;
+    let launch_config_grants: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+                to_regclass('yoi_catalog.worker_launch_policies') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_history') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_launch_policy_operations') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_config_grants_active_worker') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_registry')
+                      AND conname='workdir_registry_workspace_config_grant' AND convalidated)
+            ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    let fences_present = fences.iter().all(|present| *present);
+    let grants_present = launch_config_grants.iter().all(|present| *present);
+    let diagnostics: Vec<bool> = tx
+        .query_one(
+            "SELECT ARRAY[
+                to_regclass('yoi_catalog.worker_orphan_diagnostics') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_registry_projection_diagnostics') IS NOT NULL,
+                to_regclass('yoi_catalog.legacy_projection_diagnostic_allocator') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_runtime_verification_archive') IS NOT NULL,
+                to_regclass('yoi_catalog.workspace_runtime_binding_verification_archive') IS NOT NULL
+            ]",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    let grants_absent = launch_config_grants.iter().all(|present| !present);
+    if !fences_present {
+        return Err(unsupported_version());
     }
-    install_v19(tx).await?;
+    let diagnostics_present = diagnostics.iter().all(|present| *present);
+    let diagnostics_absent = diagnostics.iter().all(|present| !present);
+    let raw_metadata = ticket_raw_metadata_shape(tx).await?;
+    let removal_receipts = removal_receipt_archive_shape(tx).await?;
+    let removal_present = removal_receipts.iter().all(|present| *present);
+    let removal_absent = removal_receipts.iter().all(|present| !present);
+    let lifecycle = lifecycle_notification_shape(tx).await?;
+    match version {
+        VERSION
+            if lifecycle == [true; 4]
+                && grants_present
+                && diagnostics_present
+                && raw_metadata == Some(true)
+                && removal_present =>
+        {
+            return Ok(());
+        }
+        31 if lifecycle == [false; 4]
+            && grants_present
+            && diagnostics_present
+            && raw_metadata == Some(true)
+            && removal_present =>
+        {
+            ()
+        }
+        30 if lifecycle == [false; 4]
+            && grants_present
+            && diagnostics_absent
+            && raw_metadata.is_none()
+            && removal_absent =>
+        {
+            ()
+        }
+        29 if lifecycle == [false; 4]
+            && grants_absent
+            && diagnostics_absent
+            && raw_metadata.is_none()
+            && removal_absent =>
+        {
+            tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
+                .await
+                .map_err(unavailable)?
+        }
+        _ => return Err(unsupported_version()),
+    }
+    if version < 31 {
+        install_v31(tx).await?;
+    }
+    install_v32(tx).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -603,14 +977,192 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     Ok(())
 }
 
-async fn install_v19(tx: &Transaction<'_>) -> Result<()> {
-    tx.batch_execute(
-        "ALTER TABLE yoi_catalog.worker_removal_operations
-        DROP COLUMN worker_observation_fingerprint, DROP COLUMN completion_fingerprint",
+async fn lifecycle_notification_shape(tx: &Transaction<'_>) -> Result<[bool; 4]> {
+    let row = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.notification_worker_lifecycle_identity') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_scan_offers') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_notification_requests') IS NOT NULL,
+                to_regclass('yoi_catalog.worker_lifecycle_notification_acknowledgements') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
+}
+
+async fn install_v32(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(WORKER_LIFECYCLE_NOTIFICATION_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn ticket_raw_metadata_shape(tx: &Transaction<'_>) -> Result<Option<bool>> {
+    tx.query_opt(
+        "SELECT attnotnull AND atthasdef AND atttypid = 'text'::regtype
+                    AND EXISTS (SELECT 1 FROM pg_constraint
+                                WHERE conrelid=attrelid AND contype='c' AND convalidated
+                                  AND conname='typed_ticket_meta_raw_object')
+             FROM pg_attribute WHERE attrelid='yoi_catalog.typed_tickets'::regclass
+               AND attname='meta_raw_json' AND NOT attisdropped",
+        &[],
     )
     .await
+    .map_err(unavailable)?
+    .map(|row| row.try_get(0).map_err(unavailable))
+    .transpose()
+}
+
+async fn removal_receipt_archive_shape(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.legacy_repository_unregistration_receipts') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_runtime_removal_operations') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_runtime_removal_one_active_runtime') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_legacy_removal_receipt_update()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                WHERE tgrelid=to_regclass('yoi_catalog.legacy_repository_unregistration_receipts')
+                  AND tgname='legacy_repository_unregistration_receipt_immutable' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                WHERE tgrelid=to_regclass('yoi_catalog.legacy_runtime_removal_operations')
+                  AND tgname='legacy_runtime_removal_operation_immutable' AND tgenabled='O')
+        ]",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
     .map_err(unavailable)
 }
+
+async fn install_v31(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(DIAGNOSTIC_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(TICKET_RAW_METADATA_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(REMOVAL_RECEIPT_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn legacy_operation_fence_shape(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.workdir_create_credential_retentions') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_worker_restore_intents') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_worker_restore_intent_pending_domain') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_create_transition()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_retention_change()') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_imported_ssh_secret_change()') IS NOT NULL,
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.server_secret_objects')
+                      AND tgname='imported_ssh_secret_change_fence' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.workdir_create_operations')
+                      AND tgname='imported_ssh_create_transition_fence' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND tgname='imported_ssh_retention_change_fence' AND tgenabled='O'),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_candidate' AND contype='f'
+                      AND confdeltype='r' AND convalidated),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_key_version' AND contype='f'
+                      AND confdeltype='r' AND convalidated),
+            EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('yoi_catalog.workdir_create_credential_retentions')
+                      AND conname='retained_ssh_private_key' AND contype='f'
+                      AND confdeltype='r' AND convalidated)
+        ]",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
+async fn passkey_ceremony_shape(tx: &Transaction<'_>) -> Result<[bool; 5]> {
+    let row = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.auth_challenges') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_addition_codes') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_addition_receipts') IS NOT NULL,
+                to_regclass('yoi_catalog.passkey_credential_owner_unique') IS NOT NULL,
+                EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid=to_regclass('yoi_catalog.passkey_addition_receipts')
+                          AND conname='passkey_receipt_credential_owner'
+                          AND contype='f' AND convalidated)",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    Ok([
+        row.try_get(0).map_err(unavailable)?,
+        row.try_get(1).map_err(unavailable)?,
+        row.try_get(2).map_err(unavailable)?,
+        row.try_get(3).map_err(unavailable)?,
+        row.try_get(4).map_err(unavailable)?,
+    ])
+}
+
+async fn install_service_v24(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(PLUGIN_SERVICE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_SERVICE_DELIVERY_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn subject_deletion_archive_shape(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.legacy_subject_deletions') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_workers') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_removals') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_jobs') IS NOT NULL,
+            to_regclass('yoi_catalog.legacy_subject_deletion_allocations') IS NOT NULL,
+            to_regprocedure('yoi_catalog.reject_legacy_subject_deletion_update()') IS NOT NULL
+        ] || ARRAY(
+            SELECT EXISTS (SELECT 1 FROM pg_trigger
+                WHERE tgrelid=to_regclass('yoi_catalog.' || name)
+                  AND tgname=name || '_immutable' AND tgenabled='O')
+            FROM unnest(ARRAY['legacy_subject_deletions', 'legacy_subject_deletion_workers',
+                'legacy_subject_deletion_removals', 'legacy_subject_deletion_jobs',
+                'legacy_subject_deletion_allocations']) AS tables(name))",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
+async fn service_relations(tx: &Transaction<'_>) -> Result<Vec<bool>> {
+    tx.query_one(
+        "SELECT ARRAY[
+            to_regclass('yoi_catalog.plugin_service_consumers') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_retention') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_released_proofs') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_released_proofs_release_sequence_seq') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_recovery_audit') IS NOT NULL,
+            to_regclass('yoi_catalog.plugin_service_delivery_attempts') IS NOT NULL
+        ]",
+        &[],
+    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+}
+
+#[cfg(test)]
+pub(in crate::worker_source::runtime_request) const V18_FIXTURE_STORES: [&str; 3] = [
+    LOCAL_SHARED_STORES,
+    BACKEND_JOB_SCHEMA,
+    JOB_SETTLEMENT_SCHEMA,
+];
 
 async fn install_v18(tx: &Transaction<'_>) -> Result<()> {
     tx.batch_execute(LOCAL_SHARED_STORES)
@@ -744,8 +1296,46 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
     tx.batch_execute(EXTERNAL_WORKDIR_AUDIT)
         .await
         .map_err(unavailable)?;
+    tx.batch_execute(AUDIT_PROVENANCE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
     install_v18(tx).await?;
-    install_v19(tx).await?;
+    tx.batch_execute(SQLITE_HISTORY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(DEVICE_LOGIN_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(REMOVE_WORKER_DELETION_FINGERPRINTS)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_CATALOG_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_LEDGER_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PLUGIN_DATA_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    install_service_v24(tx).await?;
+    tx.batch_execute(LEGACY_ASSET_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(SUBJECT_DELETION_ARCHIVE_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PASSKEY_CEREMONY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LEGACY_OPERATION_FENCES_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    install_v31(tx).await?;
+    install_v32(tx).await?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

@@ -146,7 +146,7 @@
     <details>
       <summary>Get a token on the trusted host</summary>
       <p>The host operator runs this command against the Server database, using a new handle:</p>
-      <pre><code>yoi-server hosting-admin --database PATH --handle NEW --create-user</code></pre>
+      <pre><code>yoi-server hosting-admin --legacy-sqlite --database PATH --handle NEW --create-user</code></pre>
       <p>Use the access_token printed once by that command within 15 minutes. Keep it private; do not put it in a URL, screenshot, shared terminal log, or support message. This is not public registration or an activation code.</p>
     </details>
     <form onsubmit={(event) => { event.preventDefault(); void enroll(); }} autocomplete="off">

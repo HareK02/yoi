@@ -458,12 +458,34 @@ pub(super) async fn read_config(
     tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
 ) -> Result<WorkspaceConfigState> {
-    let row = tx.query_opt(
-        "SELECT content_digest, schema_version, entrypoints_json, decodal_version, import_policy_version,
-                schema_bundle_json, toolchain_fingerprint, projection_digest
-         FROM workspace_config_trees WHERE workspace_id = $1 FOR SHARE",
-        &[&workspace],
-    ).await.map_err(unavailable)?
+    read_config_rows(tx, workspace, true).await
+}
+
+/// The caller already holds a repeatable-read, read-only snapshot.
+pub(super) async fn read_config_snapshot(
+    tx: &Transaction<'_>,
+    workspace: &str,
+) -> Result<WorkspaceConfigState> {
+    read_config_rows(tx, workspace, false).await
+}
+
+async fn read_config_rows(
+    tx: &impl tokio_postgres::GenericClient,
+    workspace: &str,
+    share_lock: bool,
+) -> Result<WorkspaceConfigState> {
+    const HEADER: &str = "SELECT content_digest, schema_version, entrypoints_json, decodal_version,
+        import_policy_version, schema_bundle_json, toolchain_fingerprint, projection_digest
+        FROM workspace_config_trees WHERE workspace_id = $1";
+    let statement = if share_lock {
+        format!("{HEADER} FOR SHARE")
+    } else {
+        HEADER.to_owned()
+    };
+    let row = tx
+        .query_opt(&statement, &[&workspace])
+        .await
+        .map_err(unavailable)?
         .ok_or_else(|| Error::Store("Workspace config is missing".into()))?;
     let version = |index| -> Result<u32> {
         u32::try_from(row.try_get::<_, i64>(index).map_err(unavailable)?).map_err(|_| {

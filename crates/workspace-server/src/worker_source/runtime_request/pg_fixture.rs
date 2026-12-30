@@ -17,6 +17,7 @@ use tokio_postgres::{Config, NoTls, config::SslMode};
 const PORT: u16 = 5432; // Only names the socket; no TCP port is bound.
 const OWNER: &str = "fixture_owner";
 const DATABASE: &str = "fixture_db";
+const ORIGINAL_DATA: &str = "data";
 const POLL: Duration = Duration::from_millis(25);
 const CONNECT: Duration = Duration::from_millis(500);
 const READY: Duration = Duration::from_secs(10);
@@ -29,6 +30,7 @@ pub(crate) struct PgFixture {
     // Reap the foreground postmaster before TempDir removes its files.
     server: Option<OwnedChild>,
     dir: TempDir,
+    data: &'static str,
     pg_ctl: PathBuf,
 }
 
@@ -41,7 +43,12 @@ impl PgFixture {
                 Err(err) => panic!("PostgreSQL fixture startup task failed: {err}"),
             });
 
-        let (client, connection) = fixture.wait_ready("postgres").await;
+        fixture.provision_database().await;
+        fixture
+    }
+
+    async fn provision_database(&mut self) {
+        let (client, connection) = self.wait_ready("postgres").await;
 
         let provision = time::timeout(READY, async {
             tokio::select! {
@@ -53,9 +60,9 @@ impl PgFixture {
         })
         .await;
         match provision {
-            Ok(Ok(())) => fixture,
-            Ok(Err(err)) => fixture.fail(&format!("creating {DATABASE}: {err}")),
-            Err(_) => fixture.fail(&format!("creating {DATABASE} timed out after {READY:?}")),
+            Ok(Ok(())) => (),
+            Ok(Err(err)) => self.fail(&format!("creating {DATABASE}: {err}")),
+            Err(_) => self.fail(&format!("creating {DATABASE} timed out after {READY:?}")),
         }
     }
 
@@ -94,12 +101,20 @@ impl PgFixture {
     #[allow(dead_code)]
     pub(crate) async fn restart(&mut self) {
         self.stop();
+        self.start_postmaster();
+        let _ = self.wait_ready(DATABASE).await;
+    }
+
+    fn start_postmaster(&mut self) {
+        assert!(
+            self.server.is_none(),
+            "a postmaster already owns this endpoint"
+        );
         self.server = Some(Self::launch_postmaster(
             &self.pg_ctl.with_file_name("postgres"),
             self.dir.path(),
-            "restart.log",
+            self.data,
         ));
-        let _ = self.wait_ready(DATABASE).await;
     }
 
     pub(crate) fn config(&self) -> Config {
@@ -142,7 +157,7 @@ impl PgFixture {
             };
         }
         let dir = self.dir.path();
-        let data = dir.join("data");
+        let data = dir.join(self.data);
         // Don't let pg_ctl signal anything other than the child we still own.
         let pidfile = fs::read_to_string(data.join("postmaster.pid"))
             .map_err(|err| format!("reading postmaster.pid: {err}"))?;
@@ -173,7 +188,8 @@ impl PgFixture {
             .expect("workspace-server must be under <workdir>/crates")
             .canonicalize()
             .expect("resolve Workdir for PostgreSQL fixture")
-            .join("target/pg");
+            // Keep the socket within sockaddr_un limits in nested worktrees.
+            .join("target");
         fs::create_dir_all(&root).expect("create ignored PostgreSQL fixture root");
         let dir = tempfile::Builder::new()
             .prefix(".pg-")
@@ -233,10 +249,20 @@ impl PgFixture {
             postgres.display(),
         );
 
-        let data = path.join("data");
-        let mut init = command(&initdb, path);
+        Self::initdb(&initdb, path, ORIGINAL_DATA);
+        let server = Self::launch_postmaster(&postgres, path, ORIGINAL_DATA);
+        Self {
+            server: Some(server),
+            dir,
+            data: ORIGINAL_DATA,
+            pg_ctl,
+        }
+    }
+
+    fn initdb(initdb: &Path, path: &Path, data: &str) {
+        let mut init = command(initdb, path);
         // Trust is confined to a socket in the owner-only directory. TCP is disabled below.
-        init.arg("-D").arg(&data).args([
+        init.arg("-D").arg(path.join(data)).args([
             "--username",
             OWNER,
             "--auth-local=trust",
@@ -247,16 +273,9 @@ impl PgFixture {
         run(init, &path.join("initdb.log"), Duration::from_secs(30)).unwrap_or_else(|err| {
             panic!("PostgreSQL fixture initdb failed (run as non-root): {err}")
         });
-
-        let server = Self::launch_postmaster(&postgres, path, "postgres.log");
-        Self {
-            server: Some(server),
-            dir,
-            pg_ctl,
-        }
     }
 
-    fn launch_postmaster(postgres: &Path, path: &Path, log: &str) -> OwnedChild {
+    fn launch_postmaster(postgres: &Path, path: &Path, data: &str) -> OwnedChild {
         let socket_dir = path
             .to_str()
             .expect("PostgreSQL fixture path must be UTF-8");
@@ -266,7 +285,7 @@ impl PgFixture {
         let mut start = command(postgres, path);
         start
             .arg("-D")
-            .arg(path.join("data"))
+            .arg(path.join(data))
             .arg("-k")
             .arg(socket_dir)
             .arg("-p")
@@ -277,7 +296,7 @@ impl PgFixture {
                 "-c",
                 "unix_socket_permissions=0700",
             ]);
-        OwnedChild::spawn(&mut start, &path.join(log))
+        OwnedChild::spawn(&mut start, &path.join("postgres.log"))
             .unwrap_or_else(|err| panic!("PostgreSQL fixture could not launch {start:?}: {err}"))
     }
 
@@ -318,6 +337,45 @@ impl PgFixture {
             backup.source,
             "restore requires a separate fixture"
         );
+        self.restore_archive(backup);
+    }
+
+    /// Stop A and restore its logical dump into a fresh initdb B on the very
+    /// same socket directory (including its inode), port, and database name.
+    pub(crate) async fn start_logical_replacement(
+        &mut self,
+        backup: &PgBackup,
+        before_restore: impl AsyncFnOnce(),
+    ) {
+        const REPLACEMENT_DATA: &str = "replacement-data";
+        assert_eq!(self.dir.path(), backup.source);
+        assert_eq!(self.data, ORIGINAL_DATA);
+        self.stop();
+        let path = self.dir.path().to_owned();
+        let initdb = self.pg_ctl.with_file_name("initdb");
+        assert!(
+            !path.join(REPLACEMENT_DATA).exists(),
+            "replacement cluster must be new"
+        );
+        tokio::task::spawn_blocking(move || Self::initdb(&initdb, &path, REPLACEMENT_DATA))
+            .await
+            .unwrap();
+        self.data = REPLACEMENT_DATA;
+        self.start_postmaster();
+        self.provision_database().await;
+        before_restore().await;
+        self.restore_archive(backup);
+    }
+
+    /// Reopen A's untouched PGDATA, not a copy or a restore of it.
+    pub(crate) async fn restart_original(&mut self) {
+        self.stop();
+        self.data = ORIGINAL_DATA;
+        self.start_postmaster();
+        let _ = self.wait_ready(DATABASE).await;
+    }
+
+    fn restore_archive(&self, backup: &PgBackup) {
         let mut restore = self.database_command("pg_restore", self.dir.path());
         // Never use --clean; restore transactionally into a newly provisioned DB.
         restore

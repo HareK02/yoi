@@ -14,8 +14,8 @@ use tokio_postgres::{IsolationLevel, Row, Transaction, types::ToSql};
 use uuid::Uuid;
 
 use super::{
-    PgSession,
-    catalog::{PostgresCatalog, check_catalog},
+    PgSession, PgSessionKind,
+    catalog::PostgresCatalog,
     external_grant_cleanup::install_fresh_fence_intent,
     membership::workspace_access_in_transaction,
     unavailable,
@@ -288,26 +288,27 @@ impl PostgresCatalog {
     ) -> Result<Option<ExternalProviderOwnership>> {
         let pool = self.pool();
         let budget = pool.budget;
-        let expected = pool
-            .catalog_identity
-            .as_deref()
-            .ok_or(Error::DbExecutorUnavailable)?;
+        if pool.catalog_identity.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
         let workspace = &grant.workspace_id;
         let grant_id = &grant.grant_id;
         let session = timeout_at(Instant::now() + budget, async {
-            let session = PgSession::connect(&pool.config).await?;
-            let ms = budget.as_millis();
-            session.client.batch_execute(&format!(
-                "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms';
-                 SET idle_session_timeout = 0"
-            )).await.map_err(unavailable)?;
-            check_catalog(&session.client, expected).await?;
-            let locked: bool = session.client.query_one(
-                &format!("SELECT pg_try_advisory_lock({PROVIDER_KEY})"),
-                &[workspace, grant_id],
-            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+            let session = pool.connect_checked(PgSessionKind::Dedicated).await?;
+            let locked: bool = session
+                .client
+                .query_one(
+                    &format!("SELECT pg_try_advisory_lock({PROVIDER_KEY})"),
+                    &[workspace, grant_id],
+                )
+                .await
+                .map_err(unavailable)?
+                .try_get(0)
+                .map_err(unavailable)?;
             Ok::<_, Error>(locked.then_some(session))
-        }).await.map_err(|_| Error::DbExecutorUnavailable)??;
+        })
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)??;
         Ok(session.map(|session| {
             ExternalProviderOwnership(ProviderSession {
                 session: Mutex::new(Some(session)),
@@ -342,13 +343,13 @@ impl PostgresCatalog {
             }
             lock_workdir(tx, workspace, &grant.workdir_id).await?;
             // The activation audit and online transition commit together.
-            // Older online rows did not participate in the lock protocol.
+            // SQLite history, even with identical text, never attests this lock protocol.
             let installed = tx.query_opt(
                 "SELECT expires_at,reconnect_deadline_at FROM external_workdir_grants g
                  WHERE workspace_id=$1 AND grant_id=$2 AND workdir_id=$3 AND provider_instance_id=$4
                    AND generation=$5 AND status='online' AND updated_at=$6 AND created_by=$7
                    AND EXISTS (SELECT 1 FROM audit_events a WHERE a.workspace_id=g.workspace_id
-                     AND a.created_at=g.updated_at AND a.target_kind='external_workdir_grant'
+                     AND NOT a.sqlite_imported AND a.created_at=g.updated_at AND a.target_kind='external_workdir_grant'
                      AND a.target_id=g.grant_id AND a.actor_kind='account' AND a.actor_key=g.created_by
                      AND a.action='external_workdir_provider_connected' AND a.outcome='online'
                      AND a.summary=$8)

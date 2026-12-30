@@ -1213,10 +1213,10 @@ async fn raw_sqlite_worker_authority_source() {
         let mut cluster = PgFixture::start().await;
         let pg = cluster.config();
         let start = std::time::Instant::now();
-        PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::import_sqlite_archive(&source.path, endpoint(&pg)).await.unwrap();
         stamp("Worker archive SQL import", start);
         let start = std::time::Instant::now();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&source.path, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(&source.path, endpoint(&pg)).await.unwrap();
         reconcile_worker_archive(&source, &pg, None).await;
         assert_eq!(source.archive_digest(), digest);
         runtime.assert_no_new_runtime_requests(runtime_requests).await;

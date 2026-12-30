@@ -176,6 +176,38 @@ impl RemoteWorkerRuntime {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_notify_postgres(
+        &self,
+        worker_id: String,
+        id: String,
+        content: String,
+    ) -> Result<(), RuntimeDiagnostic> {
+        let client =
+            self.runtime_api_client(self.request_timeout, MAX_REMOTE_RUNTIME_RESPONSE_BYTES)?;
+        let reply = client
+            .send_worker_input(
+                worker_id.clone(),
+                runtime_api::WorkerInput {
+                    kind: runtime_api::WorkerInputKind::Notify,
+                    content,
+                    source: None,
+                    submission_request_id: Some(id),
+                    segments: None,
+                },
+            )
+            .await
+            .map_err(|error| runtime_api_diagnostic(&self.runtime_id, error))?;
+        if reply.ack.worker_ref.worker_id.to_string() != worker_id {
+            return Err(diagnostic(
+                "worker_notify_target_mismatch",
+                HostDiagnosticSeverity::Error,
+                "Notify ACK returned a different Worker",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ping_postgres(
         &self,
     ) -> Result<runtime_api::RuntimePingResponse, RuntimeDiagnostic> {

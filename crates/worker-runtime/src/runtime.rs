@@ -7407,6 +7407,19 @@ impl Runtime {
                 "Worker canonical write outcome must be reconciled before retention effects".into(),
             ));
         }
+        // Source absence does not settle a retained Workdir reservation. Check
+        // under the same Runtime lock before either reconciliation or removal.
+        if state
+            .workers
+            .get(&request.worker_id)
+            .is_some_and(|worker| worker.workdir_attachments_guard.has_pending_route())
+        {
+            return Err(RuntimeError::RecordingExecutionUnconfirmed {
+                message:
+                    "Worker retention cannot proceed with an unresolved Workdir route reservation"
+                        .into(),
+            });
+        }
         if matches!(mode, WorkerRetentionMode::Execute) {
             removal::check_retention_freeze(
                 store.runtime_dir(),
@@ -7447,16 +7460,6 @@ impl Runtime {
             return Err(RuntimeError::InvalidRequest(
                 "Worker retention requires a settled NotStarted or Stopped Worker".to_string(),
             ));
-        }
-        // A stopped Controller does not prove an unresolved route is released.
-        // Check the current exclusion under the same lock as application, not
-        // replay receipts or historical rejection entries.
-        if worker.workdir_attachments_guard.has_pending_route() {
-            return Err(RuntimeError::RecordingExecutionUnconfirmed {
-                message:
-                    "Worker retention cannot proceed with an unresolved Workdir route reservation"
-                        .into(),
-            });
         }
         let expected = worker.persisted_record();
         let (_, matches) = store.reconcile_worker_record(&expected)?;

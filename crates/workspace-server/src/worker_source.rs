@@ -26,8 +26,10 @@ use crate::server::{ServerConfig, WorkspaceApi};
 mod runtime_request;
 #[cfg(unix)]
 pub(crate) use runtime_request::EnrollmentReader;
+#[cfg(all(test, unix, feature = "postgres-catalog-validation"))]
+pub(crate) use runtime_request::PgFixture;
 #[cfg(unix)]
-pub(crate) use runtime_request::JobWorkerReservation;
+pub(crate) use runtime_request::postgres_plugin_data;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
 #[cfg(unix)]
 pub(crate) use runtime_request::{
@@ -38,7 +40,9 @@ pub(crate) use runtime_request::{
 };
 #[cfg(unix)]
 #[doc(hidden)]
-pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
+pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog, SqliteImport};
+#[cfg(unix)]
+pub(crate) use runtime_request::{JobWorkerReservation, PluginToolAdmission};
 pub use runtime_request::{
     RuntimeRequestProofError, VerifiedRuntimeRequestSource, diagnostic_id_hash,
     verify_runtime_request_source_proof, verify_runtime_request_source_proof_with_store,

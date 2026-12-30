@@ -42,21 +42,46 @@ fn seed(db: &Connection) {
     }
 }
 
+fn upload_actor(db: &Connection) -> String {
+    db.query_row(
+        "SELECT json_array(account_id,user_id) FROM users WHERE handle='rehearsal-admin'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 fn seed_plugins(db: &Connection, root: &Path, pin_state: &str) {
-    use sha2::{Digest, Sha256};
-    let bytes = b"bounded synthetic blob; not a permission declaration or executable";
-    let hash: String = Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let blobs = ServerConfig::server_data_root_for_data_dir(root).join("plugin-artifacts/blobs");
-    std::fs::create_dir_all(&blobs).unwrap();
-    std::fs::write(blobs.join(&hash), bytes).unwrap();
-    let digest = format!("sha256:{hash}");
-    db.execute_batch("INSERT INTO plugin_installations VALUES ('workspace','installation','alias','pkg','operation',0);").unwrap();
-    db.execute("INSERT INTO plugin_artifacts VALUES ('workspace','installation',?1,?1,'1',?2,'{ \"fixture\" : true }',0,NULL)",
-        rusqlite::params![digest, bytes.len() as i64]).unwrap();
-    db.execute("INSERT INTO plugin_references VALUES ('workspace','config','retained-owner','installation',?1)", [&digest]).unwrap();
+    let store = SqliteWorkspaceStore::open(db.path().unwrap()).unwrap();
+    let root = ServerConfig::server_data_root_for_data_dir(root).join("plugin-artifacts");
+    let actor = upload_actor(db);
+    let upload = store
+        .plugin_upload(
+            &root,
+            "workspace",
+            &actor,
+            &crate::plugin_settings::tests::package_with_schema("0.1.0", "{ mode = String; }"),
+        )
+        .unwrap();
+    let installed = store
+        .plugin_install(
+            "workspace",
+            &actor,
+            &server_api::PluginInstallRequest {
+                upload_id: upload.upload_id,
+                alias: "fixture".into(),
+                operation_key: "fixture-install".into(),
+            },
+        )
+        .unwrap();
+    db.execute(
+        "INSERT INTO plugin_references VALUES ('workspace','config','retained-owner',?1,?2)",
+        rusqlite::params![
+            installed.installation.installation_id,
+            upload.artifact.artifact_digest
+        ],
+    )
+    .unwrap();
     // The isolated fixture never grants a Plugin namespace: only the fixed
     // workspace-config owner can select current permission declarations.
     db.execute("INSERT INTO plugin_execution_plans VALUES ('workspace','pep-fixture','actor','operation',?1,?2,?3)",
@@ -76,7 +101,7 @@ fn remaining_preflight_preserves_fences_instead_of_repairing_history() {
         ),
         (
             "UPDATE workdir_create_operations SET state='failed'",
-            "consistent completed SSH evidence",
+            "missing its exact key retention",
         ),
     ] {
         let (_dir, path) = archive_with(|db| {
@@ -104,6 +129,94 @@ fn remaining_preflight_preserves_fences_instead_of_repairing_history() {
             .to_string()
             .contains("pending SQLite Plugin execution")
     );
+}
+
+#[test]
+fn plugin_management_preflight_rejects_inconsistent_live_uploads_and_receipts() {
+    use crate::plugin_settings::tests::package_with_schema;
+    use server_api::{PluginAddArtifactRequest, PluginInstallRequest};
+
+    let host = tempfile::tempdir().unwrap();
+    let placement =
+        ServerConfig::server_data_root_for_data_dir(host.path()).join("plugin-artifacts");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.db");
+    let initial = archive_at(&dir, &file, |_| {});
+    let store = SqliteWorkspaceStore::open(&file).unwrap();
+    let actor = store.with_conn(|db| Ok(upload_actor(db))).unwrap();
+    let publish = |version| {
+        store
+            .plugin_upload(
+                &placement,
+                "workspace",
+                &actor,
+                &package_with_schema(version, "{ mode = String; }"),
+            )
+            .unwrap()
+    };
+    let upload = publish("0.1.0");
+    let second_upload = publish("0.2.0");
+    // Even with the same contents and actor, the unused IDs cannot witness
+    // exact replay of the two originally committed requests.
+    let duplicate_add = publish("0.2.0");
+    let duplicate_install = publish("0.1.0");
+    let install = store
+        .plugin_install(
+            "workspace",
+            &actor,
+            &PluginInstallRequest {
+                upload_id: upload.upload_id.clone(),
+                alias: "fixture".into(),
+                operation_key: "install".into(),
+            },
+        )
+        .unwrap();
+    let installation = &install.installation.installation_id;
+    let add = store
+        .plugin_add_artifact(
+            "workspace",
+            &actor,
+            installation,
+            &PluginAddArtifactRequest {
+                upload_id: second_upload.upload_id.clone(),
+                expected_last_operation: install.operation_id.clone(),
+                operation_key: "add".into(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    std::fs::remove_file(&initial).unwrap();
+    let db = Connection::open(&file).unwrap();
+    db.execute("VACUUM main INTO ?1", [initial.to_str().unwrap()])
+        .unwrap();
+    Snapshot::read_with_subjects_and_placement(&initial, &[], Some(host.path())).unwrap();
+    for (index, (fault, id, reason)) in [
+        ("UPDATE plugin_uploads SET metadata_json=json_set(metadata_json,'$.version','9.9.9') WHERE upload_id=?1", &duplicate_add.upload_id, "does not match verified original Host bytes"),
+        ("UPDATE plugin_uploads SET actor=json_array(json_extract(actor,'$[0]'),'absent-user') WHERE upload_id=?1", &duplicate_install.upload_id, "actor is not a retained user"),
+        ("DELETE FROM plugin_operations WHERE operation_id=?1", &add.operation_id, "inconsistent SQLite Plugin management evidence"),
+        ("UPDATE plugin_operations SET result_json=json_set(result_json,'$.installation.alias','wrong') WHERE operation_id=?1", &add.operation_id, "inconsistent SQLite Plugin management evidence"),
+        ("DELETE FROM plugin_uploads WHERE upload_id=?1", &second_upload.upload_id, "missing exact upload replay evidence"),
+        ("DELETE FROM plugin_uploads WHERE upload_id=?1", &upload.upload_id, "missing exact upload replay evidence"),
+        ("UPDATE plugin_artifacts SET version='9.9.9' WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET artifact_size=artifact_size+1 WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET package_digest='sha256:' || printf('%064d',0) WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET artifact_digest='sha256:' || printf('%064d',0) WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+        ("UPDATE plugin_artifacts SET metadata_json=json_set(metadata_json,'$.package_id','other') WHERE artifact_digest=?1", &second_upload.artifact.artifact_digest, "SQLite Plugin artifact metadata disagrees"),
+    ].into_iter().enumerate() {
+        let case = dir.path().join(format!("case-{index}.db"));
+        std::fs::copy(&initial, &case).unwrap();
+        let altered = Connection::open(&case).unwrap();
+        assert_eq!(altered.execute(fault, [id]).unwrap(), 1);
+        drop(altered);
+        let output = dir.path().join(format!("archive-{index}.db"));
+        let altered = Connection::open(&case).unwrap();
+        altered.execute("VACUUM main INTO ?1", [output.to_str().unwrap()]).unwrap();
+        drop(altered);
+        let before = std::fs::read(&output).unwrap();
+        let error = Snapshot::read_with_subjects_and_placement(&output, &[], Some(host.path())).err().expect("inconsistent archive admitted");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+    }
 }
 
 #[tokio::test]
@@ -157,7 +270,7 @@ async fn remaining_import_reconciles_original_facts_and_keeps_admission_fences()
         .import(endpoint(&config), async |_| Ok(()))
         .await
         .unwrap();
-    verify_workspace_with_placement(&path, endpoint(&config), None, Some(host.path()), &[])
+    verify_workspace_with_placement(&path, endpoint(&config), None, Some(host.path()), &[], None)
         .await
         .unwrap();
     let pg = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)

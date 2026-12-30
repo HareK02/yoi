@@ -13,9 +13,7 @@
 //! Build product binaries in a separate Cargo invocation **without** this feature
 //! (Cargo features unify within an invocation).
 
-#[path = "sqlite_source_preflight.rs"]
-mod sqlite_source_preflight;
-pub use sqlite_source_preflight::verify_current_sqlite_source;
+pub use super::sqlite_source_preflight::verify_current_sqlite_source;
 
 use super::*;
 use crate::hosts::{WorkerSpawnIntent, WorkerSpawnRequest, worker_spawn_create_fingerprint};

@@ -44,7 +44,7 @@ impl PostgresCatalog {
     }
 }
 
-async fn authenticate(
+pub(super) async fn authenticate(
     tx: &Transaction<'_>,
     bearer: Option<String>,
     session: Option<String>,

@@ -20,6 +20,45 @@ use crate::{
 };
 
 impl PostgresCatalog {
+    /// The offline import does not transfer command ownership. The saved
+    /// caller tuple only prevents a replay or an overlapping new request;
+    /// even a settled tuple does not prove a Controller receipt exists.
+    pub(crate) async fn account_restore_requires_legacy_reconciliation(
+        &self,
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+        request: &server_api::WorkerRestoreRequest,
+    ) -> Result<bool> {
+        self.pool()
+            .transact(async |tx| {
+                let row = tx
+                    .query_one(
+                        "SELECT (SELECT expected_token FROM legacy_worker_restore_intents
+                     WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND request_id=$4),
+                    EXISTS (SELECT 1 FROM legacy_worker_restore_intents
+                     WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND NOT settled)",
+                        &[
+                            &workspace,
+                            &worker.runtime_id,
+                            &worker.worker_id,
+                            &request.request_id,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let expected: Option<String> = row.try_get(0).map_err(unavailable)?;
+                let pending: bool = row.try_get(1).map_err(unavailable)?;
+                if expected
+                    .as_ref()
+                    .is_some_and(|expected| expected != &request.expected_observation_token)
+                {
+                    return Err(Error::RestoreObservationConflict);
+                }
+                Ok(expected.is_some() || pending)
+            })
+            .await
+    }
+
     /// Resolve inside the exact selected Workspace Runtime. As in the SQLite
     /// route, a registry identity takes precedence over a Workspace Worker key.
     pub(crate) async fn resolve_account_restore_worker(

@@ -92,6 +92,14 @@ impl WorkspaceApi {
 }
 
 pub(super) fn router(service: Arc<ServerApiContractService>) -> Router {
+    management_routes(service.clone())
+        .merge(server_api_axum::plugin_worker_diagnostics(service.clone()))
+        .merge(server_api_axum::plugin_service_diagnostics(service.clone()))
+        .merge(server_api_axum::plugin_service_recover(service.clone()))
+        .layer(middleware::from_fn(normalize_rejections))
+}
+
+fn management_routes(service: Arc<ServerApiContractService>) -> Router {
     Router::new()
         .merge(
             server_api_axum::plugin_upload(service.clone()).layer(DefaultBodyLimit::max(
@@ -100,17 +108,64 @@ pub(super) fn router(service: Arc<ServerApiContractService>) -> Router {
         )
         .merge(server_api_axum::plugin_install(service.clone()))
         .merge(server_api_axum::plugin_list(service.clone()))
-        .merge(server_api_axum::plugin_worker_diagnostics(service.clone()))
-        .merge(server_api_axum::plugin_service_diagnostics(service.clone()))
-        .merge(server_api_axum::plugin_service_recover(service.clone()))
         .merge(server_api_axum::plugin_show(service.clone()))
         .merge(server_api_axum::plugin_artifact_add(service.clone()))
         .merge(server_api_axum::plugin_revoke(service.clone()))
         .merge(server_api_axum::plugin_uninstall(service.clone()))
+        .merge(server_api_axum::plugin_operation(service.clone()))
         .merge(server_api_axum::plugin_data_observe(service.clone()))
-        .merge(server_api_axum::plugin_data_purge(service.clone()))
-        .merge(server_api_axum::plugin_operation(service))
-        .layer(middleware::from_fn(normalize_rejections))
+        .merge(server_api_axum::plugin_data_purge(service))
+}
+
+#[cfg(unix)]
+pub(super) fn postgres_management_router(
+    routes: catalog_hosting_routes::WorkspaceCatalogRoutes,
+    catalog: Arc<crate::worker_source::PostgresCatalog>,
+) -> Router {
+    management_routes(Arc::new(
+        ServerApiContractService::PostgresPluginManagement(catalog),
+    ))
+    .route_layer(middleware::from_fn_with_state(routes, admit_catalog_actor))
+    .layer(middleware::from_fn(normalize_rejections))
+}
+
+#[cfg(unix)]
+async fn admit_catalog_actor(
+    State(routes): State<catalog_hosting_routes::WorkspaceCatalogRoutes>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if request
+        .headers()
+        .contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+    {
+        return repository_api_rejection(
+            request.uri().path(),
+            StatusCode::FORBIDDEN,
+            "Runtime credentials do not authorize Plugin catalog administration",
+        );
+    }
+    let actor = match catalog_hosting_routes::catalog_actor_for_browser_mutation(
+        &routes,
+        request.headers(),
+        request.method(),
+    )
+    .await
+    {
+        Ok(Some(actor)) => actor,
+        Ok(None) => {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            );
+        }
+        Err(response) => return *response,
+    };
+    // Admission authenticates the transport. The store checks live Workspace
+    // access and, for mutations and their replay, current owner authority.
+    request.extensions_mut().insert(actor);
+    next.run(request).await
 }
 
 pub(super) async fn normalize_rejections(request: Request, next: Next) -> Response {
@@ -417,6 +472,48 @@ pub(super) async fn data_purge(
                 )
             })
         })
+        .await
+        .map(|receipt| PluginDataPurgeResponse {
+            purge_id: receipt.purge_id,
+            observed: purge_state(receipt.observed),
+        })
+        .map_err(data_failure)
+}
+
+#[cfg(unix)]
+pub(super) async fn postgres_data_observe(
+    catalog: &crate::worker_source::PostgresCatalog,
+    actor: RequestActor,
+    workspace: String,
+    installation: String,
+) -> CatalogResult<PluginDataPurgeState> {
+    catalog
+        .plugin_data_observe(&workspace, &installation, &actor)
+        .await
+        .map(purge_state)
+        .map_err(data_failure)
+}
+
+#[cfg(unix)]
+pub(super) async fn postgres_data_purge(
+    catalog: &crate::worker_source::PostgresCatalog,
+    actor: RequestActor,
+    workspace: String,
+    installation: String,
+    request: PluginDataPurgeRequest,
+) -> CatalogResult<PluginDataPurgeResponse> {
+    catalog
+        .plugin_data_purge(
+            &workspace,
+            &installation,
+            &actor,
+            &request.operation_key,
+            &crate::plugin_data::PurgeSnapshot {
+                installation_last_operation: request.expected.installation_last_operation,
+                cells_digest: request.expected.cells_digest,
+                cell_count: request.expected.cell_count,
+            },
+        )
         .await
         .map(|receipt| PluginDataPurgeResponse {
             purge_id: receipt.purge_id,

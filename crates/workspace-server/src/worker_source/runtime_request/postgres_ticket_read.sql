@@ -50,6 +50,7 @@ SELECT jsonb_build_object(
     'slug',t.slug, 'kind',t.kind, 'status',t.status, 'workflow_state_explicit',t.workflow_state_explicit,
     'labels', COALESCE((SELECT jsonb_agg(label ORDER BY ordinal) FROM typed_ticket_labels
         WHERE workspace_id=$1 AND ticket_id=t.ticket_id), '[]'::jsonb),
+    'meta_raw_json',t.meta_raw_json,
     'title',t.title, 'state',t.workflow_state, 'priority',t.priority, 'created_by',t.created_by,
     'created_at',t.created_at, 'updated_at',t.updated_at, 'readiness',t.readiness,
     'queued_by',t.queued_by, 'queued_at',t.queued_at, 'resolution',t.resolution,

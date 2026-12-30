@@ -4,7 +4,7 @@ This is an offline rehearsal, not a migration command or a startup mode. Use the
 
 ## Establish the source boundary before copying
 
-The source is the one Host catalog selected by `ServerConfig::database_path`, with its original SQLite sidecars in place. The format of record is composed by `store::prepare_connection` and the current Server baseline, not by executing `latest_schema.sql` on its own. Ticket and Merge Request have their own receipts in that same catalog. The example admits only the current composed format (including recognized carried receipts), not every retained version that SQLite startup can upgrade. `yoi-server migrate --dry-run` tests upgrade to the current **SQLite** schema on an in-memory copy; it does not establish a PostgreSQL mapping, prove the source was quiescent, or complete owner recovery. If a different version is present, stop and scope an explicit SQLite upgrade rehearsal on a copy; do not relabel receipts.
+The source is the one Host catalog selected by `ServerConfig::database_path`, with its original SQLite sidecars in place. The format of record is composed by `store::prepare_connection` and the current Server baseline, not by executing `latest_schema.sql` on its own. Ticket and Merge Request have their own receipts in that same catalog. The example admits only the current composed format (including recognized carried receipts), not every retained version that SQLite startup can upgrade. `yoi-server migrate --legacy-sqlite --dry-run` tests upgrade to the current **SQLite** schema on an in-memory copy; it does not establish a PostgreSQL mapping, prove the source was quiescent, or complete owner recovery. If a different version is present, stop and scope an explicit SQLite upgrade rehearsal on a copy; do not relabel receipts.
 
 Fence both ingress and background execution, drain admitted work, and keep the old endpoint fenced. Stopping user mutation calls alone is insufficient. Enumerate the actual deployment's owners of the file, including:
 
@@ -33,6 +33,46 @@ Provide distinct fresh output names in a private directory with no other actor c
 
 Use the same verified readonly SQLite snapshot as the mapping input and reconciliation baseline. For **each** known source domain, explicitly account for mapped, transformed or SQLite-only records. Preserve stable IDs, reference scope and meaning, history order, permission/grant and revocation state, request/operation receipts, outstanding reservations/recovery records, and remaining replay records. Compare row counts and mapped content by logical keys with typed value equality (including nullability, timestamp precision, exact fingerprint/receipt encodings, and byte payloads); then verify relationships, representative authorization denial, and already-processed/uncertain-operation behavior. Compare the stored next resource counter **per Workspace/kind** and AUTOINCREMENT high-water state with the target's actual next allocations, including deleted high IDs; rebuilding from current `MAX(id)` is not sufficient. Changes in mapped semantics, missing/unknown tables or records, or differences not intentionally accounted for stop the handoff. Rehearse validation, failure and restart against the *formal* PG schema and product path from T-1093 before any cutover. This example does not create a placeholder schema or supply a PG importer.
 
+### Candidate offline dispositions are not import mappings
+
+The offline import inventory explicitly rejects populated tables whose
+archive-only disposition is not implemented, even if their names appear in a
+mapping list. For the SQLite Worker projection diagnostic allocator, a nonzero
+`sqlite_sequence` still blocks import after every diagnostic row is gone.
+An empty table or an unallocated marker is not evidence of a retained stream.
+Keep the original verified backup; do not clear rows or reset a watermark to
+make admission succeed. A successful backup/restore comparison alone is not
+permission to omit source state from PostgreSQL.
+
+A separate, agreed archive-only mapping must reconcile a durable disposition
+against the same verified source read view before cutover. It can use the one
+complete backup already retained; no second replacement archive is needed.
+Historical observations, retired verification, and old scan cursors do not
+establish current authorization or restart a delivery. Live readers, replay
+protection and authority transitions must be validated independently.
+
+### Existing PostgreSQL catalog upgrade boundary
+
+Do not relabel an existing PostgreSQL catalog. Check the supported generations
+in the [catalog owner](../../src/worker_source/runtime_request/postgres_catalog.rs).
+The product applies supported upgrades in order and advances the version only
+when the whole transaction commits. For an older catalog, stop and rehearse
+the required intermediate releases on an isolated verified copy with all
+admissions and execution fenced. Preserve the original backup and compare
+identity, rows, references and allocators before admitting any work.
+
+The SQLite importer preserves Service consumer and recovery evidence, including
+outbox allocation high-water positions. Imported evidence is not proof of a
+native PostgreSQL delivery attempt. Do not infer that an unresolved delivery
+never ran, or allow an old lease to dispatch it on that basis.
+
+Device approvals that already minted an undelivered token must be drained or
+expired before an offline rehearsal can admit their saved rows. The new
+catalog retains pending approvals and consumed fences without copying cleartext
+codes or minting replacement bearers. The existing token ledger is independent.
+An expired undelivered approval remains permanently non-exchangeable after
+migration, including after a clock rollback.
+
 ### Replay and rollback fence
 
 The replay table is keyed by Workspace, Runtime and JTI, not by binding ID, proof family or key fingerprint. Carry the surviving rows, including their expiry and consumption time, without change. The following boundaries are part of the current contract, not migration policy:
@@ -52,3 +92,7 @@ Keep both endpoints fenced until every unprotected proof is covered by an indepe
 Synthetic contrasts (seconds are illustrative, not a recommendation): with a proven maximum expiry of 200, a verifier floor of 200 leaves Runtime request proofs potentially valid; a maintained floor of 201 excludes them by time. A displayed 201 with an allowed one-second rollback is still a floor of 200 and must hold. Suppose all proofs missing at backup are already expired, but a copied JTI still has expiry 200. A cleanup writer sampling 201 can delete that row while a verifier at 200 would still accept the timestamp. The copy does not justify reopening unless that loss is prevented, all applicable verifiers have passed expiry, or old trust is proven excluded. The same applies if physical removal followed by same-key registration can erase a retained JTI before expiry. An unknown issuer or expiry bound must hold even long after the default TTL. For trust, compare a revoked binding with one reactivated under the same key, and a verified old-key exclusion with a restoration that reintroduces that key. The SQLite fixture uses only public-key-shaped bytes and simulated consumption: it distinguishes records retained at expiry equality from records removed on physical deletion and shows that restore can preserve a same-key binding without recovering the missing JTI. It is not a signature verification or end-to-end admission trial. Measure the combined restart and rollback conditions later against the formal Server path.
 
 **Rollback is a separate evidence check.** Prove the new endpoint has not accepted any writes, including replay consumption and startup/background or cross-owner activity, before discarding it and considering the old endpoint. Reapply the same clock/trust decision to the *actual restored* state and its next startup, not to a PG state whose restrictions have been discarded. Once the target received writes, or the outcome is unknown, keep both fenced and reconcile its actual data, replay state and external effects under their respective owners. Do not restart a stale SQLite image or resend a request to resolve uncertainty. Even with a clean archive, unknown issuance, clock, trust or target write evidence means the corresponding operational resumption is not permitted.
+
+## Cutover decision record
+
+See the [T-1090 shared catalog cutover checklist](POSTGRES_CUTOVER.md) for the PostgreSQL selector, end-to-end evidence gates, and rollback/forward-recovery decisions. This source-only rehearsal does not satisfy those gates by itself.

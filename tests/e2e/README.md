@@ -138,7 +138,7 @@ cargo test -p yoi-e2e --features e2e --test panel --test rewind
 設定の必須キーは `socket_dir`（絶対パスの私有 Unix ソケットディレクトリ）、`port`（ソケットのポート番号）、
 `database`、`user`、`catalog_id`（nil 以外の UUID）。`signing_material_dir` を指定する場合は設定ディレクトリ配下の絶対パスとする。
 空の専用 DB を別途用意した場合に限り、初回の `serve` で `--initialize-empty-catalog` を明示する。
-再開と `hosting-admin` は既設カタログのみ。明示選択しない場合の SQLite 設定は変わらず、PG エラー時に SQLite で補完しない。
+再開と `hosting-admin` は既設カタログのみ。SQLite の隔離 fixture は subcommand 直後の `--legacy-sqlite` を明示する。無指定および選択の競合は起動せず、PG エラー時にも SQLite で補完しない。
 
 通常 PG 構成は loopback 限定。Workspace owner が正規ルートで登録した鍵による署名付き要求と、明示した `runtime_endpoint` による Runtime 接続を検証する。endpoint の設定だけでは登録を作らない。Worker/Workdir の継続・除去復旧では、不明な操作を再送しないことを確認する。
 同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。

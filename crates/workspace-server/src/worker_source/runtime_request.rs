@@ -655,7 +655,9 @@ impl PostgresCatalog {
 )]
 mod postgres;
 #[cfg(unix)]
-pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
+pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog, SqliteImport};
+#[cfg(unix)]
+pub(crate) use postgres::plugin_data as postgres_plugin_data;
 #[cfg(unix)]
 pub(crate) use postgres::runtime_enrollment::EnrollmentReader;
 #[cfg(unix)]
@@ -668,10 +670,13 @@ pub(crate) use postgres::{
 #[cfg(unix)]
 pub(crate) use postgres::{
     backend_job_allocation::JobWorkerReservation, classification_authorization_pair,
+    plugin_host::PluginToolAdmission,
 };
 
 #[cfg(all(test, unix))]
 mod postgres_tests;
+#[cfg(all(test, unix, feature = "postgres-catalog-validation"))]
+pub(crate) use postgres_tests::pg_fixture::PgFixture;
 
 #[cfg(test)]
 mod tests {

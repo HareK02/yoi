@@ -20,7 +20,7 @@ use crate::{
 // Recheck the exact generation selected at startup under the transaction's
 // lock. Like startup, this admits an imported Runtime only after owner CAS;
 // it does not change the narrower Workdir or Worker execution admission.
-async fn require_observation_binding(
+pub(super) async fn require_observation_binding(
     tx: &tokio_postgres::Transaction<'_>,
     expected: &WorkspaceRuntimeBinding,
 ) -> Result<()> {

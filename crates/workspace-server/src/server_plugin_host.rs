@@ -2,13 +2,16 @@
 //! It does not trust human catalog credentials or accept execution identities in
 //! JSON. Network dispatch is single-attempt and follows durable effect admission.
 use super::*;
-use crate::{plugin_host as policy, plugin_https as https, plugin_receipt as receipt};
+use crate::{
+    plugin_host::{self as policy, operation_name},
+    plugin_https as https, plugin_receipt as receipt,
+};
 use rusqlite::OptionalExtension;
 use server_api::*;
 #[path = "server_plugin_data.rs"]
 mod data;
 #[path = "server_plugin_service.rs"]
-mod service;
+pub(super) mod service;
 tokio::task_local! { static SERVICE_LEASE: PluginServiceLease; }
 fn service_lease() -> Option<PluginServiceLease> {
     SERVICE_LEASE.try_with(Clone::clone).ok()
@@ -123,15 +126,6 @@ fn validate_log_entry(entry: &PluginLogEntry) -> std::result::Result<(), PluginH
 }
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-fn operation_name(op: &PluginHostOperation) -> &'static str {
-    match op {
-        PluginHostOperation::Admit => "plugin.admit",
-        PluginHostOperation::Publish => "plugin.publish",
-        PluginHostOperation::Open { .. } => "plugin.connection.open",
-        PluginHostOperation::Send { .. } => "plugin.http.send",
-        PluginHostOperation::Log => "plugin.log",
-    }
 }
 
 /// Retain the physical Subject database only for this synchronous check. Each
@@ -406,21 +400,28 @@ async fn invocation(
     if record.execution != *admitted.plan.plan.execution() {
         return Err(denied());
     }
+    require_live_invocation(&record).map_err(policy::map_error)?;
+    Ok((record, admitted))
+}
+
+fn require_live_invocation(record: &receipt::InvocationRecord) -> crate::Result<()> {
     if record.cancelled {
         return Err(PluginHostError {
             code: PluginHostErrorCode::Cancelled,
             effect: PluginEffectObservation::Indeterminate,
             diagnostic_id: uuid::Uuid::now_v7().to_string(),
-        });
+        }
+        .into());
     }
     if record.expired || record.expires_at_ms <= now_ms() {
         return Err(PluginHostError {
             code: PluginHostErrorCode::ReceiptExpired,
             effect: PluginEffectObservation::Indeterminate,
             diagnostic_id: uuid::Uuid::now_v7().to_string(),
-        });
+        }
+        .into());
     }
-    Ok((record, admitted))
+    Ok(())
 }
 
 /// An Embedded transport retains this context only after the ordinary Runtime
@@ -761,32 +762,9 @@ async fn execute_with_transport(
                 operation.clone(),
             )
             .await?;
+            let (prepared, fingerprint) =
+                prepare_send(&admitted, &slot, &request).map_err(policy::map_error)?;
             let binding = admitted.binding.as_ref().ok_or_else(denied)?;
-            let prepared = https::prepare(
-                binding,
-                https::HttpsRequest {
-                    method: request.method.clone(),
-                    path: request.path.clone(),
-                    query: request.query.clone(),
-                    headers: request.headers.clone(),
-                    body: request.body.clone(),
-                    timeout_ms: request.timeout_ms,
-                    effect_key: request.effect_key.clone(),
-                },
-            )
-            .map_err(transport_error)?;
-            let normalized = prepared.normalized();
-            let normalized_dto = PluginHttpRequest {
-                method: normalized.method.clone(),
-                path: normalized.path.clone(),
-                query: normalized.query.clone(),
-                headers: normalized.headers.clone(),
-                body: normalized.body.clone(),
-                timeout_ms: normalized.timeout_ms,
-                effect_key: normalized.effect_key.clone(),
-            };
-            let fingerprint = policy::request_fingerprint(&admitted, &slot, &normalized_dto)
-                .map_err(policy::map_error)?;
             let store = api.config_store.clone();
             let r = record.clone();
             let fp = fingerprint.clone();
@@ -836,31 +814,13 @@ async fn execute_with_transport(
                         operation.clone(),
                     )
                     .await?;
-                    let secret = if binding.secret_ref.is_empty() {
-                        None
-                    } else {
-                        let root = ServerConfig::workspace_backend_data_root_for_data_dir(
-                            &api.config.data_root,
-                            &workspace,
-                        );
-                        Some(zeroize::Zeroizing::new(
-                            secrets::SecretStore::new(root)
-                                .get(&format!("plugin/{}", binding.secret_ref))
-                                .map_err(|_| denied())?
-                                .into_string(),
-                        ))
-                    };
+                    let secret = load_send_secret(&api.config.data_root, &workspace, binding)?;
                     let transport = match transport_override {
                         Some(transport) => transport,
                         None => Arc::new(transport(&api).await?),
                     };
-                    let cancellation = CancellationToken::new();
-                    let sending = transport.execute_with_guard(
-                        binding,
-                        prepared,
-                        secret.as_deref().map(|v| v.as_str()),
-                        &cancellation,
-                        || async {
+                    let result =
+                        send_with_authority(&transport, binding, prepared, secret, || async {
                             invocation(
                                 api.clone(),
                                 &context,
@@ -870,30 +830,8 @@ async fn execute_with_transport(
                             )
                             .await
                             .map(|_| ())
-                            .map_err(|_| https::TransportError::Denied)
-                        },
-                    );
-                    // Monitor the existing durable owners rather than maintaining
-                    // another revocation registry. Dropping the transport future
-                    // shuts down its single-use client/socket. A stalled authority
-                    // owner also closes the attempt; it is never permission to run
-                    // until the HTTP deadline. Admission remains consumed even if
-                    // the shutdown acknowledgement or completion write is lost.
-                    let result = tokio::select! {
-                        result = sending => result.map(|response| PluginHttpResponse {
-                            status: response.status,
-                            headers: response.headers,
-                            body: response.body,
-                        }).map_err(|error| {
-                            #[cfg(test)]
-                            eprintln!("HTTPS dispatch returned transport class {error:?}");
-                            sent_transport_error(error)
-                        }),
-                        error = monitor_invocation(api.clone(), &context, &workspace, &invocation_id, operation.clone()) => {
-                            cancellation.cancel();
-                            Err(error)
-                        }
-                    };
+                        })
+                        .await;
                     let store = api.config_store.clone();
                     let r = record;
                     let fp = fingerprint;
@@ -944,38 +882,100 @@ async fn execute_with_transport(
     }
 }
 
-async fn monitor_invocation(
-    api: Arc<WorkspaceApi>,
-    context: &ServerRequestContext,
+fn prepare_send(
+    admitted: &policy::AdmittedPluginOperation,
+    slot: &str,
+    request: &PluginHttpRequest,
+) -> crate::Result<(https::PreparedRequest, String)> {
+    let binding = admitted.binding.as_ref().ok_or_else(denied)?;
+    let prepared = https::prepare(
+        binding,
+        https::HttpsRequest {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            query: request.query.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+            timeout_ms: request.timeout_ms,
+            effect_key: request.effect_key.clone(),
+        },
+    )
+    .map_err(transport_error)?;
+    let normalized = prepared.normalized();
+    let normalized_dto = PluginHttpRequest {
+        method: normalized.method.clone(),
+        path: normalized.path.clone(),
+        query: normalized.query.clone(),
+        headers: normalized.headers.clone(),
+        body: normalized.body.clone(),
+        timeout_ms: normalized.timeout_ms,
+        effect_key: normalized.effect_key.clone(),
+    };
+    let fingerprint = policy::request_fingerprint(admitted, slot, &normalized_dto)?;
+    Ok((prepared, fingerprint))
+}
+
+fn load_send_secret(
+    data_root: &std::path::Path,
     workspace: &str,
-    invocation_id: &str,
-    operation: PluginHostOperation,
-) -> PluginHostError {
+    binding: &crate::plugin_binding::PluginConnectionBinding,
+) -> std::result::Result<Option<zeroize::Zeroizing<String>>, PluginHostError> {
+    if binding.secret_ref.is_empty() {
+        return Ok(None);
+    }
+    let root = ServerConfig::workspace_backend_data_root_for_data_dir(data_root, workspace);
+    let value = secrets::SecretStore::new(root)
+        .get(&format!("plugin/{}", binding.secret_ref))
+        .map_err(|_| denied())?;
+    Ok(Some(zeroize::Zeroizing::new(value.into_string())))
+}
+
+async fn send_with_authority<F, Fut>(
+    transport: &https::HttpsTransport,
+    binding: &crate::plugin_binding::PluginConnectionBinding,
+    prepared: https::PreparedRequest,
+    secret: Option<zeroize::Zeroizing<String>>,
+    check: F,
+) -> std::result::Result<PluginHttpResponse, PluginHostError>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = std::result::Result<(), PluginHostError>> + Send,
+{
+    let cancellation = CancellationToken::new();
+    let check = &check;
+    let sending = transport.execute_with_guard(
+        binding,
+        prepared,
+        secret.as_deref().map(String::as_str),
+        &cancellation,
+        || async move { check().await.map_err(|_| https::TransportError::Denied) },
+    );
+    // Dropping the single-use transport on revocation or a stalled owner
+    // cannot establish that the remote effect rolled back.
+    tokio::select! {
+        result = sending => result.map(|response| PluginHttpResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        }).map_err(sent_transport_error),
+        error = monitor_invocation(check) => {
+            cancellation.cancel();
+            Err(error)
+        }
+    }
+}
+
+async fn monitor_invocation<Fut>(check: impl Fn() -> Fut) -> PluginHostError
+where
+    Fut: std::future::Future<Output = std::result::Result<(), PluginHostError>>,
+{
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let checked = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            invocation(
-                api.clone(),
-                context,
-                workspace,
-                invocation_id,
-                operation.clone(),
-            ),
-        )
-        .await;
+        let checked = tokio::time::timeout(std::time::Duration::from_secs(1), check()).await;
         let error = match checked {
-            Ok(Ok(_)) => continue,
-            Ok(Err(error)) => {
-                #[cfg(test)]
-                eprintln!("HTTPS monitor current authority returned {:?}", error.code);
-                error
-            }
-            Err(_) => {
-                #[cfg(test)]
-                eprintln!("HTTPS monitor current authority exceeded one-second budget");
-                policy::map_error(policy::failure(PluginHostErrorCode::Unavailable))
-            }
+            Ok(Ok(())) => continue,
+            Ok(Err(error)) => error,
+            Err(_) => policy::map_error(policy::failure(PluginHostErrorCode::Unavailable)),
         };
         // After admission the request may have reached the peer. Neither a
         // failed check nor a local connection shutdown proves remote rollback.
@@ -989,14 +989,19 @@ async fn monitor_invocation(
 async fn transport(
     api: &WorkspaceApi,
 ) -> std::result::Result<https::HttpsTransport, PluginHostError> {
-    let policy = transport_policy(api, |host, port| async move {
-        tokio::net::lookup_host((host, port))
-            .await
-            .map(|addresses| addresses.take(65).collect::<Vec<_>>())
-            .map_err(|_| https::TransportError::Dns)
-    })
-    .await?;
-    Ok(https::HttpsTransport::new(policy))
+    Ok(https::HttpsTransport::new(
+        transport_policy(api, resolve_control_plane).await?,
+    ))
+}
+
+async fn resolve_control_plane(
+    host: String,
+    port: u16,
+) -> std::result::Result<Vec<std::net::SocketAddr>, https::TransportError> {
+    tokio::net::lookup_host((host, port))
+        .await
+        .map(|addresses| addresses.take(65).collect())
+        .map_err(|_| https::TransportError::Dns)
 }
 
 pub(super) async fn transport_policy<F, Fut>(
@@ -1009,8 +1014,6 @@ where
             Output = std::result::Result<Vec<std::net::SocketAddr>, https::TransportError>,
         >,
 {
-    let mut hosts = std::collections::BTreeSet::new();
-    let mut ips = std::collections::BTreeSet::new();
     // Current server-owned bindings include dynamically registered endpoints in
     // other Workspaces, even when they were absent from the startup config.
     let store = api.config_store.clone();
@@ -1026,13 +1029,32 @@ where
         })
         .await
         .map_err(policy::map_error)?;
-    for address in api
-        .config
-        .plugin_control_plane_endpoints()
-        .iter()
-        .chain(registered.iter())
-    {
-        if let Ok(url) = url::Url::parse(address) {
+    control_plane_policy(
+        api.config
+            .plugin_control_plane_endpoints()
+            .iter()
+            .chain(registered.iter())
+            .cloned()
+            .collect(),
+        resolve,
+    )
+    .await
+}
+
+async fn control_plane_policy<F, Fut>(
+    endpoints: Vec<String>,
+    resolve: F,
+) -> std::result::Result<https::TransportPolicy, PluginHostError>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Vec<std::net::SocketAddr>, https::TransportError>,
+        >,
+{
+    let mut hosts = std::collections::BTreeSet::new();
+    let mut ips = std::collections::BTreeSet::new();
+    for address in endpoints {
+        if let Ok(url) = url::Url::parse(&address) {
             if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
                 continue;
             }
@@ -1112,5 +1134,321 @@ fn transport_error(error: https::TransportError) -> PluginHostError {
         code,
         effect: PluginEffectObservation::NotDispatched,
         diagnostic_id: uuid::Uuid::now_v7().to_string(),
+    }
+}
+
+#[cfg(unix)]
+#[path = "catalog_plugin_host_route.rs"]
+mod postgres_route;
+#[cfg(all(test, unix))]
+pub(crate) use postgres_route::postgres_plugin_host_test_router;
+#[cfg(unix)]
+pub(super) use postgres_route::router as postgres_router;
+#[cfg(unix)]
+#[path = "catalog_plugin_host_send.rs"]
+mod postgres_send;
+#[cfg(unix)]
+pub(super) use postgres_send::PostgresPluginHost;
+
+#[cfg(unix)]
+pub(super) async fn execute_postgres(
+    host: &PostgresPluginHost,
+    context: ServerRequestContext,
+    workspace: String,
+    request: PluginHostRequest,
+) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let catalog = &host.catalog;
+    let source = context
+        .runtime_source
+        .filter(|source| source.worker_id.is_some())
+        .ok_or_else(denied)?;
+    match request {
+        PluginHostRequest::Service { request } => {
+            let response = match request {
+                PluginServiceRequest::Prepare {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                    operation,
+                } => {
+                    let operation = match operation {
+                        server_api::PluginServiceLifecycleOperation::Admit => {
+                            PluginHostOperation::Admit
+                        }
+                        server_api::PluginServiceLifecycleOperation::Publish => {
+                            PluginHostOperation::Publish
+                        }
+                    };
+                    catalog
+                        .check_plugin_service_lifecycle(
+                            workspace,
+                            source,
+                            plan_id,
+                            installation_id,
+                            service_name,
+                            operation,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Prepared
+                }
+                PluginServiceRequest::LifecycleLog {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                    entry,
+                } => {
+                    catalog
+                        .check_plugin_service_lifecycle(
+                            workspace,
+                            source,
+                            plan_id.clone(),
+                            installation_id,
+                            service_name,
+                            PluginHostOperation::Log,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    validate_log_entry(&entry)?;
+                    tracing::debug!(plan = %plan_id, "plugin service lifecycle log admitted");
+                    PluginServiceResponse::Logged
+                }
+                PluginServiceRequest::Diagnostics { consumer_id } => {
+                    let diagnostics = catalog
+                        .worker_plugin_service_diagnostics(workspace, source, consumer_id)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Diagnostics { diagnostics }
+                }
+                PluginServiceRequest::Acquire {
+                    plan_id,
+                    installation_id,
+                    service_name,
+                } => {
+                    let lease = catalog
+                        .acquire_plugin_service(
+                            workspace,
+                            source,
+                            plan_id,
+                            installation_id,
+                            service_name,
+                        )
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Acquired { lease }
+                }
+                PluginServiceRequest::Release { lease } => {
+                    catalog
+                        .release_plugin_service(&workspace, &source, &lease)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::Released
+                }
+                PluginServiceRequest::ObserveLifecycle { lease, observation } => {
+                    catalog
+                        .observe_plugin_service_lifecycle(&workspace, &source, &lease, &observation)
+                        .await
+                        .map_err(policy::map_error)?;
+                    PluginServiceResponse::LifecycleObserved
+                }
+                request @ (PluginServiceRequest::Poll { .. }
+                | PluginServiceRequest::Complete { .. }) => catalog
+                    .run_plugin_service_delivery(workspace, source, request)
+                    .await
+                    .map_err(policy::map_error)?,
+                PluginServiceRequest::Host { lease, request } => {
+                    let response =
+                        execute_postgres_invocation(host, workspace, source, *request, Some(lease))
+                            .await?;
+                    PluginServiceResponse::Host {
+                        response: Box::new(response.try_into().map_err(|_| denied())?),
+                    }
+                }
+            };
+            Ok(PluginHostResponse::Service { response })
+        }
+        PluginHostRequest::Prepare {
+            plan_id,
+            installation_id,
+            tools,
+        } => {
+            catalog
+                .with_plugin_tool_authority(
+                    workspace,
+                    source,
+                    crate::worker_source::PluginToolAdmission {
+                        plan_id,
+                        installation_id,
+                        tools,
+                        operation: PluginHostOperation::Admit,
+                    },
+                    true,
+                    |_, _| Box::pin(async { Ok(()) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        PluginHostRequest::Begin {
+            plan_id,
+            installation_id,
+            consumer,
+        } => {
+            let PluginConsumer::ToolCall { tool_name, .. } = &consumer else {
+                return Err(denied());
+            };
+            let tools = vec![tool_name.clone()];
+            let record = catalog
+                .with_plugin_tool_authority(
+                    workspace,
+                    source,
+                    crate::worker_source::PluginToolAdmission {
+                        plan_id,
+                        installation_id: installation_id.clone(),
+                        tools,
+                        operation: PluginHostOperation::Admit,
+                    },
+                    false,
+                    move |tx, admitted| {
+                        Box::pin(async move {
+                            receipt::postgres::InvocationLedger::new(tx)
+                                .await?
+                                .begin(
+                                    &admitted.plan,
+                                    &installation_id,
+                                    &consumer,
+                                    now_ms(),
+                                    RECEIPT_RETENTION_MS,
+                                )
+                                .await
+                        })
+                    },
+                )
+                .await
+                .map_err(policy::map_error)?;
+            require_live_invocation(&record).map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Invocation {
+                invocation_id: record.invocation_id,
+                expires_at_ms: record.expires_at_ms,
+            })
+        }
+        PluginHostRequest::Cancel { invocation_id } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    None,
+                    PluginHostOperation::Admit,
+                    false,
+                    |tx, record, _| {
+                        Box::pin(async move {
+                            receipt::postgres::InvocationLedger::new(tx)
+                                .await?
+                                .cancel(&record)
+                                .await
+                        })
+                    },
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        request => {
+            let invocation = request.try_into().map_err(|_| denied())?;
+            execute_postgres_invocation(host, workspace, source, invocation, None).await
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn execute_postgres_invocation(
+    host: &PostgresPluginHost,
+    workspace: String,
+    source: ServerRuntimeSource,
+    request: PluginInvocationRequest,
+    service_lease: Option<PluginServiceLease>,
+) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let catalog = &host.catalog;
+    match request {
+        PluginInvocationRequest::Authorize {
+            invocation_id,
+            operation,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    service_lease,
+                    operation,
+                    false,
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Authorized)
+        }
+        PluginInvocationRequest::Open {
+            invocation_id,
+            slot,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id,
+                    service_lease,
+                    PluginHostOperation::Open { slot },
+                    false,
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            Ok(PluginHostResponse::Opened)
+        }
+        PluginInvocationRequest::Log {
+            invocation_id,
+            entry,
+        } => {
+            catalog
+                .with_plugin_invocation_authority(
+                    workspace,
+                    source,
+                    invocation_id.clone(),
+                    service_lease,
+                    PluginHostOperation::Log,
+                    false,
+                    |_, record, _| Box::pin(async move { require_live_invocation(&record) }),
+                )
+                .await
+                .map_err(policy::map_error)?;
+            validate_log_entry(&entry)?;
+            tracing::debug!(invocation = %invocation_id, "plugin log event admitted");
+            Ok(PluginHostResponse::Logged)
+        }
+        PluginInvocationRequest::Send {
+            invocation_id,
+            slot,
+            request,
+        } => {
+            host.send(
+                workspace,
+                source,
+                invocation_id,
+                service_lease,
+                slot,
+                request,
+            )
+            .await
+        }
+        request @ (PluginInvocationRequest::ResolveTicket { .. }
+        | PluginInvocationRequest::ReadTicket { .. }
+        | PluginInvocationRequest::DataGet { .. }
+        | PluginInvocationRequest::DataMutate { .. }
+        | PluginInvocationRequest::DataList { .. }
+        | PluginInvocationRequest::DataLookupMutation { .. }) => {
+            data::execute_postgres(catalog, source, workspace, request.into(), service_lease).await
+        }
     }
 }

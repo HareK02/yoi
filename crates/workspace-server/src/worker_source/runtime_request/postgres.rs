@@ -29,6 +29,8 @@ pub(super) mod catalog;
 mod config_adoption;
 #[path = "postgres_config_plugins.rs"]
 mod config_plugins;
+#[path = "postgres_device_login.rs"]
+mod device_login;
 #[path = "postgres_drive.rs"]
 mod drive;
 #[path = "postgres_drive_grants.rs"]
@@ -47,6 +49,8 @@ mod managed_workdirs;
 mod membership;
 #[path = "postgres_mr.rs"]
 mod mr;
+#[path = "postgres_plugin_data.rs"]
+pub(crate) mod plugin_data;
 pub(crate) use mr::CatalogMrSnapshot;
 #[path = "postgres_catalog_manual.rs"]
 mod catalog_manual;
@@ -73,6 +77,16 @@ pub(crate) use mr_source::{
 mod mr_review;
 #[path = "postgres_mr_write.rs"]
 mod mr_write;
+#[allow(
+    dead_code,
+    reason = "storage-only candidate; the service is not wired yet"
+)]
+#[path = "postgres_plugin_catalog.rs"]
+mod plugin_catalog;
+#[path = "postgres_plugin_host.rs"]
+pub(crate) mod plugin_host;
+#[path = "postgres_plugin_service.rs"]
+mod plugin_service;
 #[path = "postgres_repository_access.rs"]
 mod repository_access;
 #[path = "postgres_runtime_enrollment.rs"]
@@ -115,6 +129,8 @@ mod workdir_links;
 mod workdir_removal;
 #[path = "postgres_worker_lifecycle.rs"]
 mod worker_lifecycle;
+#[path = "postgres_worker_lifecycle_delivery.rs"]
+mod worker_lifecycle_delivery;
 #[path = "postgres_worker_restore.rs"]
 mod worker_restore;
 pub(crate) use worker_lifecycle::{AccountWorkerFinalization, AccountWorkerLaunch};
@@ -156,6 +172,51 @@ pub(super) const AUTHORITY_SCHEMA: &str = concat!(
 // Neither opening a connection nor checking a proof creates or repairs tables.
 pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
 
+/// A live-cluster identity, not a logical catalog row that pg_dump copies.
+/// The database OID also distinguishes a dropped/recreated database in the
+/// same cluster. Supported transfers require one physical primary authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PgDatabaseIdentity {
+    system_identifier: i64,
+    database_oid: u32,
+}
+
+impl PgDatabaseIdentity {
+    async fn observe(client: &impl tokio_postgres::GenericClient) -> Result<Self> {
+        let invalid = || {
+            Error::Config("cannot read PostgreSQL physical database identity; the dedicated role needs EXECUTE on pg_catalog.pg_control_system()".into())
+        };
+        let row = client
+            .query_one(
+                "SELECT c.system_identifier, d.oid FROM pg_catalog.pg_control_system() AS c
+             JOIN pg_catalog.pg_database AS d ON d.datname = pg_catalog.current_database()",
+                &[],
+            )
+            .await
+            .map_err(|_| invalid())?;
+        let system_identifier = row.try_get(0).map_err(|_| invalid())?;
+        let database_oid = row.try_get(1).map_err(|_| invalid())?;
+        if system_identifier == 0 || database_oid == 0 {
+            return Err(invalid());
+        }
+        Ok(Self {
+            system_identifier,
+            database_oid,
+        })
+    }
+
+    async fn require(self, client: &impl tokio_postgres::GenericClient) -> Result<()> {
+        if Self::observe(client).await? != self {
+            return Err(Error::Config(
+                "PostgreSQL physical database identity does not match the Host catalog transfer"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// An exclusive lease per operation, with no queue for saturated callers. The
 /// idle-list lock is never held across I/O. A lease is returned only after a
 /// successful operation with known session state; errors, deadlines and dropped
@@ -166,8 +227,14 @@ struct PgPool {
     slots: Semaphore,
     idle: Mutex<Vec<PgSession>>,
     catalog_identity: Option<String>,
+    physical_database: Option<PgDatabaseIdentity>,
     local_runtime_bindings_only: bool,
     budget: Duration,
+}
+
+enum PgSessionKind {
+    Pooled,
+    Dedicated,
 }
 
 pub(super) struct PgSession {
@@ -239,9 +306,46 @@ impl PgPool {
             slots: Semaphore::new(capacity),
             idle: Mutex::new(Vec::new()),
             catalog_identity: None,
+            physical_database: None,
             local_runtime_bindings_only: false,
             budget,
         })
+    }
+
+    /// Admit a new transport to the catalog, whether the caller will recycle
+    /// it or retain it outside the pool. Each connection establishes its own
+    /// authority before use; another connection's checks cannot vouch for it.
+    /// The caller supplies the outer deadline for the entire admission.
+    async fn connect_checked(&self, kind: PgSessionKind) -> Result<PgSession> {
+        let session = PgSession::connect(&self.config).await?;
+        // Server-side backstops even if a lock waiter loses its transport. A
+        // dedicated provider keeps session ownership between transactions.
+        let ms = self.budget.as_millis();
+        let idle_policy = match kind {
+            PgSessionKind::Pooled => "",
+            PgSessionKind::Dedicated => "; SET idle_session_timeout = 0",
+        };
+        session.client.batch_execute(&format!(
+            "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'{idle_policy}"
+        )).await.map_err(unavailable)?;
+        if let Some(expected_database) = self.physical_database {
+            expected_database
+                .require(&session.client)
+                .await
+                .map_err(|error| {
+                    if self.catalog_identity.is_some() {
+                        // Runtime callers see an unavailable authority, not a
+                        // configuration diagnostic from connection admission.
+                        Error::DbExecutorUnavailable
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        if let Some(expected_id) = &self.catalog_identity {
+            catalog::check_catalog(&session.client, expected_id).await?;
+        }
+        Ok(session)
     }
 
     async fn lease(&self) -> Result<Lease<'_>> {
@@ -258,19 +362,9 @@ impl PgPool {
         };
         let session = match idle {
             Some(session) => session,
-            None => timeout_at(deadline, async {
-                let session = PgSession::connect(&self.config).await?;
-                // Server-side backstops if a caller abandons a lock wait or
-                // loses transport, in addition to the total client deadline.
-                let ms = self.budget.as_millis();
-                session.client.batch_execute(&format!(
-                    "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'"
-                )).await.map_err(unavailable)?;
-                if let Some(expected_id) = &self.catalog_identity {
-                    catalog::check_catalog(&session.client, expected_id).await?;
-                }
-                Ok::<_, Error>(session)
-            }).await.map_err(|_| Error::DbExecutorUnavailable)??,
+            None => timeout_at(deadline, self.connect_checked(PgSessionKind::Pooled))
+                .await
+                .map_err(|_| Error::DbExecutorUnavailable)??,
         };
         Ok(Lease {
             session,

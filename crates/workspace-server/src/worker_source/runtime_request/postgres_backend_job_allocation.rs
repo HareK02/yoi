@@ -45,6 +45,9 @@ pub(super) async fn read_original_job_allocation(
     workspace: &str,
     job_id: &str,
 ) -> Result<Option<OriginalJobAllocation>> {
+    if backend_jobs::is_legacy_job(tx, workspace, job_id).await? {
+        return Ok(None);
+    }
     let Some((job, attempt)) =
         backend_jobs::read_current_job_attempt(tx, workspace, job_id).await?
     else {
@@ -300,6 +303,7 @@ impl PostgresCatalog {
                     "SELECT a.job_id FROM backend_job_attempts a JOIN backend_jobs j USING (workspace_id,job_id)
                       WHERE a.workspace_id=$1 AND a.attempt=j.current_attempt AND j.state='pending'
                         AND a.state='dispatching' AND a.worker_id IS NULL
+                        AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
                         AND ($2::text IS NULL OR a.job_id COLLATE \"C\" > $2)
                       ORDER BY a.job_id COLLATE \"C\" LIMIT $3",
                     &[&workspace, &after, &PAGE],
@@ -528,6 +532,7 @@ pub(super) async fn read_domain_launch_bundle(
            JOIN backend_jobs j ON j.workspace_id=a.workspace_id AND j.job_id=a.job_id AND j.current_attempt=a.attempt
           WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND b.profile=$3 AND r.state='reserved'
             AND r.singleton_key IS NULL AND j.state='pending' AND a.state='dispatching' AND a.worker_id IS NULL
+            AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
             AND r.request_fingerprint=j.intent_fingerprint AND b.caller_fingerprint=j.intent_fingerprint
             AND j.request_json::jsonb #> ARRAY['grants', $5::text] IS NOT NULL
           LIMIT 2", &[&workspace,&runtime,&profile,&prefix,&grant],

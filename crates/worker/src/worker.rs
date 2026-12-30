@@ -390,6 +390,61 @@ impl PendingActivationState {
 
 pub const DEFAULT_NOTIFICATION_COALESCE_DELAY: Duration = Duration::from_secs(2);
 
+/// Result of checking the retained receipt window. This is not proof of the
+/// Session's identity or control of its storage. An absent, conflicted, or
+/// undecodable receipt cannot establish that a delivery was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedNotificationAcceptance {
+    Matched,
+    Indeterminate,
+}
+
+/// Inspect the latest checkpoint interpreted by restore, not an arbitrary old
+/// checkpoint that might have been superseded. The caller must first fence the
+/// original Runtime and validate the exact Worker, Session, and active Segment.
+/// This makes no submissions and does not change checkpoint retention.
+pub fn retained_backend_notification_acceptance(
+    state: &session_store::RestoredState,
+    delivery_id: &str,
+    content: &str,
+) -> RetainedNotificationAcceptance {
+    use RetainedNotificationAcceptance::{Indeterminate, Matched};
+    if delivery_id.trim().is_empty() || delivery_id.len() > MAX_ACTIVATION_REQUEST_ID_BYTES {
+        return Indeterminate;
+    }
+    let Some((_, payload)) = state
+        .extensions
+        .iter()
+        .rev()
+        .find(|(domain, _)| domain == SESSION_PENDING_ACTIVATIONS_EXTENSION_DOMAIN)
+    else {
+        return Indeterminate;
+    };
+    let Ok(checkpoint) = <PendingActivationState as serde::Deserialize>::deserialize(payload)
+    else {
+        return Indeterminate;
+    };
+    if checkpoint.notification_receipts.len() > MAX_NOTIFICATION_RECEIPTS {
+        return Indeterminate;
+    }
+    let namespace = protocol::AuthenticatedInputSource::Backend {
+        operation_id: delivery_id.into(),
+    }
+    .namespace();
+    let mut receipts = checkpoint.notification_receipts.iter().filter(|receipt| {
+        receipt.notification_request_id == delivery_id && receipt.source_namespace == namespace
+    });
+    if receipts
+        .next()
+        .is_some_and(|r| r.payload_digest == notification_payload_digest(content))
+        && receipts.next().is_none()
+    {
+        Matched
+    } else {
+        Indeterminate
+    }
+}
+
 fn notification_payload_digest(message: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
@@ -2929,6 +2984,13 @@ pub(crate) enum PendingActivation {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum SubmissionAdmission {
+    Activate,
+    Queue,
+    RejectBeforeCommit(protocol::SubmissionFailureReason),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SubmissionAcceptance {
     pub(crate) submission_request_id: String,
     pub(crate) submission_id: String,
@@ -3095,6 +3157,27 @@ where
         provenance: WorkerHistoryProvenance,
         activate_now: bool,
     ) -> Result<SubmissionAcceptance, PendingSubmissionError> {
+        self.record_submission(
+            submission_request_id,
+            input,
+            source_namespace,
+            provenance,
+            if activate_now {
+                SubmissionAdmission::Activate
+            } else {
+                SubmissionAdmission::Queue
+            },
+        )
+    }
+
+    pub(crate) fn record_submission(
+        &self,
+        submission_request_id: String,
+        input: Vec<Segment>,
+        source_namespace: String,
+        provenance: WorkerHistoryProvenance,
+        admission: SubmissionAdmission,
+    ) -> Result<SubmissionAcceptance, PendingSubmissionError> {
         let _admission = self.writer.state.mutation_authority.enter()?;
         if submission_request_id.trim().is_empty() {
             return Err(PendingSubmissionError::EmptyRequestId);
@@ -3140,6 +3223,31 @@ where
             return Err(PendingSubmissionError::ReceiptLimit);
         }
         let submission_id = uuid::Uuid::now_v7().to_string();
+        if let SubmissionAdmission::RejectBeforeCommit(reason) = admission {
+            // Record a terminal receipt atomically; no intermediate executable
+            // activation, including if the process stops before the reply.
+            let disposition = protocol::SubmissionDisposition::Started;
+            let outcome = protocol::SubmissionOutcome::FailedBeforeCommit { reason };
+            let mut rejected = original;
+            rejected.remember_receipt(SubmissionReceipt {
+                submission_request_id: submission_request_id.clone(),
+                source_namespace,
+                submission_id: submission_id.clone(),
+                payload_digest,
+                disposition,
+                outcome,
+            });
+            self.persist_locked(&rejected)?;
+            *current = rejected;
+            return Ok(SubmissionAcceptance {
+                submission_request_id,
+                submission_id,
+                disposition,
+                outcome,
+                activation: None,
+            });
+        }
+        let activate_now = matches!(admission, SubmissionAdmission::Activate);
         let pending = PendingSubmission {
             submission_request_id: submission_request_id.clone(),
             source_namespace: source_namespace.clone(),
@@ -7160,6 +7268,26 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         Ok(())
     }
 
+    fn has_active_flow(&self) -> bool {
+        self.flow_runtime_state
+            .lock()
+            .expect("flow_runtime_state poisoned")
+            .as_ref()
+            .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
+    }
+
+    /// The Controller can decide this refusal without resolving a selector or
+    /// starting a turn. Keep invalid Flow input on its usual validation path.
+    pub(crate) fn idle_submit_conflicts_with_active_flow(&self, input: &[Segment]) -> bool {
+        self.flow_feature_enabled
+            && input
+                .iter()
+                .filter(|s| matches!(s, Segment::Flow { .. }))
+                .count()
+                == 1
+            && self.has_active_flow()
+    }
+
     /// Resolves Submit's Flow selector and prepares initial state and instruction projections.
     ///
     /// Rejects duplicate active instances, multiple Flow segments, disabled Features, and Workspace
@@ -7197,13 +7325,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 "resolved Profile does not enable feature.flow".to_string(),
             ));
         }
-        if self
-            .flow_runtime_state
-            .lock()
-            .expect("flow_runtime_state poisoned")
-            .as_ref()
-            .is_some_and(|state| state.instance.status == flow::FlowInstanceStatus::Active)
-        {
+        if self.has_active_flow() {
             return Err(WorkerError::FlowAlreadyActive);
         }
 
@@ -18703,6 +18825,91 @@ permission = "write"
         assert_eq!(commit_batch(&handle), 1);
         assert_eq!(notification_count(&handle), 2);
         assert_eq!(handle.state.lock().unwrap().notification_receipts.len(), 2);
+    }
+
+    #[test]
+    fn notification_same_session_and_id_replays_as_new_after_receipt_eviction() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = PendingSubmissionHandle::for_test(temp.path());
+        let accept = |id: &str| {
+            handle
+                .accept_notification_from_source(
+                    id.into(),
+                    "unchanged body".into(),
+                    protocol::AuthenticatedInputSource::Backend {
+                        operation_id: id.into(),
+                    }
+                    .namespace(),
+                    WorkerHistoryProvenance::BackendInstruction {
+                        operation_id: Some(id.into()),
+                    },
+                )
+                .unwrap()
+        };
+        let commit = || {
+            let mut batch = handle.prepare_notification_batch();
+            assert_eq!(batch.len(), 1);
+            let (notification, identity) = batch.pop().unwrap();
+            handle
+                .commit_notification(
+                    &identity,
+                    SystemItem::Notification {
+                        body: notification.message.clone(),
+                        message: notification.message,
+                        prompt_provenance: None,
+                    },
+                    Some(notification.provenance),
+                )
+                .unwrap();
+        };
+        let id = "worker-lifecycle:eviction-contrast";
+        let evidence = |body| {
+            retained_backend_notification_acceptance(
+                &session_store::collect_state(&handle.persisted_entries_for_test()),
+                id,
+                body,
+            )
+        };
+        assert!(accept(id));
+        commit();
+        assert_eq!(
+            evidence("unchanged body"),
+            RetainedNotificationAcceptance::Matched
+        );
+        assert_eq!(
+            evidence("changed body"),
+            RetainedNotificationAcceptance::Indeterminate
+        );
+        assert!(!accept(id));
+        // Same Runtime, same Session, same payload. Advance only the generic
+        // receipt window, not any credentials or destination identity.
+        for i in 0..MAX_NOTIFICATION_RECEIPTS {
+            assert!(accept(&format!("unrelated-{i}")));
+            commit();
+        }
+        assert_eq!(
+            evidence("unchanged body"),
+            RetainedNotificationAcceptance::Indeterminate
+        );
+        assert!(
+            accept(id),
+            "current bounded receipt cache cannot prove arbitrary legacy replay"
+        );
+        commit();
+        let accepted = handle
+            .persisted_entries_for_test()
+            .iter()
+            .filter(|entry| {
+                matches!(entry, LogEntry::AnnotatedSystemItem { entry, .. }
+                if matches!(entry.item, SystemItem::Notification { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            accepted,
+            MAX_NOTIFICATION_RECEIPTS + 2,
+            "the old failed-ack replay really adds a duplicate"
+        );
     }
 
     #[test]

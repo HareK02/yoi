@@ -80,7 +80,12 @@ zeroize.workspace = true
 webauthn-rs = { workspace = true, features = ["conditional-ui"] }
 webauthn-rs-proto = "0.5.5"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+tempfile.workspace = true
+
 [dev-dependencies]
+tempfile.workspace = true
 yoi-workspace-server = { path = ".", features = ["test-support"] }
 subjektiv = { workspace = true, features = ["test-support"] }
 client.workspace = true
@@ -91,7 +96,6 @@ native-tls = "0.2"
 tokio-native-tls = "0.3"
 wip-protocol.workspace = true
 agen.workspace = true
-tempfile.workspace = true
 tools.workspace = true
 yoi = { path = "../yoi" }
 tower = { workspace = true, features = ["util"] }

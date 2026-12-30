@@ -324,7 +324,11 @@ impl CatalogLaunch {
         let store = match &self.0 {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
-            CatalogBackend::Postgres { store, .. } => CatalogStore::Postgres(store.clone()),
+            CatalogBackend::Postgres { store, .. } => {
+                store.require_adopted_subject_deletion_authority().await?;
+                store.require_adopted_removal_receipt_authority().await?;
+                CatalogStore::Postgres(store.clone())
+            }
         };
         let workspaces = store.workspaces().await?;
         let mut sources = match &self.0 {
@@ -385,8 +389,16 @@ impl CatalogLaunch {
                 let external = external_sharing::PostgresExternalSharing::new(postgres.clone());
                 let router = catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                     .merge(workspace_routes.clone().router())
+                    .merge(super::catalog_device_login_routes::router(
+                        postgres.clone(),
+                        browser_origins.clone(),
+                    ))
                     .merge(workspace_routes.postgres_membership_routes())
                     .merge(super::catalog_repository_access_routes::router(
+                        workspace_routes.clone(),
+                        postgres.clone(),
+                    ))
+                    .merge(super::plugin::postgres_management_router(
                         workspace_routes.clone(),
                         postgres.clone(),
                     ))
@@ -418,6 +430,23 @@ impl CatalogLaunch {
                     PostgresRuntime::Product(endpoint) => (true, endpoint),
                     PostgresRuntime::Validation(endpoint) => (false, endpoint),
                 };
+                let control_plane_endpoints = browser_origins
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(format!("http://{listen}")))
+                    .chain(endpoint.map(|address| format!("http://{address}")))
+                    .collect();
+                let router = router.merge(super::plugin_host::postgres_router(
+                    postgres.clone(),
+                    listen,
+                    control_plane_endpoints,
+                ));
+                // Service recovery is human-authorized and does not require an
+                // outbound Runtime, including after a signed lease was released.
+                let router = router.merge(super::catalog_plugin_service_routes::router(
+                    workspace_routes.clone(),
+                    postgres.clone(),
+                ));
                 if product {
                     if sources.iter().any(|source| {
                         !crate::hosts::is_local_catalog_runtime_origin(&source.base_url)

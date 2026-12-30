@@ -44,11 +44,7 @@ pub(super) fn read_saved(
 
 /// Offline imports may only expose a completed create as readable when its
 /// original, still-bound initialization is readable by the SQLite store.
-#[cfg(all(
-    unix,
-    feature = "test-support",
-    feature = "postgres-catalog-validation"
-))]
+#[cfg(unix)]
 pub(crate) fn validate_imported_worker_initialization(
     conn: &Connection,
     workspace: &str,

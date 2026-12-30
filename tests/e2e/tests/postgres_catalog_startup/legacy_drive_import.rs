@@ -68,14 +68,10 @@ async fn allocator(pg: &Config) -> i64 {
 #[ignore = "requires YOI_E2E_LEGACY_DRIVE_SERVER_BIN at 6d5912b5e (SQLite 154)"]
 async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recovery() {
     let product = Product::new();
-    let historical = Product {
-        binary: fs::canonicalize(
-            std::env::var_os("YOI_E2E_LEGACY_DRIVE_SERVER_BIN")
-                .expect("supply the historical product binary"),
-        )
-        .unwrap(),
-        ..Product::new()
-    };
+    let historical = Product::new().with_legacy_server_override(Some(
+        std::env::var_os("YOI_E2E_LEGACY_DRIVE_SERVER_BIN")
+            .expect("supply the historical product binary"),
+    ));
     assert_ne!(historical.binary, product.binary);
     let legacy = Legacy::new();
     let home = legacy.fixture.root().join("drive-source");
@@ -220,10 +216,10 @@ async fn product_archive_with_issued_and_revoked_drive_grants_survives_pg_recove
     let start = Instant::now();
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::import_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&archive, endpoint(&pg_config))
+    PostgresCatalog::verify_sqlite_archive(&archive, endpoint(&pg_config))
         .await
         .unwrap();
     PostgresCatalog::verify_synthetic_sqlite_workspace_with_drive(

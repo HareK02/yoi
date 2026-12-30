@@ -67,10 +67,31 @@ pub(crate) async fn load_plugin_plan(
     workspace: &str,
     plan_id: &str,
 ) -> Result<StoredPluginPlan> {
+    read_plugin_plan(tx, workspace, plan_id, false).await
+}
+
+pub(super) async fn lock_plugin_plan(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    plan_id: &str,
+) -> Result<StoredPluginPlan> {
+    read_plugin_plan(tx, workspace, plan_id, true).await
+}
+
+async fn read_plugin_plan(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    plan_id: &str,
+    lock: bool,
+) -> Result<StoredPluginPlan> {
+    const READ: &str = "SELECT fingerprint,plan_json,pin_state FROM plugin_execution_plans WHERE workspace_id=$1 AND plan_id=$2";
     let row = tx
         .query_opt(
-            "SELECT fingerprint,plan_json,pin_state FROM plugin_execution_plans
-             WHERE workspace_id=$1 AND plan_id=$2",
+            &if lock {
+                format!("{READ} FOR SHARE")
+            } else {
+                READ.into()
+            },
             &[&workspace, &plan_id],
         )
         .await

@@ -126,6 +126,29 @@ use super::{
 };
 use crate::store::WorkdirRegistryRecord;
 
+async fn require_no_imported_key_retention(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation_id: &str,
+) -> Result<()> {
+    let retained: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM workdir_create_credential_retentions
+         WHERE workspace_id=$1 AND operation_id=$2)",
+            &[&workspace, &operation_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if retained {
+        return Err(Error::WorkdirAttachmentConflict(
+            "Imported SSH Workdir create requires reconciliation before it can be retried".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl PostgresCatalog {
     pub(crate) async fn load_workdir_create(
         &self,
@@ -136,6 +159,7 @@ impl PostgresCatalog {
         self.pool()
             .transact(async |tx| {
                 require_access(tx, workspace, account).await?;
+                require_no_imported_key_retention(tx, workspace, operation_id).await?;
                 load_create(tx, workspace, operation_id).await
             })
             .await
@@ -156,6 +180,8 @@ impl PostgresCatalog {
                     return Err(Error::UnknownRuntime(record.resolved_runtime_id.clone()));
                 }
                 super::workdir::require_selected_runtime_on(tx, binding).await?;
+                require_no_imported_key_retention(tx, &record.workspace_id, &record.operation_id)
+                    .await?;
                 Ok(reserve_create(tx, record).await?.0)
             })
             .await

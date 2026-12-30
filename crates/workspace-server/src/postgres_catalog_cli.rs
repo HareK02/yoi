@@ -1,9 +1,9 @@
-//! Explicit endpoint selection shared by serve and hosting-admin.
+//! Explicit endpoint selection for the PostgreSQL catalog commands.
 //! No default or environment lookup may select an incomplete catalog backend.
 
 use std::{net::SocketAddr, path::PathBuf};
 
-use super::PostgresSelection;
+use super::{ImportSqliteOptions, PostgresSelection, SqliteImportInput};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use yoi_workspace_server::{
     Error, Result,
     server::CatalogLaunch,
     store::HostingAdminSetup,
-    worker_source::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+    worker_source::{CatalogEndpoint, OpenCatalog, PostgresCatalog, SqliteImport},
 };
 
 #[derive(Deserialize)]
@@ -71,6 +71,66 @@ impl CatalogConfig {
     }
 }
 
+impl CatalogConfig {
+    fn serving_settings(
+        &self,
+        selection: &PostgresSelection,
+        id: Uuid,
+    ) -> Result<(Option<Vec<String>>, PathBuf)> {
+        // Reject malformed explicit origins before initializing the shared database.
+        let browser_origins = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.validated_public_urls())
+            .transpose()?;
+        let config_path = selection
+            .path
+            .canonicalize()
+            .map_err(|_| Error::Config("cannot resolve PostgreSQL catalog configuration".into()))?;
+        let base = config_path
+            .parent()
+            .expect("canonical file path has a parent");
+        let material_dir = self.signing_material_dir.clone().unwrap_or_else(|| {
+            base.join("workspace-signing-identities")
+                .join(id.to_string())
+        });
+        if !material_dir.is_absolute()
+            || !material_dir.starts_with(base)
+            || material_dir == base
+            || material_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Error::Config(
+            "isolated catalog signing material directory must be below the configuration directory"
+                .into(),
+        ));
+        }
+        // The catalog needs the existing file-backed signing material authority,
+        // not a fallback database. Refuse existing symlinks along that tree.
+        for directory in material_dir.ancestors().take_while(|dir| *dir != base) {
+            match std::fs::symlink_metadata(directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(Error::Config(
+                        "invalid isolated catalog signing material directory".into(),
+                    ));
+                }
+            }
+        }
+        Ok((browser_origins, material_dir))
+    }
+}
+
+pub(super) async fn read_workspace_config(
+    selection: &PostgresSelection,
+    workspace_id: &str,
+) -> Result<yoi_workspace_server::config_source::WorkspaceConfigState> {
+    let (config, id) = read_config(selection)?;
+    PostgresCatalog::read_host_workspace_config(config.endpoint(id), workspace_id).await
+}
+
 pub(super) async fn setup_admin(
     selection: &PostgresSelection,
     handle: &str,
@@ -81,6 +141,34 @@ pub(super) async fn setup_admin(
         .await?
         .setup_hosting_admin(handle, create_user)
         .await
+}
+
+pub(super) async fn import_sqlite(options: ImportSqliteOptions) -> Result<()> {
+    let (config, id) = read_config(&options.postgres)?;
+    let (_, material_dir) = config.serving_settings(&options.postgres, id)?;
+    let (path, sealed_archive) = match &options.input {
+        SqliteImportInput::Source(path) => (path, false),
+        SqliteImportInput::Archive(path) => (path, true),
+    };
+    PostgresCatalog::migrate_sqlite_for_serve(
+        SqliteImport {
+            path,
+            sealed_archive,
+            verify_only: options.verify_only,
+            drive_root: config.drive_data_root.as_deref(),
+            signing_material_dir: &material_dir,
+        },
+        config.endpoint(id),
+    )
+    .await?;
+    if options.verify_only {
+        println!("PostgreSQL catalog matches the SQLite input; cutover not assessed");
+    } else {
+        println!(
+            "SQLite catalog imported and independently verified; use the same catalog TOML for serve"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn select_for_serve(
@@ -102,48 +190,7 @@ pub(super) async fn select_for_serve(
         OpenCatalog::Existing
     };
     let (config, id) = read_config(selection)?;
-    // Reject malformed explicit origins before initializing the shared database.
-    let browser_origins = config
-        .browser
-        .as_ref()
-        .map(|browser| browser.validated_public_urls())
-        .transpose()?;
-    let config_path = selection
-        .path
-        .canonicalize()
-        .map_err(|_| Error::Config("cannot resolve PostgreSQL catalog configuration".into()))?;
-    let base = config_path
-        .parent()
-        .expect("canonical file path has a parent");
-    let material_dir = config.signing_material_dir.clone().unwrap_or_else(|| {
-        base.join("workspace-signing-identities")
-            .join(id.to_string())
-    });
-    if !material_dir.is_absolute()
-        || !material_dir.starts_with(base)
-        || material_dir == base
-        || material_dir
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(Error::Config(
-            "isolated catalog signing material directory must be below the configuration directory"
-                .into(),
-        ));
-    }
-    // The catalog needs the existing file-backed signing material authority,
-    // not a fallback database. Refuse existing symlinks along that tree.
-    for directory in material_dir.ancestors().take_while(|dir| *dir != base) {
-        match std::fs::symlink_metadata(directory) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(Error::Config(
-                    "invalid isolated catalog signing material directory".into(),
-                ));
-            }
-        }
-    }
+    let (browser_origins, material_dir) = config.serving_settings(selection, id)?;
     let catalog =
         PostgresCatalog::open_for_serve(config.endpoint(id), mode, config.drive_data_root.clone())
             .await?;

@@ -464,16 +464,16 @@ async fn ticket_metadata_import_preserves_projections_and_receipt_history() {
             let db = rusqlite::Connection::open(&fault).unwrap();
             assert_eq!(db.execute("UPDATE typed_ticket_relations SET kind='invalid-kind'", []).unwrap(), 1);
         }
-        let error = PostgresCatalog::import_synthetic_sqlite_workspace(&fault, endpoint(&pg)).await.unwrap_err();
+        let error = PostgresCatalog::import_sqlite_archive(&fault, endpoint(&pg)).await.unwrap_err();
         assert!(matches!(error, yoi_workspace_server::Error::DbExecutorUnavailable));
         assert!(observer.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[]).await.unwrap().get::<_, bool>(0));
         eprintln!("Fault control: relation constraint rejected after inserts; catalog rolled back");
 
-        PostgresCatalog::import_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
-        let error = PostgresCatalog::import_synthetic_sqlite_workspace(&raw, endpoint(&pg)).await.unwrap_err();
+        PostgresCatalog::import_sqlite_archive(control, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(control, endpoint(&pg)).await.unwrap();
+        let error = PostgresCatalog::import_sqlite_archive(&raw, endpoint(&pg)).await.unwrap_err();
         assert!(error.to_string().contains("empty"));
-        PostgresCatalog::verify_synthetic_sqlite_workspace(control, endpoint(&pg)).await.unwrap();
+        PostgresCatalog::verify_sqlite_archive(control, endpoint(&pg)).await.unwrap();
         let tombstone = observer.query_one("SELECT deleted,last_operation_key FROM yoi_catalog.workspace_tags WHERE tag_id=$1", &[&source.deleted_tag]).await.unwrap();
         assert_eq!((tombstone.get::<_, bool>(0), tombstone.get::<_, &str>(1)), (true, "deleted-old"));
         drop(observer);

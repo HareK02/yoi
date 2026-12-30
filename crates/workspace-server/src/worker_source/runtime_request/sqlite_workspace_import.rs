@@ -1,17 +1,25 @@
-//! Offline conversion of the supported, synthetic Workspace rehearsal slice.
+//! Offline conversion of a sealed Workspace catalog archive. This does not
+//! adopt native stores, attach a Runtime, or authorize Server cutover.
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use server_api::authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource};
 use tokio_postgres::{Transaction, types::ToSql};
 use worker_runtime::{
-    catalog::ProfileSelector, config_bundle::ConfigBundle, identity::RuntimeWorkerRef,
+    catalog::ProfileSelector, config_bundle::ConfigBundle, fs_store::FencedLifecycleReceiptSource,
+    identity::RuntimeWorkerRef,
 };
 
 use super::{
     CatalogEndpoint, PostgresCatalog, PostgresProofStore, check_catalog,
-    sqlite_admin_import::{initialize_import, open_archive, reject, require_supported_inventory},
+    sqlite_admin_import::{
+        initialize_import, open_archive, reject, require_supported_inventory_with_lifecycle,
+    },
     unavailable,
 };
 use crate::{
@@ -34,10 +42,22 @@ mod ticket_notifications;
 #[path = "sqlite_ticket_receipt_validation.rs"]
 mod ticket_receipts;
 
+#[path = "sqlite_backend_job_import.rs"]
+mod job_import;
+
+#[path = "sqlite_launch_config_grant_import.rs"]
+mod launch_config_grants;
+
+#[path = "sqlite_legacy_recording_integrity.rs"]
+mod legacy_recording_integrity;
 #[path = "sqlite_remaining_import.rs"]
 mod remaining;
 
+#[path = "sqlite_device_login_import.rs"]
+mod device_login;
+
 const DRIVE_GRANTS: &str = "workspace_drive_grants";
+const TICKET_RAW_FRONTMATTER: &str = "typed_ticket_raw_frontmatter";
 const LEGACY_WORKFLOW: &str = "typed_ticket_legacy_workflow_snapshot";
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const NOTIFICATION_SOURCE: &str = "notification_sources";
@@ -49,16 +69,190 @@ const USER_NOTIFICATION_CHANGE_SEQUENCE: &str =
 const NOTIFICATION_SEQUENCE: &str = "yoi_catalog.notification_sources_sequence_seq";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
+/// Inputs for the offline product command; serving uses the same catalog configuration.
+pub struct SqliteImport<'a> {
+    pub path: &'a Path,
+    pub sealed_archive: bool,
+    pub verify_only: bool,
+    pub drive_root: Option<&'a Path>,
+    pub signing_material_dir: &'a Path,
+}
+
 impl PostgresCatalog {
-    /// Import a sealed synthetic archive into an owned, empty, private-socket PG
+    /// Capture a stopped input, use the established conversion, then reconcile
+    /// on an independent read-only PG connection before reporting success.
+    pub async fn migrate_sqlite_for_serve(
+        input: SqliteImport<'_>,
+        endpoint: CatalogEndpoint<'_>,
+    ) -> Result<()> {
+        use super::{super::PgDatabaseIdentity, Handoff};
+        use crate::sqlite_import_files::SealedCopy;
+        let host = match input.drive_root {
+            Some(_) if input.sealed_archive => {
+                return Err(reject(
+                    "drive_data_root requires --source with the retained original inode",
+                ));
+            }
+            Some(root) => {
+                let host = super::HostFeaturePlacement::new(root.into())?;
+                let lease = host
+                    .storage
+                    .try_lock_host_catalog_transfer()
+                    .map_err(|error| {
+                        reject(format!(
+                            "cannot lock the stopped Host catalog for transfer: {error}"
+                        ))
+                    })?;
+                host.verify_physical_directories()?;
+                let prior = Handoff::read(&host)?;
+                if prior.is_some() && !input.verify_only {
+                    return Err(reject(
+                        "this Host placement already has a transfer; do not rerun the import, use --verify-only for the exact destination",
+                    ));
+                }
+                let owner = SealedCopy::capture(
+                    &super::feature_storage_root(root).join(".owner.sqlite"),
+                    false,
+                )?;
+                Some((host, owner, lease, prior))
+            }
+            None => None,
+        };
+        let source = SealedCopy::capture(input.path, input.sealed_archive)?;
+        if let Some((host, owner, _, prior)) = &host {
+            host.verify_retained_import_source(&source, owner)?;
+            if input.verify_only {
+                let saved = prior
+                    .as_ref()
+                    .ok_or_else(|| reject("no saved Host transfer to verify"))?;
+                saved.allow_verification(&Handoff::prepare(
+                    host,
+                    endpoint,
+                    source.device_inode(),
+                    saved.physical_database(),
+                )?)?;
+            }
+        }
+        let archived =
+            Snapshot::read_with_subjects_and_placement(source.path(), &[], input.drive_root)?;
+        if !input.sealed_archive {
+            validate_signing_material(source.path(), input.signing_material_dir)?;
+        }
+        let placement = host.as_ref().map(|(host, ..)| host.binding());
+        let recheck = || -> Result<()> {
+            source.recheck()?;
+            if let Some((host, owner, ..)) = &host {
+                owner.recheck()?;
+                host.verify_retained_import_source(&source, owner)?;
+            }
+            Ok(())
+        };
+        recheck()?;
+        let imported_handoff = if input.verify_only {
+            None
+        } else {
+            archived
+                .import_checked(
+                    endpoint,
+                    async |tx| {
+                        if let Some(binding) = &placement {
+                            super::super::drive::bind_verified_placement(tx, binding).await?;
+                        }
+                        Ok(())
+                    },
+                    async |tx| {
+                        let handoff = if let Some((host, ..)) = &host {
+                            // Obtain the identity from the same live transaction
+                            // that is about to commit, never from settings or
+                            // a separately opened connection.
+                            let database = PgDatabaseIdentity::observe(tx).await?;
+                            Some(Handoff::prepare(host, endpoint, source.device_inode(), database)?)
+                        } else {
+                            None
+                        };
+                        recheck()?;
+                        if let (Some((host, ..)), Some(handoff)) = (&host, &handoff) {
+                            handoff.reserve(host)?;
+                        }
+                        Ok(handoff)
+                    },
+                )
+                .await.map_err(|error| {
+                    if let Some((host, ..)) = &host && !matches!(Handoff::read(host), Ok(None)) {
+                        return reject(format!("PostgreSQL import outcome requires reconciliation; keep both Servers stopped and do not rerun import: {error}"));
+                    }
+                    error
+                })?
+        };
+        let handoff = host
+            .as_ref()
+            .and_then(|(_, _, _, prior)| prior.as_ref())
+            .or(imported_handoff.as_ref());
+        let verified = archived
+            .verify_readonly(
+                endpoint,
+                placement.as_ref(),
+                handoff.map(Handoff::physical_database),
+            )
+            .await
+            .and_then(|()| recheck())
+            .and_then(|()| {
+                if let Some((host, _owner, _lease, prior)) = host {
+                    // Keep the lease until after publication (including recovery).
+                    prior
+                        .or(imported_handoff)
+                        .ok_or_else(|| reject("no validated Host transfer to finalize"))?
+                        .finish(&host)?;
+                }
+                Ok(())
+            });
+        if input.verify_only {
+            verified
+        } else {
+            verified.map_err(|error| reject(format!("PostgreSQL import committed, but independent verification did not pass; do not rerun import or start serving: {error}")))
+        }
+    }
+}
+
+fn validate_signing_material(archive: &Path, directory: &Path) -> Result<()> {
+    use crate::{
+        store::WorkspaceSigningIdentityRecord,
+        workspace_signing_identity::{FsWorkspaceSigningMaterialStore, validated_signing_key},
+    };
+    let conn = open_archive(archive)?;
+    let mut statement = conn.prepare("SELECT workspace_id,key_id,algorithm,public_key,public_key_fingerprint,private_material_ref,state,created_at,provisioned_at,updated_at FROM workspace_signing_identities")?;
+    let rows = statement.query_map([], |r| {
+        Ok(WorkspaceSigningIdentityRecord {
+            workspace_id: r.get(0)?,
+            key_id: r.get(1)?,
+            algorithm: r.get(2)?,
+            public_key: r.get(3)?,
+            public_key_fingerprint: r.get(4)?,
+            private_material_ref: r.get(5)?,
+            state: r.get(6)?,
+            created_at: r.get(7)?,
+            provisioned_at: r.get(8)?,
+            updated_at: r.get(9)?,
+        })
+    })?;
+    let materials = FsWorkspaceSigningMaterialStore::new(directory.into());
+    for identity in rows {
+        validated_signing_key(&materials, &identity?).map_err(|_| reject("source Workspace signing materials are missing or do not match signing_material_dir; no key is copied or regenerated"))?;
+    }
+    Ok(())
+}
+
+impl PostgresCatalog {
+    /// Import a sealed archive into an owned, empty, private-socket PG
     /// database. The caller must exclude **all** writers, retain the archive and
     /// arrange the separate Workspace signing-material store before admission.
     /// Worker rows are retained evidence, not authorization, startup or an
     /// instruction to complete/replay a launch. The inventory gate still
-    /// refuses archives with unsupported lifecycle facts or unmapped Objective
-    /// evidence, such as a nonempty `ticket_objective_link_origins` table.
-    /// This is not a cutover API. Do not retry an unacknowledged COMMIT.
-    pub async fn import_synthetic_sqlite_workspace(
+    /// refuses archives with unsupported state, including nonempty lifecycle
+    /// scan offers or lifecycle notification sources on this standard path.
+    /// Does not adopt native storage or authorize cutover. Reconcile rather than
+    /// retrying an unacknowledged COMMIT.
+    pub async fn import_sqlite_archive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
@@ -67,14 +261,48 @@ impl PostgresCatalog {
             .await
     }
 
+    /// Offline synthetic rehearsal with externally fenced original Runtime
+    /// stores. The caller must keep the old Host offline. No network or live
+    /// notification dispatch is enabled, and an ambiguous case aborts before PG.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub async fn import_synthetic_sqlite_workspace_with_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
+        expected.import(endpoint, async |_| Ok(())).await
+    }
+
+    /// Reconcile the same fenced originals on a fresh connection after reopen.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub async fn verify_synthetic_sqlite_workspace_with_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let expected = Snapshot::read_with_lifecycle(archive, &[], None, Some(original_runtimes))?;
+        let id = endpoint.catalog_id.to_string();
+        let store = import_store(endpoint)?;
+        store
+            .0
+            .transact(async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .await
+                    .map_err(unavailable)?;
+                expected.reconcile(tx, &id).await
+            })
+            .await
+    }
+
     /// Compare the archive with the committed catalog on a fresh read-only
     /// connection, before any product request is admitted. In addition to the
     /// rows this checks the next Ticket and notification IDs without consuming them.
-    pub async fn verify_synthetic_sqlite_workspace(
+    pub async fn verify_sqlite_archive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
-        verify_workspace_with_placement(archive, endpoint, None, None, &[]).await
+        verify_workspace_with_placement(archive, endpoint, None, None, &[], None).await
     }
 
     /// Import the Subject slice with the original, already-owned native stores.
@@ -82,6 +310,7 @@ impl PostgresCatalog {
     /// not replacements. Keep them and all writers offline through comparison;
     /// retain the same physical FeatureStorage for the later rehearsal. This
     /// neither moves that storage nor records a placement/authority grant.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn import_synthetic_sqlite_workspace_with_subjects(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -97,6 +326,7 @@ impl PostgresCatalog {
     /// Recheck native evidence and reconcile from a fresh connection before
     /// binding the same Host's existing FeatureStorage. Park the stopped old
     /// catalog before the PG Server is admitted; never open both Servers.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_subjects(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -110,6 +340,54 @@ impl PostgresCatalog {
             Some(placement),
             Some(data_root),
             native_subjects,
+            None,
+        )
+        .await
+    }
+
+    /// Import one sealed synthetic snapshot using both the verified original
+    /// Host placement (including original Workspace-scoped Subject stores) and
+    /// fenced original Runtime receipt sources. Keep the old Host and all
+    /// writers offline through verification. This does not bind placement,
+    /// move native storage, replay a notification, or authorize cutover.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub async fn import_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        subject_import::verify_placement(data_root, archive, native_subjects)?;
+        Snapshot::read_with_lifecycle(
+            archive,
+            native_subjects,
+            Some(data_root),
+            Some(original_runtimes),
+        )?
+        .import(endpoint, async |_| Ok(()))
+        .await
+    }
+
+    /// Recheck the same synthetic archive and both kinds of native evidence
+    /// on a fresh verification run. Bind the verified Host placement only in
+    /// the transaction that successfully compares the entire mapped catalog.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+    pub async fn verify_synthetic_sqlite_workspace_with_subjects_and_lifecycle(
+        archive: &Path,
+        endpoint: CatalogEndpoint<'_>,
+        data_root: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        original_runtimes: &[FencedLifecycleReceiptSource],
+    ) -> Result<()> {
+        let placement = subject_import::verify_placement(data_root, archive, native_subjects)?;
+        verify_workspace_with_placement(
+            archive,
+            endpoint,
+            Some(placement),
+            Some(data_root),
+            native_subjects,
+            Some(original_runtimes),
         )
         .await
     }
@@ -119,6 +397,7 @@ impl PostgresCatalog {
     /// verification commits; park it before admitting any PG product requests.
     /// This works even if the old Host never provisioned a Drive. This is
     /// synthetic rehearsal support, not a cutover API; exclude all other writers.
+    #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
     pub async fn verify_synthetic_sqlite_workspace_with_drive(
         archive: &Path,
         endpoint: CatalogEndpoint<'_>,
@@ -126,8 +405,15 @@ impl PostgresCatalog {
     ) -> Result<()> {
         let placement =
             super::super::drive::DrivePlacement::verify_cutover_source(data_root.into(), archive)?;
-        verify_workspace_with_placement(archive, endpoint, Some(placement), Some(data_root), &[])
-            .await
+        verify_workspace_with_placement(
+            archive,
+            endpoint,
+            Some(placement),
+            Some(data_root),
+            &[],
+            None,
+        )
+        .await
     }
 }
 
@@ -137,8 +423,10 @@ async fn verify_workspace_with_placement(
     placement: Option<super::super::drive::Placement>,
     data_root: Option<&Path>,
     native_subjects: &[subjektiv::SubjektivStore],
+    original_runtimes: Option<&[FencedLifecycleReceiptSource]>,
 ) -> Result<()> {
-    let expected = Snapshot::read_with_subjects_and_placement(archive, native_subjects, data_root)?;
+    let expected =
+        Snapshot::read_with_lifecycle(archive, native_subjects, data_root, original_runtimes)?;
     let id = endpoint.catalog_id.to_string();
     let store = import_store(endpoint)?;
     store
@@ -168,8 +456,12 @@ fn import_store(endpoint: CatalogEndpoint<'_>) -> Result<PostgresProofStore> {
 enum Kind {
     Text,
     Bytes,
+    NullableBytes,
+    Utf8Bytes,
     Int,
+    Int16,
     Int32,
+    NullableInt32,
     Flag,
     Bool,
     ReviewCapability,
@@ -178,8 +470,10 @@ enum Kind {
 #[derive(Clone, Copy)]
 enum Source {
     Table(&'static str),
-    TableWithRowid(&'static str),
+    TableWithRowid(&'static str, &'static str),
     WorkspaceIdentityBindings,
+    LegacyJobKeys,
+    ProjectionDiagnosticWatermark,
     Empty,
 }
 
@@ -198,6 +492,41 @@ macro_rules! table {
     };
 }
 
+#[path = "sqlite_configuration_import.rs"]
+mod configuration;
+#[path = "sqlite_external_workdir_import.rs"]
+mod external_workdir;
+#[path = "sqlite_feature_create_import.rs"]
+mod feature_create;
+#[path = "sqlite_flow_source_import.rs"]
+mod flow_sources;
+#[path = "sqlite_legacy_job_recovery.rs"]
+mod job_recovery_history;
+#[path = "sqlite_legacy_asset_import.rs"]
+mod legacy_assets;
+#[path = "sqlite_legacy_operation_import.rs"]
+mod legacy_operations;
+#[path = "sqlite_worker_lifecycle_import.rs"]
+mod lifecycle_notifications;
+#[path = "sqlite_legacy_notification_history.rs"]
+mod notification_history;
+#[path = "sqlite_passkey_import.rs"]
+mod passkey;
+#[path = "sqlite_plugin_data_import.rs"]
+mod plugin_data;
+#[path = "sqlite_removal_receipt_import.rs"]
+mod removal_receipts;
+#[path = "sqlite_repository_access_import.rs"]
+mod repository_access;
+#[path = "sqlite_runtime_enrollment_import.rs"]
+mod runtime_enrollment;
+#[path = "sqlite_plugin_service_import.rs"]
+mod service_import;
+#[path = "sqlite_subject_deletion_import.rs"]
+mod subject_deletion;
+#[path = "sqlite_worker_runtime_diagnostic_import.rs"]
+mod worker_runtime_diagnostics;
+
 // Dependency order. Every column must have a lossless mapping; no SELECT *,
 // default substitution, filtering by state/expiry, or skipping unknown rows.
 const TABLES: &[Table] = &[
@@ -211,6 +540,7 @@ const TABLES: &[Table] = &[
     table!(hosting_administrators: user_id Text, created_at Text),
     table!(api_tokens: token_id Text, token_hash Text, user_id Text, label Text, created_at Text, expires_at Text, revoked_at Text, last_used_at Text),
     table!(workspaces: workspace_id Text, display_name Text, state Text, created_at Text, updated_at Text, owner_account_id Text),
+    table!(audit_events: workspace_id Text, audit_event_id Text, created_at Text, actor_kind Text, actor_key Text, actor_display Text, actor_source_kind Text, actor_source_key Text, action Text, target_kind Text, target_id Text, outcome Text, request_id Text, summary Text, sqlite_imported Bool),
     // Copy immutable versions before their current pointers. Do not seed
     // defaults or regenerate IDs, digests or timestamps for imported Workspaces.
     table!(workspace_worker_retention_policy_snapshots: workspace_id Text, policy_id Text, policy_digest Text, session_disposition Text, metadata_disposition Text, archive_retention_kind Text, archive_retention_seconds Int, diagnostics_disposition Text, diagnostics_retention_seconds Int, created_at Text),
@@ -247,6 +577,9 @@ const TABLES: &[Table] = &[
     table!(subject_create_recoveries: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, operation_id Text, create_fingerprint Text, completed Flag),
     table!(subject_worker_releases: workspace_id Text, runtime_id Text, worker_id Text, singleton_key Text, singleton_generation Int, binding_id Text, operation_id Text, proof Text, completed Flag, cancelled Flag, recording_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
+    table!(worker_launch_policies: workspace_id Text, policy_id Text, authorization_key Text, state Text, policy_json Text, last_operation_key Text),
+    table!(worker_launch_policy_history: workspace_id Text, policy_id Text, operation_key Text, authorization_key Text, policy_json Text),
+    table!(worker_launch_policy_operations: workspace_id Text, operation_key Text, actor_account_id Text, request_json Text, receipt_json Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
     table!(core_worker_grant_revocations: workspace_id Text, operation_key Text, actor_account_id Text, grant_id Text),
     table!(legacy_core_worker_launch_bindings, Source::Table("core_worker_launch_bindings"); workspace_id Text, operation_id Text, caller_fingerprint Text, runtime_id Text, worker_id Text, config_bundle_json Text),
@@ -255,10 +588,17 @@ const TABLES: &[Table] = &[
     table!(worker_control_grants: grant_id Text, workspace_id Text, controller_runtime_id Text, controller_worker_id Text, subject_runtime_id Text, subject_worker_id Text, relation Text, origin Text, permissions_json Text, operation_id Text, created_at Text, revoked_at Text, continuation_key Text, continuation_side Text, continuation_connection_json Text),
     table!(plugin_installations: workspace_id Text, installation_id Text, alias Text, package_id Text, last_operation Text, uninstalled Bool),
     table!(plugin_artifacts: workspace_id Text, installation_id Text, artifact_digest Text, package_digest Text, version Text, artifact_size Int, metadata_json Text, revoked Bool, revocation_reason Text),
+    // Expired uploads are still inputs to exact install/add replay. Historical
+    // receipt bytes are copied, not regenerated from the current installation.
+    table!(plugin_uploads: workspace_id Text, upload_id Text, actor Text, expires_at Int, artifact_digest Text, artifact_size Int, metadata_json Text),
+    table!(plugin_operations: workspace_id Text, operation_id Text, actor Text, kind Text, operation_key Text, fingerprint Text, result_json Text),
     table!(plugin_references: workspace_id Text, kind Text, owner Text, installation_id Text, artifact_digest Text),
     table!(plugin_execution_plans: workspace_id Text, plan_id Text, actor Text, operation_key Text, fingerprint Text, plan_json Text, pin_state Text),
+    table!(plugin_invocations: workspace_id Text, invocation_id Text, plan_id Text, plan_fingerprint Text, installation_id Text, runtime_id Text, worker_id Text, execution_json Text, consumer_key Text, consumer_json Text, created_at_ms Int, expires_at_ms Int, cancelled Bool, expired Bool),
+    table!(plugin_effect_receipts: workspace_id Text, invocation_id Text, effect_key Text, fingerprint Text, admitted_at_ms Int, state Text, response_status NullableInt32, response_headers Text, response_body NullableBytes, error_json Text),
     table!(worker_plugin_launches: workspace_id Text, worker_id Text, runtime_id Text, plan_id Text),
     table!(worker_registry_projection_removals: workspace_id Text, runtime_id Text, worker_id Text),
+    table!(workspace_config_grants: workspace_id Text, grant_id Text, runtime_id Text, worker_id Text, workdir_id Text, access Text, revoked Flag, created_by Text, created_at Text),
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
     table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
     table!(workdir_create_credential_candidates: workspace_id Text, operation_id Text, ordinal Int, role Text, credential_id Text, credential_fingerprint Text),
@@ -278,7 +618,7 @@ const TABLES: &[Table] = &[
     table!(worker_session_archives, Source::Empty; archive_id Text),
     table!(worker_diagnostics_archives, Source::Empty; operation_id Text),
     table!(worker_tombstones, Source::Empty; operation_id Text),
-    table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text),
+    table!(typed_tickets: workspace_id Text, ticket_id Text, slug Text, title Text, status Text, kind Text, priority Text, created_by Text, created_at Text, updated_at Text, readiness Text, workflow_state Text, workflow_state_explicit Bool, queued_by Text, queued_at Text, resolution Text, meta_raw_json Text),
     table!(workspace_tags: workspace_id Text, tag_id Text, name Text, normalized_name Text, last_operation_key Text, deleted Bool),
     table!(typed_ticket_tags: workspace_id Text, ticket_id Text, tag_id Text),
     table!(typed_ticket_parent_links: workspace_id Text, ticket_id Text, parent_ticket_id Text, last_operation_key Text),
@@ -306,15 +646,43 @@ const TABLES: &[Table] = &[
     table!(merge_request_ticket_relations: workspace_id Text, merge_request_id Text, ticket_id Text, relation_kind Text, created_at Text),
     table!(merge_request_reviewer_child_sessions: workspace_id Text, child_session_id Text, parent_runtime_id Text, parent_worker_id Text, reviewer_profile Text, registered_at Text, status Text),
     table!(merge_request_review_grants: workspace_id Text, merge_request_id Text, request_event_id Text, subject_ref Text, reviewer_runtime_id Text, reviewer_worker_id Text, capability_token ReviewCapability, issued_at Text, consumed_at Text, revoked_at Text, status Text),
-    table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
+    table!(merge_request_publications, Source::TableWithRowid(mr_import::PUBLICATIONS, "legacy_rowid"); workspace_id Text, operation_id Text, merge_request_id Text, repository_id Text, target Text, approval_event_id Text, confirmed Flag, payload_json Text, legacy_rowid Int),
     table!(merge_request_source_observations: sequence Int, workspace_id Text, merge_request_id Text, subject_ref Text, previous_subject_ref Text, observed_at Text),
     table!(ticket_implementation_results: workspace_id Text, ticket_id Text, operation_key Text, result_id Text, runtime_id Text, worker_id Text, request_json Text, created_at Text),
+    table!(backend_jobs: workspace_id Text, job_id Text, purpose Text, input_digest Text, input_ref Text, resource_key Text, request_json Text, intent_fingerprint Text, input_disposition Text, state Text, current_attempt Int, result_json Text, result_digest Text, failure_category Text, failure_detail Text, failure_cause Text, created_at Text, updated_at Text, completed_at Text),
+    table!(backend_job_attempts: workspace_id Text, job_id Text, attempt_id Text, attempt Int, input_digest Text, state Text, runtime_id Text, worker_id Text, runtime_run_id Text, dispatched_at Text, deadline_at Text, result_json Text, result_digest Text, failure_category Text, failure_detail Text, failure_cause Text, worker_cleanup_state Text, worker_cleanup_failure_category Text, worker_cleanup_failure_detail Text, worker_cleanup_failure_cause Text, worker_cleanup_updated_at Text, worker_cleanup_completed_at Text, result_application_disposition Text, result_application_recorded_at Text, allocation_precluded_at Text, created_at Text, updated_at Text, completed_at Text),
+    table!(backend_job_execution_fences: workspace_id Text, job_id Text, attempt_id Text, owner_json Text, history_json Text, controller_json Text, host_json Text, recorded_at Text),
+    table!(backend_job_result_handling: workspace_id Text, job_id Text, attempt_id Text, state Text, detail Text, updated_at Text),
+    table!(backend_job_recording_inputs: workspace_id Text, job_id Text, scope_json Text, scope_digest Text, chunk_count Int32, total_bytes Int32, current_child_job_id Text),
+    table!(backend_job_recording_chunks: workspace_id Text, job_id Text, chunk_index Int32, capture_json Text, capture_digest Text),
+    table!(backend_job_recording_children: workspace_id Text, host_job_id Text, child_job_id Text),
+    table!(legacy_backend_job_history, Source::LegacyJobKeys; workspace_id Text, job_id Text),
     table!(notification_sources: sequence Int, workspace_id Text, ticket_id Text, input_event_id Text, role Text, mr_owner_operation_id Text, kind Text, actor Text, event_index Int, facts_json Text),
     table!(notification_decisions: source_sequence Int, workspace_id Text, delivery_id Text, disposition Text, reason Text, purpose Text, last_offered Int),
     table!(user_notifications: id Int, workspace_id Text, account_id Text, source_domain Text, source_event_id Text, target_json Text, at Text, read_at Text),
     table!(user_notification_changes: sequence Int, notification_id Int, workspace_id Text, account_id Text),
     table!(typed_ticket_service_outbox: sequence Int, event_id Text, workspace_id Text, ticket_id Text, event_type Text, occurred_at Text, domain_event_ref Text, content_digest Text, correlation_id Text, causation_id Text),
 ];
+
+fn imported_tables() -> impl Iterator<Item = &'static Table> {
+    TABLES
+        .iter()
+        .chain(passkey::TABLES)
+        .chain(flow_sources::TABLES)
+        .chain(job_recovery_history::TABLES)
+        .chain(notification_history::TABLES)
+        .chain(runtime_enrollment::TABLES)
+        .chain(plugin_data::TABLES)
+        .chain(repository_access::TABLES)
+        .chain(legacy_operations::TABLES)
+        .chain(configuration::TABLES)
+        .chain(external_workdir::TABLES)
+        .chain(feature_create::TABLES)
+        .chain(legacy_assets::TABLES)
+        .chain(worker_runtime_diagnostics::TABLES)
+        .chain(subject_deletion::TABLES)
+        .chain(removal_receipts::TABLES)
+}
 
 // These receipts are independent of the live links and may describe removed
 // membership or a superseded parent. Preserve the original replay input and
@@ -328,8 +696,11 @@ const TICKET_OPERATION_TABLES: &[Table] = &[
 enum Cell {
     Text(Option<String>),
     Bytes(Vec<u8>),
+    NullableBytes(Option<Vec<u8>>),
     Int(Option<i64>),
+    Int16(i16),
     Int32(i32),
+    NullableInt32(Option<i32>),
     Flag(i32),
     Bool(Option<bool>),
 }
@@ -339,8 +710,11 @@ impl Cell {
         match self {
             Self::Text(v) => v,
             Self::Bytes(v) => v,
+            Self::NullableBytes(v) => v,
             Self::Int(v) => v,
+            Self::Int16(v) => v,
             Self::Int32(v) => v,
+            Self::NullableInt32(v) => v,
             Self::Flag(v) => v,
             Self::Bool(v) => v,
         }
@@ -360,26 +734,36 @@ impl Table {
 
     fn read(&self, conn: &Connection) -> Result<Rows> {
         let sql = match self.source {
-            Source::Table(name) | Source::TableWithRowid(name) => {
+            Source::Table(name) | Source::TableWithRowid(name, _) => {
                 let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
                 let actual = shape
                     .query_map([name], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
                 let source_column = |column: &'static str| match (self.source, name, column) {
-                    (_, "merge_requests", "lifecycle") => "state",
-                    (Source::TableWithRowid(_), _, "legacy_rowid") => "_rowid_",
-                    _ => column,
+                    (_, "merge_requests", "lifecycle") => Some("state"),
+                    // This provenance is assigned by the importer, not the source.
+                    (_, "audit_events", "sqlite_imported") | (_, "typed_tickets", "meta_raw_json") => None,
+                    (Source::TableWithRowid(_, target), _, column) if target == column => Some("_rowid_"),
+                    _ => Some(column),
                 };
                 let declared = self
                     .columns
                     .iter()
-                    .map(|(name, _)| source_column(name))
+                    .filter_map(|(name, _)| source_column(name))
                     .filter(|column| *column != "_rowid_")
+                    .chain(flow_sources::source_only_columns(name).iter().copied())
                     .collect::<BTreeSet<_>>();
                 if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
                     return Err(reject(format!("unsupported SQLite columns in {name}")));
                 }
-                let projection = self.columns.iter().map(|(name, _)| source_column(name))
+                let projection = self.columns.iter().map(|(column, _)| match (name, *column) {
+                    // SQLite's Host recording placeholder has no real attempt.
+                    // PG identifies the same shape and deferred FK with zero.
+                    ("backend_jobs", "current_attempt") => "CASE WHEN EXISTS (SELECT 1 FROM main.backend_job_recording_inputs r WHERE (r.workspace_id,r.job_id)=(main.backend_jobs.workspace_id,main.backend_jobs.job_id)) THEN 0 ELSE current_attempt END",
+                    ("audit_events", "sqlite_imported") => "1",
+                    ("typed_tickets", "meta_raw_json") => "'{}'",
+                    _ => source_column(column).expect("SQLite projection for mapped column"),
+                })
                     .collect::<Vec<_>>().join(",");
                 format!("SELECT {projection} FROM main.{name}")
             }
@@ -389,8 +773,16 @@ impl Table {
             Source::WorkspaceIdentityBindings =>
                 "SELECT workspace_id,runtime_id,0 AS reauthorized FROM main.workspace_runtime_bindings
                  WHERE authentication_mode='workspace_identity'".into(),
+            Source::LegacyJobKeys => "SELECT workspace_id,job_id FROM main.backend_jobs".into(),
+            Source::ProjectionDiagnosticWatermark => format!(
+                "SELECT 1,seq FROM main.sqlite_sequence WHERE name='{}'",
+                worker_runtime_diagnostics::PROJECTION_DIAGNOSTICS
+            ),
             Source::Empty => return Ok(Vec::new()),
         };
+        let mut raw_metadata = (self.name == "typed_tickets")
+            .then(|| read_ticket_raw_metadata(conn))
+            .transpose()?;
         let mut statement = conn.prepare(&sql)?;
         let mut query = statement.query([])?;
         let mut rows = Vec::new();
@@ -406,6 +798,13 @@ impl Table {
                             self.name
                         ))
                     };
+                    if let ("meta_raw_json", Some(raw_metadata)) = (*column, &mut raw_metadata) {
+                        let key = (row.get("workspace_id")?, row.get("ticket_id")?);
+                        let raw = raw_metadata.remove(&key).unwrap_or_default();
+                        return Ok(Cell::Text(Some(
+                            serde_json::to_string(&raw).map_err(|_| invalid())?,
+                        )));
+                    }
                     Ok(match (kind, row.get_ref(i)?) {
                         (Kind::Text, ValueRef::Text(bytes)) if !bytes.contains(&0) => {
                             Cell::Text(Some(
@@ -421,12 +820,27 @@ impl Table {
                             Cell::Text(Some(crate::auth::token_hash(token)))
                         }
                         (Kind::Bytes, ValueRef::Blob(bytes)) => Cell::Bytes(bytes.to_vec()),
+                        (Kind::NullableBytes, ValueRef::Blob(bytes)) => {
+                            Cell::NullableBytes(Some(bytes.to_vec()))
+                        }
+                        (Kind::NullableBytes, ValueRef::Null) => Cell::NullableBytes(None),
+                        (Kind::Utf8Bytes, ValueRef::Text(bytes)) => {
+                            std::str::from_utf8(bytes).map_err(|_| invalid())?;
+                            Cell::Bytes(bytes.to_vec())
+                        }
                         (Kind::Text, ValueRef::Null) => Cell::Text(None),
                         (Kind::Int, ValueRef::Integer(n)) => Cell::Int(Some(n)),
                         (Kind::Int, ValueRef::Null) => Cell::Int(None),
+                        (Kind::Int16, ValueRef::Integer(n)) => {
+                            Cell::Int16(i16::try_from(n).map_err(|_| invalid())?)
+                        }
                         (Kind::Int32, ValueRef::Integer(n)) => {
                             Cell::Int32(i32::try_from(n).map_err(|_| invalid())?)
                         }
+                        (Kind::NullableInt32, ValueRef::Integer(n)) => {
+                            Cell::NullableInt32(Some(i32::try_from(n).map_err(|_| invalid())?))
+                        }
+                        (Kind::NullableInt32, ValueRef::Null) => Cell::NullableInt32(None),
                         (Kind::Flag, ValueRef::Integer(n @ (0 | 1))) => Cell::Flag(n as i32),
                         (Kind::Bool, ValueRef::Integer(n @ (0 | 1))) => Cell::Bool(Some(n == 1)),
                         (Kind::Bool, ValueRef::Null) => Cell::Bool(None),
@@ -435,6 +849,9 @@ impl Table {
                 })
                 .collect::<Result<_>>()?;
             rows.push(cells);
+        }
+        if raw_metadata.is_some_and(|remaining| !remaining.is_empty()) {
+            return Err(reject("SQLite raw metadata references a missing Ticket"));
         }
         rows.sort_unstable();
         Ok(rows)
@@ -451,10 +868,13 @@ impl Table {
         let identity = if matches!(
             self.name,
             OUTBOX
+                | service_import::RELEASED_PROOFS
                 | NOTIFICATION_SOURCE
                 | USER_NOTIFICATIONS
                 | USER_NOTIFICATION_CHANGES
                 | mr_import::SOURCE_OBSERVATIONS
+                | "legacy_notification_failures"
+                | "legacy_notification_source_preparation_failures"
         ) {
             " OVERRIDING SYSTEM VALUE"
         } else {
@@ -496,9 +916,12 @@ impl Table {
                 .map(|(i, (_, kind))| {
                     Ok(match kind {
                         Kind::Text | Kind::ReviewCapability => Cell::Text(row.try_get(i)?),
-                        Kind::Bytes => Cell::Bytes(row.try_get(i)?),
+                        Kind::Bytes | Kind::Utf8Bytes => Cell::Bytes(row.try_get(i)?),
+                        Kind::NullableBytes => Cell::NullableBytes(row.try_get(i)?),
                         Kind::Int => Cell::Int(row.try_get(i)?),
+                        Kind::Int16 => Cell::Int16(row.try_get(i)?),
                         Kind::Int32 => Cell::Int32(row.try_get(i)?),
+                        Kind::NullableInt32 => Cell::NullableInt32(row.try_get(i)?),
                         Kind::Flag => Cell::Flag(row.try_get(i)?),
                         Kind::Bool => Cell::Bool(row.try_get(i)?),
                     })
@@ -518,7 +941,8 @@ impl Table {
     }
 }
 
-// Limit admission to the ordinary bound Core Worker lifecycle. Registry and
+// Beyond the independently validated Subject Body Start aliases, limit admission
+// to the ordinary bound Core Worker lifecycle. Registry and
 // allocator rows never decide whether a reservation is completed: compensation
 // may leave gaps and an unresolved reservation may have a registry projection.
 fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
@@ -527,7 +951,10 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM main.worker_create_reservations r
                 WHERE NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
                     WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
-                          (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id)))",
+                          (r.workspace_id,r.allocation_key,r.runtime_id,r.worker_id))
+                  AND NOT EXISTS (SELECT 1 FROM main.worker_create_operation_bindings b
+                    WHERE (b.workspace_id,b.allocation_key)=(r.workspace_id,r.allocation_key)
+                      AND 'manual:' || b.operation_id=r.allocation_key))",
             "unsupported SQLite Worker reservation without a matching legacy launch",
         ),
         (
@@ -544,9 +971,16 @@ fn validate_worker_snapshot(conn: &Connection) -> Result<()> {
             "unsupported SQLite legacy launch relationship",
         ),
         (
+            // Importing policy definitions does not port authorization at
+            // dispatch, restore, or effect time. Never rebind even revoked
+            // policy grants to account roots or lose their receipt identity.
             "SELECT EXISTS(SELECT 1 FROM main.core_worker_execution_grants g
-                WHERE g.policy_id IS NOT NULL OR g.policy_authorization_key IS NOT NULL
-                OR NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
+                WHERE g.policy_id IS NOT NULL OR g.policy_authorization_key IS NOT NULL)",
+            "SQLite policy-backed Core Worker grants require PostgreSQL policy-lineage authority; import would not preserve execution semantics",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM main.core_worker_execution_grants g
+                WHERE NOT EXISTS (SELECT 1 FROM main.core_worker_launch_bindings l
                     WHERE (l.workspace_id,l.operation_id,l.runtime_id,l.worker_id) =
                           (g.workspace_id,g.creation_operation_id,g.runtime_id,g.worker_id)))",
             "unsupported SQLite Core Worker grant without a matching ordinary legacy launch",
@@ -879,7 +1313,7 @@ fn related_worker_source_matches_actor(
         })
 }
 
-fn validate_user_notifications(conn: &Connection) -> Result<()> {
+fn validate_user_notifications(conn: &Connection, lifecycle_checked: bool) -> Result<()> {
     // A personal delivery is already settled only when the original Inbox row
     // exists and matches the saved Ticket facts. Do not turn an unpaired
     // delivery into a new notification, even when the recipient still exists.
@@ -910,9 +1344,10 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
         SELECT CASE
           WHEN EXISTS(SELECT 1 FROM main.notification_sources s
              LEFT JOIN main.notification_decisions d ON d.source_sequence=s.sequence
-             WHERE d.disposition IS NULL OR (d.disposition<>'suppress' AND
+             WHERE s.role<>'backend_job'
+               AND NOT (?1 AND s.role='worker_lifecycle') AND (d.disposition IS NULL OR (d.disposition<>'suppress' AND
                 (d.disposition<>'deliver' OR s.role<>'conversation_user' OR NOT EXISTS(
-                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence))))
+                    SELECT 1 FROM matched m WHERE m.sequence=s.sequence)))))
           THEN 'unsupported unsettled SQLite Ticket notification; missing compatible saved User notification'
           WHEN EXISTS(SELECT 1 FROM main.user_notifications n
              WHERE n.id<=0 OR (SELECT count(*) FROM matched m WHERE m.id=n.id)<>1)
@@ -927,20 +1362,65 @@ fn validate_user_notifications(conn: &Connection) -> Result<()> {
           WHEN EXISTS(SELECT 1 FROM creation_order WHERE first_sequence<=previous_first)
           THEN 'SQLite User notification creation order mismatch'
         END",
-        [], |row| row.get(0),
+        [lifecycle_checked], |row| row.get(0),
     )?;
     mismatch.map_or(Ok(()), |reason| Err(reject(reason)))
 }
 
+type RawTicketMetadata = BTreeMap<(String, String), BTreeMap<String, String>>;
+
+fn read_ticket_raw_metadata(conn: &Connection) -> Result<RawTicketMetadata> {
+    let mut shape = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, 'main')")?;
+    let columns = shape
+        .query_map([TICKET_RAW_FRONTMATTER], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    if columns.iter().map(String::as_str).collect::<BTreeSet<_>>()
+        != BTreeSet::from(["workspace_id", "ticket_id", "key", "value"])
+    {
+        return Err(reject(
+            "unsupported SQLite columns in typed_ticket_raw_frontmatter",
+        ));
+    }
+    let mut statement = conn.prepare(
+        "SELECT workspace_id,ticket_id,key,value FROM main.typed_ticket_raw_frontmatter",
+    )?;
+    let mut query = statement.query([])?;
+    let mut metadata = RawTicketMetadata::new();
+    while let Some(row) = query.next()? {
+        let text = |column| {
+            row.get::<_, String>(column).map_err(|_| {
+                reject(format!(
+                    "unrepresentable SQLite value in {TICKET_RAW_FRONTMATTER}.{column}"
+                ))
+            })
+        };
+        let fields = metadata
+            .entry((text("workspace_id")?, text("ticket_id")?))
+            .or_default();
+        if fields.insert(text("key")?, text("value")?).is_some() {
+            return Err(reject(
+                "duplicate key in SQLite typed_ticket_raw_frontmatter",
+            ));
+        }
+    }
+    Ok(metadata)
+}
+
 struct Snapshot {
     tables: Vec<Rows>,
+    lifecycle: lifecycle_notifications::Snapshot,
+    device_login: device_login::Authorizations,
     ticket_operations: Vec<Rows>,
+    service: service_import::ServiceState,
     outbox_next: i64,
     notification_next: i64,
+    notification_failure_next: i64,
+    notification_preparation_failure_next: i64,
     user_notification_next: i64,
     user_notification_change_next: i64,
     drive_grant_watermark: Option<i64>,
     mr_source_next: i64,
+    external_workdir_observation_next: i64,
 }
 
 impl Snapshot {
@@ -960,31 +1440,72 @@ impl Snapshot {
         native_subjects: &[subjektiv::SubjektivStore],
         data_root: Option<&Path>,
     ) -> Result<Self> {
+        Self::read_with_lifecycle(path, native_subjects, data_root, None)
+    }
+
+    fn read_with_lifecycle(
+        path: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        data_root: Option<&Path>,
+        original_runtimes: Option<&[FencedLifecycleReceiptSource]>,
+    ) -> Result<Self> {
         let conn = open_archive(path)?;
-        let mapped = TABLES
-            .iter()
+        let lifecycle = match original_runtimes {
+            Some(sources) => lifecycle_notifications::Snapshot::read(&conn, sources)?,
+            None => {
+                lifecycle_notifications::reject_unproven_acceptances(&conn)?;
+                lifecycle_notifications::Snapshot::default()
+            }
+        };
+        let mut mapped = imported_tables()
             .chain(TICKET_OPERATION_TABLES)
             .filter_map(|t| match t.source {
-                Source::Table(name) | Source::TableWithRowid(name) => Some(name),
-                Source::WorkspaceIdentityBindings | Source::Empty => None,
+                Source::Table(name) | Source::TableWithRowid(name, _) => Some(name),
+                Source::WorkspaceIdentityBindings
+                | Source::LegacyJobKeys
+                | Source::ProjectionDiagnosticWatermark
+                | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        require_supported_inventory(
+        mapped.extend([
+            device_login::SOURCE,
+            plugin_data::SQLITE_HOLDERS,
+            TICKET_RAW_FRONTMATTER,
+        ]);
+        mapped.extend(service_import::TABLES.iter().map(|table| table.name));
+        if original_runtimes.is_some() {
+            mapped.push("worker_lifecycle_scan_offers");
+        }
+        require_supported_inventory_with_lifecycle(
             &conn,
             &mapped,
             &[
                 OUTBOX,
                 DRIVE_GRANTS,
                 NOTIFICATION_SOURCE,
+                notification_history::FAILURES,
+                notification_history::PREPARATION_FAILURES,
                 USER_NOTIFICATIONS,
                 USER_NOTIFICATION_CHANGES,
                 mr_import::SOURCE_OBSERVATIONS,
+                worker_runtime_diagnostics::PROJECTION_DIAGNOSTICS,
             ],
+            original_runtimes.is_some(),
         )?;
+        configuration::validate(&conn)?;
+        legacy_assets::validate(&conn)?;
+        subject_deletion::validate(&conn)?;
+        removal_receipts::validate(&conn)?;
+        external_workdir::validate(&conn)?;
+        flow_sources::validate(&conn)?;
+        plugin_data::validate(&conn)?;
+        passkey::validate(&conn)?;
+        runtime_enrollment::validate(&conn)?;
+        crate::repository_access::sqlite_archive::validate(&conn, data_root)?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
-                "expected existing synthetic Workspaces and Tickets",
+                "expected existing SQLite Workspaces and Tickets",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.workspaces WHERE state <> 'active')",
@@ -1025,9 +1546,9 @@ impl Snapshot {
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_sources s
-                    WHERE s.sequence <= 0 OR s.ticket_id IS NULL
-                       OR s.role IN ('backend_job','worker_lifecycle'))",
-                "unsupported non-Ticket or nonpositive notification source",
+                    WHERE s.sequence <= 0
+                       OR (s.ticket_id IS NULL) <> (s.role IN ('backend_job','worker_lifecycle')))",
+                "unsupported notification source role/scope or nonpositive sequence",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.notification_decisions d
@@ -1039,6 +1560,11 @@ impl Snapshot {
             if conn.query_row(sql, [], |r| r.get::<_, bool>(0))? {
                 return Err(reject(reason));
             }
+        }
+        if original_runtimes.is_none()
+            && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.notification_sources WHERE role='worker_lifecycle')", [], |r| r.get::<_, bool>(0))?
+        {
+            return Err(reject("unsupported notification source role/scope or nonpositive sequence"));
         }
         // A workspace_identity binding is preserved verbatim and separately
         // marked as legacy, including when revoked. The original embedded
@@ -1058,20 +1584,26 @@ impl Snapshot {
                 "unsupported SQLite Runtime binding identity or mode",
             ));
         }
-        let tables = TABLES
-            .iter()
+        job_import::validate(&conn)?;
+        legacy_recording_integrity::validate(&conn)?;
+        job_recovery_history::validate(&conn)?;
+        let tables = imported_tables()
             .map(|t| t.read(&conn))
             .collect::<Result<_>>()?;
         mr_import::validate(&conn)?;
         implementation_results::validate(&conn)?;
-        subject_import::validate(&conn, native_subjects)?;
-        validate_user_notifications(&conn)?;
+        let active_start_subjects = feature_create::validate(&conn)?;
+        subject_import::validate(&conn, native_subjects, &active_start_subjects)?;
+        // Only the explicit offline path already reconciled every lifecycle
+        // source, decision, prepared request and saved or recovered ack.
+        validate_user_notifications(&conn, original_runtimes.is_some())?;
         ticket_history::validate(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;
         ticket_receipts::validate(&conn)?;
         remaining::validate(&conn, data_root)?;
         validate_worker_snapshot(&conn)?;
+        launch_config_grants::validate(&conn)?;
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
         // allocation even after higher rows were deleted. Preflight validates it.
@@ -1084,18 +1616,30 @@ impl Snapshot {
                 )
                 .optional()?)
         };
+        let service = service_import::ServiceState::read(&conn)?;
+        let outbox_next = service.outbox_next(watermark(OUTBOX)?)?;
         Ok(Self {
             tables,
+            lifecycle,
+            service,
+            device_login: device_login::Authorizations::read(&conn)?,
             ticket_operations: TICKET_OPERATION_TABLES
                 .iter()
                 .map(|t| t.read(&conn))
                 .collect::<Result<_>>()?,
-            outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
+            outbox_next,
             notification_next: watermark(NOTIFICATION_SOURCE)?.unwrap_or(0) + 1,
+            notification_failure_next: watermark(notification_history::FAILURES)?.unwrap_or(0) + 1,
+            notification_preparation_failure_next: watermark(
+                notification_history::PREPARATION_FAILURES,
+            )?
+            .unwrap_or(0)
+                + 1,
             user_notification_next: watermark(USER_NOTIFICATIONS)?.unwrap_or(0) + 1,
             user_notification_change_next: watermark(USER_NOTIFICATION_CHANGES)?.unwrap_or(0) + 1,
             drive_grant_watermark: watermark(DRIVE_GRANTS)?,
             mr_source_next: watermark(mr_import::SOURCE_OBSERVATIONS)?.unwrap_or(0) + 1,
+            external_workdir_observation_next: external_workdir::next_observation(&conn)?,
         })
     }
 
@@ -1104,6 +1648,43 @@ impl Snapshot {
         endpoint: CatalogEndpoint<'_>,
         before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.import_checked(endpoint, before_reconcile, async |_| Ok(()))
+            .await
+    }
+
+    async fn verify_readonly(
+        &self,
+        endpoint: CatalogEndpoint<'_>,
+        placement: Option<&super::super::drive::Placement>,
+        physical_database: Option<super::super::PgDatabaseIdentity>,
+    ) -> Result<()> {
+        let id = endpoint.catalog_id.to_string();
+        let mut store = import_store(endpoint)?;
+        store.0.physical_database = physical_database;
+        store
+            .0
+            .transact(async |tx| {
+                tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                    .await
+                    .map_err(unavailable)?;
+                self.validate_ticket_read_shapes(tx).await?;
+                self.reconcile(tx, &id).await?;
+                if super::super::drive::read_placement(tx).await?.as_ref() != placement {
+                    return Err(reject(
+                        "PostgreSQL target native placement does not match the configuration",
+                    ));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    async fn import_checked<T>(
+        &self,
+        endpoint: CatalogEndpoint<'_>,
+        before_reconcile: impl AsyncFnOnce(&Transaction<'_>) -> Result<()>,
+        before_commit: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let id = endpoint.catalog_id.to_string();
         let store = import_store(endpoint)?;
         store
@@ -1112,18 +1693,31 @@ impl Snapshot {
                 self.validate_ticket_read_shapes(tx).await?;
                 initialize_import(tx, &id).await?;
                 let has_ticket_operations = self.check_ticket_operation_destination(tx).await?;
-                let has_mr_events = TABLES.iter().zip(&self.tables).any(|(table, rows)| {
+                let has_mr_events = imported_tables().zip(&self.tables).any(|(table, rows)| {
                     table.name == mr_import::THREAD_EVENTS && !rows.is_empty()
                 });
                 if has_mr_events {
                     mr_import::defer_thread_fk(tx).await?;
                 }
-                for (table, rows) in TABLES.iter().zip(&self.tables) {
+                let has_external_grants =
+                    imported_tables().zip(&self.tables).any(|(table, rows)| {
+                        table.name == external_workdir::GRANTS && !rows.is_empty()
+                    });
+                for (table, rows) in imported_tables().zip(&self.tables) {
                     // On the fresh, uncommitted catalog, preserve saved dependent
                     // rows instead of creating notification changes or key references.
                     let trigger = match table.name {
                         USER_NOTIFICATIONS => Some("user_notification_created"),
                         "passkey_credentials" => Some("passkey_metadata_insert"),
+                        // This is a copy of the source ledger, not a new attach.
+                        // Preflight checked the saved owner including terminal
+                        // grants already fenced while an attachment still exists.
+                        "worker_workdir_links" if has_external_grants => {
+                            Some("external_workdir_attach_fence_and_owner")
+                        }
+                        // Preserve existing pre-allocation rejection proof,
+                        // validated against the old transition's invariant.
+                        "backend_job_attempts" => Some("backend_job_attempt_evidence"),
                         implementation_results::RESULTS => {
                             Some("notification_implementation_result")
                         }
@@ -1157,6 +1751,9 @@ impl Snapshot {
                         table.insert(tx, rows).await?;
                     }
                 }
+                self.lifecycle.insert(tx).await?;
+                self.service.insert(tx).await?;
+                self.device_login.insert(tx).await?;
                 // Unlike setval(), RESTART is transactional. No sequence or table
                 // is made available before the rows and watermark have reconciled.
                 for (sequence, next, _) in self.allocators() {
@@ -1172,8 +1769,14 @@ impl Snapshot {
                     .await
                     .map_err(unavailable)?;
                 }
+                // Fail with the entire import still private if any dependent
+                // history row or current id does not reconcile.
+                tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    .await
+                    .map_err(unavailable)?;
                 before_reconcile(tx).await?;
-                self.reconcile(tx, &id).await
+                self.reconcile(tx, &id).await?;
+                before_commit(tx).await
             })
             .await
     }
@@ -1227,7 +1830,22 @@ impl Snapshot {
 
     async fn reconcile(&self, tx: &Transaction<'_>, id: &str) -> Result<()> {
         check_catalog(tx, id).await?;
-        for (table, rows) in TABLES.iter().zip(&self.tables) {
+        job_import::reconcile_native_columns(tx).await?;
+        self.device_login.reconcile(tx).await?;
+        if tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM yoi_catalog.plugin_effect_receipts WHERE native_admission)",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .try_get::<_, bool>(0)
+            .map_err(unavailable)?
+        {
+            return Err(reject("PostgreSQL comparison mismatch in Plugin effect admission provenance"));
+        }
+
+        for (table, rows) in imported_tables().zip(&self.tables) {
             table.reconcile(tx, rows).await?;
         }
         if self.check_ticket_operation_destination(tx).await? {
@@ -1235,6 +1853,8 @@ impl Snapshot {
                 table.reconcile(tx, rows).await?;
             }
         }
+        self.lifecycle.reconcile(tx).await?;
+        self.service.reconcile(tx).await?;
         for (sequence, expected_next, name) in self.allocators() {
             let row = tx
                 .query_one(&format!("SELECT last_value,is_called FROM {sequence}"), &[])
@@ -1266,13 +1886,28 @@ impl Snapshot {
         Ok(())
     }
 
-    fn allocators(&self) -> [(&'static str, i64, &'static str); 5] {
+    fn allocators(&self) -> [(&'static str, i64, &'static str); 9] {
         [
             (OUTBOX_SEQUENCE, self.outbox_next, "Ticket outbox"),
+            (
+                external_workdir::OBSERVATION_SEQUENCE,
+                self.external_workdir_observation_next,
+                external_workdir::OBSERVATIONS,
+            ),
             (
                 NOTIFICATION_SEQUENCE,
                 self.notification_next,
                 "notification source",
+            ),
+            (
+                notification_history::FAILURE_SEQUENCE,
+                self.notification_failure_next,
+                "legacy notification failure",
+            ),
+            (
+                notification_history::PREPARATION_FAILURE_SEQUENCE,
+                self.notification_preparation_failure_next,
+                "legacy notification preparation failure",
             ),
             (
                 USER_NOTIFICATION_SEQUENCE,
@@ -1289,6 +1924,7 @@ impl Snapshot {
                 self.mr_source_next,
                 "MR source observation",
             ),
+            self.service.allocator(),
         ]
     }
 
@@ -1317,6 +1953,10 @@ impl Snapshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "test-support",
+    feature = "postgres-catalog-validation"
+))]
 #[path = "sqlite_workspace_import_tests.rs"]
 mod tests;

@@ -21,6 +21,7 @@ enum Command {
     Serve(ServeOptions),
     InitConfig { path: Option<PathBuf> },
     Migrate(MigrateOptions),
+    ImportSqlite(ImportSqliteOptions),
     BootstrapAuth(BootstrapAuthOptions),
     HostingAdmin(HostingAdminOptions),
     Skills(SkillsCommand),
@@ -73,6 +74,22 @@ struct MigrateOptions {
 }
 
 #[derive(Debug)]
+struct ImportSqliteOptions {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    input: SqliteImportInput,
+    postgres: PostgresSelection,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    verify_only: bool,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum SqliteImportInput {
+    Source(PathBuf),
+    Archive(PathBuf),
+}
+
+#[derive(Debug)]
 struct BootstrapAuthOptions {
     handle: String,
     display_name: Option<String>,
@@ -90,13 +107,17 @@ struct HostingAdminOptions {
 #[derive(Debug)]
 struct SkillWorkspaceOptions {
     workspace_id: String,
+    postgres: Option<PostgresSelection>,
 }
 
 #[derive(Debug)]
 enum SkillsCommand {
     List(SkillWorkspaceOptions),
     Lint(SkillWorkspaceOptions),
-    Show { workspace_id: String, name: String },
+    Show {
+        options: SkillWorkspaceOptions,
+        name: String,
+    },
 }
 
 #[derive(Debug)]
@@ -127,9 +148,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve(options) => run_serve(options).await,
         Command::InitConfig { path } => run_init_config(path),
         Command::Migrate(options) => run_migrate(options),
+        Command::ImportSqlite(options) => {
+            options.postgres.require_supported()?;
+            #[cfg(unix)]
+            return Ok(postgres_catalog_cli::import_sqlite(options).await?);
+            #[cfg(not(unix))]
+            unreachable!("require_supported rejects non-Unix catalog commands");
+        }
         Command::BootstrapAuth(options) => run_bootstrap_auth(options),
         Command::HostingAdmin(options) => run_hosting_admin(options).await,
-        Command::Skills(command) => run_skills(command),
+        Command::Skills(command) => run_skills(command).await,
         Command::Help => Ok(()),
     }
 }
@@ -138,6 +166,16 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
     let Some((command, rest)) = args.split_first() else {
         print_help();
         return Ok(Command::Help);
+    };
+
+    // The explicit legacy selector is a leading mode argument, not a value
+    // discovered in an option's payload or an environment-based fallback.
+    let (legacy, rest) = match (command.as_str(), rest.split_first()) {
+        (
+            "serve" | "hosting-admin" | "skills" | "bootstrap-auth" | "migrate",
+            Some((flag, options)),
+        ) if flag == "--legacy-sqlite" => (true, options),
+        _ => (false, rest),
     };
 
     match command.as_str() {
@@ -150,42 +188,101 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
                 path: parse_init_config_options(rest)?,
             })
         }
-        "migrate" => parse_migrate_options(rest).map(Command::Migrate),
-        "bootstrap-auth" => parse_bootstrap_auth_options(rest).map(Command::BootstrapAuth),
+        "migrate" => {
+            let options = parse_migrate_options(rest)?;
+            if !options.help {
+                require_legacy_sqlite(command, legacy)?;
+            }
+            Ok(Command::Migrate(options))
+        }
+        "import-sqlite" => {
+            if matches!(rest, [arg] if arg == "--help" || arg == "-h") {
+                print_import_sqlite_help();
+                return Ok(Command::Help);
+            }
+            Ok(Command::ImportSqlite(parse_import_sqlite_options(rest)?))
+        }
+        "bootstrap-auth" => {
+            if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+                print_help();
+                return Ok(Command::Help);
+            }
+            let options = parse_bootstrap_auth_options(rest)?;
+            require_legacy_sqlite(command, legacy)?;
+            Ok(Command::BootstrapAuth(options))
+        }
         "hosting-admin" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
                 print_hosting_admin_help();
                 return Ok(Command::Help);
             }
-            parse_hosting_admin_options(rest).map(Command::HostingAdmin)
+            let options = parse_hosting_admin_options(rest)?;
+            require_catalog_selection(command, legacy, options.postgres.is_some())?;
+            Ok(Command::HostingAdmin(options))
         }
-        "skills" => parse_skills_command(rest),
+        "skills" => {
+            let command = parse_skills_command(rest)?;
+            if let Command::Skills(skills) = &command {
+                require_catalog_selection("skills", legacy, skills.options().postgres.is_some())?;
+            }
+            Ok(command)
+        }
         "serve" => {
             if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
                 print_serve_help();
                 return Ok(Command::Help);
             }
-            Ok(Command::Serve(parse_serve_options(rest)?))
+            let options = parse_serve_options(rest)?;
+            require_catalog_selection(command, legacy, options.postgres.is_some())?;
+            Ok(Command::Serve(options))
         }
         "--help" | "-h" => {
             print_help();
             Ok(Command::Help)
         }
         other => Err(CliError(format!(
-            "unknown command `{other}`; expected `hosting-admin`, `bootstrap-auth`, `migrate`, `skills`, `init-config`, or `serve`"
+            "unknown command `{other}`; expected `hosting-admin`, `bootstrap-auth`, `migrate`, `import-sqlite`, `skills`, `init-config`, or `serve`"
         ))),
     }
 }
 
-fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
+fn require_catalog_selection(command: &str, legacy: bool, postgres: bool) -> Result<(), CliError> {
+    match (legacy, postgres) {
+        (true, false) | (false, true) => Ok(()),
+        (false, false) => Err(CliError(format!(
+            "{command} requires --postgres-catalog <PATH>; for offline legacy use, place --legacy-sqlite immediately after {command}"
+        ))),
+        (true, true) => Err(CliError(format!(
+            "{command} cannot combine --legacy-sqlite with a PostgreSQL selector"
+        ))),
+    }
+}
+
+fn require_legacy_sqlite(command: &str, legacy: bool) -> Result<(), CliError> {
+    if legacy {
+        return Ok(());
+    }
+    Err(CliError(format!(
+        "{command} is SQLite-only; place --legacy-sqlite immediately after {command}"
+    )))
+}
+
+impl SkillsCommand {
+    fn options(&self) -> &SkillWorkspaceOptions {
+        match self {
+            Self::List(options) | Self::Lint(options) | Self::Show { options, .. } => options,
+        }
+    }
+}
+
+async fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let state = load_skill_workspace_config(command.options()).await?;
     match command {
-        SkillsCommand::List(options) => {
-            let state = load_skill_workspace_config(&options.workspace_id)?;
+        SkillsCommand::List(_) => {
             let catalog = yoi_workspace_server::skills::catalog(&state)?;
             println!("{}", serde_json::to_string_pretty(&catalog)?);
         }
-        SkillsCommand::Lint(options) => {
-            let state = load_skill_workspace_config(&options.workspace_id)?;
+        SkillsCommand::Lint(_) => {
             let catalog = yoi_workspace_server::skills::lint(&state)?;
             println!("{}", serde_json::to_string_pretty(&catalog)?);
             if catalog
@@ -204,8 +301,7 @@ fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> 
                 return Err(Box::new(CliError("Skill lint found errors".to_string())));
             }
         }
-        SkillsCommand::Show { workspace_id, name } => {
-            let state = load_skill_workspace_config(&workspace_id)?;
+        SkillsCommand::Show { name, .. } => {
             let detail = yoi_workspace_server::skills::detail(&state, &name)?;
             println!("{}", serde_json::to_string_pretty(&detail)?);
         }
@@ -213,9 +309,17 @@ fn run_skills(command: SkillsCommand) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn load_skill_workspace_config(
-    workspace_id: &str,
+async fn load_skill_workspace_config(
+    options: &SkillWorkspaceOptions,
 ) -> Result<yoi_workspace_server::config_source::WorkspaceConfigState, Box<dyn std::error::Error>> {
+    let workspace_id = &options.workspace_id;
+    if let Some(selection) = &options.postgres {
+        selection.require_supported()?;
+        #[cfg(unix)]
+        return Ok(postgres_catalog_cli::read_workspace_config(selection, workspace_id).await?);
+        #[cfg(not(unix))]
+        unreachable!("PostgreSQL catalog selection was rejected");
+    }
     let store = SqliteWorkspaceStore::open(ServerConfig::default_server_database_path())?;
     store.load_workspace_config(workspace_id)?.ok_or_else(|| {
         Box::new(CliError(format!(
@@ -478,6 +582,7 @@ fn parse_bootstrap_auth_options(args: &[String]) -> Result<BootstrapAuthOptions,
         index += 1;
         let value = args
             .get(index)
+            .filter(|v| !v.starts_with("--"))
             .ok_or_else(|| CliError(format!("{field} requires a value")))?;
         if target.replace(value.clone()).is_some() {
             return Err(CliError(format!("{field} must be provided only once")));
@@ -631,11 +736,16 @@ fn parse_skills_command(args: &[String]) -> Result<Command, CliError> {
             parse_skill_workspace_options(rest)?,
         ))),
         "show" => {
-            let Some((name, rest)) = rest.split_first() else {
-                return Err(CliError("skills show requires a Skill name".to_string()));
+            let Some((name, rest)) = rest
+                .split_first()
+                .filter(|(name, _)| !name.starts_with('-') && !name.trim().is_empty())
+            else {
+                return Err(CliError(
+                    "skills show requires a Skill name before options".into(),
+                ));
             };
             Ok(Command::Skills(SkillsCommand::Show {
-                workspace_id: parse_skill_workspace_options(rest)?.workspace_id,
+                options: parse_skill_workspace_options(rest)?,
                 name: name.to_string(),
             }))
         }
@@ -651,28 +761,92 @@ fn parse_skills_command(args: &[String]) -> Result<Command, CliError> {
 
 fn parse_skill_workspace_options(args: &[String]) -> Result<SkillWorkspaceOptions, CliError> {
     let mut workspace_id = None;
+    let mut postgres = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--workspace" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| CliError("--workspace requires a Workspace id".to_string()))?;
-                workspace_id = Some(value.clone());
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+        if !matches!(option, "--workspace" | "--postgres-catalog") {
+            return Err(CliError(format!("unknown skills option `{arg}`")));
+        }
+        let value = inline
+            .or_else(|| {
+                iter.next()
+                    .map(String::as_str)
+                    .filter(|value| !value.starts_with('-'))
+            })
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| CliError(format!("{option} requires a value")))?;
+        match option {
+            "--workspace" if workspace_id.is_none() => workspace_id = Some(value.to_owned()),
+            "--postgres-catalog" if postgres.is_none() => {
+                postgres = Some(PostgresSelection::new(value, option))
             }
-            value if value.starts_with("--workspace=") => {
-                workspace_id = Some(value_after_equals(arg, "--workspace")?.to_string());
-            }
-            other => return Err(CliError(format!("unknown skills option `{other}`"))),
+            _ => return Err(CliError(format!("{option} must be provided only once"))),
         }
     }
     let workspace_id = workspace_id.ok_or_else(|| {
         CliError("skills commands require --workspace <workspace-id>".to_string())
     })?;
-    if workspace_id.trim().is_empty() {
-        return Err(CliError("--workspace must not be empty".to_string()));
+    Ok(SkillWorkspaceOptions {
+        workspace_id,
+        postgres,
+    })
+}
+
+fn parse_import_sqlite_options(args: &[String]) -> Result<ImportSqliteOptions, CliError> {
+    let mut input = None;
+    let mut postgres = None;
+    let mut verify_only = false;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--source" | "--archive" | "--postgres-catalog" => {}
+            "--verify-only" if !verify_only => {
+                verify_only = true;
+                continue;
+            }
+            "--verify-only" => {
+                return Err(CliError("--verify-only must be provided only once".into()));
+            }
+            _ => return Err(CliError(format!("unknown import-sqlite option `{arg}`"))),
+        };
+        let value = iter
+            .next()
+            .filter(|value| !value.starts_with('-') && !value.trim().is_empty())
+            .ok_or_else(|| CliError(format!("{arg} requires a path")))?;
+        match arg {
+            "--source" | "--archive" if input.is_none() => {
+                input = Some(if arg == "--source" {
+                    SqliteImportInput::Source(value.into())
+                } else {
+                    SqliteImportInput::Archive(value.into())
+                });
+            }
+            "--postgres-catalog" if postgres.is_none() => postgres = Some(value),
+            "--postgres-catalog" => {
+                return Err(CliError(
+                    "--postgres-catalog must be provided only once".into(),
+                ));
+            }
+            _ => {
+                return Err(CliError(
+                    "provide exactly one --source <PATH> or --archive <PATH>".into(),
+                ));
+            }
+        }
     }
-    Ok(SkillWorkspaceOptions { workspace_id })
+    let input = input.ok_or_else(|| {
+        CliError("import-sqlite requires --source <PATH> or --archive <PATH>".into())
+    })?;
+    let postgres = postgres
+        .ok_or_else(|| CliError("import-sqlite requires --postgres-catalog <PATH>".into()))?;
+    Ok(ImportSqliteOptions {
+        input,
+        postgres: PostgresSelection::new(postgres, "--postgres-catalog"),
+        verify_only,
+    })
 }
 
 fn parse_migrate_options(args: &[String]) -> Result<MigrateOptions, CliError> {
@@ -687,6 +861,7 @@ fn parse_migrate_options(args: &[String]) -> Result<MigrateOptions, CliError> {
                 index += 1;
                 let value = args
                     .get(index)
+                    .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| CliError("--database requires a path".to_string()))?;
                 database = Some(PathBuf::from(value));
             }
@@ -778,6 +953,7 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
                 index += 1;
                 let value = args
                     .get(index)
+                    .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| CliError("--config requires a path".to_string()))?;
                 config = Some(PathBuf::from(value));
             }
@@ -841,31 +1017,71 @@ fn parse_listen(value: &str) -> Result<SocketAddr, CliError> {
 
 fn print_help() {
     println!(
-        "yoi-server\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n  yoi-server bootstrap-auth --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate [--dry-run] [--database <PATH>]\n  yoi-server skills <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
+        "yoi-server\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n  yoi-server bootstrap-auth --legacy-sqlite --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate --legacy-sqlite [--dry-run] [--database <PATH>]\n  yoi-server import-sqlite (--source <PATH> | --archive <PATH>) --postgres-catalog <PATH> [--verify-only]\n  yoi-server skills [--legacy-sqlite] <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
     );
 }
 
 fn print_hosting_admin_help() {
     println!(
-        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout. For SQLite, open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. PostgreSQL serving is loopback-only and does not expose these browser setup/settings routes. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  SQLite Server DB path (default: canonical Yoi server DB)\n      --postgres-catalog <PATH>  Explicit PostgreSQL catalog configuration\n  -h, --help             Print help"
+        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin (--postgres-catalog <PATH> | --legacy-sqlite) --handle <HANDLE> [OPTIONS]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout. For SQLite, open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. PostgreSQL serving is loopback-only and does not expose these browser setup/settings routes. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  SQLite Server DB path (default: canonical Yoi server DB)\n      --postgres-catalog <PATH>  Explicit PostgreSQL catalog configuration\n  -h, --help             Print help"
     );
 }
 
 fn print_migrate_help() {
     println!(
-        "yoi-server migrate\n\nUsage:\n  yoi-server migrate [OPTIONS]\n\nDescription:\n  Validates and applies every retained Server DB schema migration in order. --dry-run copies the database into memory and runs the same migration path without changing the source database. Stop yoi-server before applying migrations.\n\nOptions:\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n      --dry-run          Validate the complete migration without changing the source DB\n  -h, --help             Print help"
+        "yoi-server migrate\n\nUsage:\n  yoi-server migrate --legacy-sqlite [OPTIONS]\n\nDescription:\n  Validates and applies every retained Server DB schema migration in order. --dry-run copies the database into memory and runs the same migration path without changing the source database. Stop yoi-server before applying migrations.\n\nOptions:\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n      --dry-run          Validate the complete migration without changing the source DB\n  -h, --help             Print help"
+    );
+}
+
+fn print_import_sqlite_help() {
+    println!(
+        "\
+yoi-server import-sqlite
+
+Usage:
+  yoi-server import-sqlite (--source <PATH> | --archive <PATH>) --postgres-catalog <PATH> [--verify-only]
+
+  Offline SQLite v157 to PostgreSQL catalog v32 (Unix sockets only).
+  Stop both Servers and all other writers through verification. Keep the original
+  and all its sidecars intact; file checks cannot detect a WAL removed before capture.
+  --source <PATH>           Linux: original SQLite DB. Committed WAL is captured in
+                            private temporary storage without SQLite opening the original.
+                            Run as the source file owner (no-atime reads).
+  --archive <PATH>          Standalone, sealed DELETE-journal backup (no sidecars).
+  --postgres-catalog <PATH> Same product TOML as serve (socket_dir, port, database,
+                            user, catalog_id). Requires an owned dedicated empty DB.
+  --verify-only             Compare an existing target without importing. For Drive,
+                            an exact match can complete the saved Host transfer.
+
+  Example (after stopping every writer):
+    yoi-server import-sqlite --source /data/yoi/server/server.db --postgres-catalog /config/catalog.toml
+    yoi-server serve --postgres-catalog /config/catalog.toml --listen 127.0.0.1:8787
+
+  The import includes independent verification. Do not use --initialize-empty-catalog
+  at startup. No signing keys, native storage or Runtime data are moved. For an
+  existing drive_data_root, use --source on the canonical original. The import
+  fences legacy use and binds that physical root to this PostgreSQL destination;
+  it leaves the original and all sidecars in place. Keep them and the Host
+  transfer record intact. Stop or disable external writers without this fence.
+  The dedicated PostgreSQL role must be able to execute
+  pg_catalog.pg_control_system() for this Drive transfer and serving it.
+  Configure the existing signing material where required.
+  Nonempty lifecycle state, ambiguous WAL and other unsupported source state
+  still cause refusal.
+  If the COMMIT outcome is unknown, keep both Servers stopped and verify;
+  do not retry the import blindly."
     );
 }
 
 fn print_skills_help() {
     println!(
-        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n  -h, --help                      Print help"
+        "yoi-server skills\n\nUsage:\n  yoi-server skills list --workspace <WORKSPACE_ID>\n  yoi-server skills lint --workspace <WORKSPACE_ID>\n  yoi-server skills show <NAME> --workspace <WORKSPACE_ID>\n\nDescription:\n  Reads the active Server DB virtual-config snapshot. Requires --postgres-catalog, or place --legacy-sqlite before the Skills subcommand. Catalog output is lightweight and omits imported Markdown content; detail output includes that content. allowed-tools and scripts are diagnostics only.\n\nOptions:\n      --workspace <WORKSPACE_ID>  Workspace id in the Server DB (required)\n      --postgres-catalog <PATH>  Read a current PostgreSQL catalog (no SQLite fallback)\n  -h, --help                      Print help"
     );
 }
 
 fn print_serve_help() {
     println!(
-        "yoi-server serve\n\nUsage:\n  yoi-server serve [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. For SQLite, host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB. Explicit PostgreSQL selection is limited to a local catalog. To attach one Runtime, set runtime_endpoint to its exact registered loopback address; signed Runtime Config reads alone do not attach it. drive_data_root selects an explicitly bound physical FeatureStorage root. Configure [browser] public_urls in the PostgreSQL catalog file to enable cookie-authenticated notification writes and WebSocket upgrades.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path (SQLite)\n      --postgres-catalog <PATH>  Explicit Unix-socket PostgreSQL catalog; requires loopback --listen\n      --initialize-empty-catalog  Initialize a dedicated empty PostgreSQL database once\n  -h, --help              Print help"
+        "yoi-server serve\n\nUsage:\n  yoi-server serve (--postgres-catalog <PATH> | --legacy-sqlite) [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. For an explicit legacy SQLite launch, place --legacy-sqlite immediately after serve. Host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB. Explicit PostgreSQL selection is limited to a local catalog. To attach one Runtime, set runtime_endpoint to its exact registered loopback address; signed Runtime Config reads alone do not attach it. drive_data_root selects an explicitly bound physical FeatureStorage root. Configure [browser] public_urls in the PostgreSQL catalog file to enable cookie-authenticated notification writes and WebSocket upgrades.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path (SQLite)\n      --postgres-catalog <PATH>  Explicit Unix-socket PostgreSQL catalog; requires loopback --listen\n      --initialize-empty-catalog  Initialize a dedicated empty PostgreSQL database once\n  -h, --help              Print help"
     );
 }
 
@@ -939,6 +1155,7 @@ mod tests {
     fn parse_bootstrap_auth_requires_handle_and_accepts_host_setup_fields() {
         let command = parse_command(&[
             "bootstrap-auth".to_string(),
+            "--legacy-sqlite".to_string(),
             "--handle=e2e-owner".to_string(),
             "--display-name".to_string(),
             "E2E Owner".to_string(),
@@ -965,15 +1182,20 @@ mod tests {
                 .map(|value| value.to_string())
                 .collect::<Vec<_>>()
         };
-        let Command::HostingAdmin(existing) =
-            parse_command(&args(&["hosting-admin", "--handle", "known-user"])).unwrap()
-        else {
+        let Command::HostingAdmin(existing) = parse_command(&args(&[
+            "hosting-admin",
+            "--legacy-sqlite",
+            "--handle",
+            "known-user",
+        ]))
+        .unwrap() else {
             panic!("expected hosting admin")
         };
         assert!(!existing.create_user);
         assert!(existing.database.is_none());
         let Command::HostingAdmin(new) = parse_command(&args(&[
             "hosting-admin",
+            "--legacy-sqlite",
             "--handle=new-admin",
             "--create-user",
             "--database=/tmp/isolated.db",
@@ -1003,9 +1225,97 @@ mod tests {
     }
 
     #[test]
+    fn import_sqlite_requires_exactly_one_input_and_product_catalog() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let Command::ImportSqlite(options) = parse_command(&args(&[
+            "import-sqlite",
+            "--verify-only",
+            "--archive",
+            "backup.db",
+            "--postgres-catalog",
+            "target.toml",
+        ]))
+        .unwrap() else {
+            panic!("expected archive import options");
+        };
+        assert!(
+            matches!(options.input, SqliteImportInput::Archive(path) if path == Path::new("backup.db"))
+        );
+        assert_eq!(options.postgres.path, PathBuf::from("target.toml"));
+        assert!(!options.postgres.validation);
+        assert!(options.verify_only);
+        let Command::ImportSqlite(source) = parse_command(&args(&[
+            "import-sqlite",
+            "--source",
+            "server.db",
+            "--postgres-catalog",
+            "target.toml",
+        ]))
+        .unwrap() else {
+            panic!("expected stopped source import options");
+        };
+        assert!(
+            matches!(source.input, SqliteImportInput::Source(path) if path == Path::new("server.db"))
+        );
+        assert!(!source.verify_only);
+        for rejected in [
+            &["import-sqlite"][..],
+            &["import-sqlite", "--postgres-catalog", "catalog.toml"],
+            &["import-sqlite", "--archive", "backup.db"],
+            &[
+                "import-sqlite",
+                "--source",
+                "server.db",
+                "--archive",
+                "backup.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--archive",
+                "--postgres-catalog",
+                "catalog.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--archive",
+                "a.db",
+                "--archive",
+                "b.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--archive",
+                "a.db",
+                "--catalog-validation",
+                "c.toml",
+            ],
+            &[
+                "import-sqlite",
+                "--legacy-sqlite",
+                "--archive",
+                "a.db",
+                "--postgres-catalog",
+                "c.toml",
+            ],
+        ] {
+            assert!(parse_command(&args(rejected)).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
     fn parse_migrate_uses_the_shared_schema_path() {
         let command = parse_command(&[
             "migrate".to_string(),
+            "--legacy-sqlite".to_string(),
             "--dry-run".to_string(),
             "--database=/tmp/server.db".to_string(),
         ])
@@ -1037,11 +1347,42 @@ mod tests {
             "--workspace=workspace-a".to_string(),
         ])
         .unwrap();
-        let Command::Skills(SkillsCommand::Show { workspace_id, name }) = command else {
+        let Command::Skills(SkillsCommand::Show { options, name }) = command else {
             panic!("expected skills show command");
         };
-        assert_eq!(workspace_id, "workspace-a");
+        assert_eq!(options.workspace_id, "workspace-a");
+        assert!(options.postgres.is_none());
         assert_eq!(name, "debug-rust");
+    }
+
+    #[test]
+    fn parse_skills_accepts_one_explicit_product_catalog() {
+        let args = |raw: &[&str]| raw.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let command = parse_skills_command(&args(&[
+            "lint",
+            "--postgres-catalog=fixture.toml",
+            "--workspace",
+            "workspace-a",
+        ]))
+        .unwrap();
+        let Command::Skills(SkillsCommand::Lint(options)) = command else {
+            panic!("expected lint")
+        };
+        assert_eq!(
+            options.postgres.unwrap().path,
+            PathBuf::from("fixture.toml")
+        );
+        for extra in [
+            vec!["--postgres-catalog"],
+            vec!["--postgres-catalog="],
+            vec!["--postgres-catalog=a", "--postgres-catalog=b"],
+            vec!["--workspace=other"],
+            vec!["--catalog-validation=a"],
+        ] {
+            let mut input = vec!["list", "--workspace=workspace-a"];
+            input.extend(extra);
+            assert!(parse_skills_command(&args(&input)).is_err(), "{input:?}");
+        }
     }
 
     #[test]

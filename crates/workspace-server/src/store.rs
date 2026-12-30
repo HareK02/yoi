@@ -21,7 +21,7 @@
 //! self-registration. Users, Workspace owners and holders of the legacy bootstrap token
 //! are not promoted automatically. Hosting grants are separate from Workspace permissions.
 //!
-//! On the trusted Server host, run `yoi-server hosting-admin --database <PATH> --handle
+//! On the trusted Server host, run `yoi-server hosting-admin --legacy-sqlite --database <PATH> --handle
 //! <NEW_HANDLE> --create-user` for a fresh installation. This atomically creates a user
 //! and explicit hosting grant, and intentionally prints one bearer token, valid for
 //! fifteen minutes. Keep stdout private: the token is a full user bearer, not a scoped
@@ -34,7 +34,7 @@
 //! The initial bearer expires automatically; never put it in URLs, docs or shared logs.
 //!
 //! For an existing installation, back up the DB and run migrations, then explicitly
-//! select a known user with `yoi-server hosting-admin --database <PATH> --handle
+//! select a known user with `yoi-server hosting-admin --legacy-sqlite --database <PATH> --handle
 //! <EXISTING_HANDLE>` without `--create-user`. Verify the handle belongs to the intended
 //! person first. This grants authority without minting or replacing login credentials;
 //! that person uses their existing passkey. `bootstrap-auth` retains its old host-user
@@ -110,7 +110,7 @@ mod notification_routing;
 #[path = "notification_scan.rs"]
 mod notification_scan;
 #[path = "worker_lifecycle_notifications.rs"]
-mod worker_lifecycle_notifications;
+pub(crate) mod worker_lifecycle_notifications;
 #[cfg(unix)]
 pub(crate) use notification_routing::jobs::no_recipient_decision;
 pub use notification_routing::{
@@ -169,11 +169,7 @@ pub(crate) use subject_release_input_handoff_store::{
 
 #[path = "store/feature_initialization.rs"]
 pub(crate) mod feature_initialization;
-#[cfg(all(
-    unix,
-    feature = "test-support",
-    feature = "postgres-catalog-validation"
-))]
+#[cfg(unix)]
 pub(crate) use feature_initialization::validate_imported_worker_initialization;
 
 #[path = "passkey_addition_code.rs"]
@@ -2820,6 +2816,12 @@ pub struct SqliteWorkspaceStore {
     db_executor: crate::db_executor::DbExecutor,
 }
 
+#[cfg(any(unix, feature = "test-support"))]
+#[path = "sqlite_source_preflight.rs"]
+mod sqlite_source_preflight;
+#[cfg(unix)]
+pub(crate) use sqlite_source_preflight::verify_current_sqlite_source;
+
 #[cfg(feature = "test-support")]
 #[path = "test_support.rs"]
 pub mod fixture_support;
@@ -2857,6 +2859,8 @@ impl SqliteWorkspaceStore {
                 path.display()
             )));
         }
+        let owner = feature_storage::FeatureStorage::for_server_database(path)?;
+        let _lease = owner.guard_legacy_catalog_inspection()?;
         let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let plan = workspace_schema_migration_plan(&source)?;
         let mut candidate = Connection::open_in_memory()?;
@@ -11475,7 +11479,7 @@ pub(crate) fn latest_workdir_worker_link_on(
     ).optional().map_err(Error::from)
 }
 
-fn flow_source_name(path: &str) -> Result<String> {
+pub(crate) fn flow_source_name(path: &str) -> Result<String> {
     let file_name = path
         .rsplit('/')
         .next()

@@ -177,10 +177,10 @@ async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
             .get::<_, bool>(0)
     );
 
-    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+    PostgresCatalog::verify_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap();
     let shape = observer
@@ -199,7 +199,7 @@ async fn mr_migration_keeps_history_and_guards_in_the_existing_import() {
             shape.get::<_, bool>(1),
             shape.get::<_, bool>(2)
         ),
-        (18, true, true)
+        (super::super::super::VERSION, true, true)
     );
     let saved = observer.query_one("SELECT r.operation_key,s.actor,d.disposition
         FROM yoi_catalog.ticket_implementation_results r

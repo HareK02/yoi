@@ -1,17 +1,19 @@
-//! Offline synthetic rehearsal: SQLite 157 -> PostgreSQL catalog 18.
-//! No product CLI/HTTP entry point and no admission decision for real cutover.
+//! Shared archive and target eligibility for offline conversion. The narrow
+//! initial hosting administrator fixture importer is validation-only.
 
 use std::{fs, path::Path, time::Duration};
 
 use rusqlite::{Connection, OpenFlags};
-use tokio_postgres::{Transaction, types::ToSql};
+use tokio_postgres::Transaction;
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+use tokio_postgres::types::ToSql;
 
-use super::{
-    CATALOG_LOCK, CatalogEndpoint, PostgresCatalog, PostgresProofStore, VERSION, check_catalog,
-    initialize_catalog, unavailable,
-};
-use crate::{Error, Result, test_support::verify_current_sqlite_source};
+use super::{CATALOG_LOCK, VERSION, initialize_catalog, unavailable};
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+use super::{CatalogEndpoint, PostgresCatalog, PostgresProofStore, check_catalog};
+use crate::{Error, Result, store::verify_current_sqlite_source};
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 impl PostgresCatalog {
     /// Import only into a freshly provisioned, dedicated private-socket PG database.
     /// The caller owns isolation, the synthetic source's provenance and the verified
@@ -27,8 +29,9 @@ impl PostgresCatalog {
 }
 
 const SQLITE_VERSION: i64 = 157;
-const PG_VERSION: i32 = 18;
+const PG_VERSION: i32 = 32;
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 const ACCOUNTS: Table<6> = Table {
     name: "accounts",
     columns: [
@@ -41,6 +44,7 @@ const ACCOUNTS: Table<6> = Table {
     ],
     required: 6,
 };
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 const USERS: Table<6> = Table {
     name: "users",
     columns: [
@@ -53,11 +57,13 @@ const USERS: Table<6> = Table {
     ],
     required: 6,
 };
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 const ADMINS: Table<2> = Table {
     name: "hosting_administrators",
     columns: ["user_id", "created_at"],
     required: 2,
 };
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 const TOKENS: Table<8> = Table {
     name: "api_tokens",
     columns: [
@@ -73,6 +79,7 @@ const TOKENS: Table<8> = Table {
     required: 5,
 };
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 struct AdminState {
     account: TextRow<6>,
     user: TextRow<6>,
@@ -80,6 +87,7 @@ struct AdminState {
     token: TextRow<8>,
 }
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 type TextRow<const N: usize> = [Option<String>; N];
 
 pub(super) fn reject(reason: impl Into<String>) -> Error {
@@ -90,12 +98,14 @@ pub(super) fn open_archive(path: &Path) -> Result<Connection> {
     // Do not silently inherit support when either catalog generation changes.
     if crate::store::LATEST_SCHEMA_VERSION != SQLITE_VERSION || VERSION != PG_VERSION {
         return Err(reject(
-            "unsupported schema pair for synthetic SQLite conversion",
+            "unsupported schema pair for offline SQLite conversion",
         ));
     }
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(reject("expected a regular SQLite archive file"));
     }
+    crate::sqlite_import_files::require_no_sidecars(path)?;
+    crate::sqlite_import_files::require_rollback_header(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::ZERO)?;
     conn.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;")?;
@@ -109,6 +119,7 @@ pub(super) fn open_archive(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 impl AdminState {
     fn read_archive(path: &Path) -> Result<Self> {
         let conn = open_archive(path)?;
@@ -184,7 +195,7 @@ pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<
         .map_err(unavailable)?;
     if encoding != "UTF8" {
         return Err(reject(
-            "synthetic SQLite conversion requires a UTF8 PostgreSQL database",
+            "offline SQLite conversion requires a UTF8 PostgreSQL database",
         ));
     }
     // Same eligibility check and DDL as product initialization. Do not
@@ -193,10 +204,25 @@ pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<
     initialize_catalog(tx, id).await
 }
 
+// These are candidates for offline retention, not mapped domains. A verified
+// source backup alone does not account for their omission from PostgreSQL.
+const REJECT_IF_POPULATED_OFFLINE_TABLES: [&str; 1] = ["worker_lifecycle_scan_offers"];
+const OFFLINE_DISPOSITION_UNSUPPORTED: &str = "; offline archive disposition is not supported";
+
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 pub(super) fn require_supported_inventory(
     conn: &Connection,
     mapped: &[&str],
     mapped_allocators: &[&str],
+) -> Result<()> {
+    require_supported_inventory_with_lifecycle(conn, mapped, mapped_allocators, false)
+}
+
+pub(super) fn require_supported_inventory_with_lifecycle(
+    conn: &Connection,
+    mapped: &[&str],
+    mapped_allocators: &[&str],
+    allow_lifecycle: bool,
 ) -> Result<()> {
     // The PostgreSQL catalog does not expose registration. Its absence represents only the
     // canonical closed setting, not arbitrary/missing SQLite configuration.
@@ -216,7 +242,9 @@ pub(super) fn require_supported_inventory(
     let mut names = names.query([])?;
     while let Some(row) = names.next()? {
         let name: String = row.get(0)?;
-        if mapped.contains(&name.as_str()) {
+        let offline_only = REJECT_IF_POPULATED_OFFLINE_TABLES.contains(&name.as_str())
+            && !(allow_lifecycle && name == "worker_lifecycle_scan_offers");
+        if !offline_only && mapped.contains(&name.as_str()) {
             continue;
         }
         match name.as_str() {
@@ -242,7 +270,9 @@ pub(super) fn require_supported_inventory(
                 while let Some(row) = rows.next()? {
                     let name: String = row.get(0)?;
                     if !mapped_allocators.contains(&name.as_str()) {
-                        unsupported.push(format!("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence ({name})"));
+                        unsupported.push(format!(
+                            "unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence ({name})"
+                        ));
                     }
                 }
                 continue;
@@ -259,7 +289,14 @@ pub(super) fn require_supported_inventory(
             |row| row.get(0),
         )?;
         if nonempty {
-            unsupported.push(format!("unsupported nonempty SQLite table: {name}"));
+            let disposition = if offline_only {
+                OFFLINE_DISPOSITION_UNSUPPORTED
+            } else {
+                ""
+            };
+            unsupported.push(format!(
+                "unsupported nonempty SQLite table: {name}{disposition}"
+            ));
         }
     }
     if !unsupported.is_empty() {
@@ -271,12 +308,14 @@ pub(super) fn require_supported_inventory(
 // Both engines use the same named text columns in these four tables. The
 // explicit projection (instead of SELECT *) and typed nullable text equality
 // preserve exact identifiers, token hashes and timestamp spellings.
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 struct Table<const N: usize> {
     name: &'static str,
     columns: [&'static str; N],
     required: usize,
 }
 
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 impl<const N: usize> Table<N> {
     fn select(&self, schema: &str) -> String {
         format!(
@@ -344,6 +383,10 @@ impl<const N: usize> Table<N> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "test-support",
+    feature = "postgres-catalog-validation"
+))]
 #[path = "sqlite_admin_import_tests.rs"]
 mod tests;

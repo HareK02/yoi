@@ -1,5 +1,5 @@
-//! Current composed catalog admission for isolated SQLite backup and restore.
-use super::super::*;
+//! Current composed catalog admission for offline SQLite backup and conversion.
+use super::*;
 
 /// Verify the current composed catalog in the caller's pinned read-only snapshot.
 /// This does not run Server startup, make an old catalog current, validate other

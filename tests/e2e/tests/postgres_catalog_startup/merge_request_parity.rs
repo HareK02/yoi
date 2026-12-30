@@ -375,6 +375,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
         } else {
             legacy_command(&[
                 "serve",
+                "--legacy-sqlite",
                 "--listen",
                 listen,
                 "--config",
@@ -393,6 +394,7 @@ async fn run_scenario(mut pg: Option<PgFixture>, case: Scenario) {
     } else {
         let result = legacy_command(&[
             "hosting-admin",
+            "--legacy-sqlite",
             "--handle",
             "product-mr-owner",
             "--create-user",

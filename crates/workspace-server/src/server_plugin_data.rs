@@ -115,12 +115,21 @@ fn read_ticket(
     ).optional()?.ok_or_else(|| policy::failure(PluginHostErrorCode::NotFound))?;
     let content_digest = ticket::sqlite_ticket_content_digest(tx, workspace, ticket)?
         .ok_or_else(|| policy::failure(PluginHostErrorCode::NotFound))?;
+    ticket_snapshot(title, &status, body, content_digest)
+}
+
+fn ticket_snapshot(
+    title: String,
+    status: &str,
+    body: String,
+    content_digest: String,
+) -> crate::Result<PluginTicketSnapshot> {
     let truncated = body.len() > PLUGIN_TICKET_BODY_LIMIT;
     let mut end = body.len().min(PLUGIN_TICKET_BODY_LIMIT);
     while !body.is_char_boundary(end) {
         end -= 1;
     }
-    let case_state = match status.as_str() {
+    let case_state = match status {
         "open" => PluginTicketCaseState::Open,
         "closed" => PluginTicketCaseState::Closed,
         _ => return Err(policy::failure(PluginHostErrorCode::Unavailable)),
@@ -208,13 +217,10 @@ impl Action {
     }
 }
 
-pub(super) async fn execute(
-    api: Arc<WorkspaceApi>,
-    context: ServerRequestContext,
-    workspace: String,
+fn data_request(
     request: PluginHostRequest,
-) -> std::result::Result<PluginHostResponse, PluginHostError> {
-    let (invocation_id, selector, action) = match request {
+) -> std::result::Result<(String, String, Action), PluginHostError> {
+    Ok(match request {
         PluginHostRequest::ResolveTicket {
             invocation_id,
             ticket_ref,
@@ -262,7 +268,16 @@ pub(super) async fn execute(
             Action::Lookup(address, operation_key),
         ),
         _ => return Err(invalid()),
-    };
+    })
+}
+
+pub(super) async fn execute(
+    api: Arc<WorkspaceApi>,
+    context: ServerRequestContext,
+    workspace: String,
+    request: PluginHostRequest,
+) -> std::result::Result<PluginHostResponse, PluginHostError> {
+    let (invocation_id, selector, action) = data_request(request)?;
     // Lookup after expiry must remain distinguishable from NotRecorded. It still
     // goes through the exact same live owner checks and current Ticket authority.
     let config = api.config_store.clone();
@@ -363,3 +378,9 @@ pub(super) async fn execute(
         })
     }).await.map_err(policy::map_error)
 }
+
+#[cfg(unix)]
+#[path = "server_plugin_data_postgres.rs"]
+mod postgres;
+#[cfg(unix)]
+pub(super) use postgres::execute as execute_postgres;

@@ -113,7 +113,11 @@ fn encode<T: Serialize>(value: &T) -> Result<String> {
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|e| Error::Store(e.to_string()))
 }
-fn grant(conn: &Connection, workspace: &str, id: &str) -> Result<WorkerControlGrantRecord> {
+pub(crate) fn grant(
+    conn: &Connection,
+    workspace: &str,
+    id: &str,
+) -> Result<WorkerControlGrantRecord> {
     conn.query_row("SELECT workspace_id,grant_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at FROM worker_control_grants WHERE workspace_id=?1 AND grant_id=?2 AND relation='spawned' AND origin='worker_spawn'", params![workspace,id], read_worker_control_grant_record).map_err(Error::from)
 }
 
@@ -161,34 +165,52 @@ pub(super) fn checkpoint(
     })
 }
 
+impl WorkerLifecycleNotification {
+    pub(crate) fn from_event(
+        origin: &WorkerControlGrantRecord,
+        event: &WorkerLifecycleEvent,
+    ) -> Result<Self> {
+        for field in [&event.event_id, &event.occurred_at]
+            .into_iter()
+            .chain(event.session_entry_ref.iter())
+            .chain(event.run_id.iter())
+        {
+            if field.is_empty() || field.len() > 512 || field.chars().any(char::is_control) {
+                return Err(Error::InvalidInput(
+                    "Invalid Worker lifecycle event identity".into(),
+                ));
+            }
+        }
+        chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
+            .map_err(|_| Error::InvalidInput("Invalid lifecycle event time".into()))?;
+        let digest = Sha256::digest(
+            encode(&(&origin.workspace_id, &origin.grant_id, &event.event_id))?.as_bytes(),
+        );
+        let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Self {
+            delivery_id: format!("worker-lifecycle:{digest}"),
+            grant_id: origin.grant_id.clone(),
+            child: origin.subject.clone(),
+            parent: origin.controller.clone(),
+            event: event.clone(),
+        })
+    }
+}
+
 pub(super) fn capture(
     store: &SqliteWorkspaceStore,
     workspace: &str,
     grant_id: &str,
     event: &WorkerLifecycleEvent,
 ) -> Result<()> {
-    for field in [&event.event_id, &event.occurred_at]
-        .into_iter()
-        .chain(event.session_entry_ref.iter())
-        .chain(event.run_id.iter())
-    {
-        if field.is_empty() || field.len() > 512 || field.chars().any(char::is_control) {
-            return Err(Error::InvalidInput(
-                "Invalid Worker lifecycle event identity".into(),
-            ));
-        }
-    }
-    chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
-        .map_err(|_| Error::InvalidInput("Invalid lifecycle event time".into()))?;
     store.with_conn_mut(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let origin = grant(&tx,workspace,grant_id)?;
         // A spawned child can finish before its control relation commits. Do not
         // filter its terminal facts by that later timestamp. Assigned/reused
         // Workers are deliberately excluded by the relation lookup above.
-        let digest: String = Sha256::digest(encode(&(workspace,grant_id,&event.event_id))?.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        let id = format!("worker-lifecycle:{digest}");
-        let source = WorkerLifecycleNotification { delivery_id:id.clone(),grant_id:grant_id.into(),child:origin.subject,parent:origin.controller,event:event.clone() };
+        let source = WorkerLifecycleNotification::from_event(&origin, event)?;
+        let id = &source.delivery_id;
         let facts = encode(&source)?;
         let saved: Option<String> = tx.query_row("SELECT facts_json FROM notification_sources WHERE workspace_id=?1 AND input_event_id=?2 AND role='worker_lifecycle'",params![workspace,id],|r|r.get(0)).optional()?;
         if let Some(saved) = saved {

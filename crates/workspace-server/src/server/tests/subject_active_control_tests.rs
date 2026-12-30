@@ -491,7 +491,10 @@ async fn subject_successor_cancels_active_child_and_removes_only_after_stopped_w
         ("succeeded", "archive", "tombstone", "forever")
     );
     assert!(retained.4 > 0);
-    assert!(!retained.5.is_empty());
+    assert!(
+        retained.5.is_empty(),
+        "new archives do not record a content checksum"
+    );
     assert!(retained.6.is_none());
     assert_eq!(retained.7, parent.worker_id);
     assert_eq!(retained.8, forward.grant_id);

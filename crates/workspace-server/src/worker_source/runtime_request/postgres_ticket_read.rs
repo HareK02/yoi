@@ -39,6 +39,8 @@ pub(crate) struct TicketCore {
     kind: String,
     status: String,
     labels: Vec<String>,
+    #[serde(deserialize_with = "decode_raw_metadata")]
+    meta_raw_json: BTreeMap<String, String>,
     workflow_state_explicit: bool,
     pub(crate) state: TicketState,
     pub(crate) priority: String,
@@ -64,6 +66,14 @@ pub(crate) struct TicketCore {
     missing_repository: Option<String>,
 }
 
+fn decode_raw_metadata<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    let encoded = String::deserialize(deserializer)?;
+    serde_json::from_str(&encoded)
+        .map_err(|_| serde::de::Error::custom("invalid stored Ticket raw metadata"))
+}
+
 #[derive(Debug, Deserialize)]
 struct RelationFact {
     record: TicketRelation,
@@ -73,7 +83,7 @@ struct RelationFact {
 }
 
 impl TicketCore {
-    pub(super) fn into_ticket(self) -> ticket::Ticket {
+    pub(in crate::worker_source::runtime_request) fn into_ticket(self) -> ticket::Ticket {
         let current_closure = ticket::current_ticket_closure(self.state, &self.case_history);
         let states = self
             .relation_facts
@@ -107,7 +117,7 @@ impl TicketCore {
                 queued_by: self.queued_by,
                 queued_at: self.queued_at,
                 targets: self.targets,
-                raw: BTreeMap::new(),
+                raw: self.meta_raw_json,
             },
             document: ticket::TicketDocument {
                 body: self.initial_post.body.clone().into(),

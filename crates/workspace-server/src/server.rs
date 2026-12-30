@@ -115,6 +115,8 @@ mod plugin_delivery;
 mod plugin_diagnostics;
 #[path = "server_plugin_host.rs"]
 mod plugin_host;
+#[cfg(all(test, unix))]
+pub(crate) use plugin_host::postgres_plugin_host_test_router;
 #[path = "server_plugin_runtime.rs"]
 mod plugin_runtime;
 pub use plugin_delivery::InProcessPluginArtifactSource;
@@ -2449,6 +2451,12 @@ enum ServerApiContractService {
     PostgresRuntimeEnrollment(Arc<runtime_enrollment::PostgresRuntimeEnrollment>),
     #[cfg(unix)]
     PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
+    PostgresPluginHost(Arc<plugin_host::PostgresPluginHost>),
+    #[cfg(unix)]
+    PostgresPluginService(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 impl ServerApiContractService {
@@ -2465,7 +2473,10 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => {
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
+            | Self::PostgresPluginManagement(_) => {
                 return Err(Self::unavailable_contract());
             }
         })
@@ -2492,7 +2503,10 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
+            | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2511,7 +2525,10 @@ impl ServerApiContractService {
             | Self::PostgresUserNotifications(..)
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
-            | Self::PostgresRepositorySettings(_) => Err(Self::unavailable_contract()),
+            | Self::PostgresRepositorySettings(_)
+            | Self::PostgresPluginHost(_)
+            | Self::PostgresPluginService(_)
+            | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -5258,8 +5275,14 @@ mod catalog_hosting_routes;
 pub(crate) use catalog_hosting_routes::CatalogNotificationConnection;
 
 #[cfg(unix)]
+#[path = "catalog_device_login_routes.rs"]
+mod catalog_device_login_routes;
+#[cfg(unix)]
 #[path = "catalog_flow_routes.rs"]
 mod catalog_flow_routes;
+#[cfg(unix)]
+#[path = "catalog_plugin_service_routes.rs"]
+mod catalog_plugin_service_routes;
 #[cfg(unix)]
 #[path = "catalog_repository_access_routes.rs"]
 mod catalog_repository_access_routes;
@@ -9798,7 +9821,37 @@ fn restore_public_evidence(
     }
 }
 
-fn worker_input_result_to_api(result: WorkerInputResult) -> server_api::RuntimeWorkerInputResult {
+fn has_active_flow_refusal(submission: Option<&runtime_api::WorkerSubmissionAck>) -> bool {
+    submission.is_some_and(|receipt| {
+        matches!(
+            receipt.outcome,
+            protocol::SubmissionOutcome::FailedBeforeCommit {
+                reason: protocol::SubmissionFailureReason::ActiveFlow,
+            }
+        )
+    })
+}
+
+fn worker_input_result_to_api(
+    mut result: WorkerInputResult,
+) -> server_api::RuntimeWorkerInputResult {
+    // Runtime acknowledged a durable receipt, but its terminal outcome says no
+    // turn started. Preserve that evidence in the public rejection envelope.
+    if result.state == InternalWorkerOperationState::Accepted
+        && result.disposition == WorkerInputDisposition::Accepted
+        && has_active_flow_refusal(result.submission.as_ref())
+    {
+        result.state = InternalWorkerOperationState::Rejected;
+        result.disposition = WorkerInputDisposition::Rejected;
+        let mut diagnostic = RuntimeDiagnostic::new(
+            "active_flow",
+            "error",
+            worker::WorkerError::FlowAlreadyActive.to_string(),
+        );
+        diagnostic.control =
+            Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected);
+        result.diagnostics = vec![diagnostic];
+    }
     server_api::RuntimeWorkerInputResult {
         submission: result.submission,
         command: result.command,
@@ -15983,6 +16036,10 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         request: server_api::PluginHostRequest,
     ) -> std::result::Result<server_api::PluginHostResponse, server_api::PluginHostError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginHost(catalog) = self {
+            return plugin_host::execute_postgres(catalog, context, workspace_id, request).await;
+        }
         let api = self
             .workspace_api()
             .map_err(|_| server_api::PluginHostError {
@@ -16020,6 +16077,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         body: server_api::BinaryBody,
     ) -> std::result::Result<server_api::PluginUploadResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_upload(&workspace_id, &actor, body.as_ref().to_vec())
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::upload(api, actor, workspace_id, body).await
     }
@@ -16031,6 +16095,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginInstallRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_install(&workspace_id, &actor, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::install(api, actor, workspace_id, request).await
     }
@@ -16041,6 +16112,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         query: server_api::PluginListRequest,
     ) -> std::result::Result<server_api::PluginListResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_list(&workspace_id, &actor, &query)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::list(api, actor, workspace_id, query).await
     }
@@ -16052,6 +16130,13 @@ impl server_api::ServerApi for ServerApiContractService {
         consumer_id: String,
     ) -> std::result::Result<server_api::PluginServiceDiagnostics, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginService(catalog) = self {
+            return catalog
+                .plugin_service_diagnostics(&workspace_id, &actor, &consumer_id)
+                .await
+                .map_err(plugin_host::service::management_failure);
+        }
         self.workspace_api()?
             .plugin_service_diagnostics(workspace_id, actor, consumer_id)
             .await
@@ -16064,6 +16149,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginServiceRecoveryRequest,
     ) -> std::result::Result<server_api::PluginServiceDiagnostics, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginService(catalog) = self {
+            return catalog
+                .recover_plugin_service(&workspace_id, &actor, &request)
+                .await
+                .map_err(plugin_host::service::management_failure);
+        }
         self.workspace_api()?
             .recover_plugin_service(workspace_id, actor, request)
             .await
@@ -16093,6 +16185,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         installation_id: String,
     ) -> std::result::Result<server_api::PluginInstallation, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_show(&workspace_id, &actor, &installation_id)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::show(api, actor, workspace_id, installation_id).await
     }
@@ -16105,6 +16204,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginAddArtifactRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_add_artifact(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::artifact_add(api, actor, workspace_id, installation_id, request).await
     }
@@ -16117,6 +16223,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginRevokeRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_revoke(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::revoke(api, actor, workspace_id, installation_id, request).await
     }
@@ -16129,6 +16242,13 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginUninstallRequest,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_uninstall(&workspace_id, &actor, &installation_id, &request)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::uninstall(api, actor, workspace_id, installation_id, request).await
     }
@@ -16139,6 +16259,11 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         installation_id: String,
     ) -> std::result::Result<server_api::PluginDataPurgeState, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return plugin::postgres_data_observe(catalog, actor, workspace_id, installation_id)
+                .await;
+        }
         plugin::data_observe(self.workspace_api()?, actor, workspace_id, installation_id).await
     }
 
@@ -16150,6 +16275,17 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::PluginDataPurgeRequest,
     ) -> std::result::Result<server_api::PluginDataPurgeResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return plugin::postgres_data_purge(
+                catalog,
+                actor,
+                workspace_id,
+                installation_id,
+                request,
+            )
+            .await;
+        }
         plugin::data_purge(
             self.workspace_api()?,
             actor,
@@ -16167,6 +16303,13 @@ impl server_api::ServerApi for ServerApiContractService {
         operation_id: String,
     ) -> std::result::Result<server_api::PluginOperationResponse, server_api::RepositoryApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresPluginManagement(catalog) = self {
+            return catalog
+                .plugin_operation(&workspace_id, &actor, &operation_id)
+                .await
+                .map_err(plugin::failure);
+        }
         let api = self.workspace_api()?;
         plugin::operation(api, actor, workspace_id, operation_id).await
     }
@@ -28066,9 +28209,13 @@ async fn send_known_worker_input(
     let request = worker_input_request_from_api(request)?;
     let idle_only = request.kind == WorkerInputKind::User;
     let result = worker.input(&context, request).await?;
-    let outcome_unknown = result.disposition == WorkerInputDisposition::Unknown;
     let result = worker_input_result_to_api(result);
-    if result.state != server_api::WorkerOperationState::Accepted && !outcome_unknown {
+    // Return the structured, correlated refusal rather than flattening it to the
+    // legacy non-Idle error. The tool treats the rejected disposition as failure.
+    if result.state != server_api::WorkerOperationState::Accepted
+        && result.disposition != WorkerInputDisposition::Unknown
+        && !has_active_flow_refusal(result.submission.as_ref())
+    {
         let detail = result
             .diagnostics
             .iter()
@@ -44193,6 +44340,7 @@ mod tests {
             >,
         >,
         input_requests: Arc<Mutex<Vec<WorkerInputRequest>>>,
+        next_input_result: Arc<Mutex<Option<WorkerInputResult>>>,
         workers: Arc<Mutex<Vec<InternalWorkerSummary>>>,
         spawn_requests: Arc<Mutex<Vec<WorkerSpawnRequest>>>,
         reject_next_spawn: Arc<Mutex<bool>>,
@@ -44387,6 +44535,9 @@ mod tests {
         ) -> crate::hosts::WorkerInputResult {
             let idle_only = request.kind == WorkerInputKind::UserIfIdle;
             self.input_requests.lock().unwrap().push(request);
+            if let Some(result) = self.next_input_result.lock().unwrap().take() {
+                return result;
+            }
             crate::hosts::WorkerInputResult {
                 submission: None,
                 command: None,

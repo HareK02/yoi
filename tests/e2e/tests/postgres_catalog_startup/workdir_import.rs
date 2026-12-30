@@ -786,11 +786,8 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     );
     assert!(allocation_root.is_absolute() && allocation_root.is_dir());
     let product = Product::new();
-    let mut legacy_product = Product::new();
-    if let Some(binary) = std::env::var_os("YOI_E2E_LEGACY_WORKDIR_SERVER_BIN") {
-        legacy_product.binary =
-            fs::canonicalize(binary).expect("resolve legacy Workdir Server binary");
-    }
+    let legacy_product = Product::new()
+        .with_legacy_server_override(std::env::var_os("YOI_E2E_LEGACY_WORKDIR_SERVER_BIN"));
     let legacy = Legacy::new();
     let home = legacy.fixture.root().join("source-data");
     let source_db = legacy_db(&home);
@@ -1125,10 +1122,10 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     let digest = Sha256::digest(fs::read(&backup).unwrap());
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+    PostgresCatalog::import_sqlite_archive(&backup, endpoint(&pg))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+    PostgresCatalog::verify_sqlite_archive(&backup, endpoint(&pg))
         .await
         .unwrap();
     compare_catalog(&pg, &preserved_archive, workspace, "before admission").await;

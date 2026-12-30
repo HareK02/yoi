@@ -54,11 +54,11 @@ FOREGROUND_MODE="${YOI_DEV_WORKSPACE_FOREGROUND:-0}"
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") <start|stop|restart|status>
+Usage: $(basename "$0") <start|stop|restart|status|backend-foreground>
 
 Manage the local Yoi development stack for this checkout:
   runtime   target/debug/yoi-runtime --bind $RUNTIME_BIND
-  backend   target/debug/yoi-server serve --listen $BACKEND_LISTEN
+  backend   target/debug/yoi-server serve <explicit catalog> --listen $BACKEND_LISTEN
   frontend  deno run -A npm:vite@7.2.7 dev --host $FRONTEND_HOST --port $FRONTEND_PORT  (cwd: web/workspace)
 
 Actions:
@@ -66,6 +66,7 @@ Actions:
   stop      schedule a detached job that stops runtime, backend, and frontend
   restart   schedule a detached job that stops/starts runtime and backend only; frontend is left untouched
   status    print pidfile and port-listener status without mutating processes
+  backend-foreground  run only the backend, with catalog selection from the environment and no additional arguments
 
 By default, start/stop/restart return immediately and run in a fully detached nohup+setsid job after $ACTION_DELAY_SECONDS seconds.
 This keeps API/tool-call sessions intact while the backend/runtime are restarted. Set
@@ -74,6 +75,8 @@ YOI_DEV_WORKSPACE_FOREGROUND=1 to run the mutating action synchronously.
 Environment overrides:
   YOI_DEV_ACTION_DELAY_SECONDS=60  delay before detached mutating actions run
   YOI_DEV_WORKSPACE_FOREGROUND=1   run start/stop/restart synchronously instead of scheduling
+  YOI_DEV_POSTGRES_CATALOG=/absolute/catalog.toml  use an existing PostgreSQL catalog
+  YOI_DEV_LEGACY_SQLITE=1                        or opt in to legacy SQLite (not both)
   YOI_DEV_BACKEND_LISTEN=127.0.0.1:8787
   YOI_DEV_RUNTIME_BIND=127.0.0.1:38800
   YOI_DEV_RUNTIME_ENABLED=1        set to 0 to skip the standalone runtime process
@@ -336,6 +339,19 @@ start_runtime() {
     env RUST_BACKTRACE="${RUST_BACKTRACE:-1}" "$runtime_bin" --bind "$RUNTIME_BIND"
 }
 
+select_backend_catalog() {
+  BACKEND_CATALOG_ARGS=()
+  local pg="${YOI_DEV_POSTGRES_CATALOG:-}" legacy="${YOI_DEV_LEGACY_SQLITE:-0}"
+  if [[ "$pg" == /* && -r "$pg" && -f "$pg" && "$legacy" == 0 ]]; then
+    BACKEND_CATALOG_ARGS=(--postgres-catalog "$pg")
+  elif [[ -z "$pg" && "$legacy" == 1 ]]; then
+    BACKEND_CATALOG_ARGS=(--legacy-sqlite)
+  else
+    printf 'Select an existing YOI_DEV_POSTGRES_CATALOG (absolute path) or YOI_DEV_LEGACY_SQLITE=1, not both. No processes were changed by this check.\n' >&2
+    return 2
+  fi
+}
+
 start_backend() {
   local port backend_bin
   port="$(port_for_addr "$BACKEND_LISTEN")"
@@ -345,7 +361,7 @@ start_backend() {
     return 1
   fi
   start_service backend "$ROOT_DIR" "$port" \
-    "$backend_bin" serve --listen "$BACKEND_LISTEN"
+    "$backend_bin" serve "${BACKEND_CATALOG_ARGS[@]}" --listen "$BACKEND_LISTEN"
 }
 
 start_frontend() {
@@ -425,6 +441,13 @@ schedule_detached_action() {
   local action="$1"
   ensure_dirs
 
+  # Pass selection explicitly through both launchers. A user systemd manager
+  # need not share this shell's environment, and stop needs no catalog.
+  local pg='' legacy=0
+  if [[ "$action" != stop ]]; then
+    pg="${YOI_DEV_POSTGRES_CATALOG:-}"
+    legacy="${YOI_DEV_LEGACY_SQLITE:-0}"
+  fi
   local stamp job_log job_unit
   stamp="$(date +%Y%m%d-%H%M%S)"
   job_log="$LOG_DIR/${action}-$stamp.job.log"
@@ -443,11 +466,12 @@ schedule_detached_action() {
         sleep "$delay"
         cd "$root"
         printf "[%s] dev-workspace %s starting\n" "$(date -Is)" "$action"
-        YOI_DEV_WORKSPACE_FOREGROUND=1 "$root/scripts/dev-workspace.sh" "$action"
+        YOI_DEV_POSTGRES_CATALOG="$4" YOI_DEV_LEGACY_SQLITE="$5" \
+          YOI_DEV_WORKSPACE_FOREGROUND=1 "$root/scripts/dev-workspace.sh" "$action"
         status=$?
         printf "[%s] dev-workspace %s finished with status %s\n" "$(date -Is)" "$action" "$status"
         exit "$status"
-      ' dev-workspace-job "$ACTION_DELAY_SECONDS" "$ROOT_DIR" "$action" >/dev/null
+      ' dev-workspace-job "$ACTION_DELAY_SECONDS" "$ROOT_DIR" "$action" "$pg" "$legacy" >/dev/null
 
     local scheduled_pid
     scheduled_pid="$(systemctl --user show -P MainPID "$job_unit" 2>/dev/null | awk '$1 != "" && $1 != "0" { print $1; exit }' || true)"
@@ -467,11 +491,12 @@ schedule_detached_action() {
     sleep "$delay"
     cd "$root"
     printf "[%s] dev-workspace %s starting\n" "$(date -Is)" "$action"
-    YOI_DEV_WORKSPACE_FOREGROUND=1 "$root/scripts/dev-workspace.sh" "$action"
+    YOI_DEV_POSTGRES_CATALOG="$4" YOI_DEV_LEGACY_SQLITE="$5" \
+          YOI_DEV_WORKSPACE_FOREGROUND=1 "$root/scripts/dev-workspace.sh" "$action"
     status=$?
     printf "[%s] dev-workspace %s finished with status %s\n" "$(date -Is)" "$action" "$status"
     exit "$status"
-  ' dev-workspace-job "$ACTION_DELAY_SECONDS" "$ROOT_DIR" "$action" >>"$job_log" 2>&1 < /dev/null &
+  ' dev-workspace-job "$ACTION_DELAY_SECONDS" "$ROOT_DIR" "$action" "$pg" "$legacy" >>"$job_log" 2>&1 < /dev/null &
   local scheduled_pid="$!"
   disown "$scheduled_pid" 2>/dev/null || true
 
@@ -483,6 +508,9 @@ schedule_detached_action() {
 
 run_mutating_action() {
   local action="$1"
+  if [[ "$action" != stop ]]; then
+    select_backend_catalog || return $?
+  fi
   if [[ "$FOREGROUND_MODE" != "1" ]]; then
     schedule_detached_action "$action"
     return 0
@@ -516,6 +544,17 @@ main() {
       ;;
     restart)
       run_mutating_action restart
+      ;;
+    backend-foreground)
+      if (( $# != 1 )); then
+        printf 'backend-foreground accepts no extra arguments; select the catalog via the environment.\n\n' >&2
+        usage >&2
+        return 2
+      fi
+      select_backend_catalog || return $?
+      cd "$ROOT_DIR"
+      run_cargo run -p yoi-workspace-server --bin yoi-server -- \
+        serve "${BACKEND_CATALOG_ARGS[@]}" --listen "$BACKEND_LISTEN"
       ;;
     status)
       status_all

@@ -90,10 +90,10 @@ async fn product_signed_implementation_result_and_linked_mr_survive_sqlite_cutov
     let digest = source.archive_digest();
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
-    PostgresCatalog::import_synthetic_sqlite_workspace(&source.path, endpoint(&pg_config))
+    PostgresCatalog::import_sqlite_archive(&source.path, endpoint(&pg_config))
         .await
         .unwrap();
-    PostgresCatalog::verify_synthetic_sqlite_workspace(&source.path, endpoint(&pg_config))
+    PostgresCatalog::verify_sqlite_archive(&source.path, endpoint(&pg_config))
         .await
         .unwrap();
     assert_eq!(source.archive_digest(), digest);

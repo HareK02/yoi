@@ -20,6 +20,10 @@ const MIGRATION_TABLE: &str = "__yoi_feature_schema_migrations";
 const SNAPSHOT_FORMAT: &str = "yoi-feature-storage-v1";
 const SNAPSHOT_MANIFEST: &str = "manifest.txt";
 const MAX_IDENTIFIER_BYTES: usize = 128;
+const HOST_CATALOG_SCOPE: &str = "_host_catalog";
+/// Scope-admission record for a retired SQLite Host catalog. The new owner
+/// stores and validates the transfer's own versioned contents after this line.
+pub const HOST_CATALOG_TRANSFER_HEADER: &str = "v2 host-catalog-transfer\n";
 
 pub type Result<T> = std::result::Result<T, FeatureStorageError>;
 pub type FeatureHistoryValidation =
@@ -328,7 +332,7 @@ impl FeatureStorage {
     where
         E: From<FeatureStorageError>,
     {
-        let scope = "_host_catalog";
+        let scope = HOST_CATALOG_SCOPE;
         let feature = "catalog";
         let operation = || -> Result<_> {
             check_admission(request, authority_evidence)?;
@@ -427,7 +431,7 @@ impl FeatureStorage {
                 ));
             }
         }
-        let scope = "_host_catalog";
+        let scope = HOST_CATALOG_SCOPE;
         let feature = "catalog";
         let lifecycle = self.lifecycle(scope);
         let _lease = lifecycle.lock(false)?;
@@ -439,6 +443,65 @@ impl FeatureStorage {
         binding.check_database(&original)?;
         let snapshot = Connection::open_with_flags(snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         binding.check_database(&snapshot)
+    }
+
+    /// Path in the existing scope admission ledger for the Host's authority
+    /// transfer, distinct from either database and all their sidecars.
+    pub fn host_catalog_transfer_path(&self) -> PathBuf {
+        self.inner
+            .root
+            .join(".scope-locks")
+            .join(format!("{HOST_CATALOG_SCOPE}.lock"))
+    }
+
+    /// Excludes managed legacy catalog admission and effects while the caller
+    /// checks the offline source and records its authority transfer. This does
+    /// not open a database or prove that uncooperative writers were stopped.
+    pub fn try_lock_host_catalog_transfer(&self) -> Result<fs::File> {
+        self.lifecycle(HOST_CATALOG_SCOPE).try_lock_exclusive()
+    }
+
+    /// Shares the Host lease with legacy offline inspection when an owner exists.
+    pub fn guard_legacy_catalog_inspection(&self) -> Result<Option<fs::File>> {
+        if !self.inner.root.try_exists()? {
+            return Ok(None);
+        }
+        let lease = self.lifecycle(HOST_CATALOG_SCOPE).lock(false)?;
+        require_legacy_catalog(&self.inner.root, HOST_CATALOG_SCOPE)?;
+        Ok(Some(lease))
+    }
+
+    /// Checks a stopped Host's private snapshots against the physical identity of
+    /// the captured catalog file. The caller supplies consistent, read-only
+    /// snapshots of this owner's ledger and catalog, fences all old writers and
+    /// rechecks their provenance before publishing. No SQLite opens on the
+    /// original paths and no lock/owner initialization are performed here.
+    pub fn verify_captured_host_catalog(
+        &self,
+        owner_snapshot: &Connection,
+        catalog_snapshot: &Connection,
+        original_device_inode: (u64, u64),
+    ) -> Result<()> {
+        let scope = HOST_CATALOG_SCOPE;
+        if !owner_snapshot.is_readonly(rusqlite::MAIN_DB)?
+            || !catalog_snapshot.is_readonly(rusqlite::MAIN_DB)?
+            || legacy_owner::host_catalog_ownership_fenced(&self.inner.root)?
+            || owner::Lifecycle::deleted(owner_snapshot, scope)?
+        {
+            return Err(FeatureStorageError::Identity(
+                "Host catalog ownership snapshot is not eligible".into(),
+            ));
+        }
+        let binding = owner::Lifecycle::current_binding(owner_snapshot, scope, "catalog")?
+            .ok_or_else(|| {
+                FeatureStorageError::Identity("no current Host catalog ownership record".into())
+            })?;
+        if (binding.device, binding.inode) != original_device_inode {
+            return Err(FeatureStorageError::Identity(
+                "retained catalog is not the owned physical database".into(),
+            ));
+        }
+        binding.check_database(catalog_snapshot)
     }
 
     /// Restricts storage to a Host-issued scope.
@@ -1333,10 +1396,6 @@ impl FeatureDatabase {
     /// upgraded into a writer or deadlock by reentering the owner's connection.
     pub fn query_reader(&self) -> Result<Self> {
         self.inner.ensure_accepting()?;
-        let connection =
-            Connection::open_with_flags(&self.inner.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "query_only", true)?;
         let lifecycle = owner::Lifecycle {
             root: self.inner.root.clone(),
             scope: self.inner.scope_id.clone(),
@@ -1345,6 +1404,11 @@ impl FeatureDatabase {
             observation: self.inner.lifecycle_observation.clone(),
         };
         let _lease = lifecycle.lock(false)?;
+        require_legacy_catalog(&self.inner.root, &self.inner.scope_id)?;
+        let connection =
+            Connection::open_with_flags(&self.inner.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.pragma_update(None, "query_only", true)?;
         lifecycle.verify(&self.inner.binding, &self.inner.path, &connection)?;
         Ok(Self {
             inner: Arc::new(FeatureDatabaseInner {
@@ -1380,6 +1444,7 @@ impl FeatureDatabase {
             observation: self.inner.lifecycle_observation.clone(),
         };
         let lease = lifecycle.lock(false)?;
+        require_legacy_catalog(&self.inner.root, &self.inner.scope_id)?;
         self.inner.ensure_accepting()?;
         let connection =
             Connection::open_with_flags(&self.inner.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -1574,6 +1639,13 @@ impl FeatureDatabase {
                 .map_err(Into::into)
         })
     }
+}
+
+fn require_legacy_catalog(root: &Path, scope: &str) -> Result<()> {
+    if scope == HOST_CATALOG_SCOPE && legacy_owner::fenced(root, scope)? {
+        return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
+    }
+    Ok(())
 }
 
 impl FeatureDatabaseInner {

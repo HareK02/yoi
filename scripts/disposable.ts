@@ -655,6 +655,7 @@ export class Disposable {
           "server",
           "/bin/yoi-server",
           "hosting-admin",
+          "--legacy-sqlite",
           "--handle",
           args.handle!,
           "--create-user",

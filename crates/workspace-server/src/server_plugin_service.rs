@@ -703,7 +703,7 @@ pub(super) async fn execute(
     }
 }
 
-fn management_failure(error: Error) -> RepositoryApiError {
+pub(in crate::server) fn management_failure(error: Error) -> RepositoryApiError {
     let error = policy::map_error(error);
     let (status, code) = match error.code {
         PluginHostErrorCode::InvalidInput | PluginHostErrorCode::Unsupported => {

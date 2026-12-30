@@ -517,7 +517,9 @@ impl PostgresCatalog {
     ) -> Result<Vec<String>> {
         self.pool().transact(async |tx| {
             tx.query("SELECT i.job_id FROM backend_job_recording_inputs i JOIN backend_jobs j USING(workspace_id,job_id)
-                WHERE i.workspace_id=$1 AND j.state='pending' AND ($2::text IS NULL OR i.job_id COLLATE \"C\">$2)
+                WHERE i.workspace_id=$1 AND j.state='pending'
+                  AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+                  AND ($2::text IS NULL OR i.job_id COLLATE \"C\">$2)
                 ORDER BY i.job_id COLLATE \"C\" LIMIT 100", &[&workspace,&after]).await.map_err(unavailable)?
                 .iter().map(|r| r.try_get(0).map_err(unavailable)).collect()
         }).await
