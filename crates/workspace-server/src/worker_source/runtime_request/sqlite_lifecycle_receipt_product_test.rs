@@ -370,6 +370,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     let mut delivery_ids = None;
     let CombinedFixture {
         host: _host,
+        storage,
         root,
         original,
         subject_store,
@@ -419,6 +420,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             .is_empty()
     );
     drop(subject_store);
+    drop(storage);
     let (db, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let (_fault_dir, fault, fault_id, _) = prepared_archive(
@@ -469,6 +471,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         ).unwrap(), 1);
     });
     drop(pinned_fault.subject_store);
+    drop(pinned_fault.storage);
     product.bind_host(&pinned_fault.root);
     let pinned_fault_path = &pinned_fault.original;
     let fault_before = sqlite_files(pinned_fault_path);

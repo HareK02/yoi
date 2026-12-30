@@ -404,6 +404,7 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart_
 async fn run_combined_rehearsal(populated: bool) {
     let CombinedFixture {
         host: _host,
+        storage: _storage,
         root,
         original,
         subject_store,
@@ -651,7 +652,7 @@ async fn run_combined_rehearsal(populated: bool) {
     assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
     pg.stop();
     eprintln!(
-        "PG v32 import, exact reconciliation (including forced mismatch), restart, and isolated catalog operations passed"
+        "PostgreSQL import, exact reconciliation (including forced mismatch), restart, and isolated catalog operations passed"
     );
     assert!(
         unresolved.is_empty(),
@@ -661,6 +662,9 @@ async fn run_combined_rehearsal(populated: bool) {
 
 struct CombinedFixture {
     host: tempfile::TempDir,
+    // Dropping the manager closes the Subject database even if its store
+    // handle remains. Retain it for the validated-handle rehearsal.
+    storage: crate::FeatureStorage,
     root: PathBuf,
     original: PathBuf,
     subject_store: subjektiv::SubjektivStore,
@@ -788,6 +792,7 @@ fn prepare_combined(
     let (actor, old_policy, id, target) = seeded.unwrap();
     CombinedFixture {
         host,
+        storage,
         root,
         original,
         subject_store,

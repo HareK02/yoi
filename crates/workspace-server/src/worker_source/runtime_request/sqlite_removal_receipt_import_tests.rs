@@ -95,24 +95,6 @@ fn removal_receipt_preflight_rejects_inconsistent_identities_and_progress() {
     }
 }
 
-async fn assert_serve_refused(config: &Config) {
-    let catalog = PostgresCatalog::open_for_serve(endpoint(config), OpenCatalog::Existing, None)
-        .await
-        .unwrap();
-    let signers = tempfile::tempdir().unwrap();
-    let launch = crate::server::CatalogLaunch::postgres(catalog, signers.path().to_owned(), None);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let error = launch
-        .serve(listener, std::future::ready(()))
-        .await
-        .expect_err("even one retained removal receipt must block serving");
-    assert!(
-        matches!(&error, Error::Config(reason) if reason ==
-            "PostgreSQL cannot serve imported SQLite Repository or Runtime removals without receipt and fence adoption"),
-        "{error}"
-    );
-}
-
 async fn assert_drift_detected(path: &Path, config: &Config, table: &str) {
     let error = PostgresCatalog::verify_sqlite_archive(path, endpoint(config))
         .await
@@ -264,34 +246,63 @@ async fn combined_offline_import_preserves_seven_tables_and_refuses_removal_auth
         .unwrap();
     assert_eq!(active.get::<_, &str>(0), "replacement-registration");
 
-    // Save the receipt so each table can be the sole cause of a startup refusal.
-    observer
-        .batch_execute(
-            "CREATE TEMP TABLE saved_receipt AS TABLE yoi_catalog.legacy_repository_unregistration_receipts;
-             DELETE FROM yoi_catalog.legacy_repository_unregistration_receipts;",
-        )
+    let catalog = PostgresCatalog::open_for_serve(endpoint(&config), OpenCatalog::Existing, None)
         .await
         .unwrap();
-    assert_drift_detected(&path, &config, "legacy_repository_unregistration_receipts").await;
+    catalog.validate_retained_removal_receipts().await.unwrap();
+    assert!(
+        catalog
+            .list_startup_bindings("workspace")
+            .await
+            .unwrap()
+            .iter()
+            .all(|binding| binding.runtime_id != "still-bound")
+    );
+    // Test the exact admission predicate, not a blanket startup refusal.
     observer
         .execute(
-            "DELETE FROM yoi_catalog.legacy_runtime_removal_operations
-             WHERE operation_id <> 'succeeded-preserved'",
+            "UPDATE yoi_catalog.repositories SET repository_id='retired-registration'
+         WHERE workspace_id='workspace' AND repository_key='project'",
             &[],
         )
         .await
         .unwrap();
-    assert_serve_refused(&config).await;
-
+    assert!(matches!(catalog.validate_retained_removal_receipts().await,
+        Err(Error::RegistryInconsistency(reason)) if reason.contains("unregistered Repository identity")));
     observer
-        .batch_execute(
-            "INSERT INTO yoi_catalog.legacy_repository_unregistration_receipts SELECT * FROM saved_receipt;
-             DELETE FROM yoi_catalog.legacy_runtime_removal_operations;",
+        .execute(
+            "UPDATE yoi_catalog.repositories SET repository_id='replacement-registration'
+         WHERE workspace_id='workspace' AND repository_key='project'",
+            &[],
         )
         .await
         .unwrap();
+    observer
+        .execute(
+            "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id='contradictory'
+         WHERE workspace_id='workspace' AND runtime_id='still-bound'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(catalog.validate_retained_removal_receipts().await,
+        Err(Error::Config(reason)) if reason.contains("Runtime removal contradicts its binding identity")));
+    observer
+        .execute(
+            "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id='pending-generation'
+         WHERE workspace_id='workspace' AND runtime_id='still-bound'",
+            &[],
+        )
+        .await
+        .unwrap();
+    catalog.validate_retained_removal_receipts().await.unwrap();
+    drop(catalog);
+
+    observer.batch_execute("CREATE TEMP TABLE saved_receipt AS TABLE yoi_catalog.legacy_repository_unregistration_receipts; DELETE FROM yoi_catalog.legacy_repository_unregistration_receipts;").await.unwrap();
+    assert_drift_detected(&path, &config, "legacy_repository_unregistration_receipts").await;
+    observer.batch_execute("INSERT INTO yoi_catalog.legacy_repository_unregistration_receipts SELECT * FROM saved_receipt;
+        DELETE FROM yoi_catalog.legacy_runtime_removal_operations;").await.unwrap();
     assert_drift_detected(&path, &config, "legacy_runtime_removal_operations").await;
-    assert_serve_refused(&config).await;
 
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(observer);

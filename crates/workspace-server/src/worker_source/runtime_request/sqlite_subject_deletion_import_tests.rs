@@ -61,27 +61,32 @@ const TABLES: [(&str, &str, usize); 5] = [
     ("subject_deletion_allocations", "allocation_key", 1),
 ];
 
-async fn assert_serve_refused(config: &Config) {
+async fn assert_retained_subject_fences(config: &Config, subjects: &[&str]) {
+    use super::super::super::super::subject_lifecycle::{
+        LegacySubjectUse, require_unfenced_subject_use,
+    };
     let catalog = PostgresCatalog::open_for_serve(endpoint(config), OpenCatalog::Existing, None)
         .await
         .unwrap();
-    let signers = tempfile::tempdir().unwrap();
-    let launch = crate::server::CatalogLaunch::postgres(catalog, signers.path().to_owned(), None);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let error = launch
-        .serve(listener, std::future::ready(()))
-        .await
-        .expect_err("retained SQLite fences must block serving, not just deletion requests");
-    assert!(
-        matches!(&error, Error::Config(reason) if reason ==
-            "PostgreSQL cannot serve imported SQLite Subject deletions without deletion and fence adoption"),
-        "{error}"
-    );
+    catalog.validate_retained_subject_deletions().await.unwrap();
+    catalog.pool().transact(async |tx| {
+        for subject in subjects {
+            assert!(matches!(
+                require_unfenced_subject_use(tx, "workspace", LegacySubjectUse::for_subject(subject)).await,
+                Err(Error::WorkspacePermissionDenied(reason)) if reason == "Subject deletion fences this operation"
+            ));
+        }
+        assert!(matches!(
+            require_unfenced_subject_use(tx, "workspace", LegacySubjectUse { job_id: Some("erased-job"), ..Default::default() }).await,
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
+        require_unfenced_subject_use(tx, "also-rehearsal", LegacySubjectUse::for_subject("terminal")).await
+    }).await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
-async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() {
+async fn offline_subject_deletion_import_preserves_progress_and_fences_use() {
     let (_dir, path) = worker_archive(SEED);
     let before = std::fs::read(&path).unwrap();
     let mut fixture = pg_fixture::PgFixture::start().await;
@@ -186,7 +191,7 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
         0,
         "legacy removals must not become native operations or completion receipts"
     );
-    assert_serve_refused(&config).await;
+    assert_retained_subject_fences(&config, &["partial", "terminal"]).await;
 
     // An immutable ledger can still drift by losing a row. Delete and restore
     // a childless Job fence so the verifier must pinpoint precisely this table.
@@ -220,7 +225,7 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
         .unwrap();
 
     // A terminal fence is still a fence. Remove the partial one from this
-    // disposable destination only, so it cannot mask an incorrect serve gate.
+    // disposable destination only, so it cannot mask a fence tied only to pending state.
     assert_eq!(
         observer
             .execute(
@@ -231,7 +236,7 @@ async fn offline_subject_deletion_import_preserves_progress_and_refuses_serve() 
             .unwrap(),
         1
     );
-    assert_serve_refused(&config).await;
+    assert_retained_subject_fences(&config, &["terminal"]).await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
     drop(observer);
     driver.await.unwrap().unwrap();
