@@ -145,6 +145,10 @@ pub struct PostgresCatalog {
 }
 
 #[cfg(test)]
+#[path = "postgres_catalog_provider_tests.rs"]
+mod provider_tests;
+
+#[cfg(test)]
 struct JobPreflightPause {
     reached: tokio::sync::oneshot::Sender<crate::backend_job::BackendJobAttemptRecord>,
     resume: tokio::sync::oneshot::Receiver<()>,

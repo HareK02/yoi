@@ -14,8 +14,8 @@ use tokio_postgres::{IsolationLevel, Row, Transaction, types::ToSql};
 use uuid::Uuid;
 
 use super::{
-    PgSession,
-    catalog::{PostgresCatalog, check_catalog},
+    PgSession, PgSessionKind,
+    catalog::PostgresCatalog,
     external_grant_cleanup::install_fresh_fence_intent,
     membership::workspace_access_in_transaction,
     unavailable,
@@ -288,26 +288,27 @@ impl PostgresCatalog {
     ) -> Result<Option<ExternalProviderOwnership>> {
         let pool = self.pool();
         let budget = pool.budget;
-        let expected = pool
-            .catalog_identity
-            .as_deref()
-            .ok_or(Error::DbExecutorUnavailable)?;
+        if pool.catalog_identity.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
         let workspace = &grant.workspace_id;
         let grant_id = &grant.grant_id;
         let session = timeout_at(Instant::now() + budget, async {
-            let session = PgSession::connect(&pool.config).await?;
-            let ms = budget.as_millis();
-            session.client.batch_execute(&format!(
-                "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms';
-                 SET idle_session_timeout = 0"
-            )).await.map_err(unavailable)?;
-            check_catalog(&session.client, expected).await?;
-            let locked: bool = session.client.query_one(
-                &format!("SELECT pg_try_advisory_lock({PROVIDER_KEY})"),
-                &[workspace, grant_id],
-            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+            let session = pool.connect_checked(PgSessionKind::Dedicated).await?;
+            let locked: bool = session
+                .client
+                .query_one(
+                    &format!("SELECT pg_try_advisory_lock({PROVIDER_KEY})"),
+                    &[workspace, grant_id],
+                )
+                .await
+                .map_err(unavailable)?
+                .try_get(0)
+                .map_err(unavailable)?;
             Ok::<_, Error>(locked.then_some(session))
-        }).await.map_err(|_| Error::DbExecutorUnavailable)??;
+        })
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)??;
         Ok(session.map(|session| {
             ExternalProviderOwnership(ProviderSession {
                 session: Mutex::new(Some(session)),

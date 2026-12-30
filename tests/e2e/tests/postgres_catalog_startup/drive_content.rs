@@ -627,11 +627,7 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
             cutover_system_id(&pg_config, id, WAL_TITLE).await,
             original_system
         );
-        cutover_admin_sql(
-            &admin,
-            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM fixture_cutover",
-        )
-        .await;
+        cutover_admin_sql(&admin, REVOKE_CUTOVER_IDENTITY).await;
         product.refused(
             import(&canonical, &config, true),
             "cannot read PostgreSQL physical database identity",
@@ -750,6 +746,15 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
                 );
                 let recovered = workspace_json(read_file(), StatusCode::OK).await;
                 assert_eq!(recovered["text"], "PG-authorized bytes");
+                super::external_workdir_lifecycle::assert_cutover_provider_requires_fresh_db_identity(
+                    &http,
+                    &url,
+                    id,
+                    source.owner_token(),
+                    &admin,
+                )
+                .await;
+                assert_eq!(fs::read_to_string(&marker).unwrap(), completed);
             }
         } else {
             assert_eq!(read["text"], "PG-authorized bytes");
@@ -815,8 +820,15 @@ const PROVISION_CUTOVER_ROLE: &str = "CREATE ROLE fixture_cutover LOGIN NOSUPERU
     feature = "postgres-catalog-validation",
     feature = "fixture-support"
 ))]
-const GRANT_CUTOVER_IDENTITY: &str =
+pub(super) const GRANT_CUTOVER_IDENTITY: &str =
     "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_cutover";
+#[cfg(all(
+    target_os = "linux",
+    feature = "postgres-catalog-validation",
+    feature = "fixture-support"
+))]
+pub(super) const REVOKE_CUTOVER_IDENTITY: &str =
+    "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM fixture_cutover";
 
 #[cfg(all(
     target_os = "linux",

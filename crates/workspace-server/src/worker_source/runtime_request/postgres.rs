@@ -232,6 +232,11 @@ struct PgPool {
     budget: Duration,
 }
 
+enum PgSessionKind {
+    Pooled,
+    Dedicated,
+}
+
 pub(super) struct PgSession {
     pub(super) client: Client,
     driver: JoinHandle<()>,
@@ -307,6 +312,42 @@ impl PgPool {
         })
     }
 
+    /// Admit a new transport to the catalog, whether the caller will recycle
+    /// it or retain it outside the pool. Each connection establishes its own
+    /// authority before use; another connection's checks cannot vouch for it.
+    /// The caller supplies the outer deadline for the entire admission.
+    async fn connect_checked(&self, kind: PgSessionKind) -> Result<PgSession> {
+        let session = PgSession::connect(&self.config).await?;
+        // Server-side backstops even if a lock waiter loses its transport. A
+        // dedicated provider keeps session ownership between transactions.
+        let ms = self.budget.as_millis();
+        let idle_policy = match kind {
+            PgSessionKind::Pooled => "",
+            PgSessionKind::Dedicated => "; SET idle_session_timeout = 0",
+        };
+        session.client.batch_execute(&format!(
+            "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'{idle_policy}"
+        )).await.map_err(unavailable)?;
+        if let Some(expected_database) = self.physical_database {
+            expected_database
+                .require(&session.client)
+                .await
+                .map_err(|error| {
+                    if self.catalog_identity.is_some() {
+                        // Runtime callers see an unavailable authority, not a
+                        // configuration diagnostic from connection admission.
+                        Error::DbExecutorUnavailable
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        if let Some(expected_id) = &self.catalog_identity {
+            catalog::check_catalog(&session.client, expected_id).await?;
+        }
+        Ok(session)
+    }
+
     async fn lease(&self) -> Result<Lease<'_>> {
         let deadline = Instant::now() + self.budget;
         let slot = self
@@ -321,32 +362,9 @@ impl PgPool {
         };
         let session = match idle {
             Some(session) => session,
-            None => timeout_at(deadline, async {
-                let session = PgSession::connect(&self.config).await?;
-                // Server-side backstops if a caller abandons a lock wait or
-                // loses transport, in addition to the total client deadline.
-                let ms = self.budget.as_millis();
-                session.client.batch_execute(&format!(
-                    "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'"
-                )).await.map_err(unavailable)?;
-                // A recycled Client stays on its original session; every new
-                // session must establish the physical authority before use.
-                if let Some(expected_database) = self.physical_database {
-                    expected_database.require(&session.client).await.map_err(|error| {
-                        if self.catalog_identity.is_some() {
-                            // Runtime callers see an unavailable authority, not
-                            // a configuration diagnostic from pool admission.
-                            Error::DbExecutorUnavailable
-                        } else {
-                            error
-                        }
-                    })?;
-                }
-                if let Some(expected_id) = &self.catalog_identity {
-                    catalog::check_catalog(&session.client, expected_id).await?;
-                }
-                Ok::<_, Error>(session)
-            }).await.map_err(|_| Error::DbExecutorUnavailable)??,
+            None => timeout_at(deadline, self.connect_checked(PgSessionKind::Pooled))
+                .await
+                .map_err(|_| Error::DbExecutorUnavailable)??,
         };
         Ok(Lease {
             session,
