@@ -372,7 +372,6 @@ impl PostgresWorkerCreate {
                 id,
                 reason,
                 &request.operation_id,
-                request.discard_partial,
             )
             .await?;
         Ok(Some(workdir_removal_response(&receipt)))

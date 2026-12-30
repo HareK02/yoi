@@ -54,6 +54,27 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                            IS NOT (d.workspace_id,d.worker_id,d.operation_id,d.input_fingerprint))))",
             "SQLite Subject deletion pinned request or receipt does not match retained Worker removal",
         ),
+        // Mirror erase_subject_deleted_jobs, not the wider Job admission fence.
+        // The archive's foreign_key_check already rejects Job dependents without
+        // their Job and notification dependents without their source/decision.
+        // The content-free identity ledgers are intentionally outside this scope.
+        (
+            "SELECT EXISTS (
+                SELECT 1 FROM main.subject_deletions d
+                JOIN main.subject_deletion_jobs j USING (workspace_id,subject_id)
+                JOIN main.backend_jobs b ON b.workspace_id=j.workspace_id AND b.job_id=j.job_id
+                WHERE d.jobs_erased=1)",
+            "SQLite Subject deletion Job erasure contradicts a retained Backend Job body",
+        ),
+        (
+            "SELECT EXISTS (
+                SELECT 1 FROM main.subject_deletions d
+                JOIN main.subject_deletion_jobs j USING (workspace_id,subject_id)
+                JOIN main.notification_sources s ON s.workspace_id=j.workspace_id
+                    AND j.job_id=json_extract(s.facts_json,'$.backend_job.job_id')
+                WHERE d.jobs_erased=1 AND s.role='backend_job')",
+            "SQLite Subject deletion Job erasure contradicts a retained Backend Job notification source",
+        ),
         // Mirror require_worker_receipts: erasure gates Jobs, completion gates all Workers.
         // A pin takes priority over absence and later receipts; the check above validates its
         // exact operation, request and (for a completed Job pin) purge receipt.

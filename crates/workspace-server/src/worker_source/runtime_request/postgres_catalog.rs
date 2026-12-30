@@ -657,6 +657,30 @@ impl PostgresCatalog {
             if inconsistent {
                 return Err(Error::Config("PostgreSQL retained Subject deletion contradicts saved Worker removal evidence".into()));
             }
+
+            // Match erase_subject_deleted_jobs: the retained IDs define scope,
+            // not proof of erasure. Check both owners of the erased data. Job
+            // descendants require the Job via FKs; notification evidence is
+            // tied to the source by sequence or via its decision and delivery.
+            let job_data_remains: bool = tx.query_one(
+                "WITH erased_jobs AS (
+                    SELECT j.workspace_id, j.job_id
+                    FROM legacy_subject_deletion_jobs j
+                    JOIN legacy_subject_deletions d USING (workspace_id,subject_id)
+                    WHERE d.jobs_erased=1
+                 )
+                 SELECT EXISTS (
+                    SELECT 1 FROM erased_jobs j JOIN backend_jobs b USING (workspace_id,job_id)
+                 ) OR EXISTS (
+                    SELECT 1 FROM erased_jobs j JOIN notification_sources s
+                      ON s.workspace_id=j.workspace_id AND s.role='backend_job'
+                     AND s.facts_json::jsonb #> '{backend_job,job_id}' = to_jsonb(j.job_id)
+                 )",
+                &[],
+            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+            if job_data_remains {
+                return Err(Error::Config("PostgreSQL retained Subject deletion marks Jobs erased but Job data or notifications remain".into()));
+            }
             Ok(())
         }).await
     }

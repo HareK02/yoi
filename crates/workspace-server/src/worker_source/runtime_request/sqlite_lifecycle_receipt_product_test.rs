@@ -6,6 +6,7 @@ use crate::workspace_signing_identity::{
     FsWorkspaceSigningMaterialStore, WorkspaceSigningMaterialStore,
     WorkspaceSigningPrivateMaterial, public_key_fingerprint,
 };
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 use yoi_e2e::ProcessFixture;
 
@@ -109,9 +110,11 @@ fn signing_and_read_fixture(db: &Connection, signing_root: &Path) {
 }
 
 const WORKDIR_REQUEST_ID: &str = "product-rehearsal-pending-workdir";
+const OPT_IN_REQUEST_ID: &str = "product-rehearsal-legacy-opt-in";
+const OPT_IN_WORKDIR: &str = "storage-legacy-opt-in";
 const WORKDIR_REASON: &str = "test removal";
 
-fn seed_workdir_receipt(db: &Connection) {
+fn seed_workdir_receipt(db: &Connection) -> (String, String) {
     let account: String = db
         .query_row(
             "SELECT owner_account_id FROM workspaces WHERE workspace_id='workspace'",
@@ -120,7 +123,7 @@ fn seed_workdir_receipt(db: &Connection) {
         )
         .unwrap();
     let actor = format!("account:{account}");
-    let record = crate::store::WorkdirRegistryRecord {
+    let mut record = crate::store::WorkdirRegistryRecord {
         workspace_id: "workspace".into(),
         workdir_id: "storage-removing".into(),
         display_name: None,
@@ -161,6 +164,57 @@ fn seed_workdir_receipt(db: &Connection) {
         .unwrap(),
         1
     );
+    assert_eq!(
+        db.execute(
+            "INSERT INTO workdir_registry
+            (workspace_id,workdir_id,source_kind,runtime_id,repository_id,
+             materialization_status,cleanliness,created_at,updated_at)
+         SELECT workspace_id,?1,source_kind,runtime_id,repository_id,
+                materialization_status,cleanliness,created_at,updated_at
+         FROM workdir_registry WHERE workspace_id='workspace' AND workdir_id='storage-removing'",
+            [OPT_IN_WORKDIR],
+        )
+        .unwrap(),
+        1
+    );
+    record.workdir_id = OPT_IN_WORKDIR.into();
+    let current_intent = crate::workdir_removal::workdir_removal_intent(
+        &record,
+        &actor,
+        WORKDIR_REASON,
+        OPT_IN_REQUEST_ID,
+    )
+    .unwrap();
+    // The removed option extended the historical request preimage, not the
+    // operation-ID namespace. Encode the genuine old fingerprint only in the
+    // fixture; no product parser or replay path accepts the option.
+    let old_bytes = serde_json::to_vec(&serde_json::json!([
+        record.workspace_id,
+        record.workdir_id,
+        record.source,
+        current_intent.materialization_fingerprint,
+        actor,
+        WORKDIR_REASON,
+        "discard_partial"
+    ]))
+    .unwrap();
+    let old_fingerprint: String = Sha256::digest(old_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_ne!(old_fingerprint, current_intent.request_fingerprint);
+    assert_eq!(db.execute(
+        "INSERT INTO workdir_removal_operations
+            (workspace_id,operation_id,request_fingerprint,workdir_id,runtime_id,repository_id,
+             materialization_fingerprint,source_actor,reason,state,attempt_id,retryable,
+             attempt_owner_pid,attempt_owner_start_marker,created_at,updated_at)
+         SELECT workspace_id,?1,?2,?3,runtime_id,repository_id,?4,source_actor,reason,
+                state,'legacy-opt-in-attempt',retryable,attempt_owner_pid,attempt_owner_start_marker,created_at,updated_at
+         FROM workdir_removal_operations WHERE workspace_id='workspace' AND operation_id=?5",
+        rusqlite::params![current_intent.operation_id, old_fingerprint, OPT_IN_WORKDIR,
+                         current_intent.materialization_fingerprint, intent.operation_id],
+    ).unwrap(), 1);
+    (current_intent.operation_id, old_fingerprint)
 }
 
 async fn workdir_pending_snapshot(db: &tokio_postgres::Client) -> String {
@@ -171,6 +225,79 @@ async fn workdir_pending_snapshot(db: &tokio_postgres::Client) -> String {
     assert_eq!(saved.get::<_, &str>(3), "sqlite");
     assert_eq!(saved.get::<_, Option<&str>>(4), None);
     saved.get(0)
+}
+
+// Inspect the imported row with an explicit read-only transaction. The caller
+// is the authorized owner of this isolated destination. Assert the exact
+// old request and attempt, and compare the complete saved row after startup.
+async fn legacy_opt_in_snapshot(
+    db: &mut tokio_postgres::Client,
+    evidence: &(String, String),
+) -> String {
+    let tx = db
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .unwrap();
+    let row = tx
+        .query_one(
+            "SELECT row_to_json(r)::text, workdir_id, request_fingerprint, state, attempt_id,
+                operation_origin, attempt_owner_pid, attempt_owner_start_marker, completed_at
+         FROM yoi_catalog.workdir_removal_operations r WHERE workspace_id=$1 AND operation_id=$2",
+            &[&"workspace", &evidence.0],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(1), OPT_IN_WORKDIR);
+    assert_eq!(row.get::<_, &str>(2), evidence.1);
+    assert_eq!(row.get::<_, &str>(3), "pending");
+    assert_eq!(row.get::<_, &str>(4), "legacy-opt-in-attempt");
+    assert_eq!(row.get::<_, &str>(5), "sqlite");
+    assert_eq!(row.get::<_, i64>(6), 17);
+    assert_eq!(row.get::<_, i64>(7), 4_294_967_298);
+    assert_eq!(row.get::<_, Option<&str>>(8), None);
+    tx.rollback().await.unwrap();
+    row.get(0)
+}
+
+async fn check_legacy_opt_in_refused(http: &reqwest::Client, address: &str) {
+    use reqwest::StatusCode;
+    let url = format!("http://{address}/api/w/workspace/working-directories/{OPT_IN_WORKDIR}");
+    let send = |body| http.delete(&url).bearer_auth(TOKEN).json(&body).send();
+    let old_form = send(serde_json::json!({
+        "operation_id": OPT_IN_REQUEST_ID, "reason": WORKDIR_REASON, "discard_partial": true,
+    }))
+    .await
+    .unwrap();
+    let status = old_form.status();
+    let body = old_form.text().await.unwrap();
+    assert!(
+        matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "{status}: {body}"
+    );
+    assert!(body.contains("discard_partial"), "{body}");
+    for (id, reason) in [
+        (
+            OPT_IN_REQUEST_ID,
+            "request ID was reused with different input",
+        ),
+        (
+            "competing-legacy-opt-in",
+            "Another Workdir removal is already pending",
+        ),
+    ] {
+        let refused = send(serde_json::json!({"operation_id": id, "reason": WORKDIR_REASON}))
+            .await
+            .unwrap();
+        let status = refused.status();
+        let body = refused.text().await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains(reason), "{body}");
+    }
 }
 
 async fn check_imported_workdir_replay(http: &reqwest::Client, address: &str) {
@@ -408,6 +535,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     let product = Product::new(&config, "YOI_E2E_SERVER_BIN");
     let signing = product.fixture.root().join("signing");
     let mut delivery_ids = None;
+    let mut legacy_opt_in = None;
     let CombinedFixture {
         host: _host,
         storage,
@@ -422,7 +550,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         ..
     } = prepare_combined(true, |db, successor, key, id, target| {
         signing_and_read_fixture(db, &signing);
-        seed_workdir_receipt(db);
+        legacy_opt_in = Some(seed_workdir_receipt(db));
         // A valid new binding may coexist with historical success for a
         // different binding generation of the same Runtime ID.
         db.execute(
@@ -465,6 +593,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         delivery_ids = Some((unknown, unprepared));
     });
     let (unknown, unprepared) = delivery_ids.unwrap();
+    let legacy_opt_in = legacy_opt_in.unwrap();
     let pending_subject = pending_subject.unwrap();
     let completed_subject = completed_subject.unwrap();
     assert!(
@@ -488,7 +617,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     );
     drop(subject_store);
     drop(storage);
-    let (db, connection) = config.connect(NoTls).await.unwrap();
+    let (mut db, connection) = config.connect(NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let (_fault_dir, fault, fault_id, _) = prepared_archive(
         &WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000001").unwrap()),
@@ -590,6 +719,38 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         "Contradictory Subject completion rejected: {}",
         reason.trim()
     );
+    let erased_job_fault = prepare_combined(true, |db, _, _, _, _| {
+        assert_eq!(
+            db.execute(
+                "INSERT INTO subject_deletion_jobs (workspace_id,subject_id,job_id)
+             SELECT workspace_id,subject_id,'retained-recording' FROM subject_deletions
+             WHERE workspace_id='workspace' AND operation_id=?1 AND jobs_erased=1",
+                [COMPLETED_SUBJECT_DELETE],
+            )
+            .unwrap(),
+            1
+        );
+    });
+    drop(erased_job_fault.subject_store);
+    drop(erased_job_fault.storage);
+    product.bind_host(&erased_job_fault.root);
+    let fault_before = sqlite_files(&erased_job_fault.original);
+    let refused = product.import(&erased_job_fault.original);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{reason}");
+    assert!(reason.contains("Subject deletion Job erasure"), "{reason}");
+    assert_eq!(sqlite_files(&erased_job_fault.original), fault_before);
+    assert!(
+        db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    eprintln!(
+        "Contradictory Job erasure rejected before target admission: {}",
+        reason.trim()
+    );
+
     product.bind_host(&root);
     let sqlite = Connection::open(&original).unwrap();
     sqlite.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -624,6 +785,7 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     assert_eq!(sqlite_files(&original), before);
 
     let pending_workdir = workdir_pending_snapshot(&db).await;
+    let old_opt_in = legacy_opt_in_snapshot(&mut db, &legacy_opt_in).await;
     let retained_deletions = deletion_evidence(&db).await;
     let http = reqwest::Client::builder()
         .timeout(WAIT)
@@ -711,6 +873,11 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             &[&pending_subject, &COMPLETED_SUBJECT_RECOVERY, &completed_subject, &COMPLETED_SUBJECT_RELEASE]).await.unwrap();
         assert!((0..3).all(|i| histories.get::<_, bool>(i)));
         check_imported_workdir_replay(&http, &address).await;
+        check_legacy_opt_in_refused(&http, &address).await;
+        assert_eq!(
+            legacy_opt_in_snapshot(&mut db, &legacy_opt_in).await,
+            old_opt_in
+        );
         assert_eq!(workdir_pending_snapshot(&db).await, pending_workdir);
         assert_eq!(deletion_evidence(&db).await, retained_deletions);
         child.assert_running().unwrap();
@@ -737,6 +904,46 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             product
                 .assert_serve_refused("retained Runtime removal contradicts its binding identity");
         }
+    }
+    // Separate the surviving Job body from the surviving notification.
+    // The notice-only control uses a Job ID with no live body; neither
+    // contradiction may be hidden by the matching retained parent receipt.
+    let notice_only_job = "contradictory-erased-notice";
+    let repair_notice = db
+        .query_one(
+            "SELECT facts_json FROM yoi_catalog.notification_sources
+        WHERE workspace_id='workspace' AND role='backend_job' AND input_event_id='fixed-delivery'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0);
+    let mut altered_notice: serde_json::Value = serde_json::from_str(&repair_notice).unwrap();
+    altered_notice["backend_job"]["job_id"] = serde_json::json!(notice_only_job);
+    for job in ["retained-recording", notice_only_job] {
+        assert_eq!(db.execute("INSERT INTO yoi_catalog.legacy_subject_deletion_jobs (workspace_id,subject_id,job_id)
+            VALUES ('workspace',$1,$2)", &[&completed_subject, &job]).await.unwrap(), 1);
+        if job == notice_only_job {
+            assert_eq!(db.execute("UPDATE yoi_catalog.notification_sources SET facts_json=$1
+                WHERE workspace_id='workspace' AND role='backend_job' AND input_event_id='fixed-delivery'",
+                &[&altered_notice.to_string()]).await.unwrap(), 1);
+        }
+        product.assert_serve_refused("retained Subject deletion marks Jobs erased");
+        if job == notice_only_job {
+            assert_eq!(db.execute("UPDATE yoi_catalog.notification_sources SET facts_json=$1
+                WHERE workspace_id='workspace' AND role='backend_job' AND input_event_id='fixed-delivery'",
+                &[&repair_notice]).await.unwrap(), 1);
+        }
+        assert_eq!(
+            db.execute(
+                "DELETE FROM yoi_catalog.legacy_subject_deletion_jobs
+            WHERE (workspace_id,subject_id,job_id)=('workspace',$1,$2)",
+                &[&completed_subject, &job]
+            )
+            .await
+            .unwrap(),
+            1
+        );
     }
     db.batch_execute(
         "INSERT INTO yoi_catalog.legacy_subject_deletions

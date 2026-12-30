@@ -109,7 +109,6 @@ impl PostgresCatalog {
         workdir: &str,
         reason: &str,
         request_id: &str,
-        discard_partial: bool,
     ) -> Result<WorkdirRemovalOperation> {
         let actor = format!("account:{account}");
         let operation_id =
@@ -129,7 +128,7 @@ impl PostgresCatalog {
                     .map_err(unavailable)?;
                 if let Some(row) = row {
                     let operation = read_operation(&row)?;
-                    if !operation.matches_request(workdir, &actor, reason, discard_partial) {
+                    if !operation.matches_request(workdir, &actor, reason) {
                         return Err(Error::WorkdirAttachmentConflict(
                             "Workdir removal request ID was reused with different input".into(),
                         ));

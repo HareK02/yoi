@@ -121,6 +121,116 @@ fn sqlite_subject_deletion_progress_requires_proof_at_each_fence() {
     assert_preflight(&db, None);
 }
 
+const ERASURE_JOBS: &str = r#"
+    INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+        intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
+    SELECT workspace_id,'target-job','fixture','input','ref',
+        '{"job_id":"target-job","purpose":"fixture","input_ref":"ref","input":{},"instruction":"saved job","profile":"builtin:backend-job"}',
+        'intent','completed',1,'{"value":1}','result','t0','t1','t1' FROM workspaces;
+    INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+        intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at)
+    SELECT workspace_id,'unlisted-job',purpose,input_digest,input_ref,json_set(request_json,'$.job_id','unlisted-job'),
+        intent_fingerprint,state,current_attempt,result_json,result_digest,created_at,updated_at,completed_at
+        FROM backend_jobs WHERE workspace_id='workspace';
+    INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+        deadline_at,created_at,updated_at,result_json,result_digest,completed_at)
+    SELECT workspace_id,job_id,'attempt',1,input_digest,'completed','t5','t0','t1',result_json,result_digest,'t1'
+        FROM backend_jobs;
+    INSERT INTO backend_job_result_handling
+    SELECT workspace_id,job_id,attempt_id,'completed',NULL,'t1' FROM backend_job_attempts;
+"#;
+
+const PENDING_ERASURE: &str = "
+    INSERT INTO subject_deletions VALUES ('workspace','subject','delete',0,0);
+    INSERT INTO subject_deletion_jobs VALUES ('workspace','subject','target-job');
+";
+
+#[test]
+fn sqlite_subject_deletion_job_erasure_rejects_a_retained_job_body() {
+    let (_dir, path) = archive(&format!("{ERASURE_JOBS}{PENDING_ERASURE}"));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    assert_preflight(&db, None); // An exact live Job is expected before the erasure fence.
+    db.execute_batch("UPDATE subject_deletions SET jobs_erased=1 WHERE subject_id='subject';")
+        .unwrap();
+    let diagnostic = "SQLite Subject deletion Job erasure contradicts a retained Backend Job body";
+    assert_preflight(&db, Some(diagnostic)); // Erasure alone is enough, before completion.
+    let error = Snapshot::read(&path)
+        .err()
+        .expect("must fail archive preflight");
+    assert!(
+        matches!(&error, Error::Config(reason) if reason == diagnostic),
+        "{error}"
+    );
+    db.execute_batch(
+        "DELETE FROM backend_jobs WHERE workspace_id='workspace' AND job_id='target-job';
+         INSERT INTO backend_job_reference_migration_targets VALUES ('workspace',NULL);
+         INSERT INTO backend_job_reference_migration_jobs VALUES ('workspace','target-job');
+         UPDATE subject_deletions SET completed=1 WHERE subject_id='subject';",
+    )
+    .unwrap();
+    assert_preflight(&db, None); // Unlisted Jobs and both content-free ID ledgers remain.
+}
+
+#[test]
+fn sqlite_subject_deletion_job_erasure_rejects_notification_without_job_body() {
+    let (_dir, path) = archive(
+        &[
+            ERASURE_JOBS,
+            r#"
+        INSERT INTO notification_sources (workspace_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
+        SELECT workspace_id,'delivery:'||job_id,'backend_job','','backend_job_result',
+            json_object('job_id','target-job','result_digest',result_digest,'backend_job',
+                json_object('job_id',job_id,'attempt_id','attempt','delivery_id','delivery:'||job_id))
+        FROM backend_jobs;
+        INSERT INTO notification_sources (workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
+        VALUES ('workspace','ticket','ticket-delivery','conversation_subject','','comment',
+                '{"backend_job":{"job_id":"target-job"}}');
+        INSERT INTO notification_decisions
+        SELECT sequence,workspace_id,input_event_id,'deliver','fixture','fixture',0 FROM notification_sources;
+        INSERT INTO notification_requests SELECT workspace_id,delivery_id,'saved body','{}' FROM notification_decisions;
+        INSERT INTO notification_acknowledgements SELECT workspace_id,delivery_id,'{}' FROM notification_requests;
+        INSERT INTO notification_job_targets SELECT workspace_id,delivery_id,'{}' FROM notification_requests WHERE delivery_id='delivery:target-job';
+        INSERT INTO notification_failures (workspace_id,delivery_id,code)
+        SELECT workspace_id,delivery_id,'transport_failure' FROM notification_decisions;
+        INSERT INTO notification_source_offers SELECT sequence,1 FROM notification_sources;
+        INSERT INTO notification_source_preparation_failures (source_sequence,code)
+        SELECT sequence,'source_lookup_failed' FROM notification_sources;
+        "#,
+            PENDING_ERASURE,
+        ]
+        .concat(),
+    );
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    assert_preflight(&db, None); // Pending erasure can retain an exact source and its evidence.
+    db.execute_batch(
+        "DELETE FROM backend_jobs WHERE workspace_id='workspace' AND job_id='target-job';
+         UPDATE subject_deletions SET jobs_erased=1,completed=1 WHERE subject_id='subject';",
+    )
+    .unwrap();
+    assert_preflight(
+        &db,
+        Some(
+            "SQLite Subject deletion Job erasure contradicts a retained Backend Job notification source",
+        ),
+    );
+    db.execute_batch(
+        "DELETE FROM notification_acknowledgements WHERE workspace_id='workspace' AND delivery_id='delivery:target-job';
+         DELETE FROM notification_job_targets WHERE workspace_id='workspace' AND delivery_id='delivery:target-job';
+         DELETE FROM notification_failures WHERE workspace_id='workspace' AND delivery_id='delivery:target-job';
+         DELETE FROM notification_requests WHERE workspace_id='workspace' AND delivery_id='delivery:target-job';
+         DELETE FROM notification_source_preparation_failures WHERE source_sequence IN (
+             SELECT sequence FROM notification_sources WHERE workspace_id='workspace' AND input_event_id='delivery:target-job');
+         DELETE FROM notification_source_offers WHERE source_sequence IN (
+             SELECT sequence FROM notification_sources WHERE workspace_id='workspace' AND input_event_id='delivery:target-job');
+         DELETE FROM notification_decisions WHERE workspace_id='workspace' AND delivery_id='delivery:target-job';
+         DELETE FROM notification_sources WHERE workspace_id='workspace' AND input_event_id='delivery:target-job';",
+    )
+    .unwrap();
+    assert_preflight(&db, None); // The other Workspace and non-Job role still have evidence.
+}
+
 #[test]
 fn sqlite_subject_deletion_unpinned_proof_matches_identity_and_policy() {
     let (_dir, path) = worker_archive(SEED);
