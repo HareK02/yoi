@@ -951,6 +951,20 @@ async fn supported_slice() {
     assert!(!contains(&original[0].as_ref().unwrap().0));
     assert!(contains(&original[1].as_ref().unwrap().0));
     assert!(original[2].is_some());
+    // The alias has no sidecars of its own and would silently lose the WAL
+    // commit if accepted. Reject it without initializing the target or
+    // changing either name; the canonical input below must still import.
+    let alias = source.with_file_name("server.db.alias");
+    fs::hard_link(&source, &alias).unwrap();
+    let alias_before = sqlite_files(&alias);
+    assert!(alias_before[1..].iter().all(Option::is_none));
+    let refused = invoke("--source", &alias, false);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exactly one hard link"));
+    assert_eq!(sqlite_files(&alias), alias_before);
+    assert_eq!(sqlite_files(&source), original);
+    fs::remove_file(alias).unwrap();
+
     // Reuse the same empty target after an ambiguous copy refusal. Keep the
     // legitimate WAL prefix but damage its last page in a separate decoy.
     let dir = legacy.fixture.root();

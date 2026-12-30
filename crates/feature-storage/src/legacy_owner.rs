@@ -70,16 +70,27 @@ pub(super) fn identity(path: &Path, scope: &str, feature: &str) -> Result<Option
 }
 
 pub(super) fn fenced(root: &Path, scope: &str) -> Result<bool> {
-    fenced_inner(root, scope, false)
+    fenced_inner(root, scope, false, false)
 }
 
 // Only restore may inspect a lost live scope; it must still match snapshot
 // provenance against completed new-owner receipts before admitting any bytes.
 pub(super) fn fenced_for_restore(root: &Path, scope: &str) -> Result<bool> {
-    fenced_inner(root, scope, true)
+    fenced_inner(root, scope, true, false)
 }
 
-fn fenced_inner(root: &Path, scope: &str, recovering_loss: bool) -> Result<bool> {
+// The new owner needs the retained SQLite ownership evidence, not a lease to
+// use the SQLite catalog. Deletion/maintenance fences still apply to it.
+pub(super) fn host_catalog_ownership_fenced(root: &Path) -> Result<bool> {
+    fenced_inner(root, super::HOST_CATALOG_SCOPE, false, true)
+}
+
+fn fenced_inner(
+    root: &Path,
+    scope: &str,
+    recovering_loss: bool,
+    inspecting_transfer: bool,
+) -> Result<bool> {
     if root
         .join(".lifecycle")
         .join(format!("{scope}.deleted"))
@@ -94,6 +105,13 @@ fn fenced_inner(root: &Path, scope: &str, recovering_loss: bool) -> Result<bool>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
+    // This is a versioned record in the existing scope admission ledger. A
+    // reader that only knows v1 rejects the unknown version before opening the
+    // catalog; it must not interpret a transfer as a deletion or a live scope.
+    if scope == super::HOST_CATALOG_SCOPE && record.starts_with(super::HOST_CATALOG_TRANSFER_HEADER)
+    {
+        return Ok(!inspecting_transfer);
+    }
     let fields: Vec<_> = record.trim_end_matches('\n').split(' ').collect();
     if fields.len() != 3 || fields[0] != "v1" {
         return Err(FeatureStorageError::Identity(

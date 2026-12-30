@@ -5,7 +5,7 @@
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, BufReader, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -53,6 +53,14 @@ fn raw_open(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags(flags)
         .open(path)?)
+}
+
+fn create_private_copy(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 #[derive(PartialEq, Eq)]
@@ -104,24 +112,33 @@ struct Stamp {
     changed: (i64, i64),
 }
 
-impl From<&Metadata> for Stamp {
-    fn from(m: &Metadata) -> Self {
-        Self {
+impl Stamp {
+    fn checked(m: &Metadata) -> Result<Self> {
+        if !m.is_file() {
+            return Err(reject(
+                "expected regular SQLite source files, not links or special files",
+            ));
+        }
+        if m.nlink() != 1 {
+            // Journals are named for the path, not the inode. An alias can
+            // hide committed WAL frames that are adjacent to another name.
+            return Err(reject(
+                "expected SQLite source files with exactly one hard link",
+            ));
+        }
+        Ok(Self {
             device: m.dev(),
             inode: m.ino(),
             size: m.len(),
             modified: (m.mtime(), m.mtime_nsec()),
             changed: (m.ctime(), m.ctime_nsec()),
-        }
+        })
     }
 }
 
 fn observe(path: &Path) -> Result<Option<Stamp>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => Ok(Some(Stamp::from(&m))),
-        Ok(_) => Err(reject(
-            "expected regular SQLite source files, not links or special files",
-        )),
+        Ok(m) => Stamp::checked(&m).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -157,7 +174,7 @@ impl Observed {
             return Ok(None);
         };
         let mut file = raw_open(&self.path)?;
-        if !file.metadata()?.is_file() || &Stamp::from(&file.metadata()?) != stamp {
+        if &Stamp::checked(&file.metadata()?)? != stamp {
             return Err(reject(
                 "SQLite source file was replaced during offline import",
             ));
@@ -172,7 +189,7 @@ impl Observed {
             hash.update(&buffer[..size]);
             left -= size as u64;
         }
-        if file.read(&mut buffer[..1])? != 0 || &Stamp::from(&file.metadata()?) != stamp {
+        if file.read(&mut buffer[..1])? != 0 || &Stamp::checked(&file.metadata()?)? != stamp {
             return Err(reject("SQLite source file changed while being read"));
         }
         self.check_stamp()?;
@@ -222,9 +239,10 @@ impl SealedCopy {
         }
         let temp = tempfile::Builder::new()
             .prefix("yoi-sqlite-import-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let archive = temp.path().join("catalog.db");
-        files[0].digest = files[0].stream(File::create_new(&archive)?)?;
+        files[0].digest = files[0].stream(create_private_copy(&archive)?)?;
         let (journal, page_size) = sqlite_header(File::open(&archive)?)?;
         if journal == Journal::Wal && archive_only {
             return Err(reject(
@@ -238,13 +256,13 @@ impl SealedCopy {
             return Err(reject("SQLite header and WAL/SHM inventory disagree"));
         }
         if have_wal {
-            files[1].digest = files[1].stream(File::create_new(&wal)?)?;
+            files[1].digest = files[1].stream(create_private_copy(&wal)?)?;
         }
         // Ignore the cached index for reconstruction but compare its original
         // bytes. Never let SQLite create or rebuild the original index.
         let index = temp.path().join("index-evidence");
         if have_shm {
-            files[2].digest = files[2].stream(File::create_new(&index)?)?;
+            files[2].digest = files[2].stream(create_private_copy(&index)?)?;
         }
         let copy = Self {
             _temp: temp,
@@ -435,5 +453,105 @@ fn wal_checksum(bytes: &[u8], little: bool, sum: &mut [u32; 2]) {
     for pair in bytes.chunks_exact(8) {
         sum[0] = sum[0].wrapping_add(word(&pair[..4])).wrapping_add(sum[1]);
         sum[1] = sum[1].wrapping_add(word(&pair[4..])).wrapping_add(sum[0]);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn stopped_wal(path: &Path) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE fixture (value INTEGER); PRAGMA journal_mode=WAL;")
+            .unwrap();
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA wal_autocheckpoint=0; INSERT INTO fixture VALUES (42);")
+            .unwrap();
+        db.close().unwrap();
+        assert!(sidecar(path, "-wal").is_file());
+        assert!(sidecar(path, "-shm").is_file());
+    }
+
+    fn assert_link_error<T>(result: Result<T>) {
+        let Some(Error::Config(message)) = result.err() else {
+            panic!("expected a single-link refusal");
+        };
+        assert!(message.contains("exactly one hard link"), "{message}");
+    }
+
+    #[test]
+    fn rejects_wal_source_links_at_capture_and_recheck() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        // Owner-ledger capture uses the same path, WAL and SHM checks.
+        let source = root.join(".owner.sqlite");
+        stopped_wal(&source);
+        let alias = root.join("alias.sqlite");
+        for suffix in ["", "-wal", "-shm"] {
+            let copy = SealedCopy::capture(&source, false).unwrap();
+            copy.recheck().unwrap();
+            fs::hard_link(sidecar(&source, suffix), &alias).unwrap();
+            if suffix.is_empty() {
+                assert_link_error(SealedCopy::capture(&alias, false));
+            }
+            assert_link_error(SealedCopy::capture(&source, false));
+            assert_link_error(copy.recheck());
+            fs::remove_file(&alias).unwrap();
+        }
+    }
+
+    #[test]
+    fn private_copy_modes_under_loose_umask() {
+        const CHILD: &str = "YOI_SQLITE_IMPORT_MODES_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let parent = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            // Set the mask only in the single-purpose child, never in the
+            // parallel test harness or the library.
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"umask 000 && exec "$@""#, "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sqlite_import_files::tests::private_copy_modes_under_loose_umask",
+                ])
+                .env(CHILD, "1")
+                .env("TMPDIR", parent.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().canonicalize().unwrap().join("source.db");
+        stopped_wal(&source);
+        let copy = SealedCopy::capture(&source, false).unwrap();
+        let value: i64 = copy
+            .read_sealed()
+            .unwrap()
+            .query_row("SELECT value FROM fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        let dir = copy.path().parent().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir), 0o700);
+        assert_eq!(mode(copy.path()), 0o600);
+        assert_eq!(mode(&dir.join("index-evidence")), 0o600);
+        // Sealing removes the private WAL. Check its exclusive creation
+        // helper directly, before any writes or SQLite opens.
+        let wal = create_private_copy(&sidecar(copy.path(), "-wal")).unwrap();
+        assert_eq!(wal.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

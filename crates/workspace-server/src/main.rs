@@ -1050,8 +1050,8 @@ Usage:
   --archive <PATH>          Standalone, sealed DELETE-journal backup (no sidecars).
   --postgres-catalog <PATH> Same product TOML as serve (socket_dir, port, database,
                             user, catalog_id). Requires an owned dedicated empty DB.
-  --verify-only             Independently compare an existing target without importing;
-                            use to reconcile an unknown COMMIT, not as a normal step.
+  --verify-only             Compare an existing target without importing. For Drive,
+                            an exact match can complete the saved Host transfer.
 
   Example (after stopping every writer):
     yoi-server import-sqlite --source /data/yoi/server/server.db --postgres-catalog /config/catalog.toml
@@ -1059,9 +1059,11 @@ Usage:
 
   The import includes independent verification. Do not use --initialize-empty-catalog
   at startup. No signing keys, native storage or Runtime data are moved. For an
-  existing drive_data_root, use --source on the already-parked original inode;
-  the canonical legacy path and its sidecars must be absent. Keep all sidecars
-  with the parked DB. Configure the existing signing material where required.
+  existing drive_data_root, use --source on the canonical original. The import
+  fences legacy use and binds that physical root to this PostgreSQL destination;
+  it leaves the original and all sidecars in place. Keep them and the Host
+  transfer record intact. Stop or disable external writers without this fence.
+  Configure the existing signing material where required.
   Nonempty lifecycle state, ambiguous WAL and other unsupported source state
   still cause refusal.
   If the COMMIT outcome is unknown, keep both Servers stopped and verify;

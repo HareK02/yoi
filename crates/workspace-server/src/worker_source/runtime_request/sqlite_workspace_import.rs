@@ -85,6 +85,7 @@ impl PostgresCatalog {
         input: SqliteImport<'_>,
         endpoint: CatalogEndpoint<'_>,
     ) -> Result<()> {
+        use super::Handoff;
         use crate::sqlite_import_files::SealedCopy;
         let host = match input.drive_root {
             Some(_) if input.sealed_archive => {
@@ -94,35 +95,56 @@ impl PostgresCatalog {
             }
             Some(root) => {
                 let host = super::HostFeaturePlacement::new(root.into())?;
-                host.verify_directories()?;
+                let lease = host
+                    .storage
+                    .try_lock_host_catalog_transfer()
+                    .map_err(|error| {
+                        reject(format!(
+                            "cannot lock the stopped Host catalog for transfer: {error}"
+                        ))
+                    })?;
+                host.verify_physical_directories()?;
+                let prior = Handoff::read(&host)?;
+                if prior.is_some() && !input.verify_only {
+                    return Err(reject(
+                        "this Host placement already has a transfer; do not rerun the import, use --verify-only for the exact destination",
+                    ));
+                }
                 let owner = SealedCopy::capture(
                     &super::feature_storage_root(root).join(".owner.sqlite"),
                     false,
                 )?;
-                Some((host, owner))
+                Some((host, owner, lease, prior))
             }
             None => None,
         };
         let source = SealedCopy::capture(input.path, input.sealed_archive)?;
-        let confirm_placement = || -> Result<()> {
-            if let Some((host, owner)) = &host {
-                host.verify_parked_import_source(&source, owner)?;
+        let handoff = if let Some((host, owner, _, prior)) = &host {
+            host.verify_retained_import_source(&source, owner)?;
+            let current = Handoff::prepare(host, endpoint, source.device_inode())?;
+            if input.verify_only {
+                prior
+                    .as_ref()
+                    .ok_or_else(|| reject("no saved Host transfer to verify"))?
+                    .allow_verification(&current)?;
             }
-            Ok(())
+            Some(current)
+        } else {
+            None
         };
-        confirm_placement()?;
         let archived =
             Snapshot::read_with_subjects_and_placement(source.path(), &[], input.drive_root)?;
         if !input.sealed_archive {
             validate_signing_material(source.path(), input.signing_material_dir)?;
         }
-        let placement = host.as_ref().map(|(host, _)| host.binding());
+        let placement = host.as_ref().map(|(host, ..)| host.binding());
         let recheck = || -> Result<()> {
             source.recheck()?;
-            if let Some((_, owner)) = &host {
+            if let Some((host, owner, ..)) = &host {
                 owner.recheck()?;
+                host.verify_retained_import_source(&source, owner)?;
             }
-            confirm_placement()
+            Ok(())
         };
         recheck()?;
         if !input.verify_only {
@@ -135,14 +157,32 @@ impl PostgresCatalog {
                         }
                         Ok(())
                     },
-                    recheck,
+                    || {
+                        recheck()?;
+                        if let (Some((host, ..)), Some(handoff)) = (&host, &handoff) {
+                            handoff.reserve(host)?;
+                        }
+                        Ok(())
+                    },
                 )
-                .await?;
+                .await.map_err(|error| {
+                    if let Some((host, ..)) = &host && !matches!(Handoff::read(host), Ok(None)) {
+                        return reject(format!("PostgreSQL import outcome requires reconciliation; keep both Servers stopped and do not rerun import: {error}"));
+                    }
+                    error
+                })?;
         }
         let verified = archived
             .verify_readonly(endpoint, placement.as_ref())
             .await
-            .and_then(|()| recheck());
+            .and_then(|()| recheck())
+            .and_then(|()| {
+                if let (Some((host, _owner, _lease, prior)), Some(current)) = (host, handoff) {
+                    // Keep the lease until after publication (including recovery).
+                    prior.unwrap_or(current).finish(&host)?;
+                }
+                Ok(())
+            });
         if input.verify_only {
             verified
         } else {

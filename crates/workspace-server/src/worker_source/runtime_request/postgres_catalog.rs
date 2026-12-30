@@ -26,6 +26,9 @@ use crate::{
     store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},
     workspace_drive_host::reject_symlink_ancestors,
 };
+#[path = "postgres_host_handoff.rs"]
+mod host_handoff;
+use host_handoff::Handoff;
 pub use sqlite_workspace_import::SqliteImport;
 
 // v25 distinguishes imported audit history from PostgreSQL ownership evidence.
@@ -183,6 +186,7 @@ pub(super) struct HostFeaturePlacement {
     data_directory: String,
     feature_directory: String,
     storage: crate::FeatureStorage,
+    handoff: Option<Handoff>,
     executor: OnceLock<Option<DbExecutor>>,
 }
 
@@ -215,6 +219,7 @@ impl HostFeaturePlacement {
             feature_directory: directory_identity(&feature_storage_root(&root))?,
             root,
             storage,
+            handoff: None,
             executor: OnceLock::new(),
         })
     }
@@ -223,15 +228,32 @@ impl HostFeaturePlacement {
         &self.root
     }
 
-    pub(super) fn verify_directories(&self) -> Result<()> {
+    fn legacy_catalog_path(&self) -> PathBuf {
+        ServerConfig::server_database_path_for_data_dir(&self.root)
+    }
+
+    fn verify_physical_directories(&self) -> Result<()> {
         if directory_identity(&self.root)? != self.data_directory
             || directory_identity(&feature_storage_root(&self.root))? != self.feature_directory
         {
             return Err(misplaced_feature_storage());
         }
-        // This is an offline authority cutover, not simultaneous SQLite and
-        // PostgreSQL authority for the same data. Never open the old catalog.
-        match std::fs::symlink_metadata(ServerConfig::server_database_path_for_data_dir(&self.root))
+        Ok(())
+    }
+
+    pub(super) fn verify_directories(&self) -> Result<()> {
+        self.verify_physical_directories()?;
+        if Handoff::read(self)?.as_ref() != self.handoff.as_ref() {
+            return Err(Error::Config(
+                "native Feature storage Host catalog transfer changed".into(),
+            ));
+        }
+        if let Some(handoff) = &self.handoff {
+            return handoff.check_source(self);
+        }
+        // Non-transferred placements never share a root with a visible legacy
+        // authority. No SQLite open is needed in either serving mode.
+        match std::fs::symlink_metadata(self.legacy_catalog_path())
         {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             _ => Err(Error::Config(
@@ -240,18 +262,17 @@ impl HostFeaturePlacement {
         }
     }
 
-    pub(super) fn verify_parked_import_source(
+    fn verify_retained_import_source(
         &self,
         source: &crate::sqlite_import_files::SealedCopy,
         owner: &crate::sqlite_import_files::SealedCopy,
     ) -> Result<()> {
-        self.verify_directories()?;
-        let original = ServerConfig::server_database_path_for_data_dir(&self.root);
-        for suffix in ["-wal", "-shm", "-journal"] {
-            crate::sqlite_import_files::require_absent(
-                &crate::sqlite_import_files::sidecar(&original, suffix),
-                "legacy SQLite sidecars remain at the canonical catalog path",
-            )?;
+        self.verify_physical_directories()?;
+        if source.original() != self.legacy_catalog_path() {
+            return Err(Error::Config(
+                "native Feature storage requires --source at the canonical legacy catalog path"
+                    .into(),
+            ));
         }
         if owner.original() != feature_storage_root(&self.root).join(".owner.sqlite") {
             return Err(misplaced_feature_storage());
@@ -388,18 +409,43 @@ impl PostgresCatalog {
         drive_root: Option<PathBuf>,
     ) -> Result<Self> {
         let host = match drive_root {
-            Some(root) => Some(
-                DbExecutor::shared()
-                    .run(move || {
-                        let host = HostFeaturePlacement::new(root)?;
-                        host.verify_directories()?;
-                        if matches!(mode, OpenCatalog::InitializeEmpty) {
-                            host.require_empty_drive_storage()?;
-                        }
-                        Ok::<_, Error>(Arc::new(host))
-                    })
-                    .await?,
-            ),
+            Some(root) => {
+                let socket_dir = endpoint.socket_dir.to_owned();
+                let database = endpoint.database.to_owned();
+                let user = endpoint.user.to_owned();
+                let port = endpoint.port;
+                let catalog_id = endpoint.catalog_id;
+                Some(
+                    DbExecutor::shared()
+                        .run(move || {
+                            let mut host = HostFeaturePlacement::new(root)?;
+                            if let Some(handoff) = Handoff::read(&host)? {
+                                if matches!(mode, OpenCatalog::InitializeEmpty) {
+                                    return Err(Error::Config(
+                                        "cannot initialize a transferred Host storage root".into(),
+                                    ));
+                                }
+                                handoff.require_ready(
+                                    &host,
+                                    CatalogEndpoint {
+                                        socket_dir: &socket_dir,
+                                        port,
+                                        database: &database,
+                                        user: &user,
+                                        catalog_id,
+                                    },
+                                )?;
+                                host.handoff = Some(handoff);
+                            }
+                            host.verify_directories()?;
+                            if matches!(mode, OpenCatalog::InitializeEmpty) {
+                                host.require_empty_drive_storage()?;
+                            }
+                            Ok::<_, Error>(Arc::new(host))
+                        })
+                        .await?,
+                )
+            }
             None => None,
         };
         Self::open_with_drive(endpoint, mode, DriveStartup::Serve(host)).await

@@ -2859,6 +2859,8 @@ impl SqliteWorkspaceStore {
                 path.display()
             )));
         }
+        let owner = feature_storage::FeatureStorage::for_server_database(path)?;
+        let _lease = owner.guard_legacy_catalog_inspection()?;
         let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let plan = workspace_schema_migration_plan(&source)?;
         let mut candidate = Connection::open_in_memory()?;

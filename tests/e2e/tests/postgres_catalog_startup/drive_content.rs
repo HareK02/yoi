@@ -452,48 +452,146 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
             .unwrap();
         assert!(!failed.status.success());
     };
-    let import = |path: &Path| {
-        product
-            .command(&[
-                "import-sqlite",
-                "--source",
-                path.to_str().unwrap(),
-                "--postgres-catalog",
-                config.to_str().unwrap(),
-            ])
-            .collect_private_output(WAIT)
-            .unwrap()
+    let import = |path: &Path, config: &Path, verify: bool| {
+        let mut args = vec![
+            "import-sqlite",
+            "--source",
+            path.to_str().unwrap(),
+            "--postgres-catalog",
+            config.to_str().unwrap(),
+        ];
+        if verify {
+            args.push("--verify-only");
+        }
+        product.command(&args)
     };
     let canonical = source.drive_root.join("server/server.db");
+    const WAL_TITLE: &str = "In-place Drive cutover WAL-only Ticket";
+    let db = rusqlite::Connection::open(&canonical).unwrap();
+    db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE typed_tickets SET title=?1 WHERE workspace_id=?2 AND ticket_id=(SELECT resource_id FROM workspace_resource_keys WHERE workspace_id=?2 AND resource_kind='ticket' AND resource_key='T-1')",
+            [WAL_TITLE, id]
+        )
+        .unwrap(),
+        1
+    );
+    db.close().unwrap();
     let before = workspace_import::sqlite_files(&canonical);
-    let refused = import(&canonical);
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr)
-            .contains("park the stopped SQLite Server database")
+    let contains_title = |bytes: &[u8]| {
+        bytes
+            .windows(WAL_TITLE.len())
+            .any(|w| w == WAL_TITLE.as_bytes())
+    };
+    assert!(!contains_title(&before[0].as_ref().unwrap().0));
+    assert!(contains_title(&before[1].as_ref().unwrap().0));
+    assert!(before[2].is_some());
+    // The original path without a transfer is still not PG admission. The
+    // preexisting archive is used only as a decoy, never by the success path.
+    product.refused(
+        product.serve(&config, false),
+        "park the stopped SQLite Server database",
+    );
+    product.refused(
+        import(&source.path, &config, false),
+        "canonical legacy catalog path",
     );
     assert_eq!(workspace_import::sqlite_files(&canonical), before);
-    workspace_import::park_shared_catalog(&legacy, &source.drive_root);
-    // The existing physical owner must match the retained inode; a manually
-    // prepared copy is not authority to adopt this native root.
-    let refused = import(&source.path);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("not the owned physical database"));
-    let parked = legacy.fixture.root().join("parked-shared/server.db");
-    let before = workspace_import::sqlite_files(&parked);
-    let imported = import(&parked);
+    let imported = import(&canonical, &config, false)
+        .collect_private_output(WAIT)
+        .unwrap();
     assert!(
         imported.status.success(),
         "{}",
         String::from_utf8_lossy(&imported.stderr)
     );
-    assert_eq!(workspace_import::sqlite_files(&parked), before);
+    assert_eq!(workspace_import::sqlite_files(&canonical), before);
+    let legacy_home = source.drive_root.parent().unwrap();
+    let legacy_config = legacy.fixture.root().join("server.toml");
+    let refuse_old = || {
+        let output = legacy
+            .command(
+                &product,
+                legacy_home,
+                &[
+                    "serve",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--config",
+                    legacy_config.to_str().unwrap(),
+                ],
+            )
+            .collect_private_output(WAIT)
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("undergoing maintenance"), "{stderr}");
+        assert!(output.stdout.is_empty());
+    };
+    refuse_old();
+    if preexisting_drive {
+        let mut other = PgFixture::start().await;
+        // Even the same configured UUID on another dedicated PG cluster must
+        // not let that target import or start on this one physical Host root.
+        let other_config = product.config("drive-other-pg.toml", &other.config(), CATALOG_ID);
+        Product::set_drive_root(&other_config, &source.drive_root);
+        product.refused(
+            import(&canonical, &other_config, false),
+            "already has a transfer",
+        );
+        product.refused(
+            product.serve(&other_config, false),
+            "no verified transfer for this PostgreSQL destination",
+        );
+        product.refused(
+            product.serve(&other_config, true),
+            "cannot initialize a transferred Host storage root",
+        );
+        other.stop();
+    } else {
+        // Model a committed PG result whose local verified receipt was not yet
+        // published. The fixture is still stopped; verify-only must reconcile
+        // the exact destination before releasing only its admissions.
+        let marker = source
+            .drive_root
+            .join("server/feature-storage/.scope-locks/_host_catalog.lock");
+        let completed = fs::read_to_string(&marker).unwrap();
+        let pending = completed.replace("\"verified\":true", "\"verified\":false");
+        assert_ne!(pending, completed);
+        fs::write(&marker, pending).unwrap();
+        refuse_old();
+        product.refused(
+            product.serve(&config, false),
+            "no verified transfer for this PostgreSQL destination",
+        );
+        product.refused(import(&canonical, &config, false), "already has a transfer");
+        let verified = import(&canonical, &config, true)
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), completed);
+    }
+    assert_eq!(workspace_import::sqlite_files(&canonical), before);
     let mut file = source
         .drive
         .as_ref()
         .map(|(saved, _)| saved["entry"]["entry"].clone());
     let mut pg_receipt = None;
     for restart in [false, true] {
+        if restart {
+            pg.restart().await;
+        }
         refuses(&wrong);
         assert!(!wrong_root.join("drives").exists());
         assert_eq!(
@@ -506,6 +604,16 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
         let url = ready(&server, &http).await;
         let route = format!("{url}/api/w/{id}/drive");
         let member = &source.member.token;
+        let ticket = workspace_json(
+            http.get(format!(
+                "{}/T-1",
+                workspace_import::ticket_collection(&url, id)
+            ))
+            .bearer_auth(member),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(ticket["title"], WAL_TITLE);
         workspace_json(
             http.get(format!("{route}/root"))
                 .bearer_auth(&source.outsider.token),
@@ -562,11 +670,13 @@ async fn assert_drive_cutover(preexisting_drive: bool) {
             .await;
             assert_eq!(Some(&receipt["response"]), pg_receipt.as_ref());
         }
-        assert!(!source.drive_root.join("server/server.db").exists());
+        assert_eq!(workspace_import::sqlite_files(&canonical), before);
         assert!(product.sqlite_barrier.is_file());
         server.shutdown().unwrap();
     }
     refuses(&unconfigured);
+    refuse_old();
+    assert_eq!(workspace_import::sqlite_files(&canonical), before);
     assert_eq!(source.archive_digest(), digest);
     pg.stop();
     legacy.fixture.cleanup().unwrap();
