@@ -6,6 +6,9 @@ use crate::store::{
 };
 use std::sync::Arc;
 
+#[path = "sqlite_lifecycle_receipt_product_test.rs"]
+mod product;
+
 #[path = "fully_populated_rehearsal/mod.rs"]
 mod fully_populated_rehearsal;
 use worker_runtime::{
@@ -76,6 +79,24 @@ fn seed_prepared_lifecycle(
     // A successor can receive a new delivery without changing the
     // controller in the retained spawn grant.
     db.execute("UPDATE workspace_runtime_bindings SET public_key=?1 WHERE workspace_id='workspace' AND runtime_id='external'", [key]).unwrap();
+    let id = seed_lifecycle_decision(db, event_id);
+    let target = serde_json::to_string(&TicketWorkerNotificationTarget {
+        worker: workdir::workspace::RuntimeWorkerRef::new(
+            RUNTIME,
+            fixed_recipient.worker_id.to_string(),
+        ),
+        authentication_binding_id: binding.into(),
+    })
+    .unwrap();
+    db.execute("INSERT OR IGNORE INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,NULL,'before-checkpoint')", []).unwrap();
+    db.execute(
+        "INSERT INTO notification_requests VALUES ('workspace',?1,?2,?3)",
+        (&id, content, &target),
+    )
+    .unwrap();
+    (id, target)
+}
+fn seed_lifecycle_decision(db: &Connection, event_id: &str) -> String {
     let source = WorkerLifecycleNotification::from_event(
         &grant(db, "workspace", "live").unwrap(),
         &WorkerLifecycleEvent {
@@ -87,15 +108,6 @@ fn seed_prepared_lifecycle(
         },
     )
     .unwrap();
-    let target = serde_json::to_string(&TicketWorkerNotificationTarget {
-        worker: workdir::workspace::RuntimeWorkerRef::new(
-            RUNTIME,
-            fixed_recipient.worker_id.to_string(),
-        ),
-        authentication_binding_id: binding.into(),
-    })
-    .unwrap();
-    db.execute("INSERT INTO worker_lifecycle_scan_offers VALUES ('workspace','live',7,NULL,'before-checkpoint')", []).unwrap();
     db.execute(
         "INSERT INTO notification_sources
         (workspace_id,input_event_id,role,mr_owner_operation_id,kind,facts_json)
@@ -111,12 +123,7 @@ fn seed_prepared_lifecycle(
         [&source.delivery_id],
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO notification_requests VALUES ('workspace',?1,?2,?3)",
-        (&source.delivery_id, content, &target),
-    )
-    .unwrap();
-    (source.delivery_id, target)
+    source.delivery_id
 }
 
 async fn prepare_original_runtime(
@@ -395,110 +402,22 @@ async fn combined_synthetic_import_reconciles_coexistent_snapshot_after_restart_
 }
 
 async fn run_combined_rehearsal(populated: bool) {
-    use crate::{
-        config_source::WorkspaceConfigSchemaProvider, policy_config::PermissionConfigSchemaProvider,
-    };
-    use ::config_source::WorkspaceConfigSchemaBundle;
-    use feature_permissions::WorkspaceId;
-    use server_api::{ActorAuthMethod, RequestActor};
-    use subjektiv::{SubjectRole, SubjektivStore};
-
-    let host = tempfile::tempdir().unwrap();
-    let root = host.path().canonicalize().unwrap();
-    let original = crate::ServerConfig::server_database_path_for_data_dir(&root);
-    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
-    let storage = crate::FeatureStorage::for_server_database(&original).unwrap();
-    let scope = storage.workspace("workspace").unwrap();
-    let registration = SubjektivStore::register(&scope).unwrap();
-    let subject_store = SubjektivStore::open(&scope, &registration).unwrap();
-    let subject = subject_store
-        .create_subject(SubjectRole::new("synthetic").unwrap())
-        .unwrap()
-        .id;
-    let removed_subject = populated.then(|| {
-        subject_store
-            .create_subject(SubjectRole::new("synthetic").unwrap())
-            .unwrap()
-            .id
-    });
+    let CombinedFixture {
+        host: _host,
+        root,
+        original,
+        subject_store,
+        subject,
+        identity,
+        parent,
+        successor,
+        archive,
+        actor,
+        old_policy,
+        id,
+        target,
+    } = prepare_combined(populated, |_, _, _, _, _| {});
     let native = std::slice::from_ref(&subject_store);
-    let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
-    let parent = WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000001").unwrap());
-    let successor =
-        WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000002").unwrap());
-    let worker_id = parent.worker_id.to_string();
-    let mut seeded = None;
-    // One SQLite v157 archive: access/JTI and Ticket history from archive_at,
-    // Worker launch facts, Subject policy/config, and a fixed lifecycle delivery.
-    let archive = archive_at(&host, &original, |db| {
-        seed_worker_with_recipient(db, &worker_id, |db| {
-            let actor = db
-                .query_row("SELECT account_id,user_id FROM users", [], |row| {
-                    Ok(RequestActor {
-                        account_id: row.get(0)?,
-                        user_id: row.get(1)?,
-                        handle: "rehearsal-admin".into(),
-                        display_name: "Rehearsal admin".into(),
-                        auth_method: ActorAuthMethod::ApiToken,
-                    })
-                })
-                .unwrap();
-            let store = SqliteWorkspaceStore::open(&original).unwrap();
-            let schema = WorkspaceConfigSchemaBundle::compose([PermissionConfigSchemaProvider
-                .contribution()
-                .unwrap()])
-            .unwrap();
-            store
-                .ensure_workspace_config_materialized_with_schema(
-                    "workspace",
-                    "2025-01-01T00:00:00Z",
-                    schema,
-                )
-                .unwrap();
-            let permissions = worker::feature::permissions::builtin_permission_registry(
-                WorkspaceId::parse("workspace").unwrap(),
-            )
-            .unwrap();
-            store
-                .enroll_created_subject_policy(
-                    "workspace",
-                    &actor.account_id,
-                    &subject_store,
-                    &subject,
-                    || Ok(((), permissions.host().clone())),
-                )
-                .unwrap()
-                .unwrap();
-            let old_policy = store
-                .subject_permission_policy_state("workspace", &subject)
-                .unwrap();
-            assert!(old_policy.0.is_some() && old_policy.1.is_some());
-            let (id, target) = seed_prepared_lifecycle(
-                db,
-                &successor,
-                &identity.public_key,
-                "run:combined:terminal",
-                CONTENT,
-                "original",
-            );
-            if let Some(removed_subject) = &removed_subject {
-                fully_populated_rehearsal::seed(db);
-                seed_subject_history(
-                    db,
-                    &store,
-                    &subject_store,
-                    &actor.account_id,
-                    removed_subject,
-                );
-                // Open of the SQLite store drains these old Job migrations.
-                // Retain their pending evidence only after all fixture opens.
-                fully_populated_rehearsal::seed_job_reference_migration(db);
-                db.execute_batch("ANALYZE main;").unwrap();
-            }
-            seeded = Some((actor, old_policy, id, target));
-        });
-    });
-    let (actor, old_policy, id, target) = seeded.unwrap();
     let coverage = populated.then(|| fully_populated_rehearsal::Coverage::read(&archive));
     let unresolved = coverage
         .as_ref()
@@ -738,6 +657,150 @@ async fn run_combined_rehearsal(populated: bool) {
         unresolved.is_empty(),
         "unseeded SQLite v157 source tables: {unresolved:?}"
     );
+}
+
+struct CombinedFixture {
+    host: tempfile::TempDir,
+    root: PathBuf,
+    original: PathBuf,
+    subject_store: subjektiv::SubjektivStore,
+    subject: String,
+    identity: RuntimeIdentityMaterial,
+    parent: WorkerRef,
+    successor: WorkerRef,
+    archive: PathBuf,
+    actor: server_api::RequestActor,
+    old_policy: (
+        Option<String>,
+        Option<server_api::authorization::CurrentSubjectPolicy>,
+    ),
+    id: String,
+    target: String,
+}
+
+fn prepare_combined(
+    populated: bool,
+    extra: impl FnOnce(&Connection, &WorkerRef, &str, &str, &str),
+) -> CombinedFixture {
+    use crate::{
+        config_source::WorkspaceConfigSchemaProvider, policy_config::PermissionConfigSchemaProvider,
+    };
+    use ::config_source::WorkspaceConfigSchemaBundle;
+    use feature_permissions::WorkspaceId;
+    use server_api::{ActorAuthMethod, RequestActor};
+    use subjektiv::{SubjectRole, SubjektivStore};
+
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path().canonicalize().unwrap();
+    let original = crate::ServerConfig::server_database_path_for_data_dir(&root);
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let storage = crate::FeatureStorage::for_server_database(&original).unwrap();
+    let scope = storage.workspace("workspace").unwrap();
+    let registration = SubjektivStore::register(&scope).unwrap();
+    let subject_store = SubjektivStore::open(&scope, &registration).unwrap();
+    let subject = subject_store
+        .create_subject(SubjectRole::new("synthetic").unwrap())
+        .unwrap()
+        .id;
+    let removed_subject = populated.then(|| {
+        subject_store
+            .create_subject(SubjectRole::new("synthetic").unwrap())
+            .unwrap()
+            .id
+    });
+    let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
+    let parent = WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000001").unwrap());
+    let successor =
+        WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000002").unwrap());
+    let worker_id = parent.worker_id.to_string();
+    let mut seeded = None;
+    // One SQLite v157 archive: access/JTI and Ticket history from archive_at,
+    // Worker launch facts, Subject policy/config, and a fixed lifecycle delivery.
+    let archive = archive_at(&host, &original, |db| {
+        seed_worker_with_recipient(db, &worker_id, |db| {
+            let actor = db
+                .query_row("SELECT account_id,user_id FROM users", [], |row| {
+                    Ok(RequestActor {
+                        account_id: row.get(0)?,
+                        user_id: row.get(1)?,
+                        handle: "rehearsal-admin".into(),
+                        display_name: "Rehearsal admin".into(),
+                        auth_method: ActorAuthMethod::ApiToken,
+                    })
+                })
+                .unwrap();
+            let store = SqliteWorkspaceStore::open(&original).unwrap();
+            let schema = WorkspaceConfigSchemaBundle::compose([PermissionConfigSchemaProvider
+                .contribution()
+                .unwrap()])
+            .unwrap();
+            store
+                .ensure_workspace_config_materialized_with_schema(
+                    "workspace",
+                    "2025-01-01T00:00:00Z",
+                    schema,
+                )
+                .unwrap();
+            let permissions = worker::feature::permissions::builtin_permission_registry(
+                WorkspaceId::parse("workspace").unwrap(),
+            )
+            .unwrap();
+            store
+                .enroll_created_subject_policy(
+                    "workspace",
+                    &actor.account_id,
+                    &subject_store,
+                    &subject,
+                    || Ok(((), permissions.host().clone())),
+                )
+                .unwrap()
+                .unwrap();
+            let old_policy = store
+                .subject_permission_policy_state("workspace", &subject)
+                .unwrap();
+            assert!(old_policy.0.is_some() && old_policy.1.is_some());
+            let (id, target) = seed_prepared_lifecycle(
+                db,
+                &successor,
+                &identity.public_key,
+                "run:combined:terminal",
+                CONTENT,
+                "original",
+            );
+            if let Some(removed_subject) = &removed_subject {
+                fully_populated_rehearsal::seed(db);
+                seed_subject_history(
+                    db,
+                    &store,
+                    &subject_store,
+                    &actor.account_id,
+                    removed_subject,
+                );
+                // Open of the SQLite store drains these old Job migrations.
+                // Retain their pending evidence only after all fixture opens.
+                fully_populated_rehearsal::seed_job_reference_migration(db);
+                db.execute_batch("ANALYZE main;").unwrap();
+            }
+            extra(db, &successor, &identity.public_key, &id, &target);
+            seeded = Some((actor, old_policy, id, target));
+        });
+    });
+    let (actor, old_policy, id, target) = seeded.unwrap();
+    CombinedFixture {
+        host,
+        root,
+        original,
+        subject_store,
+        subject,
+        identity,
+        parent,
+        successor,
+        archive,
+        actor,
+        old_policy,
+        id,
+        target,
+    }
 }
 
 fn seed_subject_history(

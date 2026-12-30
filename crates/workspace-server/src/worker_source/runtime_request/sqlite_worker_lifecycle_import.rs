@@ -6,9 +6,8 @@
 //! turn that case into an unaccepted delivery that can be replayed.
 use super::{Connection, Result, reject};
 
-/// No native acceptance source is wired to this importer yet. This check is
-/// read-only, precedes target admission, and does not authorize importing any
-/// other lifecycle records (those still face the inventory and role checks).
+/// Keep the sealed archive interface conservative. The stopped-source
+/// workflow instead preserves indeterminate requests without adding ACKs.
 pub(super) fn reject_unproven_acceptances(conn: &Connection) -> Result<()> {
     let indeterminate = conn.query_row(
         "SELECT EXISTS (
@@ -61,7 +60,7 @@ fn unknown() -> crate::Error {
 impl Snapshot {
     pub(super) fn read(
         conn: &Connection,
-        sources: &[FencedLifecycleReceiptSource],
+        sources: Option<&[FencedLifecycleReceiptSource]>,
     ) -> Result<Self> {
         let offers = OFFERS.read(conn)?;
         for offer in &offers {
@@ -84,7 +83,8 @@ impl Snapshot {
         };
         let mut stmt = conn.prepare(
             "SELECT s.workspace_id,s.input_event_id,s.kind,s.mr_owner_operation_id,s.facts_json,
-                    d.workspace_id,d.delivery_id,d.disposition,d.purpose,r.content,r.target_json,a.target_json
+                    d.workspace_id,d.delivery_id,d.disposition,d.purpose,r.content,r.target_json,a.target_json,
+                    s.actor,s.event_index
              FROM main.notification_sources s
              LEFT JOIN main.notification_decisions d ON s.sequence=d.source_sequence
              LEFT JOIN main.notification_requests r ON (r.workspace_id,r.delivery_id)=(d.workspace_id,d.delivery_id)
@@ -105,6 +105,8 @@ impl Snapshot {
             let content: Option<String> = row.get(9)?;
             let target: Option<String> = row.get(10)?;
             let ack: Option<String> = row.get(11)?;
+            let actor: Option<String> = row.get(12)?;
+            let event_index: Option<i64> = row.get(13)?;
             let source: WorkerLifecycleNotification =
                 serde_json::from_str(&facts).map_err(|_| unknown())?;
             let saved_grant = grant(conn, &workspace, &source.grant_id).map_err(|_| unknown())?;
@@ -113,6 +115,8 @@ impl Snapshot {
                 .map_err(|_| unknown())?;
             if kind != "worker_lifecycle"
                 || !owner.is_empty()
+                || actor.is_some()
+                || event_index.is_some()
                 || decision_workspace.as_deref() != Some(&workspace)
                 || decision_delivery.as_deref() != Some(&id)
                 || purpose.as_deref() != Some("attention")
@@ -122,7 +126,8 @@ impl Snapshot {
                 return Err(unknown());
             }
             match (disposition.as_deref(), content, target, ack) {
-                (Some("suppress"), None, None, None) => (),
+                // An unprepared decision has no fixed recipient or acceptance.
+                (Some("suppress" | "deliver"), None, None, None) => (),
                 (Some("deliver"), Some(content), Some(target_json), ack) => {
                     if content.is_empty() || content.len() > 8192 || content.contains('\0') {
                         return Err(unknown());
@@ -139,10 +144,14 @@ impl Snapshot {
                     // successor. Preserve an exact saved ack as historical evidence;
                     // otherwise verify only against the saved target and binding,
                     // never the spawn parent or a newly resolved recipient.
-                    let receipt = match ack.as_deref() {
-                        Some(saved) if saved == target_json => None,
-                        Some(_) => return Err(unknown()),
-                        None => {
+                    let acceptance = match (ack.as_deref(), sources) {
+                        (Some(saved), _) if saved == target_json => Some((None, None)),
+                        (Some(_), _) => return Err(unknown()),
+                        // Without receipt authority, this immutable request is
+                        // indeterminate, not evidence of non-acceptance. The
+                        // product does not dispatch from this ledger.
+                        (None, None) => None,
+                        (None, Some(sources)) => {
                             let public_key: String = conn
                                 .query_row(
                                     "SELECT public_key FROM main.workspace_runtime_bindings
@@ -166,26 +175,30 @@ impl Snapshot {
                             if candidates.next().is_some() {
                                 return Err(unknown());
                             }
-                            Some(
-                                original
-                                    .verify_acceptance(
-                                        &workspace,
-                                        &target.worker.runtime_id,
-                                        &public_key,
-                                        worker_id,
-                                        &id,
-                                        &content,
-                                    )
-                                    .map_err(|_| unknown())?,
-                            )
+                            let receipt = original
+                                .verify_acceptance(
+                                    &workspace,
+                                    &target.worker.runtime_id,
+                                    &public_key,
+                                    worker_id,
+                                    &id,
+                                    &content,
+                                )
+                                .map_err(|_| unknown())?;
+                            Some((
+                                Some(receipt.session_id.to_string()),
+                                Some(receipt.segment_id.to_string()),
+                            ))
                         }
                     };
-                    this.acks.push(vec![
-                        Cell::Text(Some(workspace.clone())),
-                        Cell::Text(Some(id.clone())),
-                        Cell::Text(receipt.map(|r| r.session_id.to_string())),
-                        Cell::Text(receipt.map(|r| r.segment_id.to_string())),
-                    ]);
+                    if let Some((session, segment)) = acceptance {
+                        this.acks.push(vec![
+                            Cell::Text(Some(workspace.clone())),
+                            Cell::Text(Some(id.clone())),
+                            Cell::Text(session),
+                            Cell::Text(segment),
+                        ]);
+                    }
                     this.requests.push(vec![
                         Cell::Text(Some(workspace)),
                         Cell::Text(Some(id)),
@@ -193,8 +206,8 @@ impl Snapshot {
                         Cell::Text(Some(target_json)),
                     ]);
                 }
-                // Never treat an unsent-looking row or missing decision as a
-                // dispatch decision made by this synthetic importer.
+                // Missing decisions and contradictory request/ACK evidence
+                // are not states produced by the SQLite writer.
                 _ => return Err(unknown()),
             }
         }

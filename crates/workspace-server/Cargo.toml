@@ -85,6 +85,7 @@ libc.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+yoi-e2e = { path = "../../tests/e2e" }
 tempfile.workspace = true
 yoi-workspace-server = { path = ".", features = ["test-support"] }
 subjektiv = { workspace = true, features = ["test-support"] }

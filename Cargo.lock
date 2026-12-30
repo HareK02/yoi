@@ -7920,6 +7920,7 @@ dependencies = [
  "worker-runtime",
  "workspace-drive",
  "yoi",
+ "yoi-e2e",
  "yoi-plugin-runtime",
  "yoi-workspace-server",
  "zeroize",

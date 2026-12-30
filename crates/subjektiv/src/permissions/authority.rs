@@ -73,6 +73,14 @@ impl PermissionAuthorityGuard<'_> {
         require_subject_in_connection(&self.transaction, subject)?;
         Ok(())
     }
+    pub fn require_active_subject(&self, subject: &str) -> Result<()> {
+        validate_authorization_identifier(subject).map_err(SubjektivError::InvalidRecord)?;
+        let record = require_subject_in_connection(&self.transaction, subject)?;
+        if record.id != subject || record.state != SubjectState::Active {
+            return Err(SubjektivError::PermissionAuthorityConflict);
+        }
+        Ok(())
+    }
     pub fn subject_permission_enrollment(
         &self,
         subject: &str,
@@ -91,6 +99,34 @@ impl PermissionAuthorityGuard<'_> {
     }
 }
 impl SubjektivStore {
+    /// Read permission evidence from a private capture whose original owner
+    /// and physical identity the offline Host importer has verified. This
+    /// opens no native path, applies no migration, and grants no authority.
+    pub fn read_captured_permission_authority<T>(
+        connection: &Connection,
+        workspace: &str,
+        read: impl FnOnce(&PermissionAuthorityGuard<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if !connection.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(SubjektivError::PermissionAuthorityConflict);
+        }
+        let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+        let bound_scope: String = transaction.query_row(
+            "SELECT workspace_id FROM store_scope WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if bound_scope != workspace {
+            return Err(SubjektivError::PermissionAuthorityConflict);
+        }
+        let applied = transaction
+            .prepare("SELECT version,name FROM __yoi_feature_schema_migrations ORDER BY version")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        crate::storage_formats::validate(&transaction, &applied)?;
+        read(&PermissionAuthorityGuard { transaction })
+    }
+
     pub fn with_permission_authority_guard<T>(
         &self,
         expected: &DatabaseIdentity,

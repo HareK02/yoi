@@ -54,9 +54,67 @@ pub(super) fn verify_placement(
     Ok(host.binding())
 }
 
+use crate::{FeatureStorage, sqlite_import_files::SealedCopy};
+use subjektiv::{SubjektivStore, permissions::PermissionAuthorityGuard};
+
+/// The Host transfer already fences the stopped catalog. Keep all native
+/// copies and recheck their original paths alongside the catalog and owner
+/// ledger; never open the original Subject store in migration mode.
+pub(super) struct CapturedSubjects<'a> {
+    storage: &'a FeatureStorage,
+    owner: &'a SealedCopy,
+    copies: Vec<SealedCopy>,
+}
+
+impl<'a> CapturedSubjects<'a> {
+    pub(super) fn new(storage: &'a FeatureStorage, owner: &'a SealedCopy) -> Self {
+        Self {
+            storage,
+            owner,
+            copies: Vec::new(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        workspace: &str,
+        inspect: impl FnOnce(&PermissionAuthorityGuard<'_>) -> subjektiv::Result<Result<()>>,
+    ) -> Result<()> {
+        let unavailable =
+            || reject("cannot verify original native Subject store in the retained Host placement");
+        let scope = self
+            .storage
+            .workspace(workspace)
+            .map_err(|_| unavailable())?;
+        let feature = subjektiv::SUBJEKTIV_FEATURE_ID;
+        let path = scope
+            .database_path_for_capture(feature)
+            .map_err(|_| unavailable())?;
+        let copy = SealedCopy::capture(&path, false)?;
+        let snapshot = copy.read_sealed()?;
+        scope
+            .verify_captured_database(
+                feature,
+                &self.owner.read_sealed()?,
+                &snapshot,
+                copy.device_inode(),
+            )
+            .map_err(|_| unavailable())?;
+        SubjektivStore::read_captured_permission_authority(&snapshot, workspace, inspect)
+            .map_err(|_| unavailable())??;
+        self.copies.push(copy);
+        Ok(())
+    }
+
+    pub(super) fn recheck(&self) -> Result<()> {
+        self.copies.iter().try_for_each(SealedCopy::recheck)
+    }
+}
+
 pub(super) fn validate(
     conn: &Connection,
     native: &[subjektiv::SubjektivStore],
+    mut captured: Option<&mut CapturedSubjects<'_>>,
     active_start_subjects: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<()> {
     for (sql, reason) in [
@@ -130,49 +188,39 @@ pub(super) fn validate(
             .insert(subject.into());
     }
     for (workspace, subjects) in workspaces {
-        let mut stores = native.iter().filter(|s| s.scope_id() == workspace);
-        let store = stores.next().filter(|_| stores.next().is_none()).ok_or_else(|| {
-            reject("SQLite Subject rows require exactly one original native Subject store per Workspace")
-        })?;
-        let identity = store
-            .database_identity()
-            .map_err(|_| reject("SQLite native Subject store identity unavailable"))?;
-        // Start admission requires an active Subject, not only an existing
-        // record. Like the guarded checks below, this is a read of the original
-        // native store under the conversion requirement to exclude all writers.
-        if let Some(starts) = active_start_subjects.get(&workspace) {
-            for subject in starts {
-                identifier(subject)?;
-                let active = store
-                    .subject(subject)
-                    .map_err(|_| {
-                        reject("SQLite native Subject Body Start source could not be read")
-                    })?
-                    .is_some_and(|record| {
-                        record.id == *subject && record.state == subjektiv::SubjectState::Active
-                    });
-                if !active {
-                    return Err(reject(
-                        "SQLite native Subject Body Start source is missing or inactive",
-                    ));
+        let inspect = |guard: &PermissionAuthorityGuard<'_>| {
+            Ok(subjects.iter().try_for_each(|subject| {
+                if active_start_subjects
+                    .get(&workspace)
+                    .is_some_and(|starts| starts.contains(subject))
+                {
+                    identifier(subject)?;
+                    guard.require_active_subject(subject).map_err(|_| {
+                        reject("SQLite native Subject Body Start source is missing or inactive")
+                    })?;
                 }
-            }
+                let source = guard.subject_permission_enrollment(subject).map_err(|_| {
+                    reject(
+                        "SQLite native Subject is missing or its enrollment source is unavailable",
+                    )
+                })?;
+                validate_policy_history(conn, &workspace, subject, source)
+            }))
+        };
+        if let Some(captured) = captured.as_deref_mut() {
+            captured.read(&workspace, inspect)?;
+        } else {
+            let mut stores = native.iter().filter(|s| s.scope_id() == workspace);
+            let store = stores.next().filter(|_| stores.next().is_none()).ok_or_else(|| {
+                reject("SQLite Subject rows require exactly one original native Subject store per Workspace")
+            })?;
+            let identity = store
+                .database_identity()
+                .map_err(|_| reject("SQLite native Subject store identity unavailable"))?;
+            store
+                .with_permission_authority_guard(&identity, inspect)
+                .map_err(|_| reject("SQLite native Subject authority could not be inspected"))??;
         }
-        // Old Host and native writers must already be fenced. The guard checks
-        // identity/existence/deletion as in product admission; it writes nothing.
-        store
-            .with_permission_authority_guard(&identity, |guard| {
-                Ok(subjects.iter().try_for_each(|subject| {
-                    guard.require_subject(subject).map_err(|_| {
-                        reject("SQLite native Subject is missing or not admissible")
-                    })?;
-                    let source = guard.subject_permission_enrollment(subject).map_err(|_| {
-                        reject("SQLite native Subject enrollment source unavailable")
-                    })?;
-                    validate_policy_history(conn, &workspace, subject, source)
-                }))
-            })
-            .map_err(|_| reject("SQLite native Subject authority could not be inspected"))??;
     }
     Ok(())
 }

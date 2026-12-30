@@ -133,14 +133,29 @@ impl PostgresCatalog {
                 )?)?;
             }
         }
-        let archived =
-            Snapshot::read_with_subjects_and_placement(source.path(), &[], input.drive_root)?;
+        let mut native = host
+            .as_ref()
+            .map(|(host, owner, ..)| subject_import::CapturedSubjects::new(&host.storage, owner));
+        let archived = Snapshot::read_snapshot(
+            source.path(),
+            &[],
+            input.drive_root,
+            if input.sealed_archive {
+                LifecycleImport::Archive
+            } else {
+                LifecycleImport::StoppedSource
+            },
+            native.as_mut(),
+        )?;
         if !input.sealed_archive {
             validate_signing_material(source.path(), input.signing_material_dir)?;
         }
         let placement = host.as_ref().map(|(host, ..)| host.binding());
         let recheck = || -> Result<()> {
             source.recheck()?;
+            if let Some(native) = &native {
+                native.recheck()?;
+            }
             if let Some((host, owner, ..)) = &host {
                 owner.recheck()?;
                 host.verify_retained_import_source(&source, owner)?;
@@ -1423,6 +1438,12 @@ struct Snapshot {
     external_workdir_observation_next: i64,
 }
 
+enum LifecycleImport<'a> {
+    Archive,
+    StoppedSource,
+    WithReceipts(&'a [FencedLifecycleReceiptSource]),
+}
+
 impl Snapshot {
     fn read(path: &Path) -> Result<Self> {
         Self::read_with_subjects(path, &[])
@@ -1449,10 +1470,33 @@ impl Snapshot {
         data_root: Option<&Path>,
         original_runtimes: Option<&[FencedLifecycleReceiptSource]>,
     ) -> Result<Self> {
+        Self::read_snapshot(
+            path,
+            native_subjects,
+            data_root,
+            match original_runtimes {
+                Some(sources) => LifecycleImport::WithReceipts(sources),
+                None => LifecycleImport::Archive,
+            },
+            None,
+        )
+    }
+
+    fn read_snapshot(
+        path: &Path,
+        native_subjects: &[subjektiv::SubjektivStore],
+        data_root: Option<&Path>,
+        mode: LifecycleImport<'_>,
+        captured_subjects: Option<&mut subject_import::CapturedSubjects<'_>>,
+    ) -> Result<Self> {
         let conn = open_archive(path)?;
-        let lifecycle = match original_runtimes {
-            Some(sources) => lifecycle_notifications::Snapshot::read(&conn, sources)?,
-            None => {
+        let lifecycle_checked = !matches!(mode, LifecycleImport::Archive);
+        let lifecycle = match mode {
+            LifecycleImport::WithReceipts(sources) => {
+                lifecycle_notifications::Snapshot::read(&conn, Some(sources))?
+            }
+            LifecycleImport::StoppedSource => lifecycle_notifications::Snapshot::read(&conn, None)?,
+            LifecycleImport::Archive => {
                 lifecycle_notifications::reject_unproven_acceptances(&conn)?;
                 lifecycle_notifications::Snapshot::default()
             }
@@ -1473,7 +1517,7 @@ impl Snapshot {
             TICKET_RAW_FRONTMATTER,
         ]);
         mapped.extend(service_import::TABLES.iter().map(|table| table.name));
-        if original_runtimes.is_some() {
+        if lifecycle_checked {
             mapped.push("worker_lifecycle_scan_offers");
         }
         require_supported_inventory_with_lifecycle(
@@ -1490,7 +1534,7 @@ impl Snapshot {
                 mr_import::SOURCE_OBSERVATIONS,
                 worker_runtime_diagnostics::PROJECTION_DIAGNOSTICS,
             ],
-            original_runtimes.is_some(),
+            lifecycle_checked,
         )?;
         configuration::validate(&conn)?;
         legacy_assets::validate(&conn)?;
@@ -1561,7 +1605,7 @@ impl Snapshot {
                 return Err(reject(reason));
             }
         }
-        if original_runtimes.is_none()
+        if !lifecycle_checked
             && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.notification_sources WHERE role='worker_lifecycle')", [], |r| r.get::<_, bool>(0))?
         {
             return Err(reject("unsupported notification source role/scope or nonpositive sequence"));
@@ -1593,10 +1637,14 @@ impl Snapshot {
         mr_import::validate(&conn)?;
         implementation_results::validate(&conn)?;
         let active_start_subjects = feature_create::validate(&conn)?;
-        subject_import::validate(&conn, native_subjects, &active_start_subjects)?;
-        // Only the explicit offline path already reconciled every lifecycle
-        // source, decision, prepared request and saved or recovered ack.
-        validate_user_notifications(&conn, original_runtimes.is_some())?;
+        subject_import::validate(
+            &conn,
+            native_subjects,
+            captured_subjects,
+            &active_start_subjects,
+        )?;
+        // Lifecycle sources use the separately checked fixed delivery ledger.
+        validate_user_notifications(&conn, lifecycle_checked)?;
         ticket_history::validate(&conn)?;
         validate_related_workers(&conn)?;
         ticket_notifications::validate(&conn)?;

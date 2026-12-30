@@ -1126,6 +1126,47 @@ impl ScopedFeatureStorage {
         Ok(binding.identity)
     }
 
+    /// Returns the path to capture offline; this observes no ownership and
+    /// does not open or provision any files. Check the capture with
+    /// [`Self::verify_captured_database`] before using it as evidence.
+    pub fn database_path_for_capture(&self, feature: &str) -> Result<PathBuf> {
+        let feature = validate_identifier("Feature", feature)?;
+        Ok(self
+            .manager
+            .feature_dir(&self.scope_id)
+            .join(format!("{feature}.sqlite")))
+    }
+
+    /// Verify a private, read-only capture against completed ownership, not
+    /// just the database's self-reported identity. The caller must fence old
+    /// writers and recheck both captures before publishing a result.
+    pub fn verify_captured_database(
+        &self,
+        feature: &str,
+        owner: &Connection,
+        database: &Connection,
+        original_device_inode: (u64, u64),
+    ) -> Result<()> {
+        let feature = validate_identifier("Feature", feature)?;
+        let scope = &self.scope_id;
+        if !owner.is_readonly(rusqlite::MAIN_DB)?
+            || !database.is_readonly(rusqlite::MAIN_DB)?
+            || owner::Lifecycle::deleted(owner, scope)?
+        {
+            return Err(FeatureStorageError::Identity(
+                "ineligible Feature database capture".into(),
+            ));
+        }
+        let binding = owner::Lifecycle::current_binding(owner, scope, feature)?
+            .ok_or_else(|| FeatureStorageError::Identity("no completed ownership record".into()))?;
+        if (binding.device, binding.inode) != original_device_inode {
+            return Err(FeatureStorageError::Identity(
+                "captured file differs from completed ownership".into(),
+            ));
+        }
+        binding.check_database(database)
+    }
+
     /// Opens only an already-owned DB. Missing files and unfinished adoption
     /// never become requests to create a replacement.
     pub fn open_existing(
