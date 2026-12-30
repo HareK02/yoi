@@ -26,7 +26,10 @@ const SEED: &str = r#"
         (workspace_id, runtime_id, display_name, base_url, public_key, public_key_fingerprint,
          binding_id, authentication_mode, created_at, updated_at, revoked_at)
     VALUES ('workspace','still-bound','Pending removal','http://127.0.0.1:12345','public-pending',
-            'fp-pending','pending-generation','workspace_identity','t0','t1',NULL);
+            'fp-pending','pending-generation','workspace_identity','t0','t1',NULL),
+           -- A later re-registration may keep the Runtime ID, but not its removed binding generation.
+           ('workspace','gone-runtime','New generation','http://127.0.0.1:12347','public-new',
+            'fp-new','generation-after-removal','workspace_identity','t6','t6',NULL);
 
     -- Only the pending operation still has its source binding.
     INSERT INTO runtime_removal_operations
@@ -72,6 +75,11 @@ fn removal_receipt_preflight_rejects_inconsistent_identities_and_progress() {
         (
             "UPDATE runtime_removal_operations SET runtime_id='embedded-worker-runtime'
              WHERE operation_id='cleanup'",
+            RUNTIME_STATE,
+        ),
+        (
+            "UPDATE workspace_runtime_bindings SET binding_id='gone-generation'
+             WHERE (workspace_id,runtime_id)=('workspace','gone-runtime')",
             RUNTIME_STATE,
         ),
         (
@@ -296,6 +304,23 @@ async fn combined_offline_import_preserves_seven_tables_and_refuses_removal_auth
         .await
         .unwrap();
     catalog.validate_retained_removal_receipts().await.unwrap();
+    for generation in ["gone-generation", "generation-after-removal"] {
+        observer
+            .execute(
+                "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id=$1
+            WHERE (workspace_id,runtime_id)=('workspace','gone-runtime')",
+                &[&generation],
+            )
+            .await
+            .unwrap();
+        let result = catalog.validate_retained_removal_receipts().await;
+        if generation == "gone-generation" {
+            assert!(matches!(result, Err(Error::Config(reason))
+                if reason.contains("Runtime removal contradicts its binding identity")));
+        } else {
+            result.unwrap();
+        }
+    }
     drop(catalog);
 
     observer.batch_execute("CREATE TEMP TABLE saved_receipt AS TABLE yoi_catalog.legacy_repository_unregistration_receipts; DELETE FROM yoi_catalog.legacy_repository_unregistration_receipts;").await.unwrap();

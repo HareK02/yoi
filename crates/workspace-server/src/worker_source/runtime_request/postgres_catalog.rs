@@ -631,7 +631,27 @@ impl PostgresCatalog {
                        OR (d.job_purge_receipt_json IS NOT NULL AND
                            (d.job_purge_receipt_json::json->>'workspace_id',d.job_purge_receipt_json::json->>'worker_id',
                             d.job_purge_receipt_json::json->>'operation_id',d.job_purge_receipt_json::json->>'input_fingerprint')
-                           IS DISTINCT FROM (d.workspace_id,d.worker_id,d.operation_id,d.input_fingerprint)))",
+                           IS DISTINCT FROM (d.workspace_id,d.worker_id,d.operation_id,d.input_fingerprint)))
+                 OR EXISTS (
+                    SELECT 1 FROM legacy_subject_deletion_workers w
+                    JOIN legacy_subject_deletions parent USING (workspace_id,subject_id)
+                    LEFT JOIN legacy_subject_deletion_removals d USING (workspace_id,subject_id,runtime_id,worker_id)
+                    WHERE (parent.completed=1 OR (parent.jobs_erased=1 AND w.is_job=1))
+                      AND (
+                        (d.operation_id IS NOT NULL AND d.completed<>1)
+                        OR (d.operation_id IS NULL AND w.originals_absent=0
+                            AND w.prior_removal_operation_id IS NULL
+                            AND NOT EXISTS (
+                                SELECT 1 FROM legacy_worker_removal_operations r
+                                WHERE (r.workspace_id,r.runtime_id,r.worker_id)=(w.workspace_id,w.runtime_id,w.worker_id)
+                                  AND r.state='succeeded' AND r.metadata_disposition='tombstone'
+                                  AND ((w.is_job=1 AND r.session_disposition='purge' AND r.diagnostics_disposition='purge')
+                                    OR (w.is_job=0 AND r.session_disposition='archive' AND r.archive_retention_kind='forever'
+                                        AND r.diagnostics_disposition='retain')))
+                            AND NOT (w.is_job=0 AND EXISTS (
+                                SELECT 1 FROM subject_create_recoveries r
+                                WHERE (r.workspace_id,r.runtime_id,r.worker_id)=(w.workspace_id,w.runtime_id,w.worker_id)
+                                  AND r.completed=1)))))",
                 &[],
             ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
             if inconsistent {
@@ -650,6 +670,9 @@ impl PostgresCatalog {
                 let inconsistent: bool = tx.query_one(
                     "SELECT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
                      WHERE (r.state='pending' AND NOT EXISTS (SELECT 1 FROM workspace_runtime_bindings b
+                         WHERE (b.workspace_id,b.runtime_id,b.binding_id) =
+                               (r.workspace_id,r.runtime_id,r.expected_binding_id)))
+                       OR (r.binding_removed=1 AND EXISTS (SELECT 1 FROM workspace_runtime_bindings b
                          WHERE (b.workspace_id,b.runtime_id,b.binding_id) =
                                (r.workspace_id,r.runtime_id,r.expected_binding_id)))
                        OR (r.state='cleanup_pending' AND EXISTS (SELECT 1 FROM workspace_runtime_bindings b
@@ -965,9 +988,9 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         return Err(unsupported_version());
     }
     match (version, lifecycle, workdir_origin) {
-        (VERSION, [true, true, true, true], [true, true, true]) => return Ok(()),
-        (32, [true, true, true, true], [false, false, false]) => (),
-        (31, [false, false, false, false], [false, false, false]) => install_v32(tx).await?,
+        (VERSION, [true, true, true, true], [true, true, true, true]) => return Ok(()),
+        (32, [true, true, true, true], [false, false, false, false]) => (),
+        (31, [false, false, false, false], [false, false, false, false]) => install_v32(tx).await?,
         _ => return Err(unsupported_version()),
     }
     install_v33(tx).await?;
@@ -1000,11 +1023,17 @@ async fn install_v32(tx: &Transaction<'_>) -> Result<()> {
         .map_err(unavailable)
 }
 
-async fn workdir_removal_origin_shape(tx: &Transaction<'_>) -> Result<[bool; 3]> {
+async fn workdir_removal_origin_shape(tx: &Transaction<'_>) -> Result<[bool; 4]> {
     let row = tx.query_one(
         "SELECT EXISTS (SELECT 1 FROM pg_attribute
                         WHERE attrelid=to_regclass('yoi_catalog.workdir_removal_operations')
                           AND attname='operation_origin' AND NOT attisdropped),
+                EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_attrdef d
+                          ON (d.adrelid,d.adnum)=(a.attrelid,a.attnum)
+                        WHERE a.attrelid=to_regclass('yoi_catalog.workdir_removal_operations')
+                          AND a.attname='operation_origin' AND NOT a.attisdropped AND a.attnotnull
+                          AND a.atttypid='text'::regtype
+                          AND pg_get_expr(d.adbin,d.adrelid)='''unknown''::text'),
                 EXISTS (SELECT 1 FROM pg_constraint
                         WHERE conrelid=to_regclass('yoi_catalog.workdir_removal_operations')
                           AND conname='workdir_removal_operation_origin' AND convalidated),
@@ -1014,7 +1043,7 @@ async fn workdir_removal_origin_shape(tx: &Transaction<'_>) -> Result<[bool; 3]>
                           AND tgfoid=to_regprocedure('yoi_catalog.guard_workdir_removal_origin()'))",
         &[],
     ).await.map_err(unavailable)?;
-    Ok([row.get(0), row.get(1), row.get(2)])
+    Ok([row.get(0), row.get(1), row.get(2), row.get(3)])
 }
 
 async fn install_v33(tx: &Transaction<'_>) -> Result<()> {

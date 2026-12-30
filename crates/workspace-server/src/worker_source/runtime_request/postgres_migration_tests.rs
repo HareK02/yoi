@@ -7,6 +7,7 @@ use super::{
     CATALOG_ID, Error, OpenCatalog, PgFixture, PgSession, PostgresCatalog, VERSION, endpoint,
     seed_v13_catalog,
 };
+use crate::workdir_removal::WorkdirRemovalAttemptOwner;
 
 async fn seed_linked_mr(db: &Client) {
     db.batch_execute(
@@ -163,7 +164,12 @@ async fn upgrade_shape(db: &Client) -> UpgradeShape {
                     to_regprocedure('yoi_catalog.guard_workdir_removal_origin()') IS NOT NULL,
                     EXISTS (SELECT FROM pg_trigger
                         WHERE tgrelid = 'yoi_catalog.workdir_removal_operations'::regclass
-                          AND tgname = 'workdir_removal_origin_guard' AND tgenabled = 'O')
+                          AND tgname = 'workdir_removal_origin_guard' AND tgenabled = 'O'),
+                    EXISTS (SELECT FROM pg_attribute a JOIN pg_attrdef d
+                        ON (d.adrelid,d.adnum) = (a.attrelid,a.attnum)
+                        WHERE a.attrelid = 'yoi_catalog.workdir_removal_operations'::regclass
+                          AND a.attname = 'operation_origin' AND NOT a.attisdropped
+                          AND pg_get_expr(d.adbin,d.adrelid) = '''unknown''::text')
                 ]
              FROM yoi_catalog.catalog_identity",
             &[],
@@ -187,7 +193,7 @@ fn complete_shape(version: i32) -> UpgradeShape {
         raw_column: version >= 31,
         removals: vec![version >= 31; 6],
         lifecycle: vec![version >= 32; 4],
-        workdir_origin: vec![version >= 33; 4],
+        workdir_origin: vec![version >= 33; 5],
     }
 }
 
@@ -977,58 +983,85 @@ async fn v33_distinguishes_retained_workdir_removals_from_new_pg_admissions() {
         "unknown",
     );
 
-    // Reusing the Workdir cannot bypass the pending fence with a new operation ID.
-    let error = db
-        .execute(
-            INSERT_WORKDIR_REMOVAL,
-            &[&"duplicate", &"old-workdir", &"pending"],
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION));
-    assert_eq!(
-        error.as_db_error().unwrap().constraint(),
-        Some("idx_workdir_removal_operations_one_pending")
-    );
+    // A post-upgrade writer that omits the column must not create native evidence.
+    insert_workdir_removal(db, "omitted", "omitted-workdir", "pending").await;
+    let omitted = workdir_removal_row(db, "omitted").await;
+    assert_eq!(omitted["operation_origin"], serde_json::json!("unknown"));
 
     const INSERT_WITH_ORIGIN: &str = "INSERT INTO workdir_removal_operations
         (workspace_id, operation_id, workdir_id, runtime_id, repository_id, request_fingerprint,
-         materialization_fingerprint, source_actor, reason, state, retryable, created_at, updated_at,
-         operation_origin)
-        VALUES ('existing', 'copied', 'copied-workdir', 'runtime', 'repo', 'request',
-                'fixture-materialization', 'account:owner', 'fixture only', 'pending', TRUE, '1', '2', $1)";
+         materialization_fingerprint, source_actor, reason, state, attempt_id, retryable,
+         attempt_owner_pid, attempt_owner_start_marker, created_at, updated_at, operation_origin)
+        VALUES ('existing', $1, $2, 'runtime', 'repo', 'request', 'fixture-materialization',
+                'account:owner', 'fixture only', 'pending', 'original-attempt', TRUE,
+                123, 456, '1', '2', $3)";
     for (origin, state) in [
         (Some("other"), SqlState::CHECK_VIOLATION),
         (None, SqlState::NOT_NULL_VIOLATION),
     ] {
         let error = db
-            .execute(INSERT_WITH_ORIGIN, &[&origin])
+            .execute(
+                INSERT_WITH_ORIGIN,
+                &[&"invalid", &"invalid-workdir", &origin],
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), Some(&state), "origin {origin:?}");
     }
-    db.execute(INSERT_WITH_ORIGIN, &[&"sqlite"]).await.unwrap();
+    // Use the same pending evidence for imported and native rows, changing only origin and IDs.
+    db.execute(
+        INSERT_WITH_ORIGIN,
+        &[&"copied", &"copied-workdir", &"sqlite"],
+    )
+    .await
+    .unwrap();
     let copied = workdir_removal_row(db, "copied").await;
     assert_eq!(copied["operation_origin"], serde_json::json!("sqlite"));
 
-    insert_workdir_removal(db, "native", "native-workdir", "pending").await;
+    // Reusing a Workdir cannot bypass a retained pending fence, even with explicit native origin.
+    for workdir in ["old-workdir", "omitted-workdir", "copied-workdir"] {
+        let error = db
+            .execute(INSERT_WITH_ORIGIN, &[&"duplicate", &workdir, &"postgres"])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION));
+        assert_eq!(
+            error.as_db_error().unwrap().constraint(),
+            Some("idx_workdir_removal_operations_one_pending")
+        );
+    }
+
+    db.execute(
+        INSERT_WITH_ORIGIN,
+        &[&"native", &"native-workdir", &"postgres"],
+    )
+    .await
+    .unwrap();
     let native = workdir_removal_row(db, "native").await;
     assert_eq!(native["operation_origin"], serde_json::json!("postgres"));
+    drop(catalog);
+    let catalog = open().await.unwrap();
     let recoverable = catalog
         .recoverable_workdir_removal_operations("existing", "runtime", 10)
         .await
         .unwrap();
     assert_eq!(recoverable.len(), 1);
-    assert_eq!(recoverable[0].operation_id, "native");
+    let candidate = &recoverable[0];
+    assert_eq!(candidate.operation_id, "native");
+    assert_eq!(candidate.attempt_id.as_deref(), Some("original-attempt"));
     assert_eq!(
-        recoverable[0].attempt_id.as_deref(),
-        Some("original-attempt")
+        candidate.attempt_owner,
+        Some(WorkdirRemovalAttemptOwner {
+            process_id: 123,
+            process_start_marker: 456,
+        })
     );
     for (id, change) in [
         ("old-pending", "attempt_id = 'replacement'"),
         ("old-pending", "state = 'completed'"),
         ("old-pending", "operation_origin = 'postgres'"),
         ("old-completed", "operation_origin = 'postgres'"),
+        ("omitted", "operation_origin = 'postgres'"),
         ("copied", "attempt_id = 'replacement'"),
         ("native", "operation_origin = 'unknown'"),
     ] {
@@ -1045,6 +1078,31 @@ async fn v33_distinguishes_retained_workdir_removals_from_new_pg_admissions() {
             "{id}: {change}"
         );
     }
+    let reclaim = |id, owner| {
+        catalog.reclaim_workdir_removal_attempt_for_recovery(
+            "existing",
+            id,
+            "request",
+            owner,
+            candidate.attempt_owner,
+            candidate.attempt_id.as_deref(),
+        )
+    };
+    let first_owner = WorkdirRemovalAttemptOwner {
+        process_id: 124,
+        process_start_marker: 457,
+    };
+    let second_owner = WorkdirRemovalAttemptOwner {
+        process_id: 125,
+        process_start_marker: 458,
+    };
+    for id in ["old-pending", "omitted", "copied"] {
+        assert!(matches!(
+            reclaim(id, first_owner).await,
+            Err(Error::WorkdirAttachmentConflict(message))
+                if message.contains("is not a native PostgreSQL operation")
+        ));
+    }
     assert_workdir_origin(
         workdir_removal_row(db, "old-pending").await,
         &pending,
@@ -1055,22 +1113,34 @@ async fn v33_distinguishes_retained_workdir_removals_from_new_pg_admissions() {
         &completed,
         "unknown",
     );
+    assert_eq!(workdir_removal_row(db, "omitted").await, omitted);
     assert_eq!(workdir_removal_row(db, "copied").await, copied);
-
-    // Native attempt bookkeeping remains mutable; no provider is invoked.
-    assert_eq!(
-        db.execute(
-            "UPDATE workdir_removal_operations SET attempt_id = 'replacement'
-             WHERE operation_id = 'native' AND state = 'pending'",
-            &[],
-        )
-        .await
-        .unwrap(),
-        1
-    );
-    let mut native = native;
-    native["attempt_id"] = serde_json::json!("replacement");
     assert_eq!(workdir_removal_row(db, "native").await, native);
+
+    // Both recoverers use the same observation; only one can replace the
+    // attempt. This exercises catalog bookkeeping, not provider I/O.
+    let (left, right) = tokio::join!(
+        reclaim("native", first_owner),
+        reclaim("native", second_owner)
+    );
+    let (claimed, stale, winning_owner) = match (left, right) {
+        (Ok(claimed), Err(stale)) => (claimed, stale, first_owner),
+        (Err(stale), Ok(claimed)) => (claimed, stale, second_owner),
+        outcomes => panic!("expected exactly one reclaim, got {outcomes:?}"),
+    };
+    assert!(matches!(
+        stale,
+        Error::WorkdirAttachmentConflict(message) if message.contains("changed after orphan proof")
+    ));
+    assert_eq!(claimed.attempt_owner, Some(winning_owner));
+    let replacement = claimed.attempt_id.as_deref().unwrap();
+    assert_ne!(replacement, "original-attempt");
+    let mut expected = native;
+    expected["attempt_id"] = serde_json::json!(replacement);
+    expected["attempt_owner_pid"] = serde_json::json!(winning_owner.process_id);
+    expected["attempt_owner_start_marker"] = serde_json::json!(winning_owner.process_start_marker);
+    expected["updated_at"] = serde_json::json!(claimed.updated_at);
+    assert_eq!(workdir_removal_row(db, "native").await, expected);
     fixture.stop();
 }
 
@@ -1356,6 +1426,13 @@ async fn prior_and_current_catalogs_reject_partial_combined_shapes() {
     reject(
         "ALTER TABLE legacy_repository_unregistration_receipts DISABLE TRIGGER legacy_repository_unregistration_receipt_immutable",
         "ALTER TABLE legacy_repository_unregistration_receipts ENABLE TRIGGER legacy_repository_unregistration_receipt_immutable",
+    )
+    .await;
+    // An earlier v33 rehearsal schema inferred native origin from omission.
+    // Refuse that shape rather than trusting rows written under that default.
+    reject(
+        "ALTER TABLE workdir_removal_operations ALTER COLUMN operation_origin SET DEFAULT 'postgres'",
+        "ALTER TABLE workdir_removal_operations ALTER COLUMN operation_origin SET DEFAULT 'unknown'",
     )
     .await;
     reject(

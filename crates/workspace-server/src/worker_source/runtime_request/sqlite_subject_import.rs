@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use server_api::{
     authorization::{CurrentSubjectPolicy, SubjectPolicySource, validate_authorization_identifier},
     subject_policy::{
@@ -187,24 +187,28 @@ pub(super) fn validate(
             .or_default()
             .insert(subject.into());
     }
+    // The stopped-source path can inspect the original native placement even
+    // for deletion rows without policy/lease history. The data-only archive
+    // path still supports retaining standalone Backend tables as evidence;
+    // it never treats those rows as proof of native completion.
+    if captured.is_some() {
+        let mut deletions =
+            conn.prepare("SELECT workspace_id,subject_id FROM subject_deletions")?;
+        for row in
+            deletions.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        {
+            let (workspace, subject) = row?;
+            identifier(&subject)?;
+            workspaces.entry(workspace).or_default().insert(subject);
+        }
+    }
     for (workspace, subjects) in workspaces {
         let inspect = |guard: &PermissionAuthorityGuard<'_>| {
             Ok(subjects.iter().try_for_each(|subject| {
-                if active_start_subjects
+                let has_active_start = active_start_subjects
                     .get(&workspace)
-                    .is_some_and(|starts| starts.contains(subject))
-                {
-                    identifier(subject)?;
-                    guard.require_active_subject(subject).map_err(|_| {
-                        reject("SQLite native Subject Body Start source is missing or inactive")
-                    })?;
-                }
-                let source = guard.subject_permission_enrollment(subject).map_err(|_| {
-                    reject(
-                        "SQLite native Subject is missing or its enrollment source is unavailable",
-                    )
-                })?;
-                validate_policy_history(conn, &workspace, subject, source)
+                    .is_some_and(|starts| starts.contains(subject));
+                validate_subject(conn, guard, &workspace, subject, has_active_start)
             }))
         };
         if let Some(captured) = captured.as_deref_mut() {
@@ -227,6 +231,98 @@ pub(super) fn validate(
 
 fn identifier(value: &str) -> Result<()> {
     validate_authorization_identifier(value).map_err(|_| reject("invalid SQLite Subject identity"))
+}
+
+fn validate_subject(
+    conn: &Connection,
+    guard: &PermissionAuthorityGuard<'_>,
+    workspace: &str,
+    subject: &str,
+    has_active_start: bool,
+) -> Result<()> {
+    let backend: Option<(String, bool, bool)> = conn
+        .query_row(
+            "SELECT operation_id,completed,jobs_erased FROM subject_deletions
+             WHERE workspace_id=?1 AND subject_id=?2",
+            [workspace, subject],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let native = guard.subject_deletion_evidence(subject).map_err(|_| {
+        reject("SQLite native Subject deletion evidence is inconsistent or unavailable")
+    })?;
+    match (native, backend) {
+        (None, None) => {
+            if has_active_start {
+                guard.require_active_subject(subject).map_err(|_| {
+                    reject("SQLite native Subject Body Start source is missing or inactive")
+                })?;
+            }
+            let source = guard.subject_permission_enrollment(subject).map_err(|_| {
+                reject("SQLite native Subject is missing or its enrollment source is unavailable")
+            })?;
+            validate_policy_history(conn, workspace, subject, source)
+        }
+        (Some((receipt, source)), Some((operation, complete, jobs_erased))) => {
+            identifier(&operation)?;
+            if receipt.subject_id != subject
+                || receipt.operation_id != operation
+                || (complete && !jobs_erased)
+                || (receipt.completed && !complete)
+            {
+                return Err(reject(
+                    "SQLite native and Backend Subject deletion receipts disagree",
+                ));
+            }
+            if has_active_start {
+                // A nonterminal Body Start can predate the deletion fence. It
+                // is retention evidence only if Backend prepare snapshotted
+                // each exact Worker; it cannot survive Backend completion.
+                let singleton = subjektiv::subject_worker_singleton_key(subject)
+                    .map_err(|_| reject("invalid SQLite Subject singleton key"))?;
+                let missing: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_create_reservations r
+                     WHERE r.workspace_id=?1 AND r.singleton_key=?3 AND r.state<>'removed'
+                       AND NOT EXISTS (SELECT 1 FROM subject_deletion_workers w
+                         WHERE w.workspace_id=r.workspace_id AND w.subject_id=?2
+                           AND (w.runtime_id,w.worker_id)=(r.runtime_id,r.worker_id)))",
+                    rusqlite::params![workspace, subject, singleton],
+                    |r| r.get(0),
+                )?;
+                if complete || missing {
+                    return Err(reject(
+                        "SQLite Subject Body Start contradicts the Backend deletion inventory",
+                    ));
+                }
+            }
+            if complete {
+                // Backend finish removes *all* policy history before native finish.
+                // Its durable midpoint with a still-pending native receipt is valid.
+                // Terminal create/release history is validated separately above.
+                let has_policy: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_configuration_policies WHERE workspace_id=?1 AND subject_id=?2
+                     UNION ALL SELECT 1 FROM subject_permission_operations WHERE workspace_id=?1 AND subject_id=?2
+                     UNION ALL SELECT 1 FROM subject_permission_enrollments WHERE workspace_id=?1 AND subject_id=?2
+                     UNION ALL SELECT 1 FROM subject_permission_tombstones WHERE workspace_id=?1 AND subject_id=?2)",
+                    [workspace, subject],
+                    |r| r.get(0),
+                )?;
+                if has_policy {
+                    return Err(reject(
+                        "SQLite Backend Subject deletion completion retains Subject policy rows",
+                    ));
+                }
+                Ok(())
+            } else {
+                // Native begin fences authority, not the immutable enrollment
+                // evidence used to verify the retained (non-authorizing) policy.
+                validate_policy_history(conn, workspace, subject, source)
+            }
+        }
+        _ => Err(reject(
+            "SQLite native and Backend Subject deletion receipts disagree",
+        )),
+    }
 }
 
 fn validate_policy_history(

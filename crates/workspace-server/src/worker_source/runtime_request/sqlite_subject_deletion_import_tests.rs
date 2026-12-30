@@ -61,6 +61,217 @@ const TABLES: [(&str, &str, usize); 5] = [
     ("subject_deletion_allocations", "allocation_key", 1),
 ];
 
+const MISSING_WORKER_PROOF: &str =
+    "SQLite Subject deletion progress lacks canonical Worker removal/create recovery receipts";
+const INCOMPLETE_PIN: &str =
+    "SQLite Subject deletion progress has an incomplete pinned Worker removal receipt";
+const PIN_MISMATCH: &str =
+    "SQLite Subject deletion pinned request or receipt does not match retained Worker removal";
+
+// Exercise the SQLite preflight directly, independently of any PG checks.
+fn assert_preflight(db: &Connection, reason: Option<&str>) {
+    let result = super::super::subject_deletion::validate(db);
+    match reason {
+        None => result.unwrap(),
+        Some(expected) => assert!(
+            matches!(&result, Err(Error::Config(actual)) if actual == expected),
+            "expected {expected:?}, got {result:?}"
+        ),
+    }
+}
+
+#[test]
+fn sqlite_subject_deletion_progress_requires_proof_at_each_fence() {
+    let (_dir, path) = worker_archive(SEED);
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO subject_deletions VALUES ('workspace','gone','delete-gone',0,0);
+         INSERT INTO subject_deletion_workers VALUES
+             ('workspace','gone','external','missing-job',1,NULL,0),
+             ('workspace','gone','external','missing-body',0,NULL,0);",
+    )
+    .unwrap();
+    assert_preflight(&db, None); // Neither gate has been reached.
+    db.execute_batch("UPDATE subject_deletions SET completed=1 WHERE subject_id='gone';")
+        .unwrap();
+    assert_preflight(
+        &db,
+        Some("SQLite Subject deletion completion lacks its Job erasure fence"),
+    );
+    db.execute_batch("UPDATE subject_deletions SET jobs_erased=1 WHERE subject_id='gone';")
+        .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Terminal without Job evidence.
+    db.execute_batch("UPDATE subject_deletions SET completed=0 WHERE subject_id='gone';")
+        .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Erasure alone still requires Jobs.
+    db.execute_batch(
+        "UPDATE subject_deletion_workers SET originals_absent=1
+         WHERE subject_id='gone' AND worker_id='missing-job';",
+    )
+    .unwrap();
+    assert_preflight(&db, None); // Non-Job proof can still be pending after erasure.
+    db.execute_batch("UPDATE subject_deletions SET completed=1 WHERE subject_id='gone';")
+        .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Completion also needs non-Jobs.
+    db.execute_batch(
+        "UPDATE subject_deletion_workers SET originals_absent=1 WHERE subject_id='gone';",
+    )
+    .unwrap();
+    assert_preflight(&db, None);
+}
+
+#[test]
+fn sqlite_subject_deletion_unpinned_proof_matches_identity_and_policy() {
+    let (_dir, path) = worker_archive(SEED);
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    // SEED's terminal Subject already demonstrates exact saved prior success
+    // even though its saved success uses purge metadata, not a tombstone.
+    assert_preflight(&db, None);
+    db.execute_batch("UPDATE worker_removal_operations SET runtime_id='revoked' WHERE operation_id='prior-success';")
+        .unwrap();
+    assert_preflight(
+        &db,
+        Some("SQLite Subject deletion prior removal is not the exact saved Worker success"),
+    );
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET runtime_id='external' WHERE operation_id='prior-success';
+         INSERT INTO subject_deletions VALUES ('workspace','unpinned','delete-unpinned',1,1);
+         INSERT INTO subject_deletion_workers VALUES ('workspace','unpinned','external','compensated',0,NULL,0);",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Unpinned cannot reuse the prior's policy.
+    db.execute_batch(
+        "INSERT INTO worker_removal_operations
+            (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
+             worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,
+             archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at)
+         VALUES ('current','current-plan','current-fingerprint','workspace','external','compensated',
+                 't1','policy','digest','archive','tombstone','forever','retain','[]','succeeded','test','t5','t5');",
+    )
+    .unwrap();
+    assert_preflight(&db, None);
+    for (near_match, exact) in [
+        ("workspace_id='also-rehearsal'", "workspace_id='workspace'"),
+        ("runtime_id='revoked'", "runtime_id='external'"),
+        ("worker_id='other'", "worker_id='compensated'"),
+        ("state='failed'", "state='succeeded'"),
+        (
+            "metadata_disposition='purge'",
+            "metadata_disposition='tombstone'",
+        ),
+        (
+            "archive_retention_kind='for_seconds',archive_retention_seconds=60",
+            "archive_retention_kind='forever',archive_retention_seconds=NULL",
+        ),
+        (
+            "diagnostics_disposition='purge'",
+            "diagnostics_disposition='retain'",
+        ),
+    ] {
+        db.execute_batch(&format!(
+            "UPDATE worker_removal_operations SET {near_match} WHERE operation_id='current';"
+        ))
+        .unwrap();
+        assert_preflight(&db, Some(MISSING_WORKER_PROOF));
+        db.execute_batch(&format!(
+            "UPDATE worker_removal_operations SET {exact} WHERE operation_id='current';"
+        ))
+        .unwrap();
+    }
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET state='failed' WHERE operation_id='current';
+         INSERT INTO subject_create_recoveries VALUES
+             ('workspace','revoked','compensated','only',1,'recover','create',1),
+             ('workspace','external','compensated','only',1,'recover-exact','create',0);",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Wrong Runtime or incomplete recovery.
+    db.execute_batch(
+        "UPDATE subject_create_recoveries SET completed=1 WHERE operation_id='recover-exact';",
+    )
+    .unwrap();
+    assert_preflight(&db, None);
+    db.execute_batch("UPDATE subject_deletion_workers SET is_job=1 WHERE subject_id='unpinned';")
+        .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Create recovery cannot prove Job purge.
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET state='succeeded',session_disposition='purge'
+         WHERE operation_id='current';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(MISSING_WORKER_PROOF)); // Job diagnostics must also be purged.
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET diagnostics_disposition='purge'
+         WHERE operation_id='current';",
+    )
+    .unwrap();
+    assert_preflight(&db, None);
+}
+
+#[test]
+fn sqlite_subject_deletion_pin_cannot_be_bypassed_by_absence_or_later_success() {
+    let (_dir, path) = worker_archive(SEED);
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         UPDATE subject_deletion_workers SET originals_absent=1 WHERE subject_id='partial';
+         INSERT INTO worker_removal_operations
+            (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
+             worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,
+             archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at)
+         VALUES ('later','later-plan','later-fingerprint','workspace','external','created',
+                 't2','policy','digest','archive','tombstone','forever','retain','[]','succeeded','test','t5','t5');
+         UPDATE subject_deletions SET jobs_erased=1 WHERE subject_id='partial';",
+    )
+    .unwrap();
+    assert_preflight(&db, None); // A non-Job pin is not held to the erasure gate.
+    db.execute_batch("UPDATE subject_deletions SET completed=1 WHERE subject_id='partial';")
+        .unwrap();
+    assert_preflight(&db, Some(INCOMPLETE_PIN));
+    db.execute_batch(
+        "UPDATE subject_deletions SET completed=0 WHERE subject_id='partial';
+         UPDATE subject_deletion_workers SET is_job=1 WHERE subject_id='partial';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(INCOMPLETE_PIN)); // An unfinished Job pin blocks erasure too.
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET state='succeeded' WHERE operation_id='dispatch';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(INCOMPLETE_PIN)); // The canonical success alone does not finish the pin.
+    db.execute_batch(
+        "UPDATE subject_deletion_removals SET completed=1 WHERE operation_id='dispatch';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(PIN_MISMATCH)); // A completed Job pin must carry its own purge receipt.
+    db.execute_batch(
+        "SAVEPOINT wrong_receipt;
+         UPDATE subject_deletion_removals SET job_purge_receipt_json=json_object(
+             'workspace_id','workspace','worker_id','created','operation_id','dispatch',
+             'input_fingerprint','later-fingerprint') WHERE operation_id='dispatch';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(PIN_MISMATCH));
+    db.execute_batch(
+        "ROLLBACK TO wrong_receipt;
+         RELEASE wrong_receipt;
+         UPDATE subject_deletion_removals SET job_purge_receipt_json=json_object(
+             'workspace_id','workspace','worker_id','created','operation_id','dispatch',
+             'input_fingerprint','dispatch-fingerprint') WHERE operation_id='dispatch';
+         UPDATE subject_deletions SET completed=1 WHERE subject_id='partial';",
+    )
+    .unwrap();
+    assert_preflight(&db, None);
+    db.execute_batch(
+        "UPDATE worker_removal_operations SET input_fingerprint='later-fingerprint'
+         WHERE operation_id='dispatch';",
+    )
+    .unwrap();
+    assert_preflight(&db, Some(PIN_MISMATCH));
+}
+
 async fn assert_retained_subject_fences(config: &Config, subjects: &[&str]) {
     use super::super::super::super::subject_lifecycle::{
         LegacySubjectUse, require_unfenced_subject_use,

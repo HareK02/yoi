@@ -22,6 +22,35 @@ fn count(store: &SubjektivStore, table: &str) -> i64 {
 }
 
 #[test]
+fn deletion_evidence_does_not_restore_native_permission_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let identity = store.database_identity().unwrap();
+    let initial = store
+        .with_permission_authority_guard(&identity, |g| {
+            assert!(g.subject_deletion_evidence(&subject)?.is_none());
+            Ok(g.subject_permission_enrollment(&subject)?.unwrap())
+        })
+        .unwrap();
+    let pending = store.begin_subject_deletion(&subject, "delete").unwrap();
+    let inspect = || {
+        store
+            .with_permission_authority_guard(&identity, |g| {
+                assert!(matches!(
+                    g.subject_permission_enrollment(&subject),
+                    Err(SubjektivError::SubjectNotFound(_))
+                ));
+                Ok(g.subject_deletion_evidence(&subject)?.unwrap())
+            })
+            .unwrap()
+    };
+    assert_eq!(inspect(), (pending, Some(initial)));
+    let completed = store.finish_subject_deletion(&subject, "delete").unwrap();
+    assert_eq!(inspect(), (completed, None));
+}
+
+#[test]
 fn fence_only_denies_content_reads_writes_and_exact_replay_before_purge() {
     let temp = tempfile::tempdir().unwrap();
     let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");

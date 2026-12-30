@@ -24,6 +24,13 @@ use worker_runtime::{
 const RUNTIME: &str = "external";
 const CONTENT: &str = "unchanged lifecycle delivery";
 const FIXTURE_BACKEND: &str = "http://127.0.0.1:0";
+const PENDING_SUBJECT_DELETE: &str = "rehearsal-subject-delete";
+const COMPLETED_SUBJECT_DELETE: &str = "rehearsal-completed-subject-delete";
+const COMPLETED_SUBJECT_RECOVERY: &str = "rehearsal-subject-recovery";
+const COMPLETED_SUBJECT_RELEASE: &str = "rehearsal-subject-release";
+const PENDING_SUBJECT_PINNED_REMOVAL: &str = "rehearsal-subject-pinned-removal";
+const COMPLETED_SUBJECT_JOB: &str = "rehearsal-erased-job";
+const COMPLETED_SUBJECT_JOB_ATTEMPT: &str = "rehearsal-erased-job-attempt";
 
 #[derive(Clone)]
 struct NoModel;
@@ -409,6 +416,8 @@ async fn run_combined_rehearsal(populated: bool) {
         original,
         subject_store,
         subject,
+        pending_subject,
+        completed_subject,
         identity,
         parent,
         successor,
@@ -615,6 +624,40 @@ async fn run_combined_rehearsal(populated: bool) {
     assert_eq!(receipt.get::<_, &str>(2), target);
     assert_eq!(receipt.get::<_, &str>(3), proof.session_id.to_string());
     assert_eq!(receipt.get::<_, &str>(4), proof.segment_id.to_string());
+    if let (Some(pending), Some(completed)) = (&pending_subject, &completed_subject) {
+        for (subject, operation, complete) in [
+            (pending, PENDING_SUBJECT_DELETE, false),
+            (completed, COMPLETED_SUBJECT_DELETE, true),
+        ] {
+            let progress = db
+                .query_one(
+                    "SELECT completed,jobs_erased,
+                   EXISTS(SELECT 1 FROM yoi_catalog.workspace_configuration_policies p
+                          WHERE (p.workspace_id,p.subject_id)=(d.workspace_id,d.subject_id))
+                 FROM yoi_catalog.legacy_subject_deletions d
+                 WHERE workspace_id='workspace' AND subject_id=$1 AND operation_id=$2",
+                    &[subject, &operation],
+                )
+                .await
+                .unwrap();
+            let flag = if complete { 1 } else { 0 };
+            assert_eq!(progress.get::<_, i32>(0), flag);
+            assert_eq!(progress.get::<_, i32>(1), flag);
+            assert_eq!(progress.get::<_, bool>(2), !complete);
+            let native = subject_store.subject_deletion(subject).unwrap().unwrap();
+            assert_eq!(native.operation_id, operation);
+            assert_eq!(native.completed, complete);
+        }
+        let singleton = subjektiv::subject_worker_singleton_key(completed).unwrap();
+        let history = db.query_one(
+            "SELECT EXISTS(SELECT 1 FROM yoi_catalog.subject_create_recoveries
+                           WHERE workspace_id='workspace' AND singleton_key=$1 AND operation_id=$2 AND completed=1),
+                    EXISTS(SELECT 1 FROM yoi_catalog.subject_worker_releases
+                           WHERE workspace_id='workspace' AND singleton_key=$1 AND operation_id=$3 AND completed=1)",
+            &[&singleton, &COMPLETED_SUBJECT_RECOVERY, &COMPLETED_SUBJECT_RELEASE],
+        ).await.unwrap();
+        assert!(history.get::<_, bool>(0) && history.get::<_, bool>(1));
+    }
     drop(db);
     driver.await.unwrap().unwrap();
     assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
@@ -669,6 +712,8 @@ struct CombinedFixture {
     original: PathBuf,
     subject_store: subjektiv::SubjektivStore,
     subject: String,
+    pending_subject: Option<String>,
+    completed_subject: Option<String>,
     identity: RuntimeIdentityMaterial,
     parent: WorkerRef,
     successor: WorkerRef,
@@ -702,16 +747,16 @@ fn prepare_combined(
     let scope = storage.workspace("workspace").unwrap();
     let registration = SubjektivStore::register(&scope).unwrap();
     let subject_store = SubjektivStore::open(&scope, &registration).unwrap();
-    let subject = subject_store
-        .create_subject(SubjectRole::new("synthetic").unwrap())
-        .unwrap()
-        .id;
-    let removed_subject = populated.then(|| {
+    let create_fixture_subject = || {
         subject_store
             .create_subject(SubjectRole::new("synthetic").unwrap())
             .unwrap()
             .id
-    });
+    };
+    let subject = create_fixture_subject();
+    let retired_policy_subject = populated.then(&create_fixture_subject);
+    let pending_subject = populated.then(&create_fixture_subject);
+    let completed_subject = populated.then(&create_fixture_subject);
     let identity = RuntimeIdentityMaterial::generate(RUNTIME).unwrap();
     let parent = WorkerRef::new(WorkerId::parse("018f0000-0000-7000-8000-000000000001").unwrap());
     let successor =
@@ -771,14 +816,21 @@ fn prepare_combined(
                 CONTENT,
                 "original",
             );
-            if let Some(removed_subject) = &removed_subject {
+            if let (Some(retired_policy), Some(pending), Some(completed)) = (
+                &retired_policy_subject,
+                &pending_subject,
+                &completed_subject,
+            ) {
                 fully_populated_rehearsal::seed(db);
-                seed_subject_history(
+                seed_removed_policy(&store, &subject_store, &actor.account_id, retired_policy);
+                seed_subject_deletion_history(
                     db,
                     &store,
                     &subject_store,
                     &actor.account_id,
-                    removed_subject,
+                    pending,
+                    completed,
+                    &worker_id,
                 );
                 // Open of the SQLite store drains these old Job migrations.
                 // Retain their pending evidence only after all fixture opens.
@@ -797,6 +849,8 @@ fn prepare_combined(
         original,
         subject_store,
         subject,
+        pending_subject,
+        completed_subject,
         identity,
         parent,
         successor,
@@ -808,8 +862,7 @@ fn prepare_combined(
     }
 }
 
-fn seed_subject_history(
-    db: &Connection,
+fn seed_removed_policy(
     store: &SqliteWorkspaceStore,
     native: &subjektiv::SubjektivStore,
     account: &str,
@@ -842,48 +895,175 @@ fn seed_subject_history(
             permissions.host(),
         )
         .unwrap();
+}
 
-    let singleton = subjektiv::subject_worker_singleton_key(removed_subject).unwrap();
+fn seed_subject_deletion_history(
+    db: &Connection,
+    store: &SqliteWorkspaceStore,
+    native: &subjektiv::SubjektivStore,
+    account: &str,
+    pending: &str,
+    completed: &str,
+    worker_id: &str,
+) {
+    const WORKSPACE: &str = "workspace";
+    let permissions = worker::feature::permissions::builtin_permission_registry(
+        feature_permissions::WorkspaceId::parse(WORKSPACE).unwrap(),
+    )
+    .unwrap();
+    for subject in [pending, completed] {
+        store
+            .enroll_created_subject_policy(WORKSPACE, account, native, subject, || {
+                Ok(((), permissions.host().clone()))
+            })
+            .unwrap()
+            .unwrap();
+    }
+    let pending_policy = store
+        .subject_permission_policy_state(WORKSPACE, pending)
+        .unwrap();
+    assert!(pending_policy.0.is_some() && pending_policy.1.is_some());
+
+    // Reuse the fixture's created Worker with its matching launch, grant
+    // and registry. Native attribution associates it with this Subject; the
+    // real Backend prepare pins its still-executing removal.
+    assert_eq!(db.execute(
+        "INSERT INTO worker_removal_operations
+            (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
+             worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,
+             archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at)
+         SELECT ?1,'fixture-plan','fixture-pinned-request',workspace_id,runtime_id,worker_id,
+                updated_at,'fixture-policy','fixture-policy-digest','purge','purge','forever','purge',
+                '[]','executing','synthetic','t4','t4'
+           FROM worker_registry WHERE workspace_id=?3 AND runtime_id=?4 AND worker_id=?2",
+        rusqlite::params![PENDING_SUBJECT_PINNED_REMOVAL, worker_id, WORKSPACE, RUNTIME],
+    ).unwrap(), 1);
+    native
+        .record_session_attribution(
+            subjektiv::SubjectSessionAttribution::new(
+                pending,
+                RUNTIME,
+                worker_id,
+                "018f0000-0000-7000-8000-000000000004",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let pending_receipt = native
+        .begin_subject_deletion(pending, PENDING_SUBJECT_DELETE)
+        .unwrap();
+    assert!(!pending_receipt.completed);
+    let workers = native
+        .deletion_subject_workers(pending)
+        .unwrap()
+        .into_iter()
+        .map(|(runtime, worker)| RuntimeWorkerRef::new(runtime, worker))
+        .collect::<Vec<_>>();
+    assert_eq!(workers, [RuntimeWorkerRef::new(RUNTIME, worker_id)]);
+    store
+        .prepare_subject_deletion(WORKSPACE, pending, PENDING_SUBJECT_DELETE, &workers)
+        .unwrap();
+    assert_eq!(
+        store
+            .subject_permission_policy_state(WORKSPACE, pending)
+            .unwrap(),
+        pending_policy,
+        "native begin and Backend prepare must not erase the current policy"
+    );
+    let pinned = store
+        .subject_deletion_removal(WORKSPACE, &workers[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.request.operation_id, PENDING_SUBJECT_PINNED_REMOVAL);
+    assert!(!pinned.completed);
+    assert_eq!(
+        native
+            .begin_subject_deletion(pending, PENDING_SUBJECT_DELETE)
+            .unwrap(),
+        pending_receipt
+    );
+
+    // Terminal create/release receipts use the actual completed Subject's
+    // singleton, never a different live Subject or a placeholder identity.
+    let singleton = subjektiv::subject_worker_singleton_key(completed).unwrap();
     assert_eq!(
         db.execute(
             "UPDATE worker_create_reservations SET singleton_key=?1, singleton_generation=1
-            WHERE workspace_id='workspace' AND allocation_key='failed' AND state='removed'",
-            [&singleton]
+             WHERE workspace_id='workspace' AND allocation_key='failed' AND state='removed'",
+            [&singleton],
         )
         .unwrap(),
         1
     );
     db.execute(
         "INSERT INTO subject_create_recoveries VALUES
-            ('workspace','external','compensated',?1,1,'rehearsal-subject-recovery','create',1)",
-        [&singleton],
+            ('workspace','external','compensated',?1,1,?2,'create',1)",
+        [singleton.as_str(), COMPLETED_SUBJECT_RECOVERY],
     )
     .unwrap();
-    db.execute("INSERT INTO subject_worker_releases
+    db.execute(
+        "INSERT INTO subject_worker_releases
             (workspace_id,runtime_id,worker_id,singleton_key,singleton_generation,binding_id,operation_id,proof,completed,cancelled)
-            VALUES ('workspace','external','compensated',?1,1,'original','rehearsal-subject-release','runtime_disconnected',1,0)", [&singleton]).unwrap();
+         VALUES ('workspace','external','compensated',?1,1,'original',?2,'runtime_disconnected',1,0)",
+        [singleton.as_str(), COMPLETED_SUBJECT_RELEASE],
+    )
+    .unwrap();
 
-    // Preserve a pinned, unfinished removal as offline evidence, not as
-    // authorization to complete it or adopt the deletion fence.
-    db.execute_batch("INSERT INTO worker_removal_operations
-            (operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
-             worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,
-             archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at)
-        VALUES ('rehearsal-subject-pinned-removal','fixture-plan','fixture-pinned-request','workspace',
-                'external','unknown','t3','fixture-policy','fixture-policy-digest','purge','purge',
-                'forever','purge','[]','executing','synthetic','t4','t4');
-        INSERT INTO subject_deletions VALUES
-            ('workspace','rehearsal-erased-subject','rehearsal-subject-delete',0,0);
-        INSERT INTO subject_deletion_workers VALUES
-            ('workspace','rehearsal-erased-subject','external','unknown',0,NULL,0);
-        INSERT INTO subject_deletion_jobs VALUES ('workspace','rehearsal-erased-subject','rehearsal-erased-job');
-        INSERT INTO subject_deletion_allocations VALUES ('workspace','rehearsal-erased-subject','failed');").unwrap();
-    assert_eq!(db.execute("INSERT INTO subject_deletion_removals
-          (workspace_id,subject_id,runtime_id,worker_id,operation_id,input_fingerprint,request_json,completed)
-        SELECT workspace_id,'rehearsal-erased-subject',runtime_id,worker_id,operation_id,input_fingerprint,
-          json_object('workspace_id',workspace_id,'source_runtime_id',runtime_id,'worker_id',worker_id,
-              'operation_id',operation_id,'input_fingerprint',input_fingerprint,'archive_id',archive_id,
-              'removed_at',created_at,'policy_id',policy_id,'session_disposition',session_disposition,
-              'diagnostics_disposition',diagnostics_disposition,'source_created_at','t1'),0
-        FROM worker_removal_operations WHERE operation_id='rehearsal-subject-pinned-removal' AND state='executing'", []).unwrap(), 1);
+    // A reserved Job never acquired originals. The ordinary SQLite erasure
+    // APIs remove the Job and leave its exact Job and allocation fences.
+    db.execute(
+        "INSERT INTO backend_jobs (workspace_id,job_id,purpose,input_digest,input_ref,request_json,
+            intent_fingerprint,state,current_attempt,created_at,updated_at)
+         SELECT workspace_id,?1,purpose,input_digest,input_ref,
+            json_set(request_json,'$.job_id',?1,'$.grants.subjektiv_consolidation.subject_id',?2),
+            intent_fingerprint,state,current_attempt,created_at,updated_at
+         FROM backend_jobs WHERE workspace_id='workspace' AND job_id='queued'",
+        [COMPLETED_SUBJECT_JOB, completed],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,
+            deadline_at,created_at,updated_at)
+         SELECT workspace_id,?1,?2,attempt,input_digest,state,deadline_at,created_at,updated_at
+         FROM backend_job_attempts WHERE workspace_id='workspace' AND job_id='queued'",
+        [COMPLETED_SUBJECT_JOB, COMPLETED_SUBJECT_JOB_ATTEMPT],
+    )
+    .unwrap();
+    assert!(
+        !native
+            .begin_subject_deletion(completed, COMPLETED_SUBJECT_DELETE)
+            .unwrap()
+            .completed
+    );
+    assert!(
+        native
+            .deletion_subject_workers(completed)
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .prepare_subject_deletion(WORKSPACE, completed, COMPLETED_SUBJECT_DELETE, &[])
+        .unwrap();
+    store
+        .erase_subject_deleted_jobs(WORKSPACE, completed, COMPLETED_SUBJECT_DELETE)
+        .unwrap();
+    store
+        .finish_subject_deletion_record(WORKSPACE, completed, COMPLETED_SUBJECT_DELETE)
+        .unwrap();
+    let completed_receipt = native
+        .finish_subject_deletion(completed, COMPLETED_SUBJECT_DELETE)
+        .unwrap();
+    assert!(completed_receipt.completed);
+    assert_eq!(
+        native
+            .begin_subject_deletion(completed, COMPLETED_SUBJECT_DELETE)
+            .unwrap(),
+        completed_receipt
+    );
+    assert_eq!(
+        store
+            .subject_permission_policy_state(WORKSPACE, completed)
+            .unwrap(),
+        (None, None)
+    );
 }

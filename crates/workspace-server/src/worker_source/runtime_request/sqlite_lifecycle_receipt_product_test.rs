@@ -68,6 +68,17 @@ impl Product {
             .collect_private_output(WAIT)
             .unwrap()
     }
+
+    fn assert_serve_refused(&self, expected: &str) {
+        let result = self
+            .command(&["serve", "--listen", "127.0.0.1:0"])
+            .collect_private_output(WAIT)
+            .unwrap();
+        let reason = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{reason}");
+        assert!(reason.contains(expected), "expected {expected}: {reason}");
+        eprintln!("Product startup refusal: {}", reason.trim());
+    }
 }
 
 fn signing_and_read_fixture(db: &Connection, signing_root: &Path) {
@@ -259,6 +270,35 @@ async fn deletion_evidence(db: &tokio_postgres::Client) -> Vec<Vec<String>> {
     evidence
 }
 
+async fn check_subject_deletion_replay(
+    http: &reqwest::Client,
+    address: &str,
+    subject: &str,
+    operation: &str,
+    completed: bool,
+) {
+    let url = format!("http://{address}/api/w/workspace/subjektiv/subjects/{subject}");
+    let send = |operation| {
+        http.delete(&url)
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({"operation_id": operation}))
+            .send()
+    };
+    let response = send(operation).await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    let saved: server_api::SubjektivSubjectDeleteResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved.subject_id, subject);
+    assert_eq!(saved.operation_id, operation);
+    assert_eq!(saved.completed, completed);
+    assert!(saved.removal_lookup.is_none());
+    assert_eq!(
+        send("different-deletion-operation").await.unwrap().status(),
+        reqwest::StatusCode::CONFLICT
+    );
+}
+
 async fn check_removal_receipts(http: &reqwest::Client, address: &str) {
     let repo = format!("http://{address}/api/w/workspace/repositories/storage-repo/unregister");
     let exact = serde_json::json!({
@@ -374,6 +414,8 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         root,
         original,
         subject_store,
+        pending_subject,
+        completed_subject,
         archive,
         id,
         target,
@@ -381,6 +423,15 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     } = prepare_combined(true, |db, successor, key, id, target| {
         signing_and_read_fixture(db, &signing);
         seed_workdir_receipt(db);
+        // A valid new binding may coexist with historical success for a
+        // different binding generation of the same Runtime ID.
+        db.execute(
+            "INSERT INTO workspace_runtime_bindings VALUES
+            ('workspace','storage-gone-runtime','New generation','http://127.0.0.1:0','public-new',
+             'fp-new','storage-new-generation','workspace_identity','t6','t6',NULL)",
+            [],
+        )
+        .unwrap();
         // The default data-only fixture uses opaque fingerprints. Use a real
         // caller fingerprint here so the public API can replay this exact input.
         let fingerprint = crate::server::runtime_removal_fingerprint(
@@ -414,6 +465,22 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         delivery_ids = Some((unknown, unprepared));
     });
     let (unknown, unprepared) = delivery_ids.unwrap();
+    let pending_subject = pending_subject.unwrap();
+    let completed_subject = completed_subject.unwrap();
+    assert!(
+        !subject_store
+            .subject_deletion(&pending_subject)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
+    assert!(
+        subject_store
+            .subject_deletion(&completed_subject)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
     assert!(
         fully_populated_rehearsal::Coverage::read(&archive)
             .unresolved()
@@ -460,6 +527,36 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         "Contradictory ACK rejected before target admission: {}",
         reason.trim()
     );
+
+    let (_fault_dir, runtime_fault) = archive_with(|db| {
+        let fingerprint = crate::server::runtime_removal_fingerprint(
+            "workspace",
+            "embedded-worker-runtime",
+            "generation-2",
+        );
+        db.execute("INSERT INTO runtime_removal_operations
+            (operation_id,workspace_id,runtime_id,request_fingerprint,expected_binding_id,
+             config_digest,state,binding_removed,runtime_registration_removed,created_at,updated_at,completed_at)
+            VALUES ('contradictory-success','workspace','embedded-worker-runtime',$1,'generation-2',
+                'fixture-config','succeeded',1,1,'t1','t2','t2')", [&fingerprint]).unwrap();
+    });
+    let invalid_runtime_source = sqlite_files(&runtime_fault);
+    let refused = product.import(&runtime_fault);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{reason}");
+    assert!(
+        reason
+            .contains("SQLite Runtime removal receipt has inconsistent state or binding identity"),
+        "{reason}"
+    );
+    assert_eq!(sqlite_files(&runtime_fault), invalid_runtime_source);
+    assert!(
+        db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    eprintln!("Contradictory Runtime success rejected: {}", reason.trim());
 
     // An owned Feature store is bound to its canonical legacy catalog by
     // physical identity. Construct an independent stopped source with the
@@ -591,6 +688,28 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             (7, r#"{"cursor":"synthetic"}"#, "before-checkpoint")
         );
         check_removal_receipts(&http, &address).await;
+        check_subject_deletion_replay(
+            &http,
+            &address,
+            &pending_subject,
+            PENDING_SUBJECT_DELETE,
+            false,
+        )
+        .await;
+        check_subject_deletion_replay(
+            &http,
+            &address,
+            &completed_subject,
+            COMPLETED_SUBJECT_DELETE,
+            true,
+        )
+        .await;
+        let histories = db.query_one("SELECT
+                EXISTS(SELECT 1 FROM yoi_catalog.workspace_configuration_policies WHERE workspace_id='workspace' AND subject_id=$1),
+                EXISTS(SELECT 1 FROM yoi_catalog.subject_create_recoveries WHERE workspace_id='workspace' AND operation_id=$2 AND singleton_key='subjektiv:'||$3),
+                EXISTS(SELECT 1 FROM yoi_catalog.subject_worker_releases WHERE workspace_id='workspace' AND operation_id=$4 AND singleton_key='subjektiv:'||$3)",
+            &[&pending_subject, &COMPLETED_SUBJECT_RECOVERY, &completed_subject, &COMPLETED_SUBJECT_RELEASE]).await.unwrap();
+        assert!((0..3).all(|i| histories.get::<_, bool>(i)));
         check_imported_workdir_replay(&http, &address).await;
         assert_eq!(workdir_pending_snapshot(&db).await, pending_workdir);
         assert_eq!(deletion_evidence(&db).await, retained_deletions);
@@ -601,6 +720,37 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             "Product serve #{turn}: retained Ticket body/ID and WAL title over HTTP; 3 lifecycle decisions, 2 exact requests, 1 saved ACK, scan checkpoint unchanged"
         );
     }
+    // Independently exercise startup against contradictions introduced only in
+    // the disposable PostgreSQL destination after testing the stopped source.
+    for generation in ["storage-gone-generation", "storage-new-generation"] {
+        assert_eq!(
+            db.execute(
+                "UPDATE yoi_catalog.workspace_runtime_bindings SET binding_id=$1
+            WHERE (workspace_id,runtime_id)=('workspace','storage-gone-runtime')",
+                &[&generation]
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        if generation == "storage-gone-generation" {
+            product
+                .assert_serve_refused("retained Runtime removal contradicts its binding identity");
+        }
+    }
+    db.batch_execute(
+        "INSERT INTO yoi_catalog.legacy_subject_deletions
+            VALUES ('workspace','contradictory-progress','invalid-progress',0,1);
+        INSERT INTO yoi_catalog.legacy_subject_deletion_workers
+            VALUES ('workspace','contradictory-progress','external','no-worker-proof',1,NULL,0);",
+    )
+    .await
+    .unwrap();
+    product.assert_serve_refused(
+        "retained Subject deletion contradicts saved Worker removal evidence",
+    );
+    assert_eq!(sqlite_files(&original), before);
+
     drop(db);
     driver.await.unwrap().unwrap();
     pg.stop();

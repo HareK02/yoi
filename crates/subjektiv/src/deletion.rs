@@ -132,7 +132,7 @@ pub(crate) fn deleted_session_subject(
         .optional()?)
 }
 
-fn deletion(connection: &Connection, subject: &str) -> Result<Option<SubjectDeletion>> {
+pub(crate) fn deletion(connection: &Connection, subject: &str) -> Result<Option<SubjectDeletion>> {
     Ok(connection.query_row("SELECT subject_id,operation_id,completed,started_at FROM subject_deletions WHERE subject_id=?1", [subject], |r|Ok(SubjectDeletion { subject_id:r.get(0)?, operation_id:r.get(1)?, completed:r.get(2)?, started_at:r.get(3)? })).optional()?)
 }
 fn require_deletion(connection: &Connection, subject: &str) -> Result<SubjectDeletion> {

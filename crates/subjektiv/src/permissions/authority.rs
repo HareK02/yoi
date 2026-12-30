@@ -86,6 +86,39 @@ impl PermissionAuthorityGuard<'_> {
         subject: &str,
     ) -> Result<Option<SubjectPolicySource>> {
         self.require_subject(subject)?;
+        self.retained_enrollment(subject)
+    }
+
+    /// Read the native deletion receipt and, only while its fence is pending,
+    /// the immutable enrollment evidence from the same transaction. This is
+    /// for offline reconciliation, never a live policy or permission grant.
+    pub fn subject_deletion_evidence(
+        &self,
+        subject: &str,
+    ) -> Result<Option<(crate::SubjectDeletion, Option<SubjectPolicySource>)>> {
+        validate_authorization_identifier(subject).map_err(SubjektivError::InvalidRecord)?;
+        let Some(receipt) = crate::deletion::deletion(&self.transaction, subject)? else {
+            return Ok(None);
+        };
+        let record: Option<String> = self
+            .transaction
+            .query_row(
+                "SELECT record_json FROM subjects WHERE subject_id=?1",
+                [subject],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let source = match (receipt.completed, record) {
+            (true, None) => None,
+            (false, Some(raw)) if crate::parse_subject(&raw)?.id == subject => {
+                self.retained_enrollment(subject)?
+            }
+            _ => return Err(SubjektivError::PermissionAuthorityConflict),
+        };
+        Ok(Some((receipt, source)))
+    }
+
+    fn retained_enrollment(&self, subject: &str) -> Result<Option<SubjectPolicySource>> {
         let raw: Option<String> = self
             .transaction
             .query_row(

@@ -32,6 +32,9 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                    OR (r.state='pending' AND NOT EXISTS (SELECT 1 FROM main.workspace_runtime_bindings b
                        WHERE (b.workspace_id,b.runtime_id,b.binding_id) =
                              (r.workspace_id,r.runtime_id,r.expected_binding_id)))
+                   OR (r.binding_removed=1 AND EXISTS (SELECT 1 FROM main.workspace_runtime_bindings b
+                       WHERE (b.workspace_id,b.runtime_id,b.binding_id) =
+                             (r.workspace_id,r.runtime_id,r.expected_binding_id)))
                    OR (r.state='cleanup_pending' AND EXISTS (SELECT 1 FROM main.workspace_runtime_bindings b
                        WHERE (b.workspace_id,b.runtime_id)=(r.workspace_id,r.runtime_id)))
                    OR (r.state IN ('pending','cleanup_pending') AND EXISTS (

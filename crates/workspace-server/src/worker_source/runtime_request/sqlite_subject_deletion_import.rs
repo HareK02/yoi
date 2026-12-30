@@ -54,6 +54,43 @@ pub(super) fn validate(conn: &Connection) -> Result<()> {
                            IS NOT (d.workspace_id,d.worker_id,d.operation_id,d.input_fingerprint))))",
             "SQLite Subject deletion pinned request or receipt does not match retained Worker removal",
         ),
+        // Mirror require_worker_receipts: erasure gates Jobs, completion gates all Workers.
+        // A pin takes priority over absence and later receipts; the check above validates its
+        // exact operation, request and (for a completed Job pin) purge receipt.
+        (
+            "SELECT EXISTS (
+                SELECT 1 FROM main.subject_deletions s
+                JOIN main.subject_deletion_workers w USING (workspace_id,subject_id)
+                JOIN main.subject_deletion_removals d USING (workspace_id,subject_id,runtime_id,worker_id)
+                WHERE (s.completed=1 OR (s.jobs_erased=1 AND w.is_job=1)) AND d.completed<>1)",
+            "SQLite Subject deletion progress has an incomplete pinned Worker removal receipt",
+        ),
+        // The earlier prior-receipt check already requires exact succeeded operation and
+        // Worker identity. Only unpinned Workers with no saved absence or prior ID can use
+        // a later canonical removal or create recovery.
+        (
+            "SELECT EXISTS (
+                SELECT 1 FROM main.subject_deletions s
+                JOIN main.subject_deletion_workers w USING (workspace_id,subject_id)
+                WHERE (s.completed=1 OR (s.jobs_erased=1 AND w.is_job=1))
+                  AND w.originals_absent=0 AND w.prior_removal_operation_id IS NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM main.subject_deletion_removals d
+                    WHERE (d.workspace_id,d.subject_id,d.runtime_id,d.worker_id)
+                        = (w.workspace_id,w.subject_id,w.runtime_id,w.worker_id))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM main.worker_removal_operations r
+                    WHERE (r.workspace_id,r.runtime_id,r.worker_id)=(w.workspace_id,w.runtime_id,w.worker_id)
+                      AND r.state='succeeded' AND r.metadata_disposition='tombstone'
+                      AND ((w.is_job=1 AND r.session_disposition='purge' AND r.diagnostics_disposition='purge')
+                        OR (w.is_job=0 AND r.session_disposition='archive'
+                            AND r.archive_retention_kind='forever' AND r.diagnostics_disposition='retain')))
+                  AND NOT (w.is_job=0 AND EXISTS (
+                    SELECT 1 FROM main.subject_create_recoveries c
+                    WHERE (c.workspace_id,c.runtime_id,c.worker_id)=(w.workspace_id,w.runtime_id,w.worker_id)
+                      AND c.completed=1)))",
+            "SQLite Subject deletion progress lacks canonical Worker removal/create recovery receipts",
+        ),
     ] {
         if conn.query_row(sql, [], |row| row.get::<_, bool>(0))? {
             return Err(reject(reason));

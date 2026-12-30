@@ -1,12 +1,11 @@
 -- Existing catalogs did not store Workdir removal provenance. The migration
 -- cannot distinguish a pre-v33 native pending row from a copied SQLite row.
--- Only a new PG admission or the stopped-source importer can assign origin.
+-- Keep omitted origins unknown on insert too. Native admissions and the
+-- stopped-source importer must write their known origin explicitly.
 ALTER TABLE yoi_catalog.workdir_removal_operations
     ADD COLUMN operation_origin TEXT NOT NULL DEFAULT 'unknown',
     ADD CONSTRAINT workdir_removal_operation_origin
         CHECK (operation_origin IN ('postgres', 'sqlite', 'unknown'));
-ALTER TABLE yoi_catalog.workdir_removal_operations
-    ALTER COLUMN operation_origin SET DEFAULT 'postgres';
 
 CREATE FUNCTION yoi_catalog.guard_workdir_removal_origin()
 RETURNS trigger LANGUAGE plpgsql AS $$
