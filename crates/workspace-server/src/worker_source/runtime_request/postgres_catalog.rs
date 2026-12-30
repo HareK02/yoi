@@ -39,7 +39,8 @@ pub use sqlite_workspace_import::SqliteImport;
 // v30 retains SQLite launch policy and logical Workspace-config grant state.
 // v31 retains Worker and Runtime diagnostics, removal receipts and opaque Ticket metadata.
 // v32 adds offline Worker lifecycle scan offers and the fixed delivery ledger.
-pub(in crate::worker_source::runtime_request) const VERSION: i32 = 32;
+// v33 preserves Workdir removal provenance before any recovery can claim it.
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 33;
 const PLUGIN_SERVICE_SCHEMA: &str = include_str!("postgres_plugin_service.sql");
 const PLUGIN_SERVICE_DELIVERY_SCHEMA: &str = include_str!("postgres_plugin_service_delivery.sql");
 const PLUGIN_DATA_SCHEMA: &str = include_str!("postgres_plugin_data.sql");
@@ -584,6 +585,9 @@ impl PostgresCatalog {
                    AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                        WHERE l.workspace_id=workspace_runtime_bindings.workspace_id
                          AND l.runtime_id=workspace_runtime_bindings.runtime_id AND NOT l.reauthorized)
+                   AND NOT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+                       WHERE r.runtime_id=workspace_runtime_bindings.runtime_id
+                         AND r.state IN ('pending','cleanup_pending'))
                  ORDER BY runtime_id COLLATE \"C\"",
                     &[&workspace],
                 )
@@ -596,53 +600,68 @@ impl PostgresCatalog {
             .await
     }
 
-    /// An offline archive is not an admission fence. Even completed deletions
-    /// prohibit reuse, so no live router may start before adoption.
-    pub(crate) async fn require_adopted_subject_deletion_authority(&self) -> Result<()> {
-        let retained = self
-            .pool()
-            .transact(async |tx| {
-                tx.query_one(
-                    "SELECT EXISTS (SELECT 1 FROM yoi_catalog.legacy_subject_deletions)",
-                    &[],
-                )
-                .await
-                .map_err(unavailable)?
-                .try_get::<_, bool>(0)
-                .map_err(unavailable)
-            })
-            .await?;
-        if retained {
-            return Err(Error::Config(
-                "PostgreSQL cannot serve imported SQLite Subject deletions without deletion and fence adoption".into(),
-            ));
-        }
-        Ok(())
+    /// A pinned removal is a denial fence, never a resume instruction. Check
+    /// saved scope, input and completion evidence before relying on the fence.
+    pub(crate) async fn validate_retained_subject_deletions(&self) -> Result<()> {
+        self.pool().transact(async |tx| {
+            let inconsistent: bool = tx.query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM legacy_subject_deletion_workers w
+                    LEFT JOIN legacy_worker_removal_operations r ON r.operation_id=w.prior_removal_operation_id
+                    WHERE w.prior_removal_operation_id IS NOT NULL AND
+                        (r.state IS DISTINCT FROM 'succeeded' OR (r.workspace_id,r.runtime_id,r.worker_id)
+                            IS DISTINCT FROM (w.workspace_id,w.runtime_id,w.worker_id)))
+                 OR EXISTS (
+                    SELECT 1 FROM legacy_subject_deletion_removals d
+                    JOIN legacy_subject_deletion_workers w USING (workspace_id,subject_id,runtime_id,worker_id)
+                    JOIN legacy_worker_removal_operations r ON r.operation_id=d.operation_id
+                    WHERE w.prior_removal_operation_id IS NOT NULL
+                       OR (r.workspace_id,r.runtime_id,r.worker_id,r.input_fingerprint)
+                            IS DISTINCT FROM (d.workspace_id,d.runtime_id,d.worker_id,d.input_fingerprint)
+                       OR r.state NOT IN ('planned','executing','failed','succeeded')
+                       OR (d.completed=1 AND r.state <> 'succeeded')
+                       OR (d.request_json::json->>'workspace_id',d.request_json::json->>'source_runtime_id',
+                           d.request_json::json->>'worker_id',d.request_json::json->>'operation_id',
+                           d.request_json::json->>'input_fingerprint',d.request_json::json->>'archive_id',
+                           d.request_json::json->>'removed_at',d.request_json::json->>'policy_id',
+                           d.request_json::json->>'session_disposition',d.request_json::json->>'diagnostics_disposition')
+                           IS DISTINCT FROM (d.workspace_id,d.runtime_id,d.worker_id,d.operation_id,d.input_fingerprint,
+                               r.archive_id,r.created_at,r.policy_id,r.session_disposition,r.diagnostics_disposition)
+                       OR (d.completed=1 AND w.is_job=1 AND d.job_purge_receipt_json IS NULL)
+                       OR (d.job_purge_receipt_json IS NOT NULL AND
+                           (d.job_purge_receipt_json::json->>'workspace_id',d.job_purge_receipt_json::json->>'worker_id',
+                            d.job_purge_receipt_json::json->>'operation_id',d.job_purge_receipt_json::json->>'input_fingerprint')
+                           IS DISTINCT FROM (d.workspace_id,d.worker_id,d.operation_id,d.input_fingerprint)))",
+                &[],
+            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+            if inconsistent {
+                return Err(Error::Config("PostgreSQL retained Subject deletion contradicts saved Worker removal evidence".into()));
+            }
+            Ok(())
+        }).await
     }
 
-    /// An archived receipt cannot fence Repository registration reuse, Runtime
-    /// binding changes, or replay by itself. Check before serving any routes.
-    pub(crate) async fn require_adopted_removal_receipt_authority(&self) -> Result<()> {
-        let retained = self
-            .pool()
+    /// Retained removals deny reuse and are read-only evidence, not dispatch
+    /// claims. Validate the archived identities against any surviving binding.
+    pub(crate) async fn validate_retained_removal_receipts(&self) -> Result<()> {
+        self.pool()
             .transact(async |tx| {
-                tx.query_one(
-                "SELECT EXISTS (SELECT 1 FROM yoi_catalog.legacy_repository_unregistration_receipts)
-                     OR EXISTS (SELECT 1 FROM yoi_catalog.legacy_runtime_removal_operations)",
-                &[],
-            )
-            .await
-            .map_err(unavailable)?
-            .try_get::<_, bool>(0)
-            .map_err(unavailable)
+                crate::repository_access::postgres::validate_imported_repository_unregistration_receipts(tx).await?;
+                let inconsistent: bool = tx.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+                     WHERE (r.state='pending' AND NOT EXISTS (SELECT 1 FROM workspace_runtime_bindings b
+                         WHERE (b.workspace_id,b.runtime_id,b.binding_id) =
+                               (r.workspace_id,r.runtime_id,r.expected_binding_id)))
+                       OR (r.state='cleanup_pending' AND EXISTS (SELECT 1 FROM workspace_runtime_bindings b
+                         WHERE (b.workspace_id,b.runtime_id) = (r.workspace_id,r.runtime_id))))",
+                    &[],
+                ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+                if inconsistent {
+                    return Err(Error::Config("PostgreSQL retained Runtime removal contradicts its binding identity".into()));
+                }
+                Ok(())
             })
-            .await?;
-        if retained {
-            return Err(Error::Config(
-                "PostgreSQL cannot serve imported SQLite Repository or Runtime removals without receipt and fence adoption".into(),
-            ));
-        }
-        Ok(())
+            .await
     }
 
     /// Account admissions with a known dispatch boundary can wait for an
@@ -653,16 +672,28 @@ impl PostgresCatalog {
         &self,
         include_workdir: bool,
     ) -> Result<()> {
-        let (workdir, worker) = self.pool().transact(async |tx| {
+        let (workdir, unknown_workdir, worker) = self.pool().transact(async |tx| {
             let row = tx.query_one(
-                "SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE state = 'pending'),
+                "SELECT EXISTS (SELECT 1 FROM workdir_removal_operations
+                                WHERE state='pending' AND operation_origin='postgres'),
+                        EXISTS (SELECT 1 FROM workdir_removal_operations
+                                WHERE state='pending' AND operation_origin='unknown'),
                         EXISTS (SELECT 1 FROM worker_removal_operations WHERE state = 'executing'
                             AND dispatch_phase = 'legacy_completed_only')
-                        OR EXISTS (SELECT 1 FROM legacy_worker_removal_operations WHERE state = 'executing')",
+                        OR EXISTS (SELECT 1 FROM legacy_worker_removal_operations r WHERE r.state='executing'
+                            AND NOT EXISTS (SELECT 1 FROM legacy_subject_deletion_removals d
+                                WHERE d.operation_id=r.operation_id AND d.completed=0
+                                  AND (d.workspace_id,d.runtime_id,d.worker_id,d.input_fingerprint)=
+                                      (r.workspace_id,r.runtime_id,r.worker_id,r.input_fingerprint)))",
                 &[],
             ).await.map_err(unavailable)?;
-            Ok((row.try_get::<_, bool>(0).map_err(unavailable)?, row.try_get::<_, bool>(1).map_err(unavailable)?))
+            Ok((row.try_get::<_, bool>(0).map_err(unavailable)?, row.try_get::<_, bool>(1).map_err(unavailable)?, row.try_get::<_, bool>(2).map_err(unavailable)?))
         }).await.map_err(|_| Error::Config("PostgreSQL Runtime recovery lookup failed".into()))?;
+        if unknown_workdir {
+            return Err(Error::Config(
+                "PostgreSQL cannot recover a pending Workdir removal with unknown origin".into(),
+            ));
+        }
         if worker || (include_workdir && workdir) {
             return Err(Error::Config(
                 "PostgreSQL Runtime recovery is not available for pending removal operations"
@@ -717,7 +748,10 @@ fn unsupported_version() -> Error {
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
     let version = catalog_version(tx, expected_id).await?;
     match version {
-        29 | 30 | 31 | VERSION => (),
+        31 | 32 | VERSION => (),
+        29 | 30 => return Err(Error::Config(format!(
+            "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v{version} must be upgraded with a v32 Server",
+        ))),
         28 => return Err(Error::Config(
             "unsupported PostgreSQL catalog schema version: PostgreSQL catalog v28 must be upgraded with a v30 Server".into(),
         )),
@@ -915,59 +949,28 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
         .map_err(unavailable)?
         .try_get(0)
         .map_err(unavailable)?;
-    let grants_absent = launch_config_grants.iter().all(|present| !present);
     if !fences_present {
         return Err(unsupported_version());
     }
     let diagnostics_present = diagnostics.iter().all(|present| *present);
-    let diagnostics_absent = diagnostics.iter().all(|present| !present);
     let raw_metadata = ticket_raw_metadata_shape(tx).await?;
     let removal_receipts = removal_receipt_archive_shape(tx).await?;
-    let removal_present = removal_receipts.iter().all(|present| *present);
-    let removal_absent = removal_receipts.iter().all(|present| !present);
     let lifecycle = lifecycle_notification_shape(tx).await?;
-    match version {
-        VERSION
-            if lifecycle == [true; 4]
-                && grants_present
-                && diagnostics_present
-                && raw_metadata == Some(true)
-                && removal_present =>
-        {
-            return Ok(());
-        }
-        31 if lifecycle == [false; 4]
-            && grants_present
-            && diagnostics_present
-            && raw_metadata == Some(true)
-            && removal_present =>
-        {
-            ()
-        }
-        30 if lifecycle == [false; 4]
-            && grants_present
-            && diagnostics_absent
-            && raw_metadata.is_none()
-            && removal_absent =>
-        {
-            ()
-        }
-        29 if lifecycle == [false; 4]
-            && grants_absent
-            && diagnostics_absent
-            && raw_metadata.is_none()
-            && removal_absent =>
-        {
-            tx.batch_execute(LAUNCH_CONFIG_GRANTS_SCHEMA)
-                .await
-                .map_err(unavailable)?
-        }
+    let workdir_origin = workdir_removal_origin_shape(tx).await?;
+    if !grants_present
+        || !diagnostics_present
+        || raw_metadata != Some(true)
+        || !removal_receipts.iter().all(|present| *present)
+    {
+        return Err(unsupported_version());
+    }
+    match (version, lifecycle, workdir_origin) {
+        (VERSION, [true, true, true, true], [true, true, true]) => return Ok(()),
+        (32, [true, true, true, true], [false, false, false]) => (),
+        (31, [false, false, false, false], [false, false, false]) => install_v32(tx).await?,
         _ => return Err(unsupported_version()),
     }
-    if version < 31 {
-        install_v31(tx).await?;
-    }
-    install_v32(tx).await?;
+    install_v33(tx).await?;
     tx.execute(
         "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
         &[&VERSION],
@@ -993,6 +996,29 @@ async fn lifecycle_notification_shape(tx: &Transaction<'_>) -> Result<[bool; 4]>
 
 async fn install_v32(tx: &Transaction<'_>) -> Result<()> {
     tx.batch_execute(WORKER_LIFECYCLE_NOTIFICATION_SCHEMA)
+        .await
+        .map_err(unavailable)
+}
+
+async fn workdir_removal_origin_shape(tx: &Transaction<'_>) -> Result<[bool; 3]> {
+    let row = tx.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                        WHERE attrelid=to_regclass('yoi_catalog.workdir_removal_operations')
+                          AND attname='operation_origin' AND NOT attisdropped),
+                EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conrelid=to_regclass('yoi_catalog.workdir_removal_operations')
+                          AND conname='workdir_removal_operation_origin' AND convalidated),
+                EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgrelid=to_regclass('yoi_catalog.workdir_removal_operations')
+                          AND tgname='workdir_removal_origin_guard' AND tgenabled='O'
+                          AND tgfoid=to_regprocedure('yoi_catalog.guard_workdir_removal_origin()'))",
+        &[],
+    ).await.map_err(unavailable)?;
+    Ok([row.get(0), row.get(1), row.get(2)])
+}
+
+async fn install_v33(tx: &Transaction<'_>) -> Result<()> {
+    tx.batch_execute(include_str!("postgres_catalog_v33.sql"))
         .await
         .map_err(unavailable)
 }
@@ -1336,6 +1362,7 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .map_err(unavailable)?;
     install_v31(tx).await?;
     install_v32(tx).await?;
+    install_v33(tx).await?;
     tx.execute(
         "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
         &[&catalog_id, &VERSION],

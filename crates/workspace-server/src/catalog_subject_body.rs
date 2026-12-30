@@ -39,6 +39,31 @@ impl PostgresSubjectBody {
             .route_layer(middleware::from_fn_with_state(routes, account_context))
     }
 
+    pub(super) fn retained_deletion_router(
+        store: Arc<PostgresCatalog>,
+        routes: WorkspaceCatalogRoutes,
+    ) -> Router {
+        let service = Arc::new(ServerApiContractService::PostgresSubjectBody(Arc::new(
+            Self::new(store, None),
+        )));
+        server_api::server_api_axum::subjektiv_subject_delete(service)
+            .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
+    pub(super) async fn replay_deletion(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace: &str,
+        subject: &str,
+        operation: &str,
+    ) -> ApiResult<server_api::SubjektivSubjectDeleteResponse> {
+        let actor = subject_authorization::administration_actor(&context)?;
+        Ok(self
+            .store
+            .replay_subject_deletion(workspace, actor, subject, operation)
+            .await?)
+    }
+
     pub(super) async fn get(
         &self,
         context: server_api::ServerRequestContext,
@@ -488,7 +513,7 @@ async fn account_context(
         return repository_api_rejection(
             path,
             StatusCode::FORBIDDEN,
-            "Subject Body routes require an authenticated account",
+            "Subject administration routes require an authenticated account",
         );
     }
     let actor = match routes.actor(headers).await {
@@ -502,7 +527,7 @@ async fn account_context(
         }
         Err(error) => return server_error_response(error),
     };
-    if actor.auth_method == ActorAuthMethod::BrowserSession && request.method() == Method::POST {
+    if actor.auth_method == ActorAuthMethod::BrowserSession && !request.method().is_safe() {
         return repository_api_rejection(
             path,
             StatusCode::FORBIDDEN,

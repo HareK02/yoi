@@ -16,8 +16,10 @@
 //! reciprocal admission rules; this module does not replace those paths.
 //!
 //! SQL uses the v157 columns: text identities/timestamps, nullable BIGINT
-//! attempt-owner fields and a native PostgreSQL boolean for `retryable`. Keep
-//! the workspace-scoped operation key and the partial unique pending index on
+//! attempt-owner fields and a native PostgreSQL boolean for `retryable`.
+//! PostgreSQL also records operation origin. Only native operations may execute;
+//! all pending rows still fence the Workdir, regardless of origin. Keep the
+//! workspace-scoped operation key and the partial unique pending index on
 //! (workspace_id, workdir_id). Operation history must survive registry deletion.
 
 use chrono::Utc;
@@ -50,7 +52,7 @@ const COLUMNS: &str = "operation_id, request_fingerprint, workspace_id, workdir_
 // Use the exact nullable attempt preimage (including an absent owner after an
 // unknown outcome), never timestamps or retryable as a substitute for fencing.
 const ATTEMPT_CAS: &str = "workspace_id=$1 AND operation_id=$2 AND request_fingerprint=$3
-    AND state='pending' AND attempt_id IS NOT DISTINCT FROM $4
+    AND operation_origin='postgres' AND state='pending' AND attempt_id IS NOT DISTINCT FROM $4
     AND attempt_owner_pid IS NOT DISTINCT FROM $5
     AND attempt_owner_start_marker IS NOT DISTINCT FROM $6";
 
@@ -73,6 +75,79 @@ impl PostgresCatalog {
     ) -> Result<Option<WorkdirRemovalOperation>> {
         self.pool()
             .transact(async |tx| load_operation(tx, workspace, operation_id).await)
+            .await
+    }
+
+    /// Call after authorizing the request and matching its exact saved input.
+    /// Origin is not part of the receipt or the caller's intent.
+    pub(crate) async fn workdir_removal_operation_is_native(
+        &self,
+        account: &str,
+        operation: &WorkdirRemovalOperation,
+    ) -> Result<bool> {
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, &operation.workspace_id, account).await?;
+                let (_, is_native) = require_operation(
+                    tx,
+                    &operation.workspace_id,
+                    &operation.operation_id,
+                    &operation.request_fingerprint,
+                )
+                .await?;
+                Ok(is_native)
+            })
+            .await
+    }
+
+    /// Existing Workspace cleanup contract when no Runtime is selected. It
+    /// can only observe an exact SQLite receipt; it cannot start a removal.
+    pub(crate) async fn replay_imported_workdir_removal(
+        &self,
+        workspace: &str,
+        account: &str,
+        workdir: &str,
+        reason: &str,
+        request_id: &str,
+        discard_partial: bool,
+    ) -> Result<WorkdirRemovalOperation> {
+        let actor = format!("account:{account}");
+        let operation_id =
+            crate::workdir_removal::workdir_removal_request_id(workspace, &actor, request_id)?;
+        self.pool()
+            .transact(async |tx| {
+                require_access(tx, workspace, account).await?;
+                let row = tx
+                    .query_opt(
+                        &format!(
+                            "SELECT {COLUMNS} FROM workdir_removal_operations
+                           WHERE workspace_id=$1 AND operation_id=$2 AND operation_origin='sqlite'"
+                        ),
+                        &[&workspace, &operation_id],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if let Some(row) = row {
+                    let operation = read_operation(&row)?;
+                    if !operation.matches_request(workdir, &actor, reason, discard_partial) {
+                        return Err(Error::WorkdirAttachmentConflict(
+                            "Workdir removal request ID was reused with different input".into(),
+                        ));
+                    }
+                    return Ok(operation);
+                }
+                if pending_workdir_removal_operation_on(tx, workspace, workdir)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::WorkdirAttachmentConflict(
+                        "Another Workdir removal is already pending".into(),
+                    ));
+                }
+                Err(Error::WorkspacePermissionDenied(
+                    "New Workdir removal requires the selected Workspace Runtime".into(),
+                ))
+            })
             .await
     }
 
@@ -126,6 +201,7 @@ impl PostgresCatalog {
                     &format!(
                         "SELECT {COLUMNS} FROM workdir_removal_operations
                          WHERE workspace_id=$1 AND runtime_id=$2 AND state='pending'
+                           AND operation_origin='postgres'
                          ORDER BY updated_at COLLATE \"C\" ASC, operation_id COLLATE \"C\" ASC
                          LIMIT $3"
                     ),
@@ -181,8 +257,9 @@ impl PostgresCatalog {
                             workspace_id, operation_id, request_fingerprint, workdir_id, runtime_id,
                             repository_id, materialization_fingerprint, source_actor, reason, state,
                             attempt_id, retryable, disposition, failure_category, attempt_owner_pid,
-                            attempt_owner_start_marker, created_at, updated_at, completed_at
-                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',NULL,TRUE,NULL,NULL,NULL,NULL,$10,$10,NULL)
+                            attempt_owner_start_marker, created_at, updated_at, completed_at,
+                            operation_origin
+                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',NULL,TRUE,NULL,NULL,NULL,NULL,$10,$10,NULL,'postgres')
                          ON CONFLICT (workspace_id, operation_id) DO NOTHING RETURNING {COLUMNS}"
                     ),
                     &[&workspace, &operation_id, &intent.request_fingerprint, &workdir,
@@ -252,11 +329,12 @@ impl PostgresCatalog {
     ) -> Result<WorkdirRemovalOperation> {
         self.pool()
             .transact(async |tx| {
-                let current =
+                let (current, is_native) =
                     locked_operation(tx, workspace, operation_id, request_fingerprint).await?;
                 if let RemovalClaim::Request { account } = claim {
                     require_access(tx, workspace, account).await?;
                 }
+                require_native_origin(is_native, operation_id)?;
                 if current.state != WorkdirRemovalOperationState::Pending {
                     return Ok(current);
                 }
@@ -464,9 +542,10 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 let workspace = operation.workspace_id.as_str();
                 let operation_id = operation.operation_id.as_str();
-                let current =
+                let (current, is_native) =
                     locked_operation(tx, workspace, operation_id, &operation.request_fingerprint)
                         .await?;
+                require_native_origin(is_native, operation_id)?;
                 if current.state != WorkdirRemovalOperationState::Pending {
                     return Ok(current);
                 }
@@ -543,7 +622,8 @@ enum AttemptOutcome<'a> {
 }
 
 /// For existing attachment/materialization admissions that check the durable
-/// removal fence. The caller holds the shared Workdir lock through its write.
+/// removal fence. All origins fence pending admissions, even when the operation
+/// itself cannot execute. The caller holds the shared Workdir lock through its write.
 pub(super) async fn pending_workdir_removal_operation_on(
     tx: &Transaction<'_>,
     workspace: &str,
@@ -690,15 +770,27 @@ async fn load_operation(
     workspace: &str,
     operation_id: &str,
 ) -> Result<Option<WorkdirRemovalOperation>> {
+    load_operation_row(tx, workspace, operation_id)
+        .await?
+        .as_ref()
+        .map(read_operation)
+        .transpose()
+}
+
+async fn load_operation_row(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    operation_id: &str,
+) -> Result<Option<Row>> {
     tx.query_opt(
-        &format!("SELECT {COLUMNS} FROM workdir_removal_operations WHERE workspace_id=$1 AND operation_id=$2"),
+        &format!(
+            "SELECT {COLUMNS}, operation_origin FROM workdir_removal_operations
+                  WHERE workspace_id=$1 AND operation_id=$2"
+        ),
         &[&workspace, &operation_id],
     )
     .await
-    .map_err(unavailable)?
-    .as_ref()
-    .map(read_operation)
-    .transpose()
+    .map_err(unavailable)
 }
 
 async fn require_operation(
@@ -706,20 +798,22 @@ async fn require_operation(
     workspace: &str,
     operation_id: &str,
     fingerprint: &str,
-) -> Result<WorkdirRemovalOperation> {
-    let operation = load_operation(tx, workspace, operation_id)
+) -> Result<(WorkdirRemovalOperation, bool)> {
+    let row = load_operation_row(tx, workspace, operation_id)
         .await?
         .ok_or_else(|| {
             Error::InvalidInput(format!(
                 "Unknown Workdir removal operation `{operation_id}`"
             ))
         })?;
+    let operation = read_operation(&row)?;
     if operation.request_fingerprint != fingerprint {
         return Err(Error::WorkdirAttachmentConflict(format!(
             "Workdir removal operation `{operation_id}` fingerprint mismatch"
         )));
     }
-    Ok(operation)
+    let is_native = get::<&str>(&row, "operation_origin")? == "postgres";
+    Ok((operation, is_native))
 }
 
 async fn locked_operation(
@@ -727,11 +821,11 @@ async fn locked_operation(
     workspace: &str,
     operation_id: &str,
     fingerprint: &str,
-) -> Result<WorkdirRemovalOperation> {
+) -> Result<(WorkdirRemovalOperation, bool)> {
     // Derive the lock from immutable persisted intent, not the caller's copy.
     // The first read is only for routing; only the post-lock observation can
     // authorize a CAS. Operations are never recycled or rewritten to new intent.
-    let observed = require_operation(tx, workspace, operation_id, fingerprint).await?;
+    let (observed, _) = require_operation(tx, workspace, operation_id, fingerprint).await?;
     lock_workdir(tx, workspace, &observed.working_directory_id).await?;
     require_operation(tx, workspace, operation_id, fingerprint).await
 }
@@ -745,9 +839,10 @@ async fn require_account_removal_attempt(
     let operation_id = operation.operation_id.as_str();
     // Use the persisted Workdir to take the resource lock before checking
     // current membership. Audit actor and attempt ownership are not membership.
-    let current =
+    let (current, is_native) =
         locked_operation(tx, workspace, operation_id, &operation.request_fingerprint).await?;
     require_access(tx, workspace, account).await?;
+    require_native_origin(is_native, operation_id)?;
     if current.state != WorkdirRemovalOperationState::Pending
         || current.attempt_id.is_none()
         || current.attempt_owner.is_none()
@@ -856,6 +951,15 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, column: &str) -> Result<T> {
 
 fn unknown_workdir(workdir: &str) -> Error {
     Error::InvalidInput(format!("Unknown Workdir `{workdir}`"))
+}
+
+fn require_native_origin(is_native: bool, operation_id: &str) -> Result<()> {
+    if !is_native {
+        return Err(Error::WorkdirAttachmentConflict(format!(
+            "Workdir removal operation `{operation_id}` is not a native PostgreSQL operation"
+        )));
+    }
+    Ok(())
 }
 
 fn attempt_changed(operation_id: &str) -> Error {

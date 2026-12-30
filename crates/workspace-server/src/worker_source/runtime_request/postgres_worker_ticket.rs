@@ -145,6 +145,16 @@ pub(super) async fn load_worker_origin(
     binding: &str,
     require_registered: bool,
 ) -> Result<Option<CurrentWorkerOrigin>> {
+    let identity = worker_runtime::identity::RuntimeWorkerRef::new(runtime, worker);
+    super::subject_lifecycle::require_unfenced_subject_use(
+        tx,
+        workspace,
+        super::subject_lifecycle::LegacySubjectUse {
+            worker: Some(&identity),
+            ..Default::default()
+        },
+    )
+    .await?;
     tx.query_opt(
         "SELECT 1 FROM workspaces w JOIN workspace_runtime_bindings b USING (workspace_id)
          WHERE w.workspace_id=$1 AND w.state='active' AND b.runtime_id=$2

@@ -694,6 +694,7 @@ impl PostgresCatalog {
                        AND a.state='dispatched' AND a.worker_id IS NOT NULL AND a.runtime_run_id IS NOT NULL
                        AND j.input_disposition='available'
                        AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+                       AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json)
                        AND jsonb_typeof(j.request_json::jsonb #> '{grants,subjektiv_journal}')='object'
                        AND ($2::text IS NULL OR a.job_id COLLATE \"C\" > $2)
                      ORDER BY a.job_id COLLATE \"C\" LIMIT $3",

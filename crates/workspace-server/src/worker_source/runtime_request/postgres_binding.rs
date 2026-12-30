@@ -10,9 +10,9 @@ use super::{PostgresProofStore, catalog::PostgresCatalog, unavailable};
 use crate::{
     Error, Result,
     store::{
-        WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
-        WorkspaceRuntimeBindingAuditRecord, WorkspaceRuntimeBindingMutation,
-        WorkspaceSigningIdentityRecord, new_runtime_binding_id,
+        RuntimeRemovalOperation, RuntimeRemovalOperationState, WorkspaceRuntimeAuthenticationMode,
+        WorkspaceRuntimeBinding, WorkspaceRuntimeBindingAuditRecord,
+        WorkspaceRuntimeBindingMutation, WorkspaceSigningIdentityRecord, new_runtime_binding_id,
         normalize_workspace_runtime_binding_key, validate_identifier, validate_non_empty,
         validate_runtime_base_url,
     },
@@ -57,7 +57,10 @@ impl PostgresProofStore {
                     require_registration_signing_identity(tx, &proposed.workspace_id, materials)
                         .await?;
                 }
-                put_binding_in_transaction(
+                if self.0.catalog_identity.is_some() {
+                    require_runtime_not_removing(tx, &proposed.runtime_id).await?;
+                }
+                put_binding(
                     tx,
                     proposed,
                     expected,
@@ -102,6 +105,9 @@ impl PostgresProofStore {
                     super::drive::require_no_drive_placement(tx).await?;
                 }
                 require_current_owner(tx, workspace, actor).await?;
+                if self.0.catalog_identity.is_some() {
+                    require_runtime_not_removing(tx, runtime).await?;
+                }
                 let mut existing =
                     lock_binding(tx, workspace, runtime).await?.ok_or_else(|| {
                         Error::RuntimeBindingNotFound {
@@ -141,7 +147,37 @@ impl PostgresProofStore {
     }
 }
 
+/// The Workspace scopes replay authority, not the imported Runtime-wide lease.
+async fn require_runtime_not_removing(tx: &Transaction<'_>, runtime: &str) -> Result<()> {
+    if tx
+        .query_opt(
+            "SELECT 1 FROM legacy_runtime_removal_operations
+             WHERE runtime_id=$1 AND state IN ('pending', 'cleanup_pending')",
+            &[&runtime],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_some()
+    {
+        return Err(Error::RuntimeBindingConflict(
+            "runtime_removal_in_progress".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn put_binding_in_transaction(
+    tx: &Transaction<'_>,
+    proposed: WorkspaceRuntimeBinding,
+    expected: Option<&str>,
+    actor: &str,
+    first_registration: bool,
+) -> Result<MutationResult> {
+    require_runtime_not_removing(tx, &proposed.runtime_id).await?;
+    put_binding(tx, proposed, expected, actor, first_registration).await
+}
+
+async fn put_binding(
     tx: &Transaction<'_>,
     mut proposed: WorkspaceRuntimeBinding,
     expected: Option<&str>,
@@ -460,6 +496,78 @@ pub(super) async fn active_signing_identity(
 }
 
 impl PostgresCatalog {
+    /// Return only the imported receipt; even a pending or failed receipt must
+    /// not reserve, dispatch, continue, or complete a Runtime removal.
+    pub(crate) async fn replay_legacy_runtime_removal(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        actor: &RequestActor,
+        operation_id: &str,
+        expected_binding_id: &str,
+    ) -> Result<RuntimeRemovalOperation> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_owner_for(
+                    tx,
+                    workspace,
+                    actor,
+                    "Runtime removal requires the active Workspace owner account",
+                )
+                .await?;
+                let row = tx
+                    .query_opt(
+                        "SELECT runtime_id, request_fingerprint, expected_binding_id, config_digest,
+                                state, failure_category, binding_removed, runtime_registration_removed,
+                                created_at, updated_at, completed_at
+                         FROM legacy_runtime_removal_operations
+                         WHERE workspace_id=$1 AND operation_id=$2",
+                        &[&workspace, &operation_id],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(|| Error::InvalidRecordId(operation_id.into()))?;
+                let stored_runtime: &str = row.try_get(0).map_err(unavailable)?;
+                let fingerprint: String = row.try_get(1).map_err(unavailable)?;
+                let stored_binding: &str = row.try_get(2).map_err(unavailable)?;
+                let expected_fingerprint =
+                    crate::server::runtime_removal_fingerprint(workspace, runtime, expected_binding_id);
+                if stored_runtime != runtime
+                    || stored_binding != expected_binding_id
+                    || fingerprint != expected_fingerprint
+                {
+                    return Err(Error::RuntimeBindingConflict(
+                        "runtime_removal_operation_id_reused".into(),
+                    ));
+                }
+                let state: &str = row.try_get(4).map_err(unavailable)?;
+                let state = match state {
+                    "pending" => RuntimeRemovalOperationState::Pending,
+                    "cleanup_pending" => RuntimeRemovalOperationState::CleanupPending,
+                    "succeeded" => RuntimeRemovalOperationState::Succeeded,
+                    "failed" => RuntimeRemovalOperationState::Failed,
+                    _ => return Err(Error::DbExecutorUnavailable),
+                };
+                Ok(RuntimeRemovalOperation {
+                    operation_id: operation_id.into(),
+                    workspace_id: workspace.into(),
+                    runtime_id: stored_runtime.into(),
+                    request_fingerprint: fingerprint,
+                    expected_binding_id: stored_binding.into(),
+                    config_digest: row.try_get(3).map_err(unavailable)?,
+                    state,
+                    failure_category: row.try_get(5).map_err(unavailable)?,
+                    binding_removed: row.try_get::<_, i32>(6).map_err(unavailable)? == 1,
+                    runtime_registration_removed: row.try_get::<_, Option<i32>>(7)
+                        .map_err(unavailable)?.map(|removed| removed == 1),
+                    created_at: row.try_get(8).map_err(unavailable)?,
+                    updated_at: row.try_get(9).map_err(unavailable)?,
+                    completed_at: row.try_get(10).map_err(unavailable)?,
+                })
+            })
+            .await
+    }
+
     /// Admit an initial owner registration (or an unchanged observation).
     /// No rotation, reactivation or imported-key replacement is implied.
     pub(crate) async fn register_local_runtime_key(
@@ -504,6 +612,8 @@ impl PostgresCatalog {
                    JOIN workspaces w ON w.workspace_id=b.workspace_id AND w.state='active'
                    JOIN workspace_signing_identities i ON i.workspace_id=b.workspace_id AND i.state='active'
                   WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+                      WHERE r.runtime_id=b.runtime_id AND r.state IN ('pending', 'cleanup_pending'))
                     AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                       WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)",
                 &[&expected.workspace_id, &expected.runtime_id],
@@ -540,6 +650,7 @@ impl PostgresCatalog {
             let workspace = proposed.workspace_id.as_str();
             let runtime = proposed.runtime_id.as_str();
             require_current_owner(tx, workspace, actor).await?;
+            require_runtime_not_removing(tx, runtime).await?;
             // Serialize this cold-registration workflow across Workspaces: the
             // isolated Server can start with at most one currently trusted source.
             tx.query_one("SELECT 1 FROM catalog_identity WHERE singleton FOR UPDATE", &[])
@@ -559,6 +670,8 @@ impl PostgresCatalog {
             let already_connected: bool = tx.query_one("SELECT EXISTS(
                 SELECT 1 FROM workspace_runtime_bindings b JOIN workspaces w USING (workspace_id)
                 WHERE w.state='active' AND b.revoked_at IS NULL AND b.authentication_mode='workspace_identity'
+                AND NOT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+                  WHERE r.runtime_id=b.runtime_id AND r.state IN ('pending', 'cleanup_pending'))
                 AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                   WHERE (l.workspace_id,l.runtime_id)=(b.workspace_id,b.runtime_id) AND NOT l.reauthorized))", &[])
                 .await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;

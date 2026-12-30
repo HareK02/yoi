@@ -11,6 +11,19 @@
 //! registry removal and the saved result to commit together. Unconfirmed effects remain pending.
 //! External Workdirs follow grant revocation, not this operation.
 
+//! Before cutover, prefer reconciling pending requests under the original
+//! stopped-source authority in a separately authorized maintenance window. Keep
+//! the original catalog and provider evidence, and never run old and new writers
+//! concurrently. After import, SQLite and provenance-unknown pending requests
+//! keep their fences; startup and request replay cannot reclaim their attempts.
+//! The current PG workflow has no operation to promote or complete those rows.
+//! Any future reconciliation needs the exact saved request and attempt, current
+//! authority over the original provider and materialization, evidence that no
+//! attempt can still execute, and positive provider evidence of the outcome.
+//! A missing Runtime, PID, or path alone is not completion. Do not clear the
+//! fence, relabel the origin, or roll back to the old catalog after PG has
+//! accepted changes without independently reconciling both sets of effects.
+
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

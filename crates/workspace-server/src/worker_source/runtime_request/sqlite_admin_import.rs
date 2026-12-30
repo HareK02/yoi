@@ -29,7 +29,7 @@ impl PostgresCatalog {
 }
 
 const SQLITE_VERSION: i64 = 157;
-const PG_VERSION: i32 = 32;
+const PG_VERSION: i32 = 33;
 
 #[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
 const ACCOUNTS: Table<6> = Table {

@@ -4,8 +4,12 @@
 use std::{path::Path, sync::LazyLock};
 
 use tokio_postgres::Transaction;
+use worker_runtime::identity::RuntimeWorkerRef;
 
-use super::unavailable;
+use super::{
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use},
+    unavailable,
+};
 use crate::{
     Error, Result,
     plugin_catalog::{
@@ -75,7 +79,20 @@ pub(super) async fn lock_plugin_plan(
     workspace: &str,
     plan_id: &str,
 ) -> Result<StoredPluginPlan> {
-    read_plugin_plan(tx, workspace, plan_id, true).await
+    let plan = read_plugin_plan(tx, workspace, plan_id, true).await?;
+    let execution = plan.plan.execution();
+    let worker = RuntimeWorkerRef::new(&execution.runtime_id, &execution.worker_id);
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            subject: execution.principal_id.strip_prefix("subject:"),
+            worker: Some(&worker),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
+    Ok(plan)
 }
 
 async fn read_plugin_plan(

@@ -16,7 +16,10 @@ use super::{
         reserve_new_subject_feature_launch,
     },
     membership::workspace_access_in_transaction,
-    subject_lifecycle::{completed_subject_lifecycle_intent, subject_release_pending},
+    subject_lifecycle::{
+        LegacySubjectUse, completed_subject_lifecycle_intent, require_unfenced_subject_use,
+        subject_release_pending,
+    },
     unavailable,
     worker_lifecycle::{
         allocate_worker_key, lock_worker_authority, mark_create_completed, read_registry_record,
@@ -81,6 +84,12 @@ impl PostgresCatalog {
                 let key = singleton_key(subject)?;
                 handle.block_on(catalog.pool().transact(async |tx| {
                     let owner = authorize(tx, workspace, account, false).await?;
+                    require_unfenced_subject_use(
+                        tx,
+                        workspace,
+                        LegacySubjectUse::for_subject(subject),
+                    )
+                    .await?;
                     require_active_subject(native, subject)?;
                     let lease = observed_lease(tx, workspace, &key).await?;
                     let (registered, failed_create) = if let Some(lease) = &lease {
@@ -136,6 +145,17 @@ impl PostgresCatalog {
                 let key = singleton_key(subject)?;
                 handle.block_on(catalog.pool().transact(async |tx| {
                     authorize(tx, workspace, account, true).await?;
+                    let allocation = format!("manual:{}", operation.operation_id);
+                    require_unfenced_subject_use(
+                        tx,
+                        workspace,
+                        LegacySubjectUse {
+                            subject: Some(subject),
+                            allocation_key: Some(&allocation),
+                            ..LegacySubjectUse::default()
+                        },
+                    )
+                    .await?;
                     let record = require_active_subject(native, subject)?;
                     if let Some(replay) = replay(
                         tx,
@@ -201,6 +221,17 @@ impl PostgresCatalog {
                 let key = singleton_key(subject)?;
                 handle.block_on(catalog.pool().transact(async |tx| {
                     authorize(tx, workspace, account, true).await?;
+                    let allocation = format!("manual:{}", operation.operation_id);
+                    require_unfenced_subject_use(
+                        tx,
+                        workspace,
+                        LegacySubjectUse {
+                            subject: Some(subject),
+                            allocation_key: Some(&allocation),
+                            ..LegacySubjectUse::default()
+                        },
+                    )
+                    .await?;
                     let record = require_active_subject(native, subject)?;
                     if let Some(replay) = replay(
                         tx,
@@ -276,6 +307,15 @@ impl PostgresCatalog {
                     let worker_id = WorkerId::now_v7();
                     let worker = RuntimeWorkerRef::new(&runtime_id, worker_id.to_string());
                     lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+                    require_unfenced_subject_use(
+                        tx,
+                        workspace,
+                        LegacySubjectUse {
+                            worker: Some(&worker),
+                            ..LegacySubjectUse::default()
+                        },
+                    )
+                    .await?;
                     require_launch_binding(tx, workspace, &runtime_id, &binding_id).await?;
                     allocate_worker_key(tx, workspace, &worker).await?;
                     let reservation = reserve_new_subject_feature_launch(
@@ -329,6 +369,7 @@ impl PostgresCatalog {
             }
             handle.block_on(catalog.pool().transact(async |tx| {
                 authorize(tx, workspace, account, true).await?;
+                require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease)).await?;
                 require_active_subject(native, subject)?;
                 let saved = replay_subject_feature_launch(tx, workspace, lease, &operation.operation_id, &operation.input_fingerprint)
                     .await?.ok_or(Error::SubjectBodySuperseded)?;
@@ -371,6 +412,9 @@ impl PostgresCatalog {
         let allocation = format!("manual:{}", operation.operation_id);
         self.pool().transact(async |tx| {
             lock_worker_authority(tx, workspace, &lease.worker.worker_id).await?;
+            let mut target = LegacySubjectUse::for_lease(lease);
+            target.allocation_key = Some(&allocation);
+            require_unfenced_subject_use(tx, workspace, target).await?;
             Ok(tx.execute(
                 "UPDATE worker_create_reservations r SET startup_failure_json=$6
                  WHERE r.workspace_id=$1 AND r.allocation_key=$2 AND r.runtime_id=$3 AND r.worker_id=$4
@@ -510,6 +554,7 @@ async fn observed_lease(
         return Ok(None);
     };
     lock_worker_authority(tx, workspace, &lease.worker.worker_id).await?;
+    require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(&lease)).await?;
     if current_lease(tx, workspace, key).await?.as_ref() != Some(&lease) {
         return Err(Error::RepositoryConflict(
             "Subject body changed during observation; reload its current state".into(),
@@ -649,6 +694,7 @@ async fn replay(
                 .singleton
                 .as_ref()
                 .ok_or(Error::SubjectBodySuperseded)?;
+            require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease)).await?;
             if lease.worker.runtime_id != runtime_id {
                 return Err(Error::RepositoryConflict(
                     "Subject Body Start belongs to a different Runtime".into(),

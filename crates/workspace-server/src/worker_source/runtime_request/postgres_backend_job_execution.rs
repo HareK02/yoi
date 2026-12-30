@@ -1,6 +1,11 @@
 //! Job transactions used by the ordinary dispatch/result owners. Remote calls
 //! have no transaction-local retries and never run while a DB lock is held.
-use super::{backend_job_settlement, backend_jobs, catalog::PostgresCatalog, unavailable};
+use super::{
+    backend_job_settlement, backend_jobs,
+    catalog::PostgresCatalog,
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use},
+    unavailable,
+};
 use crate::backend_job::{
     BackendJobAttemptRecord, BackendJobAttemptState, BackendJobRecord, BackendJobRequest,
     BackendJobReservation, BackendJobState, MemoryJobOrigin,
@@ -70,6 +75,17 @@ pub(super) async fn bind_registered_worker(
         runtime_run_id,
         ..
     } = owner;
+    backend_jobs::require_unfenced_job(tx, workspace_id, job_id).await?;
+    require_unfenced_subject_use(
+        tx,
+        workspace_id,
+        LegacySubjectUse {
+            worker: Some(worker),
+            allocation_key: Some(&crate::backend_job::allocation_key(attempt_id)),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
     let registered = tx
         .query_opt(
             "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3
@@ -119,6 +135,12 @@ impl PostgresCatalog {
         now: &str,
     ) -> Result<(BackendJobReservation, bool)> {
         if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
+            self.pool()
+                .transact(async |tx| {
+                    backend_jobs::require_unfenced_job(tx, workspace, &reserved.attempt.job_id)
+                        .await
+                })
+                .await?;
             return Ok((reserved, false));
         }
         self.pool()
@@ -169,6 +191,12 @@ impl PostgresCatalog {
         now: &str,
     ) -> Result<(BackendJobReservation, Option<NativeDispatchClaim>)> {
         if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
+            self.pool()
+                .transact(async |tx| {
+                    backend_jobs::require_unfenced_job(tx, workspace, &reserved.attempt.job_id)
+                        .await
+                })
+                .await?;
             return Ok((reserved, None));
         }
         self.pool()
@@ -222,6 +250,7 @@ impl PostgresCatalog {
               WHERE j.workspace_id=$1 AND j.state='pending' AND a.state='reserved'
                 AND j.input_disposition='available' AND j.memory_origin_json IS NOT NULL
                 AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+                AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json)
                 AND ($2::text IS NULL OR j.job_id COLLATE \"C\" > $2)
               ORDER BY j.job_id COLLATE \"C\" LIMIT 100",
                     &[&workspace, &after],
@@ -243,6 +272,9 @@ impl PostgresCatalog {
     ) -> Result<Option<(BackendJobReservation, MemoryJobOrigin)>> {
         self.pool()
             .transact(async |tx| {
+                if backend_jobs::is_subject_job_fenced(tx, workspace, job_id).await? {
+                    return Ok(None);
+                }
                 let Some((job, attempt)) =
                     backend_jobs::read_current_job_attempt(tx, workspace, job_id).await?
                 else {
@@ -282,6 +314,12 @@ impl PostgresCatalog {
         now: &str,
     ) -> Result<(BackendJobReservation, Option<NativeDispatchClaim>)> {
         if reserved.resource_reused || reserved.attempt.state != BackendJobAttemptState::Reserved {
+            self.pool()
+                .transact(async |tx| {
+                    backend_jobs::require_unfenced_job(tx, workspace, &reserved.attempt.job_id)
+                        .await
+                })
+                .await?;
             return Ok((reserved, None));
         }
         self.pool()
@@ -338,6 +376,7 @@ impl PostgresCatalog {
                 ClaimTarget::Journal { parent_job_id } => parent_job_id,
             };
             let conflict = || Error::RepositoryConflict("Journal parent no longer owns the rejected child".into());
+            backend_jobs::require_unfenced_job(tx, workspace, parent).await?;
             // Match the producer and allocation lock order: finite parent first,
             // then child. The child and parent terminal writes commit together.
             tx.query_opt("SELECT 1 FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2
@@ -379,6 +418,7 @@ impl PostgresCatalog {
         } = owner;
         self.pool()
             .transact(async |tx| {
+                backend_jobs::require_unfenced_job(tx, workspace_id, job_id).await?;
                 let domain_intent = if let Some(origin) = origin {
                     let saved = backend_jobs::read_job_inner(tx, workspace_id, job_id, false)
                         .await?

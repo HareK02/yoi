@@ -18,6 +18,85 @@ fn conflict(message: &str) -> Error {
     Error::RepositoryConflict(message.into())
 }
 
+/// Exact identities known to the admitting transaction. A retained row fences
+/// both pending and completed deletions; its presence never authorizes cleanup.
+#[derive(Default)]
+pub(super) struct LegacySubjectUse<'a> {
+    pub(super) subject: Option<&'a str>,
+    pub(super) singleton_key: Option<&'a str>,
+    pub(super) worker: Option<&'a RuntimeWorkerRef>,
+    pub(super) allocation_key: Option<&'a str>,
+    pub(super) job_id: Option<&'a str>,
+}
+
+impl<'a> LegacySubjectUse<'a> {
+    pub(super) fn for_subject(subject: &'a str) -> Self {
+        Self {
+            subject: Some(subject),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn for_lease(lease: &'a WorkerSingletonLease) -> Self {
+        Self {
+            singleton_key: Some(&lease.key),
+            worker: Some(&lease.worker),
+            ..Self::default()
+        }
+    }
+}
+
+/// Read only the retained import ledger in the transaction admitting the use.
+/// Import runs offline; no writer creates/reopens these operations at runtime.
+/// Keep the caller's existing live authority locks and propagate read failures.
+pub(super) async fn require_unfenced_subject_use(
+    tx: &impl tokio_postgres::GenericClient,
+    workspace: &str,
+    target: LegacySubjectUse<'_>,
+) -> Result<()> {
+    let singleton_subject = target.singleton_key.and_then(|key| {
+        key.strip_prefix(crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX)
+            .or_else(|| key.strip_prefix(crate::hosts::SUBJEKTIV_CONSOLIDATION_SINGLETON_PREFIX))
+    });
+    let (runtime, worker) = target.worker.map_or((None, None), |worker| {
+        (
+            Some(worker.runtime_id.as_str()),
+            Some(worker.worker_id.as_str()),
+        )
+    });
+    let fenced: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM legacy_subject_deletions d
+                     WHERE d.workspace_id=$1 AND d.subject_id IN ($2,$3))
+                 OR EXISTS (SELECT 1 FROM legacy_subject_deletion_workers w
+                     WHERE w.workspace_id=$1 AND w.runtime_id=$4 AND w.worker_id=$5)
+                 OR EXISTS (SELECT 1 FROM legacy_subject_deletion_allocations a
+                     WHERE a.workspace_id=$1 AND a.allocation_key=$6)
+                 OR EXISTS (SELECT 1 FROM legacy_subject_deletion_jobs j
+                     WHERE j.workspace_id=$1 AND j.job_id=$7)
+                 OR EXISTS (SELECT 1 FROM worker_create_reservations r
+                     WHERE r.workspace_id=$1 AND r.runtime_id=$4 AND r.worker_id=$5
+                       AND (EXISTS (SELECT 1 FROM legacy_subject_deletion_allocations a
+                             WHERE a.workspace_id=r.workspace_id AND a.allocation_key=r.allocation_key)
+                         OR EXISTS (SELECT 1 FROM legacy_subject_deletions d
+                             WHERE d.workspace_id=r.workspace_id
+                               AND r.singleton_key IN ('subjektiv:'||d.subject_id,
+                                                       'subjektiv-consolidation:'||d.subject_id))))",
+            &[&workspace, &target.subject, &singleton_subject, &runtime, &worker,
+              &target.allocation_key, &target.job_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if fenced {
+        return Err(Error::WorkspacePermissionDenied(
+            "Subject deletion fences this operation".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_subject_key(lease: &WorkerSingletonLease) -> Result<()> {
     if lease
         .key
@@ -52,11 +131,21 @@ pub(super) async fn lock_subject_publication(
 /// Caller holds `lock_worker_authority` in this transaction. In particular,
 /// Session registration must keep the fence for its existing publication check.
 /// This deliberately does not check lease generation, binding, or proof.
+/// Imported deletion fences reject the live use; they are not release intents.
 pub(super) async fn subject_release_pending(
     tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     worker: &RuntimeWorkerRef,
 ) -> Result<bool> {
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            worker: Some(worker),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
     tx.query_one(
         "SELECT EXISTS (SELECT 1 FROM subject_worker_releases
           WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3 AND cancelled=0 AND completed=0)
@@ -148,6 +237,7 @@ async fn recovery_candidate(
     lease: &WorkerSingletonLease,
 ) -> Result<Option<String>> {
     require_subject_key(lease)?;
+    require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease)).await?;
     let generation = recovery_generation(lease)?;
     tx.query_opt(
         "SELECT r.create_fingerprint FROM worker_create_reservations r
@@ -222,7 +312,111 @@ async fn active_release(
     .map_err(unavailable)
 }
 
+const DELETE_OWNER_REQUIRED: &str = "Subject deletion requires the active Workspace owner";
+
+async fn retained_deletion_completion(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    actor: &server_api::RequestActor,
+    subject: &str,
+    operation: &str,
+) -> Result<bool> {
+    super::binding::require_current_owner_for(tx, workspace, actor, DELETE_OWNER_REQUIRED).await?;
+    let row = tx
+        .query_opt(
+            "SELECT completed, jobs_erased FROM legacy_subject_deletions
+             WHERE workspace_id=$1 AND subject_id=$2 AND operation_id=$3",
+            &[&workspace, &subject, &operation],
+        )
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            conflict(
+                "No exact retained Subject deletion; PostgreSQL does not start or resume deletion",
+            )
+        })?;
+    Ok(row.try_get::<_, i32>(0).map_err(unavailable)? == 1
+        && row.try_get::<_, i32>(1).map_err(unavailable)? == 1)
+}
+
 impl PostgresCatalog {
+    /// Replay only an exact, retained deletion. The native Subject tombstone,
+    /// not merely Backend cleanup or missing content, is authoritative for
+    /// completion. Do not begin, finish, or resume an operation on this path.
+    pub(crate) async fn replay_subject_deletion(
+        self: &std::sync::Arc<Self>,
+        workspace: &str,
+        actor: &server_api::RequestActor,
+        subject: &str,
+        operation: &str,
+    ) -> Result<server_api::SubjektivSubjectDeleteResponse> {
+        if subject.is_empty()
+            || operation.is_empty()
+            || subject.contains('\0')
+            || operation.contains('\0')
+        {
+            return Err(Error::InvalidInput(
+                "invalid Subject deletion identity".into(),
+            ));
+        }
+        self.pool()
+            .transact(async |tx| {
+                retained_deletion_completion(tx, workspace, actor, subject, operation).await
+            })
+            .await?;
+        let placement = self
+            .native_subjects
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?;
+        let catalog = self.clone();
+        let workspace = workspace.to_owned();
+        let account_actor = actor.clone();
+        let subject = subject.to_owned();
+        let operation = operation.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        placement
+            .executor()?
+            .run(move || {
+                let placement = catalog
+                    .native_subjects
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?;
+                placement.with_writer_fence(&workspace, |native| {
+                    runtime.block_on(catalog.pool().transact(async |tx| {
+                        let backend_complete = retained_deletion_completion(
+                            tx,
+                            &workspace,
+                            &account_actor,
+                            &subject,
+                            &operation,
+                        )
+                        .await?;
+                        let receipt = native
+                            .subject_deletion(&subject)
+                            .map_err(crate::server::subjektiv_store_error)?
+                            .filter(|saved| {
+                                saved.subject_id == subject && saved.operation_id == operation
+                            })
+                            .ok_or_else(|| {
+                                conflict("No matching native Subject deletion receipt")
+                            })?;
+                        if receipt.completed && !backend_complete {
+                            return Err(conflict(
+                                "Native Subject completion contradicts retained Backend cleanup",
+                            ));
+                        }
+                        Ok(server_api::SubjektivSubjectDeleteResponse {
+                            subject_id: subject.clone(),
+                            operation_id: operation.clone(),
+                            completed: receipt.completed,
+                            removal_lookup: None,
+                        })
+                    }))
+                })
+            })
+            .await
+    }
+
     pub(crate) async fn retained_worker_singleton_lease(
         &self,
         workspace: &str,
@@ -386,6 +580,8 @@ impl PostgresCatalog {
     ) -> Result<()> {
         self.pool()
             .transact(async |tx| {
+                require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease))
+                    .await?;
                 active_release(tx, workspace, lease, binding, operation)
                     .await?
                     .ok_or_else(|| {
@@ -419,6 +615,7 @@ impl PostgresCatalog {
         self.pool().transact(async |tx| {
             lock_subject_publication(tx, workspace, &lease.key).await?;
             lock_worker_authority(tx, workspace, &lease.worker.worker_id).await?;
+            require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease)).await?;
             let mismatch = || conflict("release operation mismatched or terminally cancelled; use a new operation");
             if let Some(saved) = saved_intent(tx, workspace, operation, true).await? {
                 return if saved_intent_matches(&saved, lease, binding)? { Ok(()) } else { Err(mismatch()) };
@@ -454,6 +651,8 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 lock_subject_publication(tx, workspace, &lease.key).await?;
                 lock_worker_authority(tx, workspace, &lease.worker.worker_id).await?;
+                require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease))
+                    .await?;
                 require_current_lease(tx, workspace, lease).await?;
                 if tx
                     .execute(
@@ -522,6 +721,8 @@ impl PostgresCatalog {
             .transact(async |tx| {
                 lock_subject_publication(tx, workspace, &lease.key).await?;
                 lock_worker_authority(tx, workspace, &lease.worker.worker_id).await?;
+                require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease))
+                    .await?;
                 if tx
                     .execute(
                         "UPDATE subject_worker_releases SET proof=$8
@@ -581,6 +782,8 @@ impl PostgresCatalog {
                 if row.try_get::<_, i32>(1).map_err(unavailable)? == 1 {
                     return Ok(());
                 }
+                require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(lease))
+                    .await?;
                 require_current_lease(tx, workspace, lease).await?;
                 if tx
                     .execute(

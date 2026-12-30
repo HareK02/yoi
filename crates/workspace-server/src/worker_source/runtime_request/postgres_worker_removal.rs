@@ -699,6 +699,15 @@ async fn load_launch(
     workspace: &str,
     worker: &RuntimeWorkerRef,
 ) -> Result<Launch> {
+    super::subject_lifecycle::require_unfenced_subject_use(
+        tx,
+        workspace,
+        super::subject_lifecycle::LegacySubjectUse {
+            worker: Some(worker),
+            ..Default::default()
+        },
+    )
+    .await?;
     let row = tx
         .query_opt(
             &format!(

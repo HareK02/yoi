@@ -1,6 +1,11 @@
-//! PostgreSQL persistence for repository SSH setup and configuration validation.
+//! PostgreSQL persistence for Repository settings and imported unregistration receipts.
 //! The caller owns the catalog transaction, its authorization, and commit.
 use server_api::{RepositorySource, RepositorySourceKind};
+#[cfg(unix)]
+use server_api::{
+    RepositoryUnregisterOutcome as UnregisterOutcome, UnregisterWorkspaceRepositoryRequest,
+    UnregisterWorkspaceRepositoryResponse,
+};
 use tokio_postgres::{Row, Transaction};
 
 use super::*;
@@ -9,6 +14,114 @@ use crate::repository_source::repository_source_fingerprint;
 fn unavailable(_: tokio_postgres::Error) -> Error {
     // SQL errors can include row data, so do not expose their details.
     Error::DbExecutorUnavailable
+}
+
+/// The archive constraints bind the saved JSON identity to each receipt. Also
+/// refuse a catalog with a retired identity present as a current registration.
+/// A newer registration with the same key but a different ID is not a conflict.
+#[cfg(unix)]
+pub(crate) async fn validate_imported_repository_unregistration_receipts(
+    tx: &Transaction<'_>,
+) -> Result<()> {
+    let reused = tx
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM legacy_repository_unregistration_receipts r
+                JOIN repositories p ON p.workspace_id = r.workspace_id
+                                   AND p.repository_id = r.registration_id
+             )",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get::<_, bool>(0)
+        .map_err(unavailable)?;
+    if reused {
+        return Err(Error::RegistryInconsistency(
+            "PostgreSQL contains a current registration with an unregistered Repository identity"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+impl crate::worker_source::PostgresCatalog {
+    /// Resolve the existing unregistration contract from retained evidence only.
+    pub(crate) async fn replay_repository_unregistration(
+        &self,
+        workspace: &str,
+        key: &str,
+        actor: &server_api::RequestActor,
+        request: &UnregisterWorkspaceRepositoryRequest,
+    ) -> Result<UnregisterWorkspaceRepositoryResponse> {
+        // Reuse the locked current-owner check from Repository settings without
+        // entering the SSH settings projection or touching provider state.
+        self.repository_settings(workspace, actor, async |tx| {
+            replay_repository_unregistration(tx, workspace, key, request).await
+        })
+        .await
+        .map_err(|error| match error {
+            Error::WorkspacePermissionDenied(_) => Error::WorkspacePermissionDenied(
+                "ManageRepositories requires the current Workspace owner account".into(),
+            ),
+            other => other,
+        })
+    }
+}
+
+/// Replay only; the caller holds the current Workspace owner check in this
+/// transaction. A miss or changed input never attempts new unregistration.
+#[cfg(unix)]
+async fn replay_repository_unregistration(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    key: &str,
+    request: &UnregisterWorkspaceRepositoryRequest,
+) -> Result<UnregisterWorkspaceRepositoryResponse> {
+    server_api::validate_repository_key(key)
+        .map_err(|error| Error::InvalidInput(error.to_string()))?;
+    for (name, value) in [
+        (
+            "expected_registration_id",
+            &request.expected_registration_id,
+        ),
+        ("operation_key", &request.operation_key),
+    ] {
+        if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "{name} must contain 1..=128 non-control bytes"
+            )));
+        }
+    }
+    let saved = tx
+        .query_opt(
+            "SELECT repository_key, registration_id
+             FROM legacy_repository_unregistration_receipts
+             WHERE workspace_id = $1 AND operation_key = $2",
+            &[&workspace, &request.operation_key],
+        )
+        .await
+        .map_err(unavailable)?;
+    let exact = if let Some(row) = saved {
+        row.try_get::<_, &str>(0).map_err(unavailable)? == key
+            && row.try_get::<_, &str>(1).map_err(unavailable)?
+                == request.expected_registration_id.as_str()
+    } else {
+        false
+    };
+    Ok(UnregisterWorkspaceRepositoryResponse {
+        workspace_id: workspace.into(),
+        repository_key: key.into(),
+        registration_id: request.expected_registration_id.clone(),
+        operation_key: request.operation_key.clone(),
+        outcome: if exact {
+            UnregisterOutcome::Unregistered
+        } else {
+            UnregisterOutcome::Conflict
+        },
+        blockers: Vec::new(),
+    })
 }
 
 pub(crate) async fn validate_repository_access_in_transaction(

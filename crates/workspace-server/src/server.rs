@@ -2452,6 +2452,8 @@ enum ServerApiContractService {
     #[cfg(unix)]
     PostgresRepositorySettings(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
+    PostgresRuntimeRemoval(Arc<crate::worker_source::PostgresCatalog>),
+    #[cfg(unix)]
     PostgresPluginManagement(Arc<crate::worker_source::PostgresCatalog>),
     #[cfg(unix)]
     PostgresPluginHost(Arc<plugin_host::PostgresPluginHost>),
@@ -2474,6 +2476,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresRuntimeRemoval(_)
             | Self::PostgresPluginHost(_)
             | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => {
@@ -2504,6 +2507,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresRuntimeRemoval(_)
             | Self::PostgresPluginHost(_)
             | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
@@ -2526,6 +2530,7 @@ impl ServerApiContractService {
             | Self::PostgresFlowSources(_)
             | Self::PostgresRuntimeEnrollment(_)
             | Self::PostgresRepositorySettings(_)
+            | Self::PostgresRuntimeRemoval(_)
             | Self::PostgresPluginHost(_)
             | Self::PostgresPluginService(_)
             | Self::PostgresPluginManagement(_) => Err(Self::unavailable_contract()),
@@ -12169,6 +12174,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::SubjektivSubjectDeleteResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresSubjectBody(service) = self {
+            return service
+                .replay_deletion(context, &workspace_id, &subject_id, &request.operation_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         let actor = subject_authorization::administration_actor(&context)
             .map_err(ApiError::into_repository_api_error)?;
@@ -13377,6 +13389,14 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RuntimeRemovalOperationResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRuntimeRemoval(catalog) = self {
+            return catalog_hosting_routes::WorkspaceCatalogRoutes::replay_postgres_runtime_removal(
+                catalog, &actor, &workspace_id, &runtime_id, request,
+            )
+            .await
+            .map_err(ApiError::into_repository_api_error);
+        }
         scoped_remove_remote_runtime(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRuntimePath {
@@ -14260,6 +14280,14 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::UnregisterWorkspaceRepositoryResponse,
         server_api::RepositoryApiError,
     > {
+        #[cfg(unix)]
+        if let Self::PostgresRepositorySettings(catalog) = self {
+            return catalog
+                .replay_repository_unregistration(&workspace_id, &repository_key, &actor, &request)
+                .await
+                .map_err(ApiError::from)
+                .map_err(ApiError::into_repository_api_error);
+        }
         let api = self.workspace_api()?.clone();
         require_workspace_owner(&api, &workspace_id, &actor, "ManageRepositories")
             .await
@@ -16975,6 +17003,17 @@ impl server_api::ServerApi for ServerApiContractService {
         #[cfg(unix)]
         if let Self::PostgresWorkerCreate(service) = self {
             let result = async {
+                if let Some(receipt) = service
+                    .replay_detached_workdir_removal(
+                        &context,
+                        &workspace_id,
+                        &working_directory_id,
+                        &request,
+                    )
+                    .await?
+                {
+                    return Ok(receipt);
+                }
                 let source_actor = contract_workdir_removal_source_actor(&context)?;
                 let pg = service.workdirs(context, &workspace_id, None).await?;
                 pg.cleanup(working_directory_id, None, source_actor, request)
@@ -34458,7 +34497,7 @@ fn runtime_removal_response(operation: RuntimeRemovalOperation) -> RuntimeRemova
     }
 }
 
-fn runtime_removal_fingerprint(
+pub(crate) fn runtime_removal_fingerprint(
     workspace_id: &str,
     runtime_id: &str,
     expected_binding_id: &str,

@@ -34,6 +34,8 @@ const ENROLLMENT: &str = "SELECT b.workspace_id,b.runtime_id,b.display_name,b.ba
     b.workspace_id=e.workspace_id AND b.binding_id=e.binding_id AND b.revoked_at IS NULL
     AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
        WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)
+    AND NOT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+       WHERE r.runtime_id=b.runtime_id AND r.state IN ('pending','cleanup_pending'))
     WHERE e.workspace_id=$1";
 
 impl PostgresCatalog {

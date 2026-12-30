@@ -229,7 +229,6 @@ impl workdir_creation_backend::PgWorkdirs {
                 }
             }
             let reason = validate_workdir_removal_reason(&request.reason)?;
-            let owner = current_workdir_removal_attempt_owner()?;
             let reservation = reserve_requested_workdir_removal_on(
                 &store,
                 workspace,
@@ -239,6 +238,18 @@ impl workdir_creation_backend::PgWorkdirs {
                 &request.operation_id,
                 request.discard_partial,
             )?;
+            // A retained pending receipt is observable, not executable. Do not
+            // inspect its old process owner or ask the Runtime to reconcile it.
+            if let WorkdirRemovalReservation::Observed(operation) = &reservation
+                && operation.state == WorkdirRemovalOperationState::Pending
+                && !executor.block_on(
+                    self.store
+                        .workdir_removal_operation_is_native(&self.account, operation),
+                )?
+            {
+                return Ok(workdir_removal_response(operation));
+            }
+            let owner = current_workdir_removal_attempt_owner()?;
             let provider = RuntimeRegistry::new(vec![Arc::new(self.runtime)]);
             run_requested_workdir_removal(
                 &store,
@@ -263,11 +274,14 @@ pub(super) async fn recover_postgres_workdir_removals(
     runtime: RemoteWorkerRuntime,
     locks: WorkdirRemovalLocks,
 ) -> Result<()> {
-    let executor = tokio::runtime::Handle::current();
-    let host = HostExecutors::shared().host()?;
     let operations = store
         .recoverable_workdir_removal_operations(&binding.workspace_id, &binding.runtime_id, 100)
         .await?;
+    if operations.is_empty() {
+        return Ok(());
+    }
+    let executor = tokio::runtime::Handle::current();
+    let host = HostExecutors::shared().host()?;
     RemoteWorkerRuntime::run_workdir_on_host(&host, move || {
         let owner = current_workdir_removal_attempt_owner()?;
         let provider = RuntimeRegistry::new(vec![Arc::new(runtime)]);

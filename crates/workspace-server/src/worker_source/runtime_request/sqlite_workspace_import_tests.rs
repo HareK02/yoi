@@ -29,6 +29,10 @@ fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) 
     (dir, archive)
 }
 
+// Keep the source JSON deliberately noncanonical while still using a judgment
+// a normal SQLite Server can read. The import must preserve the exact bytes.
+const CLOSED_JUDGMENT: &str = r#"{ "operation_key" : "close-01", "previous_closure_operation_key" : null, "action" : { "action" : "close", "reason" : "completed" }, "explanation" : "対照", "references" : [], "author" : "user:rehearsal-admin", "at" : "2025-01-01T00:00:00Z" }"#;
+
 fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connection)) -> PathBuf {
     let store = SqliteWorkspaceStore::open(file).unwrap();
     store.setup_hosting_admin("rehearsal-admin", true).unwrap();
@@ -52,14 +56,13 @@ fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connectio
            ('also-rehearsal','embedded-worker-runtime','consumed-expired',1,'t1'),
            ('gone-ws','gone-runtime','consumed-orphan',9999999999,'t3');
          INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
-         VALUES ('workspace','ticket','test','Original','open','task','P2','open',1);
+         VALUES ('workspace','ticket','test','Original','closed','task','P2','closed',1);
          INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,at,body)
            VALUES ('workspace','ticket',-1,'ticket:-1','comment','t0','current body');
          INSERT INTO workspace_membership_changes VALUES ('workspace','grant-01');
          INSERT INTO workspace_membership_operations
            SELECT 'workspace','grant-01',account_id,'{}','{ \"ok\" : true }','t1' FROM accounts;
          INSERT INTO typed_ticket_case_metadata VALUES ('workspace','ticket','close-01');
-         INSERT INTO typed_ticket_case_history VALUES ('workspace','ticket',0,'close-01','case-fingerprint','{ \"key\" : \"対照\" }');
          INSERT INTO workspace_resource_key_counters VALUES ('workspace','ticket',5), ('workspace','worker',1);
          INSERT INTO workspace_resource_keys VALUES ('workspace','ticket','ticket',2,'T-2','t0');
          INSERT INTO typed_ticket_service_outbox VALUES (4,
@@ -69,6 +72,11 @@ fn archive_at(dir: &tempfile::TempDir, file: &Path, seed: impl FnOnce(&Connectio
          UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox';",
     )
     .unwrap();
+    serde_json::from_str::<ticket::TicketCaseHistoryEntry>(CLOSED_JUDGMENT).unwrap();
+    db.execute(
+        "INSERT INTO typed_ticket_case_history VALUES ('workspace','ticket',0,'close-01','case-fingerprint',?1)",
+        [CLOSED_JUDGMENT],
+    ).unwrap();
     seed(&db);
     let archive = dir.path().join("archive.db");
     db.execute("VACUUM main INTO ?1", [archive.to_str().unwrap()])
@@ -1153,7 +1161,7 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     assert_eq!(retained.get::<_, &str>(1), "grant-01");
     assert_eq!(retained.get::<_, &str>(2), "close-01");
     assert_eq!(retained.get::<_, &str>(3), "case-fingerprint");
-    assert_eq!(retained.get::<_, &str>(4), r#"{ "key" : "対照" }"#);
+    assert_eq!(retained.get::<_, &str>(4), CLOSED_JUDGMENT);
     let error = PostgresCatalog::import_sqlite_archive(&path, endpoint(&config))
         .await
         .unwrap_err();

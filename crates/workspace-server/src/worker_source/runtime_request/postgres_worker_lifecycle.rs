@@ -300,6 +300,17 @@ impl PostgresCatalog {
                         "Workspace membership required".into(),
                     ));
                 }
+                super::subject_lifecycle::require_unfenced_subject_use(
+                    tx,
+                    workspace,
+                    super::subject_lifecycle::LegacySubjectUse {
+                        singleton_key,
+                        worker: Some(&worker),
+                        allocation_key: Some(allocation),
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 // Exact replay of a still-live binding, not a new grant issuance.
                 let saved = tx.query_opt(
                 "SELECT s.runtime_id,s.worker_id,s.request_fingerprint,s.create_fingerprint,
@@ -1179,6 +1190,11 @@ impl PostgresCatalog {
                 let worker = RuntimeWorkerRef::new(runtime, &grant.worker_id);
                 lock_worker_authority(tx, workspace, &worker.worker_id).await?;
                 require_launch_binding(tx, workspace, runtime, binding_id).await?;
+                super::subject_lifecycle::require_unfenced_subject_use(
+                    tx, workspace, super::subject_lifecycle::LegacySubjectUse {
+                        singleton_key, worker: Some(&worker), allocation_key: Some(operation), ..Default::default()
+                    },
+                ).await?;
                 let expected_owner = match singleton_key {
                     Some(key) => observe_singleton(tx, workspace, key).await?,
                     None => None,
@@ -1871,6 +1887,16 @@ async fn load_launch(
         ));
     }
     lock_worker_authority(tx, workspace, worker_id).await?;
+    super::subject_lifecycle::require_unfenced_subject_use(
+        tx,
+        workspace,
+        super::subject_lifecycle::LegacySubjectUse {
+            worker: Some(&RuntimeWorkerRef::new(runtime, worker_id)),
+            allocation_key: Some(operation),
+            ..Default::default()
+        },
+    )
+    .await?;
     require_launch_binding(tx, workspace, runtime, current_binding).await?;
     let row = tx.query_opt(
         "SELECT b.config_bundle_json,b.grant_id,g.grant_json,

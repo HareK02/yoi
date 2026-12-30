@@ -44,7 +44,7 @@ use super::{
     catalog::{HostFeaturePlacement, OpenCatalog, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
     subject_core_grant::{delegated_key_allowed, delegated_origin_subject},
-    subject_lifecycle::subject_release_pending,
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use, subject_release_pending},
     subject_policy::{self, same_ticket, ticket_ceiling_aliases},
     subject_session::require_body_operation,
     unavailable,
@@ -1065,6 +1065,14 @@ async fn worker_policy_origin(
             CoreWorkerGrantSource::Account { .. } => Ok(WorkerPolicyOrigin::Account(grant)),
             CoreWorkerGrantSource::Delegation { .. } => {
                 let subject = delegated_origin_subject(tx, workspace, &grant).await?;
+                // The signed Worker check does not identify the delegation's
+                // Subject, and a route with no operation keys may not read its policy.
+                require_unfenced_subject_use(
+                    tx,
+                    workspace,
+                    LegacySubjectUse::for_subject(&subject),
+                )
+                .await?;
                 Ok(WorkerPolicyOrigin::Delegation { subject, grant })
             }
             CoreWorkerGrantSource::LaunchPolicy { .. } => Err(denied()),
@@ -1132,15 +1140,35 @@ async fn check_saved_scoped_operations(
         .await?
         .ok_or_else(denied)?;
     let mut scopes = Vec::new();
+    let mut parents = Vec::new();
     let origin = crate::server::WorkspaceApi::saved_subject_delegation_origin(
         &grant,
         &policy.change_id,
-        |worker| saved_scoped_grant(native, worker, denied),
+        |worker| {
+            let parent = saved_scoped_grant(native, worker, denied)?;
+            if parent.is_some() {
+                parents.push(worker.clone());
+            }
+            Ok::<_, Error>(parent)
+        },
         |scope| {
             scopes.push(scope.clone());
             Ok(())
         },
     )?;
+    // The signed-origin fence covers the leaf, and the body is checked below.
+    // Intermediate native grants do not go through either Worker check.
+    for parent in &parents {
+        require_unfenced_subject_use(
+            tx,
+            workspace,
+            LegacySubjectUse {
+                worker: Some(parent),
+                ..LegacySubjectUse::default()
+            },
+        )
+        .await?;
+    }
     let key = format!(
         "{}{subject}",
         crate::subjektiv::SUBJECT_WORKER_SINGLETON_PREFIX

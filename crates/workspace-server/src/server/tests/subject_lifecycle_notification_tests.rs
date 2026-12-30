@@ -705,7 +705,7 @@ async fn subject_successor_keeps_unknown_lifecycle_delivery_bound_to_original_re
 /// Verify the positive case only: owner reauthorizes a binding which points to
 /// the same live Runtime and retained Controller. This is not an attestation
 /// that a newly registered endpoint owns the old filesystem or Session.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn restored_pg_sender_generation_replays_once_on_same_runtime_controller() {

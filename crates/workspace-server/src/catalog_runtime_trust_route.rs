@@ -54,12 +54,47 @@ impl WorkspaceCatalogRoutes {
             ),
             None => router,
         };
+        let service = Arc::new(ServerApiContractService::PostgresRuntimeRemoval(
+            store.clone(),
+        ));
         router
+            .with_state(store.clone())
+            .merge(server_api::server_api_axum::runtime_remove(service))
             .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 super::membership::authorize,
             ))
-            .with_state(store.clone())
+    }
+
+    pub(in crate::server) async fn replay_postgres_runtime_removal(
+        store: &crate::worker_source::PostgresCatalog,
+        actor: &RequestActor,
+        workspace: &str,
+        runtime: &str,
+        request: RemoveRuntimeRequest,
+    ) -> ApiResult<RuntimeRemovalOperationResponse> {
+        if runtime == EMBEDDED_WORKER_RUNTIME_ID {
+            return Err(settings_bad_request(
+                "embedded_runtime_not_config_managed",
+                "the embedded Runtime is built in and cannot be removed",
+            ));
+        }
+        if request.operation_id.is_empty() || request.operation_id.len() > 128 {
+            return Err(Error::InvalidInput(
+                "operation_id must contain between 1 and 128 bytes".into(),
+            )
+            .into());
+        }
+        let receipt = store
+            .replay_legacy_runtime_removal(
+                workspace,
+                runtime,
+                actor,
+                &request.operation_id,
+                &request.expected_binding_id,
+            )
+            .await?;
+        Ok(runtime_removal_response(receipt))
     }
 }
 

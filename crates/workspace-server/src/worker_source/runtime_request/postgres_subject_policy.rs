@@ -16,6 +16,7 @@ use tokio_postgres::{Row, Transaction};
 use super::{
     catalog::{HostFeaturePlacement, PostgresCatalog},
     membership::{can_access, workspace_access_in_transaction},
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use},
     unavailable,
     workspace_bootstrap::read_config,
 };
@@ -72,6 +73,7 @@ pub(super) async fn current(
 ) -> Result<Option<CurrentSubjectPolicy>> {
     server_api::authorization::validate_authorization_identifier(subject)
         .map_err(Error::InvalidInput)?;
+    require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_subject(subject)).await?;
     let raw: Option<String> = tx.query_opt(
         "SELECT policy_json FROM workspace_configuration_policies WHERE workspace_id=$1 AND subject_id=$2",
         &[&workspace, &subject],
@@ -213,6 +215,7 @@ pub(super) async fn mutate(
         &[&workspace, &request.operation_id],
     ).await.map_err(unavailable)?;
     policy_lock(tx, workspace, subject, false).await?;
+    require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_subject(subject)).await?;
     let saved = tx.query_opt(
         "SELECT subject_id,account_id,request_json,result_json FROM subject_permission_operations WHERE workspace_id=$1 AND operation_id=$2",
         &[&workspace, &request.operation_id],

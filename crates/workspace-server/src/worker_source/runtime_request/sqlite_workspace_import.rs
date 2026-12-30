@@ -617,7 +617,7 @@ const TABLES: &[Table] = &[
     table!(workdir_registry: workspace_id Text, workdir_id Text, display_name Text, source_kind Text, runtime_id Text, repository_id Text, external_grant_id Text, creation_selector Text, creation_ref Text, materialization_status Text, cleanliness Text, created_at Text, updated_at Text, current_selector Text, current_ref Text, creation_tree Text, current_tree Text, observed_at_epoch_seconds Int, workspace_config_grant_id Text),
     table!(workdir_create_operations: workspace_id Text, operation_id Text, request_fingerprint Text, repository_id Text, selector Text, requested_runtime_id Text, resolved_runtime_id Text, config_projection_digest Text, working_directory_id Text, state Text, failure Text, created_at Text, updated_at Text, source_kind Text, source_uri Text, source_fingerprint Text, credential_id Text, credential_fingerprint Text, host_trust_id Text, host_trust_fingerprint Text, repository_access_mode Text),
     table!(workdir_create_credential_candidates: workspace_id Text, operation_id Text, ordinal Int, role Text, credential_id Text, credential_fingerprint Text),
-    table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text),
+    table!(workdir_removal_operations: workspace_id Text, operation_id Text, request_fingerprint Text, workdir_id Text, runtime_id Text, repository_id Text, materialization_fingerprint Text, source_actor Text, reason Text, state Text, attempt_id Text, retryable Bool, disposition Text, failure_category Text, attempt_owner_pid Int, attempt_owner_start_marker Int, created_at Text, updated_at Text, completed_at Text, operation_origin Text),
     table!(worker_workdir_links: workspace_id Text, runtime_id Text, worker_id Text, workdir_id Text, alias Text, linked_at Text, unlinked_at Text, connection_id Text, capabilities Text),
     table!(worker_workdir_attachment_reservations: workspace_id Text, workdir_id Text, reservation_id Text, reserved_at Text),
     table!(managed_worker_workdir_operations: workspace_id Text, operation_id Text, source_namespace Text, request_json Text, runtime_request_json Text, state_json Text),
@@ -757,7 +757,8 @@ impl Table {
                 let source_column = |column: &'static str| match (self.source, name, column) {
                     (_, "merge_requests", "lifecycle") => Some("state"),
                     // This provenance is assigned by the importer, not the source.
-                    (_, "audit_events", "sqlite_imported") | (_, "typed_tickets", "meta_raw_json") => None,
+                    (_, "audit_events", "sqlite_imported") | (_, "typed_tickets", "meta_raw_json")
+                    | (_, "workdir_removal_operations", "operation_origin") => None,
                     (Source::TableWithRowid(_, target), _, column) if target == column => Some("_rowid_"),
                     _ => Some(column),
                 };
@@ -776,6 +777,7 @@ impl Table {
                     // PG identifies the same shape and deferred FK with zero.
                     ("backend_jobs", "current_attempt") => "CASE WHEN EXISTS (SELECT 1 FROM main.backend_job_recording_inputs r WHERE (r.workspace_id,r.job_id)=(main.backend_jobs.workspace_id,main.backend_jobs.job_id)) THEN 0 ELSE current_attempt END",
                     ("audit_events", "sqlite_imported") => "1",
+                    ("workdir_removal_operations", "operation_origin") => "'sqlite'",
                     ("typed_tickets", "meta_raw_json") => "'{}'",
                     _ => source_column(column).expect("SQLite projection for mapped column"),
                 })

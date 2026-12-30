@@ -342,8 +342,40 @@ impl PostgresWorkerCreate {
         routes: WorkspaceCatalogRoutes,
     ) -> Router {
         let service = Arc::new(ServerApiContractService::PostgresWorkerCreate(self));
-        server_api::server_api_axum::workspace_workdir_list(service)
+        server_api::server_api_axum::workspace_workdir_list(service.clone())
+            .merge(server_api::server_api_axum::workspace_workdir_cleanup(
+                service,
+            ))
             .route_layer(middleware::from_fn_with_state(routes, account_context))
+    }
+
+    pub(super) async fn replay_detached_workdir_removal(
+        &self,
+        context: &server_api::ServerRequestContext,
+        workspace: &str,
+        id: &str,
+        request: &WorkingDirectoryRemovalRequest,
+    ) -> ApiResult<Option<WorkingDirectoryRemovalResponse>> {
+        if self.native.is_some() {
+            return Ok(None);
+        }
+        let actor = context
+            .actor
+            .as_ref()
+            .ok_or_else(|| auth_error("auth_required", "current authentication required"))?;
+        let reason = validate_workdir_removal_reason(&request.reason)?;
+        let receipt = self
+            .store
+            .replay_imported_workdir_removal(
+                workspace,
+                &actor.account_id,
+                id,
+                reason,
+                &request.operation_id,
+                request.discard_partial,
+            )
+            .await?;
+        Ok(Some(workdir_removal_response(&receipt)))
     }
 
     pub(super) async fn list_workspace_workers(

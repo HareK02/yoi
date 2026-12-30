@@ -1041,7 +1041,7 @@ yoi-server import-sqlite
 Usage:
   yoi-server import-sqlite (--source <PATH> | --archive <PATH>) --postgres-catalog <PATH> [--verify-only]
 
-  Offline SQLite v157 to PostgreSQL catalog v32 (Unix sockets only).
+  Offline SQLite v157 to PostgreSQL catalog v33 (Unix sockets only).
   Stop both Servers and all other writers through verification. Keep the original
   and all its sidecars intact; file checks cannot detect a WAL removed before capture.
   --source <PATH>           Linux: original SQLite DB. Committed WAL is captured in
@@ -1066,8 +1066,14 @@ Usage:
   The dedicated PostgreSQL role must be able to execute
   pg_catalog.pg_control_system() for this Drive transfer and serving it.
   Configure the existing signing material where required.
-  Nonempty lifecycle state, ambiguous WAL and other unsupported source state
-  still cause refusal.
+  Ambiguous lifecycle acceptance, ambiguous WAL and unsupported source state
+  still cause refusal. Imported pending Workdir removals retain their operation,
+  attempt and exclusive hold. The Server will not execute or settle them.
+  Unknown-origin pending removals in an upgraded catalog prevent startup.
+  Keep the stopped source and the Runtime's original evidence for comparison.
+  An exact retry only reports the receipt. Only the original authority with
+  matching intent, materialization, attempt and provider evidence can resolve
+  a pending operation; this command has no force-complete or redispatch option.
   If the COMMIT outcome is unknown, keep both Servers stopped and verify;
   do not retry the import blindly."
     );

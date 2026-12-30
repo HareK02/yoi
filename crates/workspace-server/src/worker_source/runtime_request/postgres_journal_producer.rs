@@ -18,7 +18,8 @@ use worker_runtime::identity::RuntimeWorkerRef;
 use super::{
     backend_jobs,
     catalog::PostgresCatalog,
-    recording_input, subject_lifecycle,
+    recording_input,
+    subject_lifecycle::{self, LegacySubjectUse, require_unfenced_subject_use},
     subject_session::{current_body, require_body_operation},
     unavailable, worker_ticket,
 };
@@ -78,6 +79,15 @@ async fn signed_body(
     source: &VerifiedRuntimeRequestSource,
 ) -> Result<(WorkerSingletonLease, String)> {
     let (lease, subject) = current_body(tx, workspace, source).await?;
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            subject: Some(&subject),
+            ..LegacySubjectUse::for_lease(&lease)
+        },
+    )
+    .await?;
     worker_ticket::current_worker_origin(
         tx,
         workspace,
@@ -265,6 +275,7 @@ impl PostgresCatalog {
                         if accepted_end(tx, &workspace, &observed).await? != start {
                             return Err(Error::RepositoryConflict("Journal accepted cursor advanced during capture".into()));
                         }
+                        backend_jobs::require_unfenced_job(tx, &workspace, &request.job_id).await?;
                         recording_input::reserve(tx, &workspace, &request, &scope, &chunks, &now()).await.map(|_| ())
                     }))
                 })?;
@@ -472,6 +483,8 @@ impl PostgresCatalog {
                    AND c.input_disposition='available' AND a.attempt=1 AND a.state='reserved'
                    AND a.runtime_id IS NULL AND a.worker_id IS NULL AND a.runtime_run_id IS NULL
                    AND a.dispatched_at IS NULL AND a.allocation_precluded_at IS NULL
+                   AND NOT yoi_catalog.is_legacy_subject_job(p.workspace_id,p.job_id,p.request_json)
+                   AND NOT yoi_catalog.is_legacy_subject_job(c.workspace_id,c.job_id,c.request_json)
                    AND ($2::text IS NULL OR p.job_id COLLATE \"C\">$2)
                  ORDER BY p.job_id COLLATE \"C\" LIMIT 100",
                 &[&workspace,&after],
@@ -519,6 +532,12 @@ impl PostgresCatalog {
             tx.query("SELECT i.job_id FROM backend_job_recording_inputs i JOIN backend_jobs j USING(workspace_id,job_id)
                 WHERE i.workspace_id=$1 AND j.state='pending'
                   AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+                  AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM backend_jobs child
+                      WHERE child.workspace_id=i.workspace_id AND child.job_id=i.current_child_job_id
+                        AND yoi_catalog.is_legacy_subject_job(child.workspace_id,child.job_id,child.request_json)
+                  )
                   AND ($2::text IS NULL OR i.job_id COLLATE \"C\">$2)
                 ORDER BY i.job_id COLLATE \"C\" LIMIT 100", &[&workspace,&after]).await.map_err(unavailable)?
                 .iter().map(|r| r.try_get(0).map_err(unavailable)).collect()
@@ -580,6 +599,9 @@ async fn inspect_parent(
         .await?
         .ok_or_else(denied)?;
     if let Some(id) = &input.current_child_job_id {
+        if backend_jobs::is_subject_job_fenced(tx, workspace, id).await? {
+            return Ok(None);
+        }
         let (job, attempt) = backend_jobs::read_current_job_attempt(tx, workspace, id)
             .await?
             .ok_or_else(denied)?;
@@ -670,6 +692,9 @@ async fn inspect_reserved_child(
 }
 
 async fn receiver_finished(tx: &Transaction<'_>, workspace: &str, child: &str) -> Result<bool> {
+    if backend_jobs::is_subject_job_fenced(tx, workspace, child).await? {
+        return Ok(false);
+    }
     let history = backend_jobs::list_backend_job_attempts(tx, workspace, child).await?;
     if history.is_empty() {
         return Ok(false);
@@ -767,6 +792,7 @@ pub(super) async fn require_linked_child(
     workspace: &str,
     request: &BackendJobRequest,
 ) -> Result<BackendJobRecordingInput> {
+    backend_jobs::require_unfenced_job(tx, workspace, &request.job_id).await?;
     let grant = request
         .grants
         .subjektiv_journal

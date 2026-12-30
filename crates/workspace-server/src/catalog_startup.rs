@@ -325,8 +325,8 @@ impl CatalogLaunch {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
             CatalogBackend::Postgres { store, .. } => {
-                store.require_adopted_subject_deletion_authority().await?;
-                store.require_adopted_removal_receipt_authority().await?;
+                store.validate_retained_subject_deletions().await?;
+                store.validate_retained_removal_receipts().await?;
                 CatalogStore::Postgres(store.clone())
             }
         };
@@ -394,6 +394,12 @@ impl CatalogLaunch {
                         browser_origins.clone(),
                     ))
                     .merge(workspace_routes.postgres_membership_routes())
+                    .merge(
+                        super::catalog_subject_body::PostgresSubjectBody::retained_deletion_router(
+                            postgres.clone(),
+                            workspace_routes.clone(),
+                        ),
+                    )
                     .merge(super::catalog_repository_access_routes::router(
                         workspace_routes.clone(),
                         postgres.clone(),
@@ -469,8 +475,8 @@ impl CatalogLaunch {
                                 None,
                             ));
                         // Read-only Workspace inventory stays available
-                        // without a selected Runtime; creation and Runtime
-                        // operations remain unmounted in this branch.
+                        // without a selected Runtime. Cleanup only replays a
+                        // retained SQLite receipt; no Runtime effect is mounted.
                         let detached = Arc::new(catalog_worker_create::PostgresWorkerCreate::new(
                             postgres.clone(),
                             None,

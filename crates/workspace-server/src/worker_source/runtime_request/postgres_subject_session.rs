@@ -13,7 +13,10 @@ use tokio_postgres::GenericClient;
 
 use super::{
     catalog::PostgresCatalog,
-    subject_lifecycle::{lock_subject_publication, subject_release_pending},
+    subject_lifecycle::{
+        LegacySubjectUse, lock_subject_publication, require_unfenced_subject_use,
+        subject_release_pending,
+    },
     subject_policy,
     worker_lifecycle::lock_worker_authority,
     worker_ticket::current_worker_origin,
@@ -56,6 +59,7 @@ pub(super) async fn current_body(
     let subject = subject_body_connection(workspace, &lease.key)?
         .subject_id
         .ok_or_else(denied)?;
+    require_unfenced_subject_use(tx, workspace, LegacySubjectUse::for_lease(&lease)).await?;
     Ok((lease, subject))
 }
 

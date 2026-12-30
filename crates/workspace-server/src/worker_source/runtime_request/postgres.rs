@@ -529,6 +529,8 @@ impl RuntimeProofStorage for PostgresProofStore {
         let sql = if self.0.catalog_identity.is_some() {
             "SELECT public_key, binding_id, b.base_url, b.authentication_mode FROM workspace_runtime_bindings b
              WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM legacy_runtime_removal_operations r
+                   WHERE r.runtime_id=b.runtime_id AND r.state IN ('pending', 'cleanup_pending'))
                AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                    WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)"
         } else {

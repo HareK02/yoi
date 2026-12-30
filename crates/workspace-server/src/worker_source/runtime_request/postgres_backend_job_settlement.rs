@@ -195,6 +195,7 @@ impl PostgresCatalog {
             let jobs: Vec<String> = self.pool().transact(async |tx| {
                 tx.query("SELECT job_id FROM backend_jobs WHERE workspace_id=$1 AND state='finalizing'
                     AND NOT is_legacy_backend_job(workspace_id,job_id)
+                    AND NOT yoi_catalog.is_legacy_subject_job(workspace_id,job_id,request_json)
                     AND ($2::text IS NULL OR job_id COLLATE \"C\" > $2)
                     ORDER BY job_id COLLATE \"C\" LIMIT $3", &[&workspace,&after,&PAGE])
                     .await.map_err(unavailable)?.iter().map(|r| r.try_get(0).map_err(unavailable)).collect()

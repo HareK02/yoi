@@ -1,5 +1,5 @@
-//! Mount the existing Repository SSH settings contract on the PG catalog.
-//! The live connection probe and Workdir SSH dispatch are separate operations.
+//! Mount the existing Repository SSH settings and unregistration contracts on
+//! the PG catalog. Unregistration only replays a retained SQLite receipt.
 use super::catalog_hosting_routes::{WorkspaceCatalogRoutes, catalog_actor_for_browser_mutation};
 use super::*;
 
@@ -12,6 +12,7 @@ pub(super) fn router(
     ));
     use server_api::server_api_axum as api;
     Router::new()
+        .merge(api::repository_unregister(service.clone()))
         .merge(api::repository_access_projection(service.clone()))
         .merge(api::repository_ssh_credential_list(service.clone()))
         .merge(api::repository_ssh_credential_create(service.clone()))
@@ -36,7 +37,7 @@ async fn authenticate_owner(
         return repository_api_rejection(
             request.uri().path(),
             StatusCode::FORBIDDEN,
-            "Runtime cannot manage Repository secrets",
+            "Runtime cannot manage Repository registration or secrets",
         );
     }
     let actor = match catalog_actor_for_browser_mutation(

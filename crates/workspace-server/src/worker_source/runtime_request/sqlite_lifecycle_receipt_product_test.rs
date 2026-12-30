@@ -97,6 +97,98 @@ fn signing_and_read_fixture(db: &Connection, signing_root: &Path) {
     .unwrap();
 }
 
+const WORKDIR_REQUEST_ID: &str = "product-rehearsal-pending-workdir";
+const WORKDIR_REASON: &str = "test removal";
+
+fn seed_workdir_receipt(db: &Connection) {
+    let account: String = db
+        .query_row(
+            "SELECT owner_account_id FROM workspaces WHERE workspace_id='workspace'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let actor = format!("account:{account}");
+    let record = crate::store::WorkdirRegistryRecord {
+        workspace_id: "workspace".into(),
+        workdir_id: "storage-removing".into(),
+        display_name: None,
+        source: crate::store::WorkdirRegistrySource::Repository {
+            runtime_id: "external".into(),
+            repository_id: "storage-repository".into(),
+        },
+        creation_selector: None,
+        creation_ref: None,
+        creation_tree: None,
+        current_selector: None,
+        current_ref: None,
+        current_tree: None,
+        observed_at_epoch_seconds: None,
+        materialization_status: "present".into(),
+        cleanliness: "unknown".into(),
+        created_at: "t0".into(),
+        updated_at: "t4".into(),
+    };
+    let intent = crate::workdir_removal::workdir_removal_intent(
+        &record,
+        &actor,
+        WORKDIR_REASON,
+        WORKDIR_REQUEST_ID,
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE workdir_removal_operations SET operation_id=?1,request_fingerprint=?2,
+        materialization_fingerprint=?3,source_actor=?4 WHERE operation_id='storage-remove-pending'",
+            (
+                &intent.operation_id,
+                &intent.request_fingerprint,
+                &intent.materialization_fingerprint,
+                &intent.source_actor
+            )
+        )
+        .unwrap(),
+        1
+    );
+}
+
+async fn workdir_pending_snapshot(db: &tokio_postgres::Client) -> String {
+    let saved = db.query_one("SELECT row_to_json(r)::text,r.state,r.attempt_id,r.operation_origin,r.completed_at
+        FROM yoi_catalog.workdir_removal_operations r WHERE workspace_id='workspace' AND workdir_id='storage-removing'", &[]).await.unwrap();
+    assert_eq!(saved.get::<_, &str>(1), "pending");
+    assert_eq!(saved.get::<_, &str>(2), "pending-attempt");
+    assert_eq!(saved.get::<_, &str>(3), "sqlite");
+    assert_eq!(saved.get::<_, Option<&str>>(4), None);
+    saved.get(0)
+}
+
+async fn check_imported_workdir_replay(http: &reqwest::Client, address: &str) {
+    let url = format!("http://{address}/api/w/workspace/working-directories/storage-removing");
+    let send = |id, reason| {
+        http.delete(&url)
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({"operation_id":id,"reason":reason}))
+            .send()
+    };
+    let result = send(WORKDIR_REQUEST_ID, WORKDIR_REASON).await.unwrap();
+    let status = result.status();
+    let body = result.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    let saved: server_api::WorkingDirectoryRemovalResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved.working_directory_id, "storage-removing");
+    assert_eq!(
+        saved.disposition,
+        server_api::WorkingDirectoryRemovalDisposition::AttentionRequired
+    );
+    assert!(saved.retryable);
+    for result in [
+        send(WORKDIR_REQUEST_ID, "changed input").await.unwrap(),
+        send("competing-removal", WORKDIR_REASON).await.unwrap(),
+    ] {
+        assert_eq!(result.status(), reqwest::StatusCode::CONFLICT);
+    }
+}
+
 fn sqlite_files(path: &Path) -> Vec<Option<(Vec<u8>, u64, u128)>> {
     use std::os::unix::fs::MetadataExt;
     ["", "-wal", "-shm", "-journal"]
@@ -119,6 +211,117 @@ fn sqlite_files(path: &Path) -> Vec<Option<(Vec<u8>, u64, u128)>> {
             }
         })
         .collect()
+}
+
+// Import already compares retained rows with the source. Observe them again
+// across ordinary requests and restart, without rerunning import or recovery.
+async fn deletion_evidence(db: &tokio_postgres::Client) -> Vec<Vec<String>> {
+    let mut evidence = Vec::new();
+    for table in [
+        "legacy_subject_deletions",
+        "legacy_subject_deletion_workers",
+        "legacy_subject_deletion_jobs",
+        "legacy_subject_deletion_allocations",
+        "legacy_subject_deletion_removals",
+        "legacy_repository_unregistration_receipts",
+        "legacy_runtime_removal_operations",
+    ] {
+        let rows = db
+            .query(
+                &format!(
+                    "SELECT row_to_json(r)::text AS row FROM yoi_catalog.{table} r ORDER BY row"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "missing {table}");
+        evidence.push(rows.iter().map(|row| row.get(0)).collect());
+    }
+    let row = db.query_one(
+        "SELECT l.state, NOT EXISTS (SELECT 1 FROM yoi_catalog.worker_removal_operations n
+                                    WHERE n.operation_id=l.operation_id),
+                EXISTS (SELECT 1 FROM yoi_catalog.workspace_runtime_bindings
+                        WHERE workspace_id='workspace' AND runtime_id='storage-removal-runtime'
+                          AND binding_id='storage-removal-generation'),
+                NOT EXISTS (SELECT 1 FROM yoi_catalog.repositories
+                            WHERE workspace_id='workspace' AND repository_id='storage-retired-repository')
+         FROM yoi_catalog.legacy_worker_removal_operations l
+         WHERE l.operation_id='rehearsal-subject-pinned-removal'", &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "executing");
+    for column in 1..=3 {
+        assert!(
+            row.get::<_, bool>(column),
+            "deletion evidence invariant {column}"
+        );
+    }
+    evidence
+}
+
+async fn check_removal_receipts(http: &reqwest::Client, address: &str) {
+    let repo = format!("http://{address}/api/w/workspace/repositories/storage-repo/unregister");
+    let exact = serde_json::json!({
+        "operation_key": "storage-unregister", "expected_registration_id": "storage-retired-repository"
+    });
+    let unauthorized = http.post(&repo).json(&exact).send().await.unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    for (registration, expected) in [
+        ("storage-retired-repository", "unregistered"),
+        ("other-registration", "conflict"),
+    ] {
+        let mut request = exact.clone();
+        request["expected_registration_id"] = registration.into();
+        let result: serde_json::Value = http
+            .post(&repo)
+            .bearer_auth(TOKEN)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["outcome"], expected);
+        assert_eq!(result["registration_id"], registration);
+        assert_eq!(result["operation_key"], "storage-unregister");
+    }
+    let runtime = format!("http://{address}/api/w/workspace/runtimes/storage-removal-runtime");
+    let request = |generation| {
+        http.delete(&runtime)
+            .bearer_auth(TOKEN)
+            .json(&serde_json::json!({
+                "operation_id": "storage-runtime-pending", "expected_binding_id": generation,
+            }))
+    };
+    let saved: server_api::RuntimeRemovalOperationResponse = request("storage-removal-generation")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved.operation_id, "storage-runtime-pending");
+    assert_eq!(saved.runtime_id, "storage-removal-runtime");
+    assert_eq!(
+        saved.state,
+        server_api::RuntimeRemovalOperationState::Pending
+    );
+    assert!(!saved.binding_removed);
+    assert_eq!(saved.runtime_registration_removed, None);
+    assert_eq!(saved.completed_at, None);
+    assert_eq!(
+        request("different-generation")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
@@ -176,6 +379,18 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         ..
     } = prepare_combined(true, |db, successor, key, id, target| {
         signing_and_read_fixture(db, &signing);
+        seed_workdir_receipt(db);
+        // The default data-only fixture uses opaque fingerprints. Use a real
+        // caller fingerprint here so the public API can replay this exact input.
+        let fingerprint = crate::server::runtime_removal_fingerprint(
+            "workspace",
+            "storage-removal-runtime",
+            "storage-removal-generation",
+        );
+        assert_eq!(db.execute(
+            "UPDATE runtime_removal_operations SET request_fingerprint=?1 WHERE operation_id='storage-runtime-pending'",
+            [&fingerprint],
+        ).unwrap(), 1);
         db.execute(
             "INSERT INTO notification_acknowledgements VALUES ('workspace',?1,?2)",
             (id, target),
@@ -244,6 +459,37 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
         reason.trim()
     );
 
+    // An owned Feature store is bound to its canonical legacy catalog by
+    // physical identity. Construct an independent stopped source with the
+    // contradictory receipt instead of copying a database to a new name.
+    let pinned_fault = prepare_combined(true, |db, _, _, _, _| {
+        assert_eq!(db.execute(
+            "UPDATE subject_deletion_removals SET completed=1 WHERE operation_id='rehearsal-subject-pinned-removal'",
+            [],
+        ).unwrap(), 1);
+    });
+    drop(pinned_fault.subject_store);
+    product.bind_host(&pinned_fault.root);
+    let pinned_fault_path = &pinned_fault.original;
+    let fault_before = sqlite_files(pinned_fault_path);
+    let refused = product.import(pinned_fault_path);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{reason}");
+    assert!(
+        reason.contains("pinned request or receipt does not match retained Worker removal"),
+        "{reason}"
+    );
+    assert_eq!(sqlite_files(pinned_fault_path), fault_before);
+    assert!(
+        db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    eprintln!(
+        "Contradictory Subject completion rejected: {}",
+        reason.trim()
+    );
     product.bind_host(&root);
     let sqlite = Connection::open(&original).unwrap();
     sqlite.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -277,6 +523,8 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
     eprintln!("Product --source: {}", stdout.trim());
     assert_eq!(sqlite_files(&original), before);
 
+    let pending_workdir = workdir_pending_snapshot(&db).await;
+    let retained_deletions = deletion_evidence(&db).await;
     let http = reqwest::Client::builder()
         .timeout(WAIT)
         .no_proxy()
@@ -339,6 +587,10 @@ async fn default_product_imports_and_serves_fully_populated_stopped_source() {
             ),
             (7, r#"{"cursor":"synthetic"}"#, "before-checkpoint")
         );
+        check_removal_receipts(&http, &address).await;
+        check_imported_workdir_replay(&http, &address).await;
+        assert_eq!(workdir_pending_snapshot(&db).await, pending_workdir);
+        assert_eq!(deletion_evidence(&db).await, retained_deletions);
         child.assert_running().unwrap();
         child.shutdown().unwrap();
         assert_eq!(sqlite_files(&original), before);

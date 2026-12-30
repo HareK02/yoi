@@ -13,7 +13,9 @@ use worker_runtime::{
 };
 
 use super::{
-    subject_plugin_read::load_worker_plugin_plan, unavailable,
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use},
+    subject_plugin_read::load_worker_plugin_plan,
+    unavailable,
     worker_lifecycle::lock_worker_authority,
 };
 use crate::{
@@ -517,6 +519,17 @@ pub(super) async fn require_subject_management_owner(
         .ok_or_else(|| Error::InvalidInput("Invalid Subject singleton generation".into()))?;
     let worker = &owner.controller;
     lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            singleton_key: Some(&owner.owner_key),
+            worker: Some(worker),
+            allocation_key: Some(&owner.allocation_key),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
     if tx.query_opt(
         "SELECT 1 FROM worker_singleton_owners o
          JOIN worker_create_reservations r
@@ -572,6 +585,15 @@ pub(super) async fn reserve_current_subject_feature_launch(
     input: &SubjectFeatureLaunchInput<'_>,
 ) -> Result<WorkerCreateReservation> {
     let current = current_subject_feature_launch(tx, workspace, expected).await?;
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            allocation_key: Some(&current.profile.allocation_key),
+            ..LegacySubjectUse::for_lease(expected)
+        },
+    )
+    .await?;
     if let Some(saved) =
         saved_feature_worker_launch(tx, workspace, input.operation, input.caller_fingerprint)
             .await?
@@ -640,6 +662,18 @@ pub(super) async fn reserve_new_subject_feature_launch(
     )?;
     let worker = RuntimeWorkerRef::new(new.runtime, new.worker_id.to_string());
     lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+    let allocation = format!("manual:{}", input.operation);
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            singleton_key: Some(new.singleton_key),
+            worker: Some(&worker),
+            allocation_key: Some(&allocation),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
     if saved_feature_worker_launch(tx, workspace, input.operation, input.caller_fingerprint)
         .await?
         .is_some()
@@ -744,7 +778,6 @@ pub(super) async fn reserve_new_subject_feature_launch(
             "Subject has existing management child history; first launch cannot adopt it".into(),
         ));
     }
-    let allocation = format!("manual:{}", input.operation);
     if tx.execute(
         "INSERT INTO worker_create_reservations
          (workspace_id,allocation_key,runtime_id,worker_id,create_fingerprint,state,created_at,updated_at,

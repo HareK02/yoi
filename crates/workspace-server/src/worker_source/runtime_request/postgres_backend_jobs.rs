@@ -4,7 +4,11 @@
 use tokio_postgres::{GenericClient, Row, Transaction};
 use worker_runtime::identity::RuntimeWorkerRef;
 
-use super::{backend_job_settlement::execution_finished, unavailable};
+use super::{
+    backend_job_settlement::execution_finished,
+    subject_lifecycle::{LegacySubjectUse, require_unfenced_subject_use},
+    unavailable,
+};
 use crate::{
     Error, Result,
     backend_job::{
@@ -123,6 +127,79 @@ pub(super) async fn is_legacy_job(
     .map_err(unavailable)
 }
 
+/// Historical reads deliberately do not apply this execution fence.
+pub(super) async fn is_subject_job_fenced(
+    tx: &impl GenericClient,
+    workspace: &str,
+    job_id: &str,
+) -> Result<bool> {
+    if job_id.contains('\0') {
+        return Ok(true);
+    }
+    tx.query_one(
+        "SELECT yoi_catalog.is_legacy_subject_job($1,$2,
+            (SELECT request_json FROM backend_jobs WHERE workspace_id=$1 AND job_id=$2))",
+        &[&workspace, &job_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
+pub(super) async fn require_unfenced_job(
+    tx: &impl GenericClient,
+    workspace: &str,
+    job_id: &str,
+) -> Result<()> {
+    if is_subject_job_fenced(tx, workspace, job_id).await? {
+        return Err(Error::WorkspacePermissionDenied(
+            "Subject deletion fences this Backend Job".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn require_unfenced_job_request(
+    tx: &impl GenericClient,
+    workspace: &str,
+    request: &BackendJobRequest,
+    allocation_key: &str,
+) -> Result<()> {
+    let grants = &request.grants;
+    require_unfenced_subject_use(
+        tx,
+        workspace,
+        LegacySubjectUse {
+            subject: grants
+                .subjektiv_consolidation
+                .as_ref()
+                .map(|grant| grant.subject_id.as_str()),
+            worker: request.source_worker.as_ref(),
+            job_id: Some(&request.job_id),
+            allocation_key: Some(allocation_key),
+            ..LegacySubjectUse::default()
+        },
+    )
+    .await?;
+    if grants.subjektiv_journal.is_some() || request.notification_target.is_some() {
+        require_unfenced_subject_use(
+            tx,
+            workspace,
+            LegacySubjectUse {
+                subject: grants
+                    .subjektiv_journal
+                    .as_ref()
+                    .map(|grant| grant.subject_id.as_str()),
+                worker: request.notification_target.as_ref(),
+                ..LegacySubjectUse::default()
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn read_job_inner(
     tx: &impl GenericClient,
     workspace: &str,
@@ -133,9 +210,10 @@ pub(super) async fn read_job_inner(
         return Ok(None);
     }
     // Mutation callers must not obtain a lock as authorization to continue an
-    // imported Job. The unlocked reader can still inspect its original state.
+    // imported or Subject-fenced Job. Unlocked readers can still inspect evidence.
     let suffix = if lock {
-        " AND NOT is_legacy_backend_job(j.workspace_id,j.job_id) FOR UPDATE"
+        " AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+          AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json) FOR UPDATE"
     } else {
         ""
     };
@@ -227,7 +305,8 @@ pub(super) async fn read_receipt_candidate(
           JOIN worker_registry r ON (r.workspace_id,r.runtime_id,r.worker_id)=(a.workspace_id,a.runtime_id,a.worker_id)
           WHERE j.workspace_id=$1 AND a.runtime_id=$2 AND a.worker_id=$3
             AND a.runtime_run_id IS NOT NULL AND a.input_digest=j.input_digest
-            AND j.input_disposition='available' AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)"),
+            AND j.input_disposition='available' AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+            AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json)"),
         &[&workspace, &worker.runtime_id, &worker.worker_id],
     )
     .await
@@ -295,6 +374,7 @@ pub(super) async fn list_reserved_backend_job_attempts(
             "SELECT a.job_id,a.attempt_id,{ATTEMPT_COLUMNS} FROM {CURRENT_JOIN}
           WHERE a.workspace_id=$1 AND a.state='reserved' AND j.input_disposition='available'
             AND NOT is_legacy_backend_job(j.workspace_id,j.job_id)
+            AND NOT yoi_catalog.is_legacy_subject_job(j.workspace_id,j.job_id,j.request_json)
           ORDER BY a.created_at COLLATE \"C\",a.attempt_id COLLATE \"C\" LIMIT $2"
         ),
         &[&workspace, &limit],
@@ -689,7 +769,16 @@ pub(super) async fn reserve_for_domain(
         .map_err(|_| Error::Store("Unable to retain Memory Job origin".into()))?;
     let deadline = deadline(now, request.limits.timeout_seconds)?;
     let job_id = request.job_id.as_str();
+    let id = attempt_id(job_id, 1);
     lock_namespace(tx, "yoi-backend-job-id", workspace, job_id).await?;
+    require_unfenced_job_request(
+        tx,
+        workspace,
+        request,
+        &crate::backend_job::allocation_key(&id),
+    )
+    .await?;
+    require_unfenced_job(tx, workspace, job_id).await?;
     if let Some((job, attempt)) = read_current_job_attempt(tx, workspace, job_id).await? {
         require_domain(&job.request, domain)?;
         if job.intent_fingerprint != fingerprint {
@@ -708,6 +797,7 @@ pub(super) async fn reserve_for_domain(
     if let Some(key) = &resource_key {
         lock_namespace(tx, "yoi-backend-job-resource", workspace, key).await?;
         if let Some((job, attempt)) = resource_owner(tx, workspace, key).await? {
+            require_unfenced_job(tx, workspace, &job.request.job_id).await?;
             require_domain(&job.request, domain)?;
             return Ok(BackendJobReservation {
                 job,
@@ -737,7 +827,6 @@ pub(super) async fn reserve_for_domain(
          VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',1,$8,$8,$9,$10)",
         &[&workspace,&job_id,&request.purpose,&input_digest,&request.input_ref,&request_json,&fingerprint,&now,&resource_key,&memory_origin_json],
     ).await.map_err(unavailable)?;
-    let id = attempt_id(job_id, 1);
     tx.execute(
         "INSERT INTO backend_job_attempts (workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,created_at,updated_at)
          VALUES ($1,$2,$3,1,$4,'reserved',$5,$6,$6)",
@@ -873,6 +962,7 @@ pub(super) async fn reserve_backend_job_retry(
         return Err(Error::InvalidInput("invalid Backend Job identity".into()));
     }
     lock_namespace(tx, "yoi-backend-job-id", workspace, id).await?;
+    require_unfenced_job(tx, workspace, id).await?;
     let unknown = || Error::InvalidInput("unknown Backend Job".into());
     let observed = read_job(tx, workspace, id).await?.ok_or_else(unknown)?;
     require_generic(&observed.request)?;
@@ -904,6 +994,13 @@ pub(super) async fn reserve_backend_job_retry(
     }
     let next = crate::backend_job::next_retry_number(&job)?;
     let next_id = attempt_id(id, next);
+    require_unfenced_job_request(
+        tx,
+        workspace,
+        &job.request,
+        &crate::backend_job::allocation_key(&next_id),
+    )
+    .await?;
     let deadline = deadline(now, job.request.limits.timeout_seconds)?;
     let changed = tx.execute(
         "UPDATE backend_jobs SET state='pending',current_attempt=$3,result_json=NULL,result_digest=NULL,
