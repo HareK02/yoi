@@ -116,7 +116,7 @@ reasons! {
     CleanupStorageUnavailable => ("working_directory_cleanup_storage_unavailable", Dependency, 503, "cleanup storage is unavailable"),
     CleanupOwnershipUnknown => ("working_directory_cleanup_ownership_unknown", Conflict, 409, "the remaining directory cannot be matched to its Runtime materialization record"),
     CleanupChangesPresent => ("working_directory_cleanup_changes_present", Conflict, 409, "new or changed content remains and must be preserved or resolved before normal removal"),
-    CleanupChangesUnknown => ("working_directory_cleanup_changes_unknown", Conflict, 409, "Remaining content could not be verified with current Git and the managed layout. Preserve any remaining work and restore a clean checkout, or explicitly confirm discard of managed partial residue if Git metadata is missing or only ignored output remains. Do not edit the materialization record."),
+    CleanupChangesUnknown => ("working_directory_cleanup_changes_unknown", Conflict, 409, "Runtime could not verify the managed layout or Git checkout. Preserve remaining work and restore a clean checkout before retrying. Do not edit the materialization record."),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

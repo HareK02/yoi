@@ -10,10 +10,9 @@
 //! Resource clones held by sessions and commands maintain that protection. Deletion invalidates
 //! the materialization generation, so recreating the same ID cannot activate old bindings.
 //!
-//! Deletion uses the current materialization record, mount boundaries, and Git cleanliness.
-//! List/detail report pending removal without inspecting the checkout. An ordinary retry grants
-//! no authority from the prior attempt; a separate explicit request can discard managed residue.
-//! A usable checkout can be reattached to preserve or resolve changes.
+//! Git cleanliness is checked on admission. CleanupPending records that the
+//! managed checkout may be removed even after an interrupted unlink. Work
+//! resumption restores Active before allowing new changes.
 
 use crate::catalog::{
     MaterializerKind, RepositoryRefObservation, RepositoryRefObservationRequest,
@@ -493,16 +492,6 @@ pub trait WorkingDirectoryMaterializer: Send + Sync + 'static {
         working_directory_id: &str,
     ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic>;
 
-    fn discard_partial_working_directory(
-        &self,
-        _working_directory_id: &str,
-    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        Err(WorkingDirectoryDiagnostic::new(
-            WorkdirManagementReason::CleanupChangesUnknown,
-            "This materializer does not support explicit partial discard",
-        ))
-    }
-
     fn cleanup(&self, binding: &WorkingDirectoryBinding) -> Result<(), WorkingDirectoryDiagnostic>;
 }
 
@@ -840,18 +829,6 @@ pub struct RuntimeGitMaterializer {
 }
 
 impl RuntimeGitMaterializer {
-    fn remove_working_directory(
-        &self,
-        working_directory_id: &str,
-        discard_partial: bool,
-    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        validate_working_directory_id(working_directory_id)?;
-        let _cleanup_lease = self.occupancy.acquire_cleanup(working_directory_id)?;
-        let status = cleanup::remove(self, working_directory_id, discard_partial)?;
-        self.occupancy.invalidate_generation(working_directory_id);
-        Ok(status)
-    }
-
     pub fn new(runtime_root: impl Into<PathBuf>) -> Self {
         Self {
             runtime_root: runtime_root.into(),
@@ -1676,14 +1653,11 @@ impl WorkingDirectoryMaterializer for RuntimeGitMaterializer {
         &self,
         working_directory_id: &str,
     ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        self.remove_working_directory(working_directory_id, false)
-    }
-
-    fn discard_partial_working_directory(
-        &self,
-        working_directory_id: &str,
-    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        self.remove_working_directory(working_directory_id, true)
+        validate_working_directory_id(working_directory_id)?;
+        let _cleanup_lease = self.occupancy.acquire_cleanup(working_directory_id)?;
+        let status = cleanup::remove(self, working_directory_id)?;
+        self.occupancy.invalidate_generation(working_directory_id);
+        Ok(status)
     }
 
     fn cleanup(&self, binding: &WorkingDirectoryBinding) -> Result<(), WorkingDirectoryDiagnostic> {

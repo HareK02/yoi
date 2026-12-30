@@ -66,6 +66,12 @@ try {
         await page.route("**/api/w/tickets/merge-requests**", (route) => {
           const url = new URL(route.request().url());
           methods.push(route.request().method());
+          if (url.pathname === "/api/w/tickets/merge-requests/MR-1/cancel") {
+            assertEquals(route.request().method(), "POST");
+            assertEquals(state, "rejected");
+            state = "canceled";
+            return route.fulfill({ status: 204 });
+          }
           if (url.pathname.endsWith("/MR-1")) {
             historyQueries.push(url.searchParams);
             const current = state === "findings"
@@ -170,7 +176,7 @@ try {
             hash,
             route: page.url(),
             documentStatus: status,
-            persona: "synthetic authenticated member; read-only MR requests",
+            persona: "synthetic authenticated member",
             colorScheme,
             width,
             errors: [...errors],
@@ -260,6 +266,26 @@ try {
           await page.getByText(text, { exact: true }).waitFor();
           await noPublicationControls(page);
           await capture(next, response?.status() ?? null);
+          const cancel = page.getByRole("button", { name: "Cancel Merge Request", exact: true });
+          if (next === "rejected") {
+            await cancel.focus();
+            page.once("dialog", async (dialog) => {
+              assert(dialog.message().includes("MR-1"));
+              await dialog.dismiss();
+            });
+            await cancel.press("Enter");
+            assert(methods.every((method) => method === "GET"));
+            page.once("dialog", (dialog) => dialog.accept());
+            const result = page.waitForResponse((response) =>
+              response.url().endsWith("/merge-requests/MR-1/cancel") &&
+              response.request().method() === "POST"
+            );
+            await cancel.click();
+            assertEquals((await result).status(), 204);
+            await page.getByText("canceled", { exact: true }).waitFor();
+            await capture("cancel-result", response?.status() ?? null);
+          }
+          assertEquals(await cancel.count(), 0);
         }
         state = "findings";
         response = await page.goto(base + "/MR-1");
@@ -327,9 +353,7 @@ try {
           ).first().waitFor();
           await capture(next, response?.status() ?? null);
         }
-        assert(
-          methods.length > 0 && methods.every((method) => method === "GET"),
-        );
+        assertEquals(methods.filter((method) => method !== "GET"), ["POST"]);
       } finally {
         await context.close();
       }

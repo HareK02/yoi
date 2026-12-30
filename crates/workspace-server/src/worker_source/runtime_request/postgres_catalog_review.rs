@@ -197,7 +197,8 @@ pub(super) async fn fence_linked_mrs(
          )
          SELECT m.merge_request_id, m.merge_request_id IN (SELECT * FROM linked) AS is_linked
          FROM merge_requests m
-         WHERE m.workspace_id=$1 AND (m.merge_request_id IN (SELECT * FROM linked)
+         WHERE m.workspace_id=$1 AND m.lifecycle::json ->> 'kind' <> 'canceled'
+           AND (m.merge_request_id IN (SELECT * FROM linked)
            OR (m.lifecycle::json ->> 'kind' IN ('implementation','integration') AND EXISTS (
                SELECT 1 FROM sibling_group g WHERE g.repo=m.repository_id AND g.selector=m.selector_from
            )))

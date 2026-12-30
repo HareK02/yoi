@@ -462,6 +462,11 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         source: "fixture",
       });
     }
+    if (path === "/user-notifications") {
+      return Response.json({
+        workspace_id: id, items: [], removed_ids: [], next_cursor: null, sync_cursor: "0",
+      });
+    }
     if (path === "/working-directories") {
       return Response.json({ workspace_id: id, items: [], diagnostics: [] });
     }
@@ -479,9 +484,13 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
               result: "subscribed",
               payload: {
                 request_id: frame.message.params.request_id,
-                subscription_id: "fixture-workers",
-                selector: { topic: "workspace_workers" },
-                snapshot: { topic: "workers", data: { workers: [] } },
+                subscription_id: `fixture-${frame.message.params.selector.topic}`,
+                selector: frame.message.params.selector,
+                snapshot: frame.message.params.selector.topic === "workspace_workdirs"
+                  ? { topic: "workspace_workdirs", data: { workdirs: [] } }
+                  : frame.message.params.selector.topic === "user_notifications"
+                  ? { topic: "user_notifications" }
+                  : { topic: "workers", data: { workers: [] } },
               },
             },
           }));

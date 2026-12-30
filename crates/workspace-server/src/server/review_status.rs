@@ -11,6 +11,9 @@ pub(super) fn current_snapshot(
 ) -> ApiResult<merge_request::CurrentReviewSnapshot> {
     let mut subjects = Vec::new();
     for linked in store.list_for_ticket(workspace_id, ticket_id)? {
+        if linked.state.is_canceled() {
+            continue;
+        }
         let linked_subject_ref = if linked.state.is_completed() {
             merged_result_source_ref(&linked)?
         } else {

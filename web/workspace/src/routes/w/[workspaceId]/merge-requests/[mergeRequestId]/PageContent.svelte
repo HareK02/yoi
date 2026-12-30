@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { MergeRequestThreadEvent } from "#lib/generated/ticket-api.ts";
-  import { mergeRequestPagePath } from "#lib/workspace/api/merge-requests.ts";
+  import { invalidateAll } from "$app/navigation";
+  import { cancelMergeRequest, mergeRequestPagePath } from "#lib/workspace/api/merge-requests.ts";
   import {
     sourceReviewFreshness,
     targetIntegrationStatus,
@@ -11,6 +12,34 @@
   type PageData = ResolvedPageData<RouteData>;
 
   let { data }: { data: PageData } = $props();
+
+  let cancelPending = $state(false);
+  let cancelError = $state<string | null>(null);
+
+  async function cancel() {
+    const mr = data.mergeRequest;
+    if (!mr || cancelPending) return;
+    if (!confirm(
+      `Cancel Merge Request ${mr.merge_request_id} in ${mr.repository_key}? This cannot be undone.\n\n` +
+      "History and linked Tickets will be kept. Cancellation does not change Git branches or undo a push.",
+    )) return;
+
+    cancelPending = true;
+    cancelError = null;
+    try {
+      const error = await cancelMergeRequest(fetch, data.workspaceId, mr.merge_request_id);
+      if (mr !== data.mergeRequest) return;
+      if (error) {
+        cancelError = error;
+      } else {
+        await invalidateAll();
+      }
+    } catch {
+      cancelError = "Merge Request canceled. Reload to see the updated phase.";
+    } finally {
+      cancelPending = false;
+    }
+  }
 
   function prettyDate(value: string): string {
     const date = new Date(value);
@@ -45,9 +74,19 @@
         </p>
       {/if}
     </div>
-    <a class="workspace-secondary-button" href={mergeRequestPagePath(data.workspaceId)}>
-      All Merge Requests
-    </a>
+    <div class="mr-actions">
+      <a class="workspace-secondary-button" href={mergeRequestPagePath(data.workspaceId)}>
+        All Merge Requests
+      </a>
+      {#if data.mergeRequest?.state.kind === "implementation" || data.mergeRequest?.state.kind === "integration"}
+        <button type="button" class="workspace-secondary-button" onclick={cancel} disabled={cancelPending}>
+          {cancelPending ? "Canceling…" : "Cancel Merge Request"}
+        </button>
+      {/if}
+    </div>
+    {#if cancelError}
+      <p role="alert" class="workspace-callout is-error">{cancelError}</p>
+    {/if}
   </header>
 
   {#if data.error}
@@ -179,7 +218,8 @@
 </div>
 
 <style>
-  .workspace-page-header { margin-bottom: var(--space-5); }
+  .workspace-page-header { margin-bottom: var(--space-5); overflow-wrap: anywhere; }
+  .mr-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .ticket-detail-section, .ticket-control-card { border: 0; border-radius: 0; background: transparent; padding: 0; }
   .ticket-detail-main { gap: var(--space-6); }
   .ticket-detail-main, .ticket-facts dd { min-width: 0; overflow-wrap: anywhere; }

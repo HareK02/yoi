@@ -207,6 +207,7 @@ fn request_for(
         .list_for_ticket("W", "T")
         .unwrap()
         .into_iter()
+        .filter(|request| !request.state.is_canceled())
         .map(|request| {
             let other_subject = match request.merge_request_id.as_str() {
                 "MR" => "subject-one",

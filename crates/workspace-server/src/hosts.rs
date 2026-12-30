@@ -1711,7 +1711,6 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn cleanup_working_directory(
         &self,
         working_directory_id: &str,
-        _discard_partial: bool,
     ) -> RuntimeWorkingDirectoryResult {
         RuntimeWorkingDirectoryResult {
             state: InternalWorkerOperationState::Unsupported,
@@ -2981,7 +2980,6 @@ impl RuntimeRegistry {
         &self,
         runtime_id: &str,
         working_directory_id: &str,
-        discard_partial: bool,
     ) -> Result<RuntimeWorkingDirectoryResult, RuntimeRegistryError> {
         validate_backend_identifier("runtime_id", runtime_id)?;
         validate_backend_identifier("working_directory_id", working_directory_id)?;
@@ -3007,7 +3005,7 @@ impl RuntimeRegistry {
             .lock()
             .expect("retired Workdir session owners poisoned")
             .retain(|(_, sessions)| !sessions.is_empty());
-        Ok(runtime.cleanup_working_directory(working_directory_id, discard_partial))
+        Ok(runtime.cleanup_working_directory(working_directory_id))
     }
 
     pub fn sync_config_bundle(
@@ -4564,7 +4562,6 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
     fn cleanup_working_directory(
         &self,
         _working_directory_id: &str,
-        _discard_partial: bool,
     ) -> RuntimeWorkingDirectoryResult {
         RuntimeWorkingDirectoryResult {
             state: InternalWorkerOperationState::Rejected,
@@ -6234,12 +6231,6 @@ pub struct RemoteWorkerRuntime {
 
 #[cfg(unix)]
 fn is_workdir_provider_request(method: &str, path: &str) -> bool {
-    // Classify the Workdir route without dropping the query from the signed URI.
-    let path = if method == "DELETE" {
-        path.strip_suffix("?discard_partial=true").unwrap_or(path)
-    } else {
-        path
-    };
     match (method, path) {
         ("GET" | "POST", "/v1/working-directories") => true,
         ("POST", "/v1/repository-refs/observe") => true,
@@ -6258,10 +6249,6 @@ fn postgres_sync_workdir_authorization_is_limited_to_provider_routes() {
         ("GET", "/v1/working-directories"),
         ("GET", "/v1/working-directories/workdir-id"),
         ("DELETE", "/v1/working-directories/workdir-id"),
-        (
-            "DELETE",
-            "/v1/working-directories/workdir-id?discard_partial=true",
-        ),
     ] {
         assert!(is_workdir_provider_request(method, path));
         assert_eq!(workspace_runtime_operation(method, path), "workers:create");
@@ -8422,15 +8409,11 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn cleanup_working_directory(
         &self,
         working_directory_id: &str,
-        discard_partial: bool,
     ) -> RuntimeWorkingDirectoryResult {
         if let Err(error) = self.close_abandoned_workdir_sessions(working_directory_id) {
             return unconfirmed_workdir_session_cleanup(error);
         }
-        let mut path = format!("/v1/working-directories/{working_directory_id}");
-        if discard_partial {
-            path.push_str("?discard_partial=true");
-        }
+        let path = format!("/v1/working-directories/{working_directory_id}");
         // Client defaults apply at execution, not at RequestBuilder creation.
         match self.send_json_with_client::<RuntimeHttpWorkingDirectoryResponse>(
             &self.workdir_cleanup_http,

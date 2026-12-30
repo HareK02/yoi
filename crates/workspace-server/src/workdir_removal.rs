@@ -155,9 +155,8 @@ fn workdir_removal_request_fingerprint(
     materialization_fingerprint: &str,
     source_actor: &str,
     reason: &str,
-    discard_partial: bool,
 ) -> String {
-    let mut input = vec![
+    let input = [
         serde_json::json!(workspace_id),
         serde_json::json!(workdir_id),
         serde_json::json!(source),
@@ -165,11 +164,6 @@ fn workdir_removal_request_fingerprint(
         serde_json::json!(source_actor),
         serde_json::json!(reason),
     ];
-    // Keep the ordinary fingerprint stable for existing operations. The opt-in
-    // extends the fingerprint input without changing the operation-ID namespace.
-    if discard_partial {
-        input.push(serde_json::json!("discard_partial"));
-    }
     hex_sha256(&serde_json::to_vec(&input).expect("Workdir removal request is serializable"))
 }
 
@@ -179,7 +173,6 @@ impl WorkdirRemovalOperation {
         workdir_id: &str,
         source_actor: &str,
         reason: &str,
-        discard_partial: bool,
     ) -> bool {
         self.working_directory_id == workdir_id
             && self.source_actor == source_actor
@@ -195,7 +188,6 @@ impl WorkdirRemovalOperation {
                     &self.materialization_fingerprint,
                     source_actor,
                     reason,
-                    discard_partial,
                 )
     }
 }
@@ -205,16 +197,6 @@ pub fn workdir_removal_intent(
     source_actor: &str,
     reason: &str,
     request_id: &str,
-) -> Result<WorkdirRemovalIntent> {
-    workdir_removal_intent_with_mode(record, source_actor, reason, request_id, false)
-}
-
-pub(crate) fn workdir_removal_intent_with_mode(
-    record: &WorkdirRegistryRecord,
-    source_actor: &str,
-    reason: &str,
-    request_id: &str,
-    discard_partial: bool,
 ) -> Result<WorkdirRemovalIntent> {
     validate_bounded("source actor", source_actor, MAX_ACTOR_BYTES)?;
     validate_bounded("reason", reason, MAX_REASON_BYTES)?;
@@ -226,7 +208,6 @@ pub(crate) fn workdir_removal_intent_with_mode(
         &materialization_fingerprint,
         source_actor,
         reason,
-        discard_partial,
     );
     let WorkdirRegistrySource::Repository {
         runtime_id,

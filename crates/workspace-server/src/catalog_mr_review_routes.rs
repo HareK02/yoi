@@ -193,6 +193,8 @@ async fn publish(
 ) -> std::result::Result<server_api::ReviewPublicationState, &'static str> {
     use crate::worker_source::{CatalogPublicationNoDispatch, CatalogPublicationPreparation};
     let native = routes.native.clone();
+    let publication =
+        mr_publication::PublicationUse::for_mr(ws, id).map_err(|_| "Not dispatched: MR is busy")?;
     let attachments = routes.attachments.clone();
     let connection_use = Arc::new(std::sync::OnceLock::new());
     let preflight_use = connection_use.clone();
@@ -241,7 +243,7 @@ async fn publish(
         .cloned()
         .ok_or("Not dispatched: connection fence unavailable")?;
     drop(connection_use);
-    let target = mr_publication::TargetUse::acquire(
+    let target = mr_publication::PublicationUse::for_target(
         ws,
         &prepared.binding.repository_id,
         &prepared.binding.target,
@@ -251,10 +253,10 @@ async fn publish(
     // to the dispatch task so dropping the waiter cannot let a detach (or a
     // competing publication) proceed while the Runtime call is still in flight.
     let native = routes.native.clone();
-    let _target = tokio::spawn(async move {
+    let (_publication, _target) = tokio::spawn(async move {
         let _fence = fence;
         catalog_mr_provider::dispatch_publication(&native, request).await?;
-        Ok::<_, &'static str>(target)
+        Ok::<_, &'static str>((publication, target))
     })
     .await
     .map_err(|_| "Publication unknown: executor response unavailable")??;

@@ -850,6 +850,133 @@ async fn mr_catalog_adapter_open_comment_list_and_ticket_projection() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 17; run via nix shell .#postgresql-test"]
+async fn mr_cancellation_preserves_approval_and_allows_review_of_a_replacement() {
+    use crate::worker_source::runtime_request::postgres::{mr_read, mr_review, mr_write};
+    use merge_request::*;
+
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let catalog = catalog(&config).await;
+    let mut db = connect(&config).await;
+    let mut actor = seed(&db.client).await;
+    actor.auth_method = ActorAuthMethod::BrowserSession;
+    let ticket = catalog
+        .create_ticket(A, &actor, NewTicket::new("Replacement MR"))
+        .await
+        .unwrap();
+    db.client.execute(
+        "INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint)
+         VALUES($1,'repo','fixture','git','fixture.git',$2,$2,'local_path','fixture.git','fixture')", &[&A,&AT]
+    ).await.unwrap();
+    let now = AT.parse().unwrap();
+    for id in ["original", "replacement"] {
+        let tx = db.client.transaction().await.unwrap();
+        let mut auth = MergeRequestAuth {
+            workspace_id: A.into(),
+            repository_id: "repo".into(),
+            runtime_id: "fixture-runtime".into(),
+            worker_id: "fixture-coder".into(),
+            assignment_id: String::new(),
+        };
+        let mr = mr_write::open(
+            &tx,
+            OpenMergeRequest {
+                merge_request_id: id.into(),
+                ticket_id: ticket.id.clone(),
+                repository_id: auth.repository_id.clone(),
+                selector_from: id.into(),
+                selector_to: "develop".into(),
+                summary: String::new(),
+                auth: auth.clone(),
+                now,
+            },
+            id,
+        )
+        .await
+        .unwrap();
+        auth.assignment_id = mr.current_worker().unwrap().operation_id.clone();
+        let child = format!("child-{id}");
+        mr_review::register_reviewer_child_session(
+            &tx,
+            RegisterReviewerChildSession {
+                workspace_id: A.into(),
+                parent_runtime_id: auth.runtime_id.clone(),
+                parent_worker_id: auth.worker_id.clone(),
+                child_session_id: child.clone(),
+                reviewer_profile: "builtin:reviewer".into(),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+        let token = format!("fixture-credential-{id}");
+        mr_review::request_review(
+            &tx,
+            RequestMergeRequestReview {
+                merge_request_id: id.into(),
+                ticket_id: ticket.id.clone(),
+                ticket_content_digest: mr_ticket_digest(&tx, A, &ticket.id).await.unwrap(),
+                ticket_merge_request_subjects: vec![MergeRequestReviewSubject {
+                    merge_request_id: id.into(),
+                    subject_ref: id.into(),
+                }],
+                subject_ref: id.into(),
+                child_session_id: child,
+                capability_token: token.clone(),
+                auth,
+                now,
+            },
+        )
+        .await
+        .unwrap();
+        let mr_review::SubmitReviewOutcome::Saved(saved) = mr_review::submit_review(
+            &tx,
+            A,
+            SubmitMergeRequestReview {
+                merge_request_id: id.into(),
+                ticket_id: ticket.id.clone(),
+                current_subject_ref: id.into(),
+                capability_token: token,
+                decision: ReviewDecision::Approve,
+                body: "fixture verdict".into(),
+                findings: vec![],
+                now,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a saved approval")
+        };
+        let approved = mr_read::get(&tx, A, id).await.unwrap();
+        assert_eq!(
+            approved.state,
+            MergeRequestState::Integration {
+                started_by: saved.event_id.clone()
+            }
+        );
+        tx.commit().await.unwrap();
+        if id == "original" {
+            let outsider = RequestActor {
+                account_id: "outside".into(),
+                ..actor.clone()
+            };
+            assert!(catalog.cancel_catalog_mr(A, id, &outsider).await.is_err());
+            catalog.cancel_catalog_mr(A, id, &actor).await.unwrap();
+            catalog.cancel_catalog_mr(A, id, &actor).await.unwrap();
+            let tx = db.client.transaction().await.unwrap();
+            let canceled = mr_read::get(&tx, A, id).await.unwrap();
+            assert!(canceled.state.is_canceled());
+            assert_eq!(canceled.state.started_by(), Some(saved.event_id.as_str()));
+            assert_eq!(canceled.ticket_ids, approved.ticket_ids);
+            assert_eq!(canceled.thread, approved.thread);
+            tx.commit().await.unwrap();
+        }
+    }
+    pg.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17; run via nix shell .#postgresql-test"]
 async fn mr_catalog_formal_review_transactions() {
     use crate::worker_source::runtime_request::postgres::{mr_read, mr_review, mr_write};
     use merge_request::*;

@@ -8085,19 +8085,6 @@ where
         materializer.cleanup_working_directory(working_directory_id)
     }
 
-    fn discard_partial_working_directory(
-        &self,
-        working_directory_id: &str,
-    ) -> Result<WorkingDirectoryStatus, WorkingDirectoryDiagnostic> {
-        let Some(materializer) = self.working_directory_materializer.as_ref() else {
-            return Err(WorkingDirectoryDiagnostic::rejected(
-                "working_directory_materializer_unavailable",
-                "working directory cleanup requested, but no materializer is configured for this runtime backend",
-            ));
-        };
-        materializer.discard_partial_working_directory(working_directory_id)
-    }
-
     fn spawn_worker(&self, request: WorkerExecutionSpawnRequest) -> WorkerExecutionSpawnResult {
         let operation_lock = match self.worker_lock(&request.worker_ref) {
             Ok(lock) => lock,

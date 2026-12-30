@@ -55,7 +55,7 @@ async fn workdir_cleanup_waits_past_ordinary_request_timeout_for_provider_confir
     server.spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cleanup_runtime = runtime.clone();
     let cleanup = tokio::task::spawn_blocking(move || {
-        cleanup_runtime.cleanup_working_directory("workdir-test", false)
+        cleanup_runtime.cleanup_working_directory("workdir-test")
     });
     timeout(Duration::from_secs(5), entered.notified())
         .await
@@ -98,7 +98,7 @@ async fn workdir_cleanup_waits_past_ordinary_request_timeout_for_provider_confir
 }
 
 #[tokio::test]
-async fn workdir_cleanup_transmits_explicit_discard_partial_query() {
+async fn workdir_cleanup_sends_authenticated_delete_without_options() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let runtime = RemoteWorkerRuntime::new(
         RemoteRuntimeConfig::new(
@@ -117,7 +117,7 @@ async fn workdir_cleanup_transmits_explicit_discard_partial_query() {
             |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
                 assert_eq!(headers[AUTHORIZATION], "Bearer secret-token");
                 assert_eq!(headers["x-yoi-workspace-id"], "workspace-test");
-                assert_eq!(uri.query(), Some("discard_partial=true"));
+                assert!(uri.query().is_none());
                 Json(json!({
                     "working_directory": { "summary": {
                         "working_directory_id": "workdir-test",
@@ -133,9 +133,7 @@ async fn workdir_cleanup_transmits_explicit_discard_partial_query() {
     server.spawn(async move { axum::serve(listener, app).await.unwrap() });
     let result = timeout(
         Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            runtime.cleanup_working_directory("workdir-test", true)
-        }),
+        tokio::task::spawn_blocking(move || runtime.cleanup_working_directory("workdir-test")),
     )
     .await
     .expect("cleanup receives mock provider confirmation")

@@ -1341,6 +1341,12 @@ pub(crate) fn ticket_requirement_approved(
 ) -> bool {
     let subjects = summaries
         .iter()
+        .filter(|request| {
+            !matches!(
+                request.state,
+                server_api::MergeRequestState::Canceled { .. }
+            )
+        })
         .map(|request| {
             request.current_subject_ref.as_ref().map(|subject_ref| {
                 merge_request::MergeRequestReviewSubject {

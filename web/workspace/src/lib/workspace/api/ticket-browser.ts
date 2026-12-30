@@ -14,7 +14,9 @@ import type {
   MergeRequestThreadEvent,
   MergeRequestWorkerIdentity,
   QueryPage,
+  ReviewAttemptStatus,
   ReviewFinding,
+  ReviewVerdictState,
   TicketActionEligibility,
   TicketRelatedWorkerResponse,
   TicketRelatedWorkersResponse,
@@ -1202,6 +1204,48 @@ function parseMergeRequestReviewSubject(
   };
 }
 
+function choice<T extends string>(value: unknown, label: string, allowed: readonly T[]): T {
+  const candidate = string(value, label);
+  const match = allowed.find((entry) => entry === candidate);
+  if (match === undefined) throw new TicketBrowserContractError(`${label} is invalid`);
+  return match;
+}
+
+function parseReviewDecision(value: unknown, label: string) {
+  return choice(value, label, ["approve", "request_changes"]);
+}
+
+function parseReviewVerdict(value: unknown, label: string): ReviewVerdictState {
+  const item = object(value, label);
+  const state = choice(item.state, `${label}.state`, ["saved", "not_saved", "unknown"]);
+  if (state === "saved") {
+    exact(item, ["state", "event_id", "decision"], label);
+    return {
+      state,
+      event_id: string(item.event_id, `${label}.event_id`),
+      decision: parseReviewDecision(item.decision, `${label}.decision`),
+    };
+  }
+  exact(item, ["state"], label);
+  return { state };
+}
+
+function parseReviewAttempt(value: unknown, label: string): ReviewAttemptStatus | null | undefined {
+  if (value === null || value === undefined) return value;
+  const item = object(value, label);
+  exact(item, ["request_event_id", "subject_ref", "grant", "snapshot", "verdict", "next_action"], label);
+  return {
+    request_event_id: string(item.request_event_id, `${label}.request_event_id`),
+    subject_ref: string(item.subject_ref, `${label}.subject_ref`),
+    grant: choice(item.grant, `${label}.grant`, ["issued", "consumed", "revoked", "unknown"]),
+    snapshot: choice(item.snapshot, `${label}.snapshot`, ["current", "changed", "unknown"]),
+    verdict: parseReviewVerdict(item.verdict, `${label}.verdict`),
+    next_action: choice(item.next_action, `${label}.next_action`, [
+      "correct_input_or_continue_review", "request_fresh_review", "do_not_resubmit", "stop_and_diagnose",
+    ]),
+  };
+}
+
 function parseReviewFinding(value: unknown, label: string): ReviewFinding {
   const item = object(value, label);
   exact(item, ["body", "code", "line", "path", "severity"], label);
@@ -1279,15 +1323,12 @@ function parseMergeRequestThreadEvent(
       "ticket_content_digest",
       "ticket_merge_request_subjects",
     ], label);
-    const decision = string(item.decision, `${label}.decision`);
-    if (!["approve", "request_changes"].includes(decision)) {
-      throw new TicketBrowserContractError(`${label}.decision is invalid`);
-    }
+    const decision = parseReviewDecision(item.decision, `${label}.decision`);
     return {
       ...eventBase,
       kind,
       body: string(item.body, `${label}.body`),
-      decision: decision as "approve" | "request_changes",
+      decision,
       findings: array(item.findings, `${label}.findings`, parseReviewFinding),
       request_event_id: string(
         item.request_event_id,
@@ -1469,10 +1510,7 @@ function parseMergeRequestStatusSummary(
     exact(r, ["event", "request_event_id", "subject_ref", "ticket_content_digest", "decision", "findings_count"], `${label}.review`);
     const event = parseMergeRequestEventReference(r.event, `${label}.review.event`);
     if (event === null) throw new TicketBrowserContractError(`${label}.review.event is required`);
-    const decision = string(r.decision, `${label}.review.decision`);
-    if (decision !== "approve" && decision !== "request_changes") {
-      throw new TicketBrowserContractError(`${label}.review.decision is invalid`);
-    }
+    const decision = parseReviewDecision(r.decision, `${label}.review.decision`);
     review = {
       event,
       request_event_id: string(r.request_event_id, `${label}.review.request_event_id`),
@@ -1554,6 +1592,7 @@ export function parseMergeRequestDetailResponse(
     "summary",
     "view",
     "event_page",
+    "review_attempt",
     "worker_assignment",
     "worker_resource_key",
     "ticket_ids",
@@ -1569,6 +1608,7 @@ export function parseMergeRequestDetailResponse(
     view,
     summary: parseMergeRequestStatusSummary(item.summary, `${label}.summary`),
     event_page: parseMergeRequestEventPage(item.event_page, `${label}.event_page`),
+    review_attempt: parseReviewAttempt(item.review_attempt, `${label}.review_attempt`),
     worker_resource_key: nullableString(item.worker_resource_key, `${label}.worker_resource_key`),
     worker_assignment: parseMergeRequestAssignment(item.worker_assignment, `${label}.worker_assignment`),
     created_at: string(item.created_at, `${label}.created_at`),

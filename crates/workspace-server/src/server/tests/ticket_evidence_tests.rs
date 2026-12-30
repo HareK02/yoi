@@ -19,6 +19,58 @@ const EVIDENCE_SOURCE: &str = "immutable-approved-source";
 const EVIDENCE_TARGET: &str = "immutable-target-result";
 
 #[tokio::test]
+async fn mr_cancellation_releases_the_ticket_repository_after_failed_publication() {
+    let f = EvidenceApiFixture::new().await;
+    let approval = f.approve("approved-before-failure");
+    f.store
+        .record_publication_problem(TEST_WORKSPACE_ID, EVIDENCE_MR, "Push rejected", Utc::now())
+        .unwrap();
+    let before = f.store.get_by_id(TEST_WORKSPACE_ID, EVIDENCE_MR).unwrap();
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{EVIDENCE_MR}/cancel");
+    let app = case_actor_router(f.api.clone());
+    request_json(f.app.clone(), "POST", &path, None, StatusCode::FORBIDDEN).await;
+    let publication =
+        mr_publication::PublicationUse::for_mr(TEST_WORKSPACE_ID, EVIDENCE_MR).unwrap();
+    request_json(app.clone(), "POST", &path, None, StatusCode::CONFLICT).await;
+    drop(publication);
+    let replacement = || {
+        f.store.open_merge_request(OpenMergeRequest {
+            merge_request_id: "replacement".into(),
+            ticket_id: f.ticket_id.clone(),
+            repository_id: f.auth.repository_id.clone(),
+            selector_from: "work/replacement".into(),
+            selector_to: "develop".into(),
+            summary: String::new(),
+            auth: f.auth.clone(),
+            now: Utc::now(),
+        })
+    };
+    assert!(matches!(
+        replacement(),
+        Err(merge_request::MergeRequestError::Conflict(_))
+    ));
+    for _ in 0..2 {
+        request_json(app.clone(), "POST", &path, None, StatusCode::NO_CONTENT).await;
+        let mr = f.store.get_by_id(TEST_WORKSPACE_ID, EVIDENCE_MR).unwrap();
+        assert!(mr.state.is_canceled());
+        assert_eq!(mr.state.started_by(), Some(approval.event_id.as_str()));
+        assert_eq!(mr.thread, before.thread);
+        assert_eq!(mr.ticket_ids, before.ticket_ids);
+    }
+    replacement().unwrap();
+    let open = get_json(
+        f.app.clone(),
+        &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests?state=open"),
+    )
+    .await;
+    assert_eq!(open["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        open["items"][0]["summary"]["merge_request_id"],
+        "replacement"
+    );
+}
+
+#[tokio::test]
 async fn completion_writer_rejects_new_source_committed_after_provider_verification() {
     let f = EvidenceApiFixture::new().await;
     let approval = f.approve("original-source-approval");

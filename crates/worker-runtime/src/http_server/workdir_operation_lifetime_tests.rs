@@ -350,7 +350,7 @@ async fn running_http_command_blocks_cleanup_but_completion_releases_live_sessio
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn explicit_discard_routes_through_authenticated_runtime_and_real_materializer() {
+async fn authenticated_cleanup_resumes_gitless_pending_workdir_without_options() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new(false).await;
     let record = fixture
@@ -371,27 +371,16 @@ async fn explicit_discard_routes_through_authenticated_runtime_and_real_material
     std::fs::write(generated.join("residue"), "test output").unwrap();
     std::fs::set_permissions(&generated, std::fs::Permissions::from_mode(0o500)).unwrap();
     let path = format!("/v1/working-directories/{}", fixture.working_directory_id);
-    let ordinary = bounded(fixture.router.clone().oneshot(request("DELETE", &path, "")))
-        .await
-        .unwrap();
-    assert_eq!(ordinary.status(), StatusCode::CONFLICT);
-    assert!(generated.join("residue").exists());
-    let confirmed_path = format!("{path}?discard_partial=true");
-    let mut denied = request("DELETE", &confirmed_path, "");
+    let mut denied = request("DELETE", &path, "");
     denied.headers_mut().remove("authorization");
     let denied = bounded(fixture.router.clone().oneshot(denied))
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     assert!(generated.join("residue").exists());
-    let confirmed = bounded(
-        fixture
-            .router
-            .clone()
-            .oneshot(request("DELETE", &confirmed_path, "")),
-    )
-    .await
-    .unwrap();
+    let confirmed = bounded(fixture.router.clone().oneshot(request("DELETE", &path, "")))
+        .await
+        .unwrap();
     let status = confirmed.status();
     let body = to_bytes(confirmed.into_body(), 256 * 1024).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));

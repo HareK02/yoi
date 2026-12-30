@@ -236,7 +236,6 @@ impl workdir_creation_backend::PgWorkdirs {
                 &source_actor,
                 reason,
                 &request.operation_id,
-                request.discard_partial,
             )?;
             // A retained pending receipt is observable, not executable. Do not
             // inspect its old process owner or ask the Runtime to reconcile it.
@@ -251,15 +250,9 @@ impl workdir_creation_backend::PgWorkdirs {
             }
             let owner = current_workdir_removal_attempt_owner()?;
             let provider = RuntimeRegistry::new(vec![Arc::new(self.runtime)]);
-            run_requested_workdir_removal(
-                &store,
-                owner,
-                reservation,
-                request.discard_partial,
-                &provider,
-            )
-            .map(|operation| workdir_removal_response(&operation))
-            .map_err(ApiError::from)
+            run_requested_workdir_removal(&store, owner, reservation, &provider)
+                .map(|operation| workdir_removal_response(&operation))
+                .map_err(ApiError::from)
         })
         .await
     }
